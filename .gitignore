@@ -1,0 +1,5 @@
+ultra
+*.raw
+*.gt
+*.tif
+*.npy
