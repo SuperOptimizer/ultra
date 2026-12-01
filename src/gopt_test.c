@@ -55,7 +55,7 @@ static void grad(const opt_seg *s, size_t n, const float *fix, float *g, int t)
 /* the float arrays of two opt_state buffers: the worst relative L2 difference of a section; the scalars' worst relative difference */
 static double stcmp(const void *a, const void *b, size_t sz, int kind, size_t n, double *sc)
 {
-    enum { HD = 23 };   /* opt.c: kind, n, t, lr, S[19] */
+    enum { HD = 23 + NS };   /* opt.c: kind, n, t, lr, S[19], then the EMA of |g|^2 per segment */
     const double *ha = a, *hb = b;
     *sc = 0;
     for (int i = 0; i < HD; i++) *sc = fmax(*sc, fabs(ha[i] - hb[i]) / fmax(fabs(hb[i]), 1e-300));
@@ -122,7 +122,7 @@ static int test_gopt(void)
         }
         gpu_down(ed, de, n * 4);
         opt_state(h, sh); gopt_state(d, sd);
-        const double se = stcmp(sd, sh, sz, kind, n, &sc), ee = rel(ed, eh, p0, n);
+        const double se = stcmp(sd, sh, sz, kind, n, &sc), ee = rel(ed, eh, nullptr, n);   /* of |EMA|: its movement in 6 steps is a few fp32 ulps of the values */
         printf("\n    host %.0f ms, device %.1f ms per step; EMA %.1e; state arrays %.1e, scalars %.1e", 1e3 * th / T, 1e3 * td / T, ee, se, sc);
         double eta, kap, cool;
         gopt_ctl(d, &eta, &kap, &cool);
@@ -136,7 +136,7 @@ static int test_gopt(void)
         }
         for (size_t j = s[NM - 1].off + 3 * (size_t)s[NM - 1].k; j < s[NM].off; j++) if (pd[j] != p0[j]) { CHECK(0, "kind %d: a zero row of the head moved", kind); break; }
         /* (fp16 operands in the Newton-Schulz products: about 1e-3 of the update; AdamW: fp32 rounding only) */
-        CHECK(worst < 5e-3 && ee < 5e-3 && se < 5e-3 && sc < 5e-3 && (kind || worst < 1e-5), "kind %d: device off the host (worst %.1e, EMA %.1e, state %.1e, scalars %.1e)", kind, worst, ee, se, sc);
+        CHECK(worst < 5e-3 && ee < 1e-6 && se < 5e-3 && sc < 5e-3 && (kind || worst < 1e-5), "kind %d: device off the host (worst %.1e, EMA %.1e, state %.1e, scalars %.1e)", kind, worst, ee, se, sc);
         /* the states interchanged: the device's into a host optimiser, the host's into a device optimiser, one more step each */
         opt *h2 = opt_open(kind, s, NS, n, 1);
         gopt *d2 = gopt_open(kind, s, NS, n);

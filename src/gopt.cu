@@ -4,7 +4,8 @@
      per matrix                 x / (|x|_F + 1e-7), five Newton-Schulz iterations (three products each, mm_k, fp16 tensor cores with
                                 fp32 accumulation: A = X X^T, B = c A A + b A,
                                 Y = B X + a X; X and Y alternate between g and one scratch matrix), row powers, the row EMAs and
-                                the rescale to element RMS 1 times the row's own master sigma (the masters before the step;
+                                the rescale to element RMS 1 times the row's own master sigma (the masters before the step)
+                                times the matrix's signal ratio q (from |x|^2 and the EMA of |g|^2, kept on the device;
                                 one thread: at most 1280 rows), u = h_row Y over g
      kind 2                     |u|^2 and the probe statistics (double) -> 7 doubles to the host, the controllers of opt_k.h there
      apply_k                    p -= f u, the EMA, |p - x0|^2 (kind 2: one double to the host)
@@ -43,15 +44,17 @@ __global__ void adam_k(float *__restrict__ g, float *__restrict__ m, float *__re
         g[i] = mj * c1 / (sqrtf(vj * c2) + EPS);
     }
 }
-__global__ void nest_k(float *__restrict__ g, float *__restrict__ m, size_t n, double *ss)
+__global__ void nest_k(float *__restrict__ g, float *__restrict__ m, size_t n, double *ss, double *gg)
 {
-    float s = 0.f;
+    float s = 0.f, q = 0.f;
     EACH(i, n) {
-        const float mj = MOM * m[i] + g[i], x = g[i] + MOM * mj;
+        const float gi = g[i], mj = MOM * m[i] + gi, x = gi + MOM * mj;
         m[i] = mj; g[i] = x;
         s += x * x;
+        q += gi * gi;
     }
     bsum(s, ss);
+    bsum(q, gg);
 }
 __global__ void nscale_k(float *__restrict__ x, size_t n, const double *ss)
 {
@@ -200,9 +203,13 @@ __global__ void rowsd_k(const float *__restrict__ W, int k, float *sd)
     if (!threadIdx.x) sd[blockIdx.x] = (float)sqrt((w[0] + w[1] + w[2] + w[3] + w[4] + w[5] + w[6] + w[7]) / k);
 }
 /* one thread: the row EMAs E, and h[row] = the factor of the row (opt.c normuon): to element RMS 1 over the live rows, times the
-   row's sigma sd[row] */
-__global__ void rowfin_k(const float *part, const float *sd, float *E, float *h, int co, int k)
+   row's sigma sd[row], times the matrix's signal ratio q = min(1, (1 - MOM) |x|_F / sqrt(vhat)), vhat = c2 x the EMA *gv (B2,
+   updated here) of |g|_F^2 */
+__global__ void rowfin_k(const float *part, const float *sd, float *E, float *h, int co, int k, const double *ss, const double *gg, double *gv, double c2)
 {
+    const double v = (double)B2 * *gv + (1.0 - (double)B2) * *gg, vh = v * c2;
+    *gv = v;
+    const double q = ad_pos(vh) ? fmin(1.0, (1.0 - (double)MOM) * sqrt(*ss / vh)) : 0.0;
     double post = 0;
     int live = 0;
     for (int r = 0; r < co; r++) {
@@ -213,7 +220,7 @@ __global__ void rowfin_k(const float *part, const float *sd, float *E, float *h,
         live += pw > 0.f;
     }
     const double sc = post > 0 ? sqrt((double)live * k / post) : 0;
-    for (int r = 0; r < co; r++) h[r] = (float)((double)sd[r] * sc * h[r]);
+    for (int r = 0; r < co; r++) h[r] = (float)(q * (double)sd[r] * sc * h[r]);
 }
 __global__ void rscale_k(const float *__restrict__ Y, const float *__restrict__ h, int co, int k, float *__restrict__ u)
 {
@@ -260,7 +267,7 @@ __global__ void apply_k(float *__restrict__ p, const float *__restrict__ u, floa
     bsum(s, dist);
 }
 
-/* device scalars: |u|^2, the six probe statistics, |p - x0|^2, the flag, then |x|^2 per segment */
+/* device scalars: |u|^2, the six probe statistics, |p - x0|^2, the flag, then |x|^2 per segment, then |g|^2 per segment */
 enum { SV2, SST, SDIST = SST + 6, SBAD, SSS };
 struct gopt {
     int kind, nseg, mco;
@@ -269,6 +276,7 @@ struct gopt {
     double lr, S[NST];
     int64_t t;
     float *m, *v, *row, *x0, *pr;   /* state, as opt.c's */
+    double *gv;                     /* state: the EMA of |g|_F^2 per segment (matrices) */
     float *Y, *A, *B, *part, *h, *sd;    /* scratch: a matrix, two Grams, per row */
     double *sc;
     char *base;
@@ -300,7 +308,7 @@ static size_t plan(gopt *o, char *base)
     TAKE(o->m, float, o->n); TAKE(o->v, float, o->nv); TAKE(o->row, float, o->nr);
     TAKE(o->x0, float, o->kind == 2 ? o->n : 0); TAKE(o->pr, float, 4 * o->np);
     TAKE(o->Y, float, o->big); TAKE(o->A, float, o->bigc); TAKE(o->B, float, o->bigc);
-    TAKE(o->part, float, o->mco); TAKE(o->h, float, o->mco); TAKE(o->sd, float, o->mco); TAKE(o->sc, double, SSS + o->nseg);
+    TAKE(o->part, float, o->mco); TAKE(o->h, float, o->mco); TAKE(o->sd, float, o->mco); TAKE(o->sc, double, SSS + 2 * o->nseg); TAKE(o->gv, double, o->nseg);
 #undef TAKE
     return at;
 }
@@ -337,8 +345,8 @@ ULTRA_C void gopt_close(gopt *o)
     free(o->seg); free(o->voff); free(o->roff); free(o);
 }
 
-/* matrix s: its Nesterov momentum in g -> NorMuon's direction x the rows' sigma (of the masters p, before the step) in g */
-static void normuon(gopt *o, int s, float *g, const float *p)
+/* matrix s: its Nesterov momentum in g -> q x NorMuon's direction x the rows' sigma (of the masters p, before the step) in g */
+static void normuon(gopt *o, int s, float *g, const float *p, double c2)
 {
     const opt_seg *q = &o->seg[s];
     const int co = q->co, k = q->k;
@@ -352,13 +360,13 @@ static void normuon(gopt *o, int s, float *g, const float *p)
     }
     rowpow_k<<<(unsigned)co, 256>>>(X, k, o->part);
     rowsd_k<<<(unsigned)co, 256>>>(p + q->off, k, o->sd);
-    rowfin_k<<<1, 1>>>(o->part, o->sd, o->row + o->roff[s], o->h, co, k);
+    rowfin_k<<<1, 1>>>(o->part, o->sd, o->row + o->roff[s], o->h, co, k, o->sc + SSS + s, o->sc + SSS + o->nseg + s, o->gv + s, c2);
     rscale_k<<<nbe((size_t)co * k), 256>>>(X, o->h, co, k, g + q->off);   /* five iterations: X is the scratch, not g */
 }
 ULTRA_C int gopt_step(gopt *o, float *p, float *g, float *ema)
 {
     double h[SSS];
-    GPU_CK(cudaMemsetAsync(o->sc, 0, (SSS + o->nseg) * 8, 0));
+    GPU_CK(cudaMemsetAsync(o->sc, 0, (SSS + 2 * o->nseg) * 8, 0));
     fin_k<<<nbe(o->n), 256>>>(g, o->n, (int *)(o->sc + SBAD));
     int badg;
     gpu_down(&badg, o->sc + SBAD, 4);
@@ -369,9 +377,9 @@ ULTRA_C int gopt_step(gopt *o, float *p, float *g, float *ema)
         const opt_seg *q = &o->seg[s];
         const size_t len = seg_len(q);
         if (adam_seg(o, s)) adam_k<<<nbe(len), 256>>>(g + q->off, o->m + q->off, o->v + o->voff[s], len, c1, c2);
-        else nest_k<<<nbe(len), 256>>>(g + q->off, o->m + q->off, len, o->sc + SSS + s);
+        else nest_k<<<nbe(len), 256>>>(g + q->off, o->m + q->off, len, o->sc + SSS + s, o->sc + SSS + o->nseg + s);
     }
-    for (int s = 0; s < o->nseg; s++) if (!adam_seg(o, s)) normuon(o, s, g, p);
+    for (int s = 0; s < o->nseg; s++) if (!adam_seg(o, s)) normuon(o, s, g, p, 1.0 / (1.0 - pow((double)B2, (double)t)));
     float f = (float)o->lr;
     if (o->kind == 2) {
         if (o->t == 0) GPU_CK(cudaMemcpyAsync(o->x0, p, o->n * 4, cudaMemcpyDeviceToDevice, 0));
@@ -389,16 +397,17 @@ ULTRA_C int gopt_step(gopt *o, float *p, float *g, float *ema)
     return 1;
 }
 
-/* opt.c's bytes: doubles [kind, n, t, lr, S], then floats m (n), v (nv), row (nr), and for kind 2 x0 (n), probe (4 np) */
+/* opt.c's bytes: doubles [kind, n, t, lr, S, gv (nseg)], then floats m (n), v (nv), row (nr), and for kind 2 x0 (n), probe (4 np) */
 enum { HD = 4 + NST };
 ULTRA_C size_t gopt_state(const gopt *o, void *buf)
 {
-    const size_t nf = o->n + o->nv + o->nr + (o->kind == 2 ? o->n + 4 * o->np : 0), sz = HD * sizeof(double) + nf * 4;
+    const size_t nf = o->n + o->nv + o->nr + (o->kind == 2 ? o->n + 4 * o->np : 0), sz = (HD + (size_t)o->nseg) * sizeof(double) + nf * 4;
     if (!buf) return sz;
     double h[HD] = {(double)o->kind, (double)o->n, (double)o->t, o->lr};
     memcpy(h + 4, o->S, sizeof o->S);
     char *b = (char *)buf;
     memcpy(b, h, sizeof h); b += sizeof h;
+    gpu_down(b, o->gv, o->nseg * sizeof(double)); b += o->nseg * sizeof(double);
     gpu_down(b, o->m, o->n * 4); b += o->n * 4;
     if (o->nv) gpu_down(b, o->v, o->nv * 4);
     b += o->nv * 4;
@@ -415,6 +424,7 @@ ULTRA_C void gopt_restore(gopt *o, const void *buf, size_t n)
     if (n != gopt_state(o, nullptr) || h[0] != o->kind || h[1] != (double)o->n) { fprintf(stderr, "gopt_restore: state of another optimiser or layout\n"); exit(2); }
     o->t = (int64_t)h[2]; o->lr = h[3];
     memcpy(o->S, h + 4, sizeof o->S); b += sizeof h;
+    gpu_up(o->gv, b, o->nseg * sizeof(double)); b += o->nseg * sizeof(double);
     gpu_up(o->m, b, o->n * 4); b += o->n * 4;
     if (o->nv) gpu_up(o->v, b, o->nv * 4);
     b += o->nv * 4;

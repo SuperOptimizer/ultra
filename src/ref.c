@@ -598,12 +598,14 @@ static void F(pack)(int threads, const T *W, int ci, int co, int rows, int q, T 
 static double F(loss)(const T *z, const uint8_t *set, const uint8_t *wt, size_t V, T *g)
 {
     double sw = 0, loss = 0;
+    size_t none = 0;   /* weighted voxels whose set allows no class: -log of probability 0, refused below */
     for (size_t v = 0; v < V; v++) sw += wt[v];
     const double nrm = 1 / fmax(sw, 1);
     for (size_t v = 0; v < V; v++) {
         T *gv = g + v * 32;
         for (int k = 0; k < 32; k++) gv[k] = 0;
         if (!wt[v]) continue;
+        if (!(set[v] & ((1u << REF_K) - 1))) { none++; continue; }
         double e[REF_K], es[REF_K], m = -DBL_MAX, ms = -DBL_MAX, Z = 0, ZS = 0;   /* log-sum-exps over all classes and over S */
         for (int k = 0; k < REF_K; k++) {
             m = fmax(m, (double)z[v * 32 + k]);
@@ -622,6 +624,10 @@ static double F(loss)(const T *z, const uint8_t *set, const uint8_t *wt, size_t 
         const int all = (set[v] & ((1u << REF_K) - 1)) == (1u << REF_K) - 1;
         const double ps = zn / Z / ZS;
         for (int k = 0; k < REF_K; k++) gv[k] = (T)(wt[v] * (all ? 0 : set[v] >> k & 1 ? -(es[k] * ps) : e[k] / Z) * nrm);
+    }
+    if (none) {   /* a labelling error, not a number: the caller sees a non-finite loss (ref.bad) and a zero gradient there */
+        fprintf(stderr, "ref: loss refused: %zu weighted voxels have a class set with none of the %d classes in it\n", none, REF_K);
+        return (double)INFINITY;
     }
     return loss * nrm;
 }

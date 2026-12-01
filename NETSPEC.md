@@ -232,7 +232,9 @@ them to a tolerance (section 3), not to the bit.
 - Optimiser (`gopt_step`, the three kinds of `opt.c`): Newton-Schulz as the same five iterations, three products each, through
   the fp16 tensor cores with fp32 accumulation (128 x 128 tiles, K cut across blocks and summed by atomics); the fp16 operands
   move the orthogonalised update by about 1e-3 of itself. The row scale `σ_c` of the relative step is taken, on host and device
-  alike, from the masters before the step (the parameters the gradient was computed at), in double per row. Other sums: fp32
+  alike, from the masters before the step (the parameters the gradient was computed at), in double per row. The signal ratio `q`
+  of each matrix is computed on the device from its `|x|²` and `|g|²` sums (fp32 per thread, double atomics) and the EMA of `|g|²`,
+  which stays on the device in double (the 8 bytes per segment of the optimiser state). Other sums: fp32
   per thread, double per block; the probe statistics in
   double. The constants and adaptive Muon's controllers are one header for host and device (`src/opt_k.h`); the controllers run
   on the host on 8 scalars per step. A non-finite gradient is a 4-byte flag read before anything is changed.
@@ -269,7 +271,8 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   rescaled to element RMS exactly 1 over the non-zero rows, then row `c` multiplied by `σ_c`, the population standard deviation of
   master row `c` before the step (double, over its `27·Ci` values; the head's rows too, its zero rows stay zero), and by the matrix's
   `q = min(1, 0.05·|x|_F / sqrt(v / (1 − 0.99^t)))`, `v = 0.99 v + 0.01 |g|_F²` (double, one per segment, in the optimiser state right
-  after its header; the state grew by 8 bytes per segment). For kinds 1 and 2 `f·q` is therefore the matrices' update / weight ratio
+  after its header; the state grew by 8 bytes per segment, and `opt_restore` / `gopt_restore` refuse the optimiser state of a
+  checkpoint written before this by its size). For kinds 1 and 2 `f·q` is therefore the matrices' update / weight ratio
   per step; for the Adam segments (and all of kind 0) `f` is Adam's step size. Kind 2's controllers pool these steps: a matrix row
   weighs about `2 q²`, a gain or bias up to 1.
 - Kind 2: DoG, online kappa and autocool pool every parameter (matrices and Adam segments); probe = every 64th element of the flat

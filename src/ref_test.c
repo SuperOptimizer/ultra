@@ -427,6 +427,14 @@ static int test_refprim(void)
            (int)(sizeof cs / sizeof *cs), bad ? "NO" : "yes");
     free(m); free(m2); free(m3); free(m4);
     ref_close(r);
+    {   /* a weighted voxel whose set holds none of the classes: refused (non-finite loss, message), not log(0); fine with weight 0 */
+        const float lg[REF_K * 2] = {0.5f, -1, 2, 0, 1, -0.25f};
+        uint8_t g2[4096] = {};
+        const double l0 = ref_loss(lg, (uint8_t[2]){1, 8}, (uint8_t[2]){255, 0}, 2, 0, g2);
+        const double l1 = ref_loss(lg, (uint8_t[2]){1, 8}, (uint8_t[2]){255, 9}, 2, 0, g2);
+        const double l2 = ref_loss(lg, (uint8_t[2]){1, 0}, (uint8_t[2]){255, 9}, 2, 0, g2);
+        bad += !fp_isfinite(l0) || !(l0 > 0) || fp_isfinite(l1) || fp_isfinite(l2);
+    }
     return bad;
 }
 ULTRA_TEST(refprim);
