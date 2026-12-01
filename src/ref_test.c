@@ -28,6 +28,16 @@ static void rnd_data(uint8_t *ct, uint8_t *set, uint8_t *wt, size_t V, uint64_t 
         wt[i] = rng(&s) % 4 ? (uint8_t)(1 + rng(&s) % 255) : 0;
     }
 }
+/* a mask (ct = 0) planted in a cubic window of side n: a slab that cuts through cells of every level, a quadrant that masks whole
+   coarse cells, and one live voxel inside the quadrant */
+static void plant_mask(uint8_t *ct, int n)
+{
+    for (int z = 0; z < n; z++)
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++)
+                if (z < 3 * n / 8 - 1 || (y >= n / 2 && x >= n / 2)) ct[((size_t)z * n + y) * n + x] = 0;
+    ct[((size_t)(n - 5) * n + n - 7) * n + n - 3] = 200;
+}
 /* nonzero biases, gains around 1, residual scales around 0.5, so every parameter kind matters */
 static void perturb(ref *r, uint64_t s)
 {
@@ -66,6 +76,73 @@ static int refbench(int argc, char **argv)
 }
 ULTRA_CMD(refbench, refbench, "CPU reference: time per training step at 32^3 and 64^3, fp32 and fp4");
 
+/* the skip mask (NETSPEC 5; ct == 0, a coarse cell when all its children): with biases, gains and scales away from their initial
+   values, every stored tensor and every gradient tensor is exactly zero at the masked cells of its level, in values and in MX4
+   bytes; live cells next to the mask are not (the mask is not wider than stated); the labels and weights inside the mask change
+   neither the loss nor the gradient; probabilities are 0 exactly at the masked voxels */
+static int test_refmask(void)
+{
+    enum { N = 64, V = N * N * N };
+    const int n[3] = {N, N, N};
+    int bad = 0;
+    uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V), *pr = malloc((size_t)V * REF_K);
+    for (int mode = REF_F32; mode <= REF_FP4; mode++) {
+        rnd_data(ct, set, wt, V, 21);
+        for (size_t v = 0; v < V; v++) if (!ct[v]) ct[v] = 1;   /* no stray zeros: the mask is the planted one */
+        plant_mask(ct, N);
+        ref *r = ref_open(mode, 3, 0);
+        r->mask = 1;
+        perturb(r, 4);
+        const double l0 = ref_grad(r, ct, set, wt, n, 7);
+        double *g0 = malloc(r->np * 8);
+        memcpy(g0, r->g, r->np * 8);
+        size_t nz = 0, cells = 0, live0 = 0, nt = 0;
+        const ref_t *ts[4 * REF_HEAD + 16];
+        ts[nt++] = &r->x; ts[nt++] = &r->gz;
+        for (int i = 0; i < REF_HEAD; i++) { ts[nt++] = &r->a[i]; ts[nt++] = &r->ga[i]; }
+        for (int l = 0; l < 5; l++) ts[nt++] = &r->gc[l];
+        for (int l = 1; l < 6; l++) ts[nt++] = &r->gf[l];
+        for (size_t k = 0; k < nt; k++) {
+            const ref_t *t = ts[k];
+            int l = 0;
+            while (t->n[0] << l < N) l++;
+            const uint8_t *m = r->mk[l];
+            const int nb = t->C / 32;
+            size_t lz = 0, lv = 0;
+            for (size_t v = 0; v < t->V; v++) {
+                int any = 0;
+                for (int c = 0; c < t->C; c++) any |= ((const float *)t->f)[v * t->C + c] != 0;
+                if (t->q) for (int b = 0; b < nb; b++) for (int j = 0; j < 16; j++) any |= m[v] && t->q[((size_t)b * t->V + v) * 16 + j];
+                if (m[v]) { cells++; nz += any; } else { lv++; lz += !any; }
+            }
+            if (k >= 2 && k < 2 + 2 * REF_HEAD && !(k & 1) && lv && lz == lv) live0++;   /* an activation with no live value at all */
+        }
+        size_t mc[6];
+        for (int l = 0; l < 6; l++) { mc[l] = 0; for (size_t v = 0; v < (size_t)V >> 3 * l; v++) mc[l] += r->mk[l][v] != 0; }
+        for (size_t v = 0; v < V; v++) if (!ct[v]) { set[v] = (uint8_t)(1 + (v * 5 + 3) % 7); wt[v] = (uint8_t)(1 + v % 255); }
+        const double l1 = ref_grad(r, ct, set, wt, n, 7);
+        double dg = 0, gg = 0;
+        for (size_t i = 0; i < r->np; i++) { dg += (r->g[i] - g0[i]) * (r->g[i] - g0[i]); gg += g0[i] * g0[i]; }
+        ref_infer(r, ct, n, pr);
+        size_t pbad = 0;
+        for (size_t v = 0; v < V; v++) {
+            int sum = 0;
+            for (int k = 0; k < REF_K; k++) sum += pr[(size_t)k * V + v];
+            pbad += ct[v] ? sum < 250 : sum != 0;
+        }
+        printf("  refmask %s 64^3: masked cells per level %zu %zu %zu %zu %zu %zu of %d %d %d %d %d %d; %zu masked cells over %zu tensors, %zu not zero; "
+               "labels inside the mask: loss %.9g -> %.9g, gradient moved %.1e of itself; %zu voxels with wrong probabilities\n",
+               mode == REF_FP4 ? "fp4" : "fp32", mc[0], mc[1], mc[2], mc[3], mc[4], mc[5], V, V >> 3, V >> 6, V >> 9, V >> 12, V >> 15, cells, nt, nz,
+               l0, l1, sqrt(dg / gg), pbad);
+        bad += nz != 0 || live0 != 0 || !mc[5] || mc[5] == 8 || !fp_isfinite(l0) || !fp_le(fabs(l1 - l0), 1e-12 * fabs(l0)) || !fp_le(sqrt(dg / gg), 1e-12) || pbad != 0;
+        free(g0);
+        ref_close(r);
+    }
+    free(ct); free(set); free(wt); free(pr);
+    return bad;
+}
+ULTRA_TEST(refmask);
+
 /* fp64 finite differences at 32^3 for every parameter kind: per group (W, b, g of a conv; all 8 residual scales) the derivative
    along the normalised analytic gradient d (= |g|) by central differences, the best of four step sizes 1e-4 .. 1e-7 (relu kinks favour small
    steps, roundoff large ones). Convs: e0a e0b e1a e3a e5b, r1a r1b r8b, u4 u1 u0, d0a d0b, head */
@@ -75,7 +152,9 @@ static int test_refgrad(void)
     enum { V = 32 * 32 * 32 };
     static uint8_t ct[V], set[V], wt[V];
     rnd_data(ct, set, wt, V, 5);
+    plant_mask(ct, 32);   /* the skip mask's forced zeros are part of the function that is differentiated */
     ref *r = ref_open(REF_F64, 11, 0);
+    r->mask = 1;
     perturb(r, 12);
     const double t0 = now();
     ref_grad(r, ct, set, wt, n, 0);

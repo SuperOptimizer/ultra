@@ -47,6 +47,8 @@ typedef struct ref {
     ref_t gz;                   /* gradient of the head output (logit gradient, 32 channels, >= K zero) */
     ref_t gx;                   /* want_gx: dL/dx (expand channels), not quantised */
     float *logit;               /* [K][V] */
+    uint8_t *mk[6], *wm;        /* the skip mask per level (non-zero = masked; level 0: ct == 0), the loss weights outside it */
+    int mask;                   /* the skip mask applies (NETSPEC 5). Off by default until the device kernels have it: then always on */
     int want_gx, bad;           /* bad: a non-finite loss or gradient in the last ref_grad */
     void *sc;                   /* scratch: 6 scn + 4 scg values */
     size_t scn, scg;

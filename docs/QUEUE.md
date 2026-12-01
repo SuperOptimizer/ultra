@@ -66,6 +66,10 @@ Measured at 320^3 on one 5060 Ti: step 2.13 s = optimiser 1.22 s + GPU 0.67 s + 
    shared-staging variant was slower although it loaded 45 % of the bytes.
    Conv epilogue (item 10a) measured the same way: with requantise / encode / stores replaced by one byte store the
    forward conv is 9 % faster and the backward-data 23 %: that is all an epilogue rewrite can give.
+   gy loaded once per block (warp 0 copies it into three shared stages, a barrier per K-step; 22 % fewer bytes copied): the
+   product at 544^3 is 1145 ms against 1121 (+2 %); the barrier alone is 1160 (+3.5 %). So the nine warps' copies of the same
+   gy lines cost almost nothing (cache hits), and the time is in the distinct x lines. The three x views cannot be one copy
+   read at a shifted offset: an operand block is 32 x of one channel under one scale, so each shift is its own quantisation.
 4. DONE 2026-12-01 (`src/gpack.cu`): weight standardisation and packing on the GPU, and the gradient through the
    standardisation; no weight or gradient crosses the bus in a training step. One 5060 Ti: standardise + pack 174 ms host
    -> 6.8 ms, packed bytes identical to wpack.c's; gradient map 5.8 ms (was host time hidden behind the backward);

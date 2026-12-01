@@ -132,6 +132,18 @@ Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zer
   7x7x7 cube around it (clipped to the window) is a dropout inside the dense volume, not mask, and is replaced by the
   rounded mean of its face neighbours. Larger zero regions stay 0 = mask. Targets are computed after the repair. Samples from scans exported
   with another window are re-windowed onto the evaluation recipe when cut (`ultra norm`, `docs/SCANS.md`).
+- **Masked regions are skipped (user decision 2026-12-01).** The skip mask is the data mask alone: `M_0(v) = (ct[v] == 0)` on the
+  repaired crop, so it is computed from the crop itself, the same in training, evaluation and inference; labels, loss weights and
+  anything outside the crop never enter it. A cell of level `l` is masked when all eight of its children are (`M_l` = AND over the
+  `2^l` cube). Every stored tensor is zero at the masked cells of its own level: `x` (not `expand(0)`), every conv output
+  after bias, gain and residual, and the unfolded up part of each concat (a masked fine voxel under a live coarse cell). Convs
+  read those zeros as they read the padding at the window edge. Masked voxels carry no loss (their weight counts as 0) and their
+  output probabilities are 0 for every class; their logits are not defined. Backward: the gradient of every stored tensor is zero
+  at its masked cells, so nothing flows into or out of the mask and masked outputs add nothing to a weight or bias gradient.
+  Weight standardisation is over weights and is unchanged. The kernels may skip any tile whose output cells are all masked; tensors
+  stay dense. A net trained before this computes a different function near and inside masked regions: such checkpoints are refused
+  (checkpoint key `net`). State: the CPU reference has it (`ref.mask`, test `refmask`; the fp64 gradient check runs with it); the
+  device kernels and the checkpoint key follow, and until then training and inference run without it.
 - **Ingest once (planned, `ultra ingest`).** Each source volume is downloaded once from the published uncompressed
   zarr, repaired (`zfill`), mapped onto the evaluation recipe if it was exported with another recipe (window LUT plus
   the measured gain, `ultra norm`), compressed and written with its provenance (source URL, operations, tables). All
@@ -332,7 +344,7 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 
 - Packed device weights of all 44 convs in one buffer, conv `i` at byte `Σ_{k<i} conv_wbytes(ci_k, co_k)`, the backward-data copy
   at the same offsets of a second buffer; biases `co_i` floats each in conv order (`s·b`, rows `>= rows` zero).
-- `G` is fp32 `[27][ci][co]`; `gb` (double) is summed per 64 x in an fp32 TwoSum pair, then in double in a fixed order.
+- `G` is fp32 `[27][ci][co]`; `gb` (double) is summed per 64 x in double (no compensated sum: fast math may reorder it), then in double in a fixed order.
 
 ## Details fixed by the code (GPU conv and element kernels, `src/conv.cu`, `src/elem.cu`)
 

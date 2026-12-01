@@ -343,6 +343,18 @@ static int test_loss(void)
         for (int k = 0; k < REF_K; k++) nd += prob[k * V + v] != (uint8_t)round(255 * z[k] / Z);
     }
     printf("  probs: %zu of %zu differ\n", nd, V * REF_K);
+    {   /* a weighted voxel whose set holds none of the classes: refused as ref.c refuses it (non-finite loss; the voxel's gradient zero) */
+        size_t e = 0;
+        while (!wt[e]) e++;
+        set[e] = 0xF0;
+        const double le = setloss(dl, up(set, V), up(wt, V), V, seed, dg);
+        uint8_t gb[16];
+        gpu_down(gb, dg + e * 16, 16);
+        int nzg = 0;
+        for (int j = 0; j < 16; j++) nzg |= gb[j];
+        printf("  empty class set: loss %s, gradient bytes of that voxel %s\n", fp_isfinite(le) ? "finite (wrong)" : "refused", nzg ? "non-zero (wrong)" : "zero");
+        bad += fp_isfinite(le) || nzg;
+    }
     gpu_close();
     free(lg); free(set); free(wt); free(prob); free(want);
     return bad + (nd > 4 + V / 10000);

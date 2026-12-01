@@ -1,6 +1,8 @@
 #include "ultra.h"
 #include "elem.h"
 #include "mx.cuh"
+#include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include <cuda_runtime_api.h>
 
@@ -128,9 +130,11 @@ __global__ void wsum_k(const uint8_t *w, size_t V, unsigned long long *sum)
 }
 /* per voxel ref.c's loss in fp32: log-sum-exp over all classes and over S, each with its own max; each exp once. Only the first
    word of the gradient block is non-zero (NK <= 8 classes of 32 channels) and only it is rounded. The window's loss: one double
-   atomic per block of 256 voxels */
+   atomic per block of 256 voxels. A weighted voxel whose set holds none of the NK classes (a labelling error) is skipped with a
+   zero gradient and counted in *none: the host then refuses the loss, as ref.c does */
 __global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, const uint8_t *__restrict__ set, const uint8_t *__restrict__ wt,
-                                              size_t V, const unsigned long long *sw, uint32_t seed, uint8_t *__restrict__ g, double *__restrict__ sum)
+                                              size_t V, const unsigned long long *sw, uint32_t seed, uint8_t *__restrict__ g, double *__restrict__ sum,
+                                              unsigned long long *none)
 {
     __shared__ float r[256];
     const size_t v = (size_t)blockIdx.x * 256 + threadIdx.x;
@@ -139,7 +143,7 @@ __global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, cons
     if (v < V) {
         float gz[8];
         const unsigned S = set[v], w = wt[v];
-        float z[NK], e[NK], es[NK], m = -INFINITY, ms = -INFINITY, Z = 0.f, ZS = 0.f;
+        float z[NK], e[NK], es[NK], m = -3.4028235e38f, ms = -3.4028235e38f, Z = 0.f, ZS = 0.f;   /* no infinity under fast math */
 #pragma unroll
         for (int k = 0; k < 8; k++) gz[k] = 0.f;
 #pragma unroll
@@ -148,7 +152,9 @@ __global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, cons
             m = fmaxf(m, z[k]);
             if (S >> k & 1) ms = fmaxf(ms, z[k]);
         }
-        if (w) {   /* with P = the probability outside S: loss = -log(1 - P), dL/dz_k = p_k outside S, -p(k | S) P inside: no cancellation */
+        const bool empty = w && !(S & ((1u << NK) - 1));
+        if (empty) atomicAdd(none, 1ull);
+        if (w && !empty) {   /* with P = the probability outside S: loss = -log(1 - P), dL/dz_k = p_k outside S, -p(k | S) P inside: no cancellation */
             float ZN = 0.f;
 #pragma unroll
             for (int k = 0; k < NK; k++) {
@@ -187,12 +193,19 @@ __global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, cons
 ULTRA_C double setloss(const float *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g)
 {
     const size_t nb = nblk(V), mark = gpu_mark();
-    struct { unsigned long long sw; double sum; } *d = (decltype(d))gpu_alloc(16), h;
-    GPU_CK(cudaMemsetAsync(d, 0, 16, 0));
+    struct { unsigned long long sw; double sum; unsigned long long none; } *d = (decltype(d))gpu_alloc(24), h;
+    GPU_CK(cudaMemsetAsync(d, 0, 24, 0));
     wsum_k<<<(unsigned)nb, 256>>>(weight, V, &d->sw);
-    loss_k<<<(unsigned)nb, 256>>>(logit, set, weight, V, &d->sw, seed, g, &d->sum);
-    gpu_down(&h, d, 16);
+    loss_k<<<(unsigned)nb, 256>>>(logit, set, weight, V, &d->sw, seed, g, &d->sum, &d->none);
+    gpu_down(&h, d, 24);
     gpu_reset(mark);
+    if (h.none) {   /* not a number: the caller sees a non-finite loss (and skips the step) */
+        fprintf(stderr, "setloss: loss refused: %llu weighted voxels have a class set with none of the %d classes in it\n", h.none, (int)NK);
+        const unsigned long long inf = 0x7ff0000000000000ull;   /* by its bits: fast math may assume no infinity */
+        double r;
+        memcpy(&r, &inf, 8);
+        return r;
+    }
     return h.sum * (1 / fmax((double)h.sw, 1));
 }
 
@@ -200,7 +213,7 @@ __global__ void probs_k(const float *__restrict__ lg, size_t V, uint8_t *__restr
 {
     const size_t v = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= V) return;
-    float z[NK], m = -INFINITY, Z = 0.f;
+    float z[NK], m = -3.4028235e38f, Z = 0.f;
 #pragma unroll
     for (int k = 0; k < NK; k++) m = fmaxf(m, z[k] = lg[k * V + v]);
 #pragma unroll

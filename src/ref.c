@@ -140,6 +140,36 @@ static void t_dec(const ref_t *t)
         for (size_t v = 0; v < t->V; v++)
             mx4_dec(t->q + ((size_t)b * t->V + v) * 16, t->q[(size_t)nb * t->V * 16 + (size_t)b * t->V + v], (float *)t->f + v * t->C + 32 * b);
 }
+/* the masked cells of t (m: one byte per cell, non-zero = masked) set to zero: the values and the MX4 bytes (a zero block's) */
+static void t_mzero(const ref_t *t, const uint8_t *m)
+{
+    const int nb = t->C / 32;
+    float z[32] = {0};
+    uint8_t zq[16];
+    const unsigned zs = mx4_enc(z, 0, 0, 1, zq);
+    for (size_t v = 0; v < t->V; v++) {
+        if (!m[v]) continue;
+        memset((char *)t->f + v * t->C * t->es, 0, t->C * t->es);
+        if (t->q) for (int b = 0; b < nb; b++) { memcpy(t->q + ((size_t)b * t->V + v) * 16, zq, 16); t->q[(size_t)nb * t->V * 16 + (size_t)b * t->V + v] = (uint8_t)zs; }
+    }
+}
+/* the skip mask (NETSPEC 5): level 0 is ct == 0; a cell of level l is masked when its eight children are */
+static void masks(ref *r, const uint8_t *ct)
+{
+    const size_t V = r->x.V;
+    for (size_t v = 0; v < V; v++) r->mk[0][v] = r->mask && !ct[v];
+    for (int l = 1; l < 6; l++) {
+        const int D = r->n[0] >> l, H = r->n[1] >> l, W = r->n[2] >> l;
+        const uint8_t *f = r->mk[l - 1];
+        for (int z = 0; z < D; z++)
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++) {
+                    uint8_t a = 1;
+                    for (int s = 0; s < 8; s++) a &= f[((size_t)(2 * z + (s >> 2)) * 2 * H + 2 * y + (s >> 1 & 1)) * 2 * W + 2 * x + (s & 1)];
+                    r->mk[l][((size_t)z * H + y) * W + x] = a;
+                }
+    }
+}
 static int nthreads(int t) { return t > 0 ? t : ultra_threads(); }
 
 #define CAT_(a, b) a##b
@@ -238,7 +268,8 @@ static void bufs_free(ref *r)
     for (int i = 0; i < REF_HEAD; i++) { t_free(&r->a[i]); t_free(&r->ga[i]); }
     for (int l = 0; l < 5; l++) t_free(&r->gc[l]);
     for (int l = 1; l < 6; l++) t_free(&r->gf[l]);
-    free(r->logit); free(r->sc);
+    free(r->logit); free(r->sc); free(r->wm);
+    for (int l = 0; l < 6; l++) free(r->mk[l]);
     r->n[0] = 0;
 }
 void ref_close(ref *r)
@@ -284,6 +315,8 @@ static void bufs(ref *r, const int n[3])
     for (int l = 0; l < 5; l++) t_alloc(&r->gc[l], 2 * WL[l], nl[l], es, q);
     for (int l = 1; l < 6; l++) t_alloc(&r->gf[l], 8 * WL[l - 1], nl[l], es, q);
     r->logit = zalloc((size_t)REF_K * r->x.V * 4);
+    for (int l = 0; l < 6; l++) r->mk[l] = zalloc(r->x.V >> 3 * l);
+    r->wm = zalloc(r->x.V);
     /* scratch: in, res, gy operand, 3 x operands (mx each); wgrad partials, G, 2 x the parameter-gradient rows (mg each) */
     r->scn = mx;
     r->sc = zalloc((6 * mx + 4 * mg) * es);
@@ -313,7 +346,7 @@ void ref_infer(ref *r, const uint8_t *ct, const int n[3], uint8_t *prob)
         double z[REF_K], m = -DBL_MAX, Z = 0;
         for (int k = 0; k < REF_K; k++) { z[k] = r->logit[k * V + v]; m = fmax(m, z[k]); }
         for (int k = 0; k < REF_K; k++) Z += (z[k] = exp(z[k] - m));
-        for (int k = 0; k < REF_K; k++) prob[k * V + v] = (uint8_t)round(255 * z[k] / Z);
+        for (int k = 0; k < REF_K; k++) prob[k * V + v] = ct[v] || !r->mask ? (uint8_t)round(255 * z[k] / Z) : 0;   /* masked voxels: 0 */
     }
 }
 
@@ -671,6 +704,7 @@ static const T *F(input)(ref *r, int i, T *buf)
         b = t_view(c->ci, e->n, sizeof(T), buf, nullptr);
         t_fold(u, &b, 0, e->C, 1);
         t_copy(&b, e->C / 32, e, 0, e->C / 32);
+        t_mzero(&b, r->mk[c->l]);   /* the up part under a live coarse cell; the skip part is zero there already */
     } else memcpy(buf, r->a[c->src].f, b.V * c->ci * sizeof(T));
     F(relu)(buf, b.V * c->ci);
     return buf;
@@ -723,6 +757,9 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
             x[v * 32 + k] = (T)((e < 0 ? 0 : e > 8 ? 8 : e) - 4);
         }
     if (sizeof(T) == 4 && q4) t_quant(th, &r->x, 0);
+    masks(r, ct);
+    t_mzero(&r->x, r->mk[0]);
+    if (wt) { for (size_t v = 0; v < V; v++) r->wm[v] = r->mk[0][v] ? 0 : wt[v]; wt = r->wm; }   /* no loss at masked voxels */
     for (int i = 0; i < REF_NCONV; i++) {
         const refcv *c = &r->cv[i];
         const T *u = F(input)(r, i, in);
@@ -732,6 +769,9 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
         T *y = i < REF_HEAD ? r->a[i].f : tmp;
         F(conv)(th, u, c->ci, y, c->co, nl, (const T *)r->w + c->wo, bias, c->kind == RK_RB ? (const T *)r->a[r->cv[i - 1].src].f : nullptr, nullptr, zero);
         if (i < REF_HEAD && sizeof(T) == 4 && q4) t_quant(th, &r->a[i], 0);
+        /* every stored tensor is zero at the masked cells of its level (bias, residual and all); the head's logits too */
+        const ref_t tl = t_view(32, r->x.n, sizeof(T), tmp, nullptr);
+        t_mzero(i < REF_HEAD ? &r->a[i] : &tl, r->mk[c->lev]);
     }
     for (int k = 0; k < REF_K; k++)
         for (size_t v = 0; v < V; v++) r->logit[k * V + v] = (float)tmp[v * 32 + k];
@@ -741,6 +781,7 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
     r->bad = !fp_isfinite(loss);
     memset(r->g, 0, r->np * 8);
     if (sizeof(T) == 4 && q4) t_quant(th, &r->gz, mx_seed(r->run, step, REF_NCONV, 1));
+    t_mzero(&r->gz, r->mk[0]);
     double gb[1280];
     for (int i = REF_HEAD; i >= 0; i--) {
         const refcv *c = &r->cv[i];
@@ -767,7 +808,9 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
         }
         F(conv)(th, gy, c->co, o->f, c->ci, nl, (const T *)r->wb + c->wo, nullptr, res, i ? u : nullptr, zero);
         if (sizeof(T) == 4 && q4 && o != &r->gx) t_quant(th, o, mx_seed(r->run, step, i, 1));
-        if (c->kind == RK_EA && c->l) t_fold(o, &r->ga[c->src], 0, r->ga[c->src].C, 1);
+        /* the gradient of a stored tensor is zero where the tensor is forced to zero: nothing flows into or out of the mask */
+        t_mzero(o, r->mk[c->lev]);
+        if (c->kind == RK_EA && c->l) { t_fold(o, &r->ga[c->src], 0, r->ga[c->src].C, 1); t_mzero(&r->ga[c->src], r->mk[c->lev - 1]); }
         if (c->kind == RK_DA) t_fold(&r->ga[i - 1], o, 0, o->C / 2, 0);
     }
     r->bad = r->bad || !fp_all_finite(r->g, r->np);
