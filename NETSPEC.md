@@ -344,7 +344,7 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 
 - Packed device weights of all 44 convs in one buffer, conv `i` at byte `Σ_{k<i} conv_wbytes(ci_k, co_k)`, the backward-data copy
   at the same offsets of a second buffer; biases `co_i` floats each in conv order (`s·b`, rows `>= rows` zero).
-- `G` is fp32 `[27][ci][co]`; `gb` (double) is summed per 64 x in double (no compensated sum: fast math may reorder it), then in double in a fixed order.
+- `G` is fp32 `[27][ci][co]`; `gb` (double) is summed per 64 x in fp32 (no compensated sum: fast math may reorder it), then in double in a fixed order.
 
 ## Details fixed by the code (GPU conv and element kernels, `src/conv.cu`, `src/elem.cu`)
 

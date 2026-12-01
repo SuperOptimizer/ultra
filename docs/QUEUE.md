@@ -192,3 +192,7 @@ development-only oracles for correctness and timing comparison. The NVIDIA drive
   `src/opt.c` keeps 19 vector registers live and an AVX2 machine has 16 (inferred, not checked in the generated
   code). Use a smaller tile without AVX-512. Low priority: the host optimiser is only the reference now.
 - Organiser questions in `docs/QUESTIONS.md` (the user sends them).
+
+- Deferred by the user (2026-12-01): step-time measurement and training runs on a full RTX PRO 6000 (the 512^3 figure
+  stays an estimate scaled from the 24 GB slice until then), and data-loader throughput (real runs on the desk wait on
+  loaders for 25-55 % of steps; partly CPU contention from other work).

@@ -233,7 +233,7 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
     /* local parity: rare one-step moves of a sum the tensor cores order differently (NETSPEC, conv.cu); fp32 G within summation error.
        End to end, such a move changes the SR rounding of everything downstream in the backward: the gradient may then differ from the
        reference's by no more than two draws of the reference's own SR differ */
-    bad |= tot[1] > 4 + nval[0] / 100000 || worst[1] > 0.34 || tot[3] > 4 + nval[1] / 100000 || worst[3] > 0.34 || gwl > 1e-5 || gbl > 1e-12;
+    bad |= tot[1] > 4 + nval[0] / 100000 || worst[1] > 0.34 || tot[3] > 4 + nval[1] / 100000 || worst[3] > 0.34 || gwl > 1e-5 || gbl > 1e-6;   /* gb: fp32 sums per 64 x (measured up to 7.8e-9) */
     bad |= fabs(lg - lr) > 1e-7 * fabs(lr) || gall > noise || !gzs || R->bad || Q->bad;
     *loss_out = lg;
     *g_out = malloc(Q->np * 8);

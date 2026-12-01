@@ -68,7 +68,8 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
     const int xs = isg ? 0 : warp - 2, C = isg ? co : ci, c = j * 32 + lane;
     const int so = isg ? -x0 * 33 : (SEG - x0 + 1) * 33;
     uint8_t *o = isg ? gq : xq + (size_t)(warp - 1) * NB * ci * 17;
-    float sum = 0.f, cmp = 0.f;   /* the segment sum of gy as an fp32 TwoSum pair */
+    float sum = 0.f;   /* the segment sum of gy: 64 values in fp32, in whatever order fast math leaves (e2m1 values: exact in any order
+                          while the voxel scales of a segment span less than 2^13, else within 64 ulp of the sum of their magnitudes); double from the segments on. fp64 here costs 45 % of a training step */
     for (int xb = x0 / 32; xb < nxb && xb < (x0 + SEG) / 32; xb++) {
         const int lim = W - 32 * xb;   /* values i >= lim are past W: the zero slot */
         float v[32];
@@ -77,11 +78,7 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
         for (int i = 0; i < 32; i++) {
             const int xx = 32 * xb + i, xi = xx + xs;
             const float f = fs[(i < lim ? so + xi * 33 : zs) + lane];
-            if (isg) {
-                const float t = sum + f, bp = t - sum;
-                cmp += (sum - (t - bp)) + (f - bp);
-                sum = t;
-            }
+            if (isg) sum += f;
             v[i] = f;
             am = amax_u(am, f);
         }
@@ -99,7 +96,7 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
         }
         o[NB * C * 16 + b * C + j * 32 + perm(lane)] = (uint8_t)(e + 127);
     }
-    if (isg) gbp[((size_t)(R - zg * H) * nseg + sg) * co + c] = (double)sum + (double)cmp;
+    if (isg) gbp[((size_t)(R - zg * H) * nseg + sg) * co + c] = (double)sum;
 }
 
 /* part[chunk][co blk][ci blk][27][32 ci][32 co] */

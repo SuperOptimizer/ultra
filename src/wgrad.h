@@ -3,7 +3,7 @@
    u RN per (channel, 32 x-consecutive voxels of an output row), as ref.c; gb[co] = sum_v gy[co][v] (the stored gy). Any multiples
    of 32 channels. Device pointers, asynchronous. G: fp32 accumulation in the MMA, one partial per GEMM block summed in block
    order, no atomics: deterministic for a given SM count, equal to ref.c's G whenever the fp32 sums are exact (the e2m1 products
-   are), else within fp32 summation error. gb: fp32 TwoSum per 64 x, then double in a fixed order (~1e-16 of ref.c). */
+   are), else within fp32 summation error. gb: fp32 per 64 x, then double in a fixed order (fp32 summation error of a segment against ref.c). */
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
