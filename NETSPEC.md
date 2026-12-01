@@ -1,0 +1,281 @@
+# ultra network spec (fixed 2026-12-01)
+
+The contract between the network, the kernels, the CPU reference and the pipeline. One network, one shape, one
+training window. The architecture is constants in the code, not a config. Change this file first, then the code.
+Line references are to `~/ufsm/src` at commit `23c6f743`.
+
+## 1. Shapes
+
+- A window is `n = {D, H, W}` (z, y, x), every side a multiple of 32. Voxel index `v = (z·H + y)·W + x`. Batch 1.
+- Level `l = 0..5` has grid `n / 2^l` and width `w_l = 32, 64, 96, 128, 160, 192`.
+- Every tensor has a multiple of 32 channels; block `b` holds channels `32b .. 32b+31`.
+
+## 2. Network
+
+```
+x     = expand(u8)                          32 channels: c_k = clamp(v − 8k, 0, 8) − 4, k = 0..31 (lossless, fixed)
+e_0   = B(x; 32 -> 32)                      the first conv reads x as is; every other conv reads relu(input)
+e_l   = B(fold(e_{l-1}); 8·w_{l-1} -> w_l)  l = 1..5
+m     = R^8(e_5)                            8 residual blocks at 192 channels on the 1/32 grid
+d_5   = m
+d_l   = B(concat(unfold(conv(d_{l+1}; w_{l+1} -> 8·w_l)), e_l); 2·w_l -> w_l)      l = 4..0
+logit = conv(d_0; 32 -> 32)[:K]             fp32; rows >= K are zero
+```
+
+- `conv` is always: 3x3x3, stride 1, zero padding, tap `t = (kz·3 + ky)·3 + kx`, offsets `k − 1`, plus a bias.
+- `B(x; a -> b) = conv(conv(x; a -> b); b -> b)`. `R(x) = x + s·(conv(conv(x)))`, `s` a learned scalar, initial 0.
+- **Stored tensors are pre-activation.** The activation is ReLU, applied by the reader (on MX4: clear the nibbles
+  whose sign bit is set, exact). `fold`, `unfold` and `concat` therefore commute with it.
+- `fold`: sub-voxel `s = (z&1)·4 + (y&1)·2 + (x&1)`, folded channel `s·w + c`; a copy of whole MX blocks.
+  `unfold` is its inverse. `concat` is `[up | skip]`, also a copy of blocks.
+- 44 convs in this order: `e0a e0b`, `e1a e1b … e5a e5b`, `r1a r1b … r8a r8b`, then for `l = 4..0`: `u_l d_la d_lb`,
+  then `head`. About 54.0M weights; about 380k multiply-adds per input voxel; theoretical field about 1,525 voxels
+  (corner to corner of 512^3 needs 1,023).
+
+**Weights.** No normalisation layers. Every conv uses scaled weight standardisation, computed on the host from the
+fp32 master weights before each forward: per output channel `c`, over its fan-in `N = 27·Cin`,
+`W'_c = g_c · gain · (W_c − mean(W_c)) / (std(W_c) · sqrt(N))`, `g_c` learned (initial 1),
+`gain = sqrt(2 / (1 − 1/π))` for convs reading `relu(input)` and 1 for `e0a`. The gradient is mapped back through the
+standardisation on the host. Master weights start He normal; biases 0. Each up conv `u_l` starts with the same weights
+for all 8 sub-voxel rows of a channel (nearest-neighbour upsampling at step 0). Residual convs fold `s` on the host.
+
+## 3. Precision
+
+| Tensor | Format | Rounding |
+|---|---|---|
+| Stored activations | MX4 | round to nearest, in training and inference |
+| Activation gradients | MX4 | exact stochastic rounding (SR), always |
+| Conv weights on device | e2m1 + one ue8m0 scale per (tap, co, 32-ci block) | RN from the standardised fp32 weights, every step |
+| Weight-gradient operands | e2m1 + one scale per (channel, 32 x-consecutive voxels) | `relu(x)`: RN; `gy`: exact SR |
+| Master weights, gains, biases, scales, optimiser state, EMA, gradient sums, loss | fp32 (fixed-order sums; host totals in double) | – |
+| Logits | fp32 `[K][V]` | – |
+
+fp4 activations are the user's decision (2026-12-01), not conditional on a test.
+
+**MX4 tensor** (ufsm's layout, `lp_common.cuh:101-107`, N = 1):
+- `q[blk][v][16]` bytes: channel `c` of the block is nibble `c & 1` (low first) of byte `c >> 1`.
+- `s[blk][v]`: ue8m0 scale, value = `dec(nibble) · 2^(s − 127)`; `0xFF` marks a non-finite block.
+- e2m1 nibble: bit 3 sign, bits 0-2 index into `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`.
+- Scale: `mx_exp` (`lp_common.cuh:493-501`): `e = ceil(log2(amax / 6))` clamped to [−126, 126]. amax propagates NaN.
+- SR: exact stochastic rounding (`lp_common.cuh:557-612`) driven by `sr_hash(seed, key)`,
+  `seed = mx_seed(run seed, step, conv index, role)`, `key = (blk·V + v)·4 + word`. `src/mx.h` is normative.
+- `expand` output uses scale byte 127.
+
+Backward-data is the same conv with weights flipped (`t -> 26 − t`) and transposed, re-quantised from fp32 with blocks
+along the new input axis, masked by `stored input > 0`. Where this file is silent, `src/ref.c` in fp4 mode is the
+definition.
+
+**Closeness, not exactness (user, 2026-12-01).** Bit-exactness and determinism are not goals anywhere in ultra: not
+between GPU and CPU, between runs, between cards, or across a resume. Any non-determinism is acceptable as long as
+results stay within a stated tolerance. So: atomics and any summation order are allowed, rounding randomness need not
+be reproducible, and tests compare against the reference with tolerances (error statistics, loss curves, metrics),
+never byte equality. Existing bit-exact tests may stay while they pass for free; none may block a faster kernel.
+What stays exact is logic, not arithmetic: 0 is mask, class sets, the reserved-region guard, array shapes.
+
+## 4. Output and loss
+
+- Ink task, K = 3 exclusive classes by softmax: `0 = void`, `1 = papyrus without ink`, `2 = ink`.
+- Per voxel an allowed-class set `S` (u8 bitmask, bit k = class k) and a weight `w` (u8, 0 = ignore):
+  `loss = Σ w · (−log Σ_{k∈S} p_k) / max(Σ w, 1)`, `dL/dz_k = w · (p_k − [k∈S]·p_k / Σ_{j∈S} p_j) / max(Σ w, 1)`.
+- Targets: void (value `< T_void`, farther than `R_void` from material) `S = {void}`; labelled band at the face
+  `S = {ink}` or `{papyrus}`; other material `S = {papyrus, ink}`; unlabelled voxels within `R_void` of a face and
+  mask voxels (value 0) `w = 0`. Class weights are inverse class frequency among supervised voxels.
+- The first training run has the ink task only. Later tasks add head rows; regressions are multiplied by
+  `1 − p_void`, have zero loss weight in void, and are weighted by a learned log-variance per task.
+
+## 5. Windows, data, hardware
+
+- Training window 512x512x512, the only size; no crop simulation; full run on one RTX PRO 6000 (96 GB), every
+  activation stored (no recompute). Tests on 16 GB cards run the same code at a smaller multiple of 32.
+- First run trains on the two labelled fragments only (PHerc0343P, PHerc0500P2). ESRF BM18 2025-2026 scans only.
+- Inference window 2.5 mm per side: 288 voxels at 8.64 um; 264 at 9.362 um, zero-padded to 288 and cropped back.
+  Stride and blending from the seam test (start: 0.75, tent). An all-zero crop outputs zero. Output `round(255·p_ink)`.
+- Input is the raw u8 crop; nothing is normalised per crop or per scroll at inference. One fixed repair is applied to
+  every window, in training, evaluation and inference alike (`zfill`, `src/fill.c`): a 0 voxel with no other 0 in the
+  7x7x7 cube around it (clipped to the window) is a dropout inside the dense volume, not mask, and is replaced by the
+  rounded mean of its face neighbours. Larger zero regions stay 0 = mask. Targets are computed after the repair. Samples from scans exported
+  with another window are re-windowed onto the evaluation recipe when cut (`ultra norm`, `docs/SCANS.md`).
+- **Ingest once (planned, `ultra ingest`).** Each source volume is downloaded once from the published uncompressed
+  zarr, repaired (`zfill`), mapped onto the evaluation recipe if it was exported with another recipe (window LUT plus
+  the measured gain, `ultra norm`), compressed and written with its provenance (source URL, operations, tables). All
+  training reads the ingested stores. Per-scroll and per-corpus equalisation, normalisation and regularisation of
+  any volume, the Grand Prize volumes included, is allowed (user decision, 2026-12-01). Whatever ingest does to a
+  volume, `predict` does the same to it, so training and inference see the same data. Each step is one published
+  procedure applied to every scroll; its per-scan numbers are measured on the non-reserved region and listed in the
+  release. Every equalisation step is adopted on a paired training comparison, not by default.
+- Storage: ingested stores are archived on the NAS (`~/nas`, about 20 TB free, about 100 MB/s); training reads local
+  copies under `/vesuvius/ultra`. Labelled fragment data is kept lossless.
+- **Working codec: volcomp** (user, 2026-12-01), decoded on the CPU; an exact mask is stored beside it so 0 stays 0
+  and no nonzero voxel decodes to 0. A closed-loop pyramid codec was built and measured 7-20x larger on scroll data
+  and deleted (`docs/CODEC.md`). A GPU decoder only if the host is measured to be the bottleneck.
+- Every array on disk is zarr (v2 or v3), u8. CT from the volcomp volumes; `predict` also reads published zarr v2.
+- A sample is one zarr group: `ct`, `ink` (0 no ink, 255 ink, 128 outside the label mask), `dep` (depth from the
+  CT-found face, quarter-voxels + 128; 0 = none), provenance in the attributes.
+- Blackwell only (RTX line, fp4 tensor cores). The CPU reference is the definition and the run-anywhere fallback.
+
+## 6. Constants policy and optimiser
+
+Rule (user): as much as possible learned or adaptive, as few hand-set numbers as possible. A new hand-set number
+needs a reason written next to it.
+
+| Kind | Examples |
+|---|---|
+| Adapted during training | step size (DoG), cooling schedule (autocool) |
+| Learned by gradient | conv weights, biases, gains, residual scales, the grey-level curve (expand + first conv), task weights |
+| Measured from data by a command, stored in the checkpoint | `T_void`, `R_void`, label band depth (band audit), class weights, augmentation ranges (`ultra norm`), inference stride (seam test) |
+| Derived | the standardisation gain, He initialisation, window sizes (rules and memory), each matrix row's step scale (its own weight standard deviation) |
+| Hand-set (the whole list) | number of training steps (budget, set after timing); momentum 0.95, Adam betas 0.9 / 0.99, EMA 0.999 and the controllers' thresholds (ufsm's defaults, not tuned) |
+
+- Optimiser: adaptive Muon lifted from ufsm (`admctl.h`, `nn_opt.cu`; DESIGN.md 2026-11-14 and 11-19). Conv weight
+  matrices (`Co x 27·Ci`): NorMuon, each output row's step relative to that row's own weight scale (below). Step size:
+  DoG with online kappa. Schedule: autocool. Gains, biases, scales: Adam under the same global factor. No weight
+  decay. EMA weights for inference; non-finite steps skipped.
+- **Matrix steps are relative (2026-12-01).** Row `c` of a matrix moves by `f · σ_c · D_c`: `D` is NorMuon's direction
+  at element RMS 1, `σ_c = std(W_c)` is the population standard deviation the standardisation divides by. A
+  standardised row's function depends only on the direction of `W_c − mean(W_c)`, so the quantity that matters is
+  the angle of the step, `|ΔW_c| / |W_c − mean| = f`, and that is what the step size now is: the update / weight
+  ratio per step, the same for every row whatever its fan-in and however its master norm has drifted. No constant:
+  `σ_c` is measured from the weights each step. Reason: the first GPU runs used a fixed element RMS `0.2 f`
+  (Moonlight's AdamW-matched scale), which against He masters (`σ = sqrt(2/N)`) is a ratio `0.2 f sqrt(N/2)`: 0.4%
+  to 2.6% per step at `f = 1e-3`, largest in the fold convs (N up to 34,560), 2x more under DoG's cap. The
+  pre-activations of exactly those convs ran away through the depth (RMS 1e5-1e6 by step ~170 with gains, biases
+  and residual scales still at their initial size) and left a net whose levels 2-5 are dead. ufsm trained
+  normalised nets at ratios 0.1-0.3%.
+- That code's GPU training comparison never ran in ufsm, so the first real run pairs it against plain NorMuon and
+  AdamW; the losers are deleted.
+
+## 7. Host interface
+
+```c
+typedef struct net net;
+net   *net_open(int gpu, uint64_t seed);         /* gpu < 0: CPU reference; optimiser kind 2 */
+void   net_opt(net *, int kind);                 /* optimiser kind (opt_open's), before net_load and the first step */
+void   net_close(net *);
+void   net_load(net *, const ckpt *);
+void   net_save(const net *, ckpt *);
+/* forward + backward for one window; leaves the gradient in the net; returns the loss */
+double net_grad(net *, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3], uint64_t step);
+void   net_apply(net *);                         /* optimiser step + EMA on the stored gradient */
+void   net_infer(net *, const uint8_t *ct, const int n[3], uint8_t *prob);   /* K planes, round(255·p_k), EMA weights */
+
+/* optimiser (src/opt.h): flat fp32 parameter and gradient arrays; a segment is one conv matrix or a run of other parameters */
+typedef struct { int matrix, co, k; size_t off, n; } opt_seg;      /* matrix: co x k weights at off; else n values */
+typedef struct opt opt;
+opt   *opt_open(int kind, const opt_seg *seg, int nseg, size_t n, uint64_t seed);   /* 0 AdamW, 1 NorMuon, 2 adaptive Muon */
+void   opt_step(opt *, float *p, const float *g, float *ema);
+void   opt_close(opt *);
+size_t opt_state(const opt *, void *buf);        /* serialise for the checkpoint (buf null: size only) */
+void   opt_restore(opt *, const void *buf, size_t n);
+```
+
+### Optimiser on the device (`src/gopt.cu`, `src/gpack.cu`; hooks in `src/net_gpu.c`)
+
+With `gpu >= 0` the masters, the EMA, the flat gradient and the optimiser state are device arrays (outside the arena) and a
+training step moves no weight and no gradient over the bus. `opt.c` and `wpack.c` stay the definition; the device agrees with
+them to a tolerance (section 3), not to the bit.
+- Weights: standardised (row statistics in double) and RN-packed from the device masters before each forward (`gpack_fwd`);
+  the packed bytes are `wpack.c`'s. Inference packs the device EMA once per change.
+- Gradient: each conv's `G`, `gb` goes through the standardisation into the flat fp32 gradient as soon as it exists (`gpack_grad`).
+- Optimiser (`gopt_step`, the three kinds of `opt.c`): Newton-Schulz as the same five iterations, three products each, through
+  the fp16 tensor cores with fp32 accumulation (128 x 128 tiles, K cut across blocks and summed by atomics); the fp16 operands
+  move the orthogonalised update by about 1e-3 of itself. The row scale `σ_c` of the relative step is taken, on host and device
+  alike, from the masters before the step (the parameters the gradient was computed at), in double per row. Other sums: fp32
+  per thread, double per block; the probe statistics in
+  double. The constants and adaptive Muon's controllers are one header for host and device (`src/opt_k.h`); the controllers run
+  on the host on 8 scalars per step. A non-finite gradient is a 4-byte flag read before anything is changed.
+- Checkpoint: `net_save` downloads `p`, `ema` and the optimiser state in `opt_state`'s bytes, so checkpoints of CPU and GPU nets
+  are interchangeable. Device memory beyond the arena: 1.16 GB with kind 2 (512^3: 56.65 GB in all).
+- Tests: `ultra test gopt` (kinds x layer shapes against `opt.c`), `gpack` (against `wpack.c`), `gfull` (whole net, host path
+  against device path). `gnet_grad(P != nullptr)` without `gnet_opt` is still the host path (`gparity`).
+
+## 8. Acceptance tests on a trained checkpoint
+
+- Effective field (`ultra erf`): a corner voxel's output responds to the input at the opposite corner of the 512^3
+  window (ufsm's corner/centre definition; its bar was 0.25).
+- Depth profile: predicted ink concentrated in the band at the papyrus face on held-out fragment data.
+- Seam test: disagreement between overlapping crops versus distance from the crop border.
+- Ink probability mass in void voxels.
+
+## 9. Kernels
+
+| Operation | ufsm source |
+|---|---|
+| conv forward / backward-data, any input and output width | `lp_f4v.cu:225-372`, `lp_f4fwd.cuh`, `nn_bwd.cu:162-245` |
+| weight gradient, any widths | `lp_f4wgrad.cuh:708-1292` |
+| expand; fold, unfold, concat, split, add (MX block copies); softmax class-set loss | – |
+| Newton-Schulz for Muon | `nn_opt.cu` |
+
+Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, no 1x1x1 head kernel, no dilation.
+
+## Details fixed by the code: optimiser (`src/opt.c`)
+
+- Step: `p -= f·u`, `u` the update per unit step (Adam: `mhat / (sqrt(vhat) + 1e-8)`; matrices: NorMuon's direction), then
+  `ema = 0.999·ema + 0.001·p`. `f` = `opt_lr` (default 1e-3) for kinds 0 and 1; kind 2: autocool factor x DoG's eta with eta0 = `opt_lr`.
+- NorMuon: Nesterov (`m = 0.95 m + g`, `x = g + 0.95 m`), `x / (|x|_F + 1e-7)`, 5 iterations of the quintic (3.4445, −4.7750, 2.0315)
+  through the `Co x Co` Gram, rows divided by sqrt of the EMA (0.95, ufsm's default, no bias correction) of their mean square, then
+  rescaled to element RMS exactly 1 over the non-zero rows, then row `c` multiplied by `σ_c`, the population standard deviation of
+  master row `c` before the step (double, over its `27·Ci` values; the head's rows too, its zero rows stay zero). For kinds 1 and 2
+  `f` is therefore the matrices' update / weight ratio per step; for the Adam segments (and all of kind 0) it is Adam's step size.
+- Kind 2: DoG, online kappa and autocool pool every parameter (matrices and Adam segments); probe = every 64th element of the flat
+  array; kappa EMA 0.98, DoG cap 2·eta0, autocool windows 100 x 3, delta 0.2, c 0.2, decay 0.5, floor 0.01 (ufsm's defaults).
+- `opt_open`'s seed is unused (nothing in the optimiser is random). Matrices need `co <= k`, both multiples of 16.
+
+## Details fixed by the code (data, 2026-12-01)
+
+- Class weights (section 4) are over the four supervised target kinds {void}, {papyrus}, {ink}, {papyrus, ink}; the rarest gets 255,
+  and the u8 weight of a voxel is that value dithered (unbiased) by a hash of (seed, window index, voxel). `set` is 7 where `w` is 0.
+- T_void, R_void and the label band are sample attributes (`void_below`, `void_radius` from `ultra label --norm` / `ultra target`; `band`
+  from `ultra audit`) and are copied into the checkpoint header with the class weights (docs/DATA.md section 6). T_void is the scan's
+  measured valley (`ultra norm`, rounded); R_void = ceil(blur · z) with 1 − Φ(z) = noise / (papyrus − air), the scan's measured values
+  (the distance beyond which the blurred edge adds less than the noise); both fragment scans give 2.
+- Windows are read on demand from the sample's zarr arrays (kinds per window with an R_void margin, identical to the whole-sample
+  transform); block counts, hold-out and evaluation tiles come from one streaming pass cached beside the sample (`X.sampler`).
+- Evaluation tiles are the inference crop (section 5) on a non-overlapping grid, zero-padded to the 288 window; at most the training window.
+- Intensity augmentation of training ct only, from the window's random stream; ranges (docs/NORM.md, all 39 scans, min..max) in the
+  checkpoint header line `augment`: two linear ramps across the window (radial: random direction; z: the sample's z axis) moving air and
+  papyrus by the radial / z-drift ranges, then blur and noise up to totals drawn from the blur and noise ranges.
+
+## Details fixed by the code (`src/norm.c`)
+
+- Re-window of a scan exported with another float window onto the recipe window -0.03..0.145 (section 5): `norm_rewindow`, exact through the float value, 0 stays 0 and a real voxel never becomes 0 (floor 1). The window comes
+  from each volume's `metadata.json` (`ultra norm --meta`), not from estimated levels.
+- `T_void` measured by `ultra norm` is the interior minimum of the smoothed air/papyrus histogram of the sampled blocks; scans without one have none (10 of 39), the corpus median is 69 (range 58-74).
+
+## Details fixed by the code (CPU reference, `src/ref.c`, `src/ws.c`, `src/net.c`)
+
+- Conv index: `e_la = 2l`, `e_lb = 2l + 1`; `r_ka = 10 + 2k`, `r_kb = 11 + 2k`; `u_l, d_la, d_lb = 28 + 3(4 − l) + 0, 1, 2`; head 43.
+  `u_l` runs on the grid of level `l + 1`. Matrices are `W[co][ci][27]` (`co x 27·ci` row-major); the head's matrix has 32 rows,
+  rows `>= K` zero, never standardised, zero gradient.
+- Flat parameters: `W_0 .. W_43`, then per conv `b[rows]`, `g[rows]` (head: K each), then `s[8]`. Optimiser segments: 44 matrices
+  and one run of all biases, gains and scales. Checkpoint tensors `p`, `ema`, `opt` (opt_state bytes), `seed` (8 bytes).
+- Standardisation: `std` is the population standard deviation, no epsilon; double internally, one rounding to fp32. `s` is folded
+  into the second conv of a residual block: `W'' = s·W'`, `b'' = s·b`, so that conv's output is `(b'' + m_{k−1}) + conv` (identity at s = 0).
+- Initialisation: splitmix64 from the seed (state = seed), Box-Muller pairs `(r cos, r sin)` filling each conv's rows in order;
+  `u_l` draws `w_l` rows and copies them to sub-voxel rows `s·w_l + c`.
+- SR seeds: `run = (u32)(seed ^ seed >> 32)`. Role 1, index i: the gradient written by conv i's backward-data (the gradient of conv i's
+  input, keys of that output tensor: of `fold_l` for `e_la`, of `concat_l` (2 w_l channels) for `d_la`). Role 1, index 44: the logit
+  gradient (32 channels, rows >= K zero). Role 2, index i: conv i's gy weight-gradient operand. Activations: RN (no seed).
+- Gradient routing (one SR rounding per stored gradient): `r_ka`'s backward-data adds `dL/dm_k` as the residual and writes
+  `dL/dm_{k−1}`; `e_la`'s (l ≥ 1) adds the folded skip half of `dL/dconcat_{l−1}` and writes `dL/dfold_l`, unfolded (a copy) into
+  `dL/de_{l−1}`; `dL/du_l` is the fold of the up half of `dL/dconcat_l` (a copy). The mask is the stored input `> 0`.
+- Conv arithmetic: products summed from zero (taps in order, then input channels), then `(bias + res) + acc`, or for backward-data
+  `res + (mask > 0 ? acc : 0)`, as the device epilogue. A stored −0 can come back as +0 through an identity residual block.
+- Weight-gradient operands: per (channel, output row, 32 x from x = 0) of the operand seen through the tap's x shift (zero outside);
+  gy keyed `((c D + z) H + y) W + x0`, words 8 apart. `gb` = double sum of the stored gy.
+- Loss: per voxel `log Σ_all exp z − log Σ_S exp z` by two log-sum-exps (each with its own max); bits of `S` above K are ignored.
+  Inference planes are `round(255·p_k)` with C `round` (half away from zero).
+- `net_open(gpu < 0)` is the reference in fp4 mode with optimiser kind 2.
+
+## Details fixed by the code (GPU weights and weight gradient, `src/wpack.c`, `src/wgrad.cu`)
+
+- Packed device weights of all 44 convs in one buffer, conv `i` at byte `Σ_{k<i} conv_wbytes(ci_k, co_k)`, the backward-data copy
+  at the same offsets of a second buffer; biases `co_i` floats each in conv order (`s·b`, rows `>= rows` zero).
+- `G` is fp32 `[27][ci][co]`; `gb` (double) is summed per 64 x in an fp32 TwoSum pair, then in double in a fixed order.
+
+## Details fixed by the code (GPU conv and element kernels, `src/conv.cu`, `src/elem.cu`)
+
+- The GPU conv sums the fp32 products in the tensor cores' order, not ref.c's; where every fp32 partial sum is exact the outputs
+  (RN and SR) are ref.c's bytes, otherwise a rare sum rounds differently (`ultra test conv`: 0 to 3 values per shape move by one
+  e2m1 step with block magnitudes spread over 2^24; head logits within an fp32 ulp).
+- `setloss` sums the per-voxel loss terms (double, as ref.c) per 256 voxels in a fixed tree order, then the partials in order on
+  the host: the loss equals ref.c's to about 1e-15 relative; dL/dlogits and `probs` are ref.c's bytes. K = 3 is `NK` in `src/elem.h`.

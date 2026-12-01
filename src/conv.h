@@ -1,0 +1,34 @@
+#pragma once
+/* The MX4 tensor-core 3^3 conv (conv.cu): implicit GEMM over the tiles of tiles.h, A = weights, B = activations,
+   K = tap pair x 32 input channels (mma m16n8k64 mxf4). Tensors are MX4 (mx.cuh), channel counts multiples of 32. */
+#include <stddef.h>
+#include <stdint.h>
+#include "tiles.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* device weights: per (32-output block, 32-input block) a segment of [pair 14][32 rows][32 B] (taps 2p, 2p + 1 at the sw16
+   swizzle; tap 27 zero) then [pair][32 rows] u16 (byte 0 tap 2p's scale, byte 1 tap 2p + 1's) */
+enum { CONV_WSEG = 14 * 32 * 34 };
+static inline size_t conv_wbytes(int ci, int co) { return (size_t)(ci / 32) * (co / 32) * CONV_WSEG; }
+/* host (tiles.c): device weights of the conv ci -> co from the effective fp32 W[rows][ci][27] (output rows >= rows zero), RN per
+   (tap, output, 32-input block) as ref.c. bwd: its backward-data conv (co -> ci, tap 26 - t, transposed, blocks along co) */
+void conv_wpack(const float *W, int ci, int co, int rows, int bwd, uint8_t *w);
+typedef struct {
+    const uint8_t *x, *w;   /* MX4 input of ci channels; packed weights (device) */
+    const float *bias;      /* [co] or nullptr */
+    const uint8_t *res;     /* MX4 [co] added to the result (residual stream / incoming gradient) or nullptr */
+    const uint8_t *mask;    /* MX4 [co]: the conv term only where mask > 0 (backward-data) or nullptr */
+    void *y;                /* MX4 [co] out, or fp32 [K][V] when K > 0 */
+    int ci, co, K, relu;    /* relu: of the input */
+    uint32_t seed;          /* output rounding: 0 RN, else exact SR (key (blk V + v) 4 + word) */
+    const tile *tl;         /* device tiles of n */
+    size_t nt;
+    int n[3];
+} conv_p;
+/* MX4 out: q = round((bias + res) + conv) or round(res + (mask > 0) conv); fp32 out: bias + conv, rows < K. Windows of
+   < 2^31 voxels. Any ci, co multiples of 32: a block walks the ci / 32 input blocks in order for one 32-output block */
+void conv(const conv_p *);
+#ifdef __cplusplus
+}
+#endif

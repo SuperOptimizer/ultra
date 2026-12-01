@@ -1,0 +1,135 @@
+/* The net_* interface (NETSPEC 7). gpu < 0: the CPU reference (ref.h) in FP4 mode; gpu >= 0: the GPU net (switch point in net_open).
+   Optimiser: opt.h kind 2 (adaptive Muon, NETSPEC 6) over ref.h's segments unless net_opt sets another; EMA weights for inference.
+   On the GPU the masters, the EMA, the gradient and the optimiser are the device's (net_gpu.h gnet_opt, gopt.h): r->p and ema here
+   are then only the copies of the last net_save / net_load, and there is no host optimiser.
+   Checkpoint tensors: "p" and "ema" [np] (ref.h's layout), "opt" (opt_state bytes), "seed" (the u64's 8 bytes). */
+#include "ultra.h"
+#include "ref.h"
+#include "opt.h"
+#include "net_gpu.h"
+#include "gopt.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct net { ref *r; opt *o; float *ema, *g; uint64_t seed; gnet *gn; };   /* gn: the GPU net (gpu >= 0), on r's parameters */
+
+net *net_open(int gpu, uint64_t seed)
+{
+    net *n = calloc(1, sizeof *n);
+    n->seed = seed;
+    n->r = ref_open(REF_FP4, seed, 0);
+    opt_seg seg[REF_NCONV + 1];
+    n->ema = malloc(n->r->np * 4);
+    n->g = malloc(n->r->np * 4);
+    memcpy(n->ema, n->r->p, n->r->np * 4);
+    if (gpu >= 0) {   /* ---- GPU net switch point ---- */
+        n->gn = gnet_open(n->r, gpu);
+        gnet_opt(n->gn, 2, n->r->p, n->ema);
+    } else n->o = opt_open(2, seg, ref_segs(n->r, seg), n->r->np, seed);
+    return n;
+}
+void net_opt(net *n, int kind)
+{
+    if (n->gn) { gnet_opt(n->gn, kind, n->r->p, n->ema); return; }
+    opt_seg seg[REF_NCONV + 1];
+    opt_close(n->o);
+    n->o = opt_open(kind, seg, ref_segs(n->r, seg), n->r->np, n->seed);
+}
+void net_close(net *n)
+{
+    if (!n) return;
+    gnet_close(n->gn);
+    ref_close(n->r); opt_close(n->o); free(n->ema); free(n->g); free(n);
+}
+static void put(ckpt *c, const char *name, const void *d, size_t bytes)
+{
+    float *f = calloc((bytes + 3) / 4, 4);
+    memcpy(f, d, bytes);
+    ckpt_add(c, name, (int[]){(int)((bytes + 3) / 4)}, 1, f);
+    free(f);
+}
+static void get(const ckpt *c, const char *name, void *d, size_t bytes)
+{
+    const ckpt_t *t = ckpt_get(c, name);
+    if (!t || t->n != (bytes + 3) / 4) { fprintf(stderr, "net: checkpoint tensor %s missing or of another size\n", name); exit(1); }
+    memcpy(d, t->d, bytes);
+}
+void net_save(const net *n, ckpt *c)
+{
+    const size_t ns = n->gn ? gopt_state(n->gn->go, nullptr) : opt_state(n->o, nullptr);
+    void *s = malloc(ns);
+    if (n->gn) {
+        gnet_down(n->gn, n->r->p, n->ema);
+        gopt_state(n->gn->go, s);
+    } else opt_state(n->o, s);
+    put(c, "p", n->r->p, n->r->np * 4);
+    put(c, "ema", n->ema, n->r->np * 4);
+    put(c, "opt", s, ns);
+    put(c, "seed", &n->seed, 8);
+    free(s);
+}
+void net_load(net *n, const ckpt *c)
+{
+    const size_t ns = n->gn ? gopt_state(n->gn->go, nullptr) : opt_state(n->o, nullptr);
+    void *s = malloc(ns);
+    get(c, "p", n->r->p, n->r->np * 4);
+    get(c, "ema", n->ema, n->r->np * 4);
+    get(c, "opt", s, ns);
+    get(c, "seed", &n->seed, 8);
+    if (n->gn) {
+        gnet_up(n->gn, n->r->p, n->ema);
+        gopt_restore(n->gn->go, s, ns);
+    } else opt_restore(n->o, s, ns);
+    n->r->run = (uint32_t)(n->seed ^ n->seed >> 32);
+    free(s);
+}
+double net_grad(net *n, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int s[3], uint64_t step)
+{
+    return n->gn ? gnet_grad(n->gn, nullptr, ct, set, weight, s, step) : ref_grad(n->r, ct, set, weight, s, step);
+}
+void net_apply(net *n)
+{
+    if (n->gn) { gnet_apply(n->gn); return; }
+    for (size_t i = 0; i < n->r->np; i++) n->g[i] = (float)n->r->g[i];
+    opt_step(n->o, n->r->p, n->g, n->ema);
+}
+void net_infer(net *n, const uint8_t *ct, const int s[3], uint8_t *prob)
+{
+    if (n->gn) { gnet_infer(n->gn, nullptr, ct, s, prob); return; }
+    float *p = n->r->p;
+    n->r->p = n->ema;
+    ref_infer(n->r, ct, s, prob);
+    n->r->p = p;
+}
+
+/* save, load into a net of another seed, and both continue identically; inference planes; an all-zero crop gives zero */
+static int test_net(void)
+{
+    const int s[3] = {32, 32, 32};
+    enum { V = 32 * 32 * 32 };
+    static uint8_t ct[V], set[V], wt[V], pa[3 * V], pb[3 * V];
+    for (size_t v = 0; v < V; v++) { ct[v] = (uint8_t)(v * 2654435761u >> 24); set[v] = (uint8_t)(1 + v % 7); wt[v] = (uint8_t)(v % 5 * 60); }
+    net *a = net_open(-1, 7), *b = net_open(-1, 99);
+    const double l0 = net_grad(a, ct, set, wt, s, 0);
+    net_apply(a);
+    ckpt *c = ckpt_new();
+    net_save(a, c);
+    net_load(b, c);
+    ckpt_free(c);
+    int bad = memcmp(a->r->p, b->r->p, a->r->np * 4) || memcmp(a->ema, b->ema, a->r->np * 4) || a->seed != b->seed;
+    const double la = net_grad(a, ct, set, wt, s, 1), lb = net_grad(b, ct, set, wt, s, 1);
+    net_apply(a); net_apply(b);
+    bad |= la != lb || memcmp(a->r->p, b->r->p, a->r->np * 4) || memcmp(a->ema, b->ema, a->r->np * 4);
+    net_infer(a, ct, s, pa);
+    int sum = 0;   /* the K planes of each voxel sum to about 255 */
+    for (size_t v = 0; v < V; v++) { const int t = pa[v] + pa[V + v] + pa[2 * V + v]; sum += t < 253 || t > 257; }
+    memset(ct, 0, V);
+    memset(pb, 1, sizeof pb);
+    net_infer(b, ct, s, pb);
+    for (size_t i = 0; i < 3 * V; i++) bad |= pb[i] != 0;
+    printf("  net: loss %.4f then %.4f; save / load / continue %s; %d voxels whose planes do not sum to 255 +- 2\n", l0, la, bad ? "DIFFER" : "identical", sum);
+    net_close(a); net_close(b);
+    return bad || sum;
+}
+ULTRA_TEST(net);

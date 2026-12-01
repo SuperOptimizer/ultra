@@ -1,0 +1,249 @@
+# Data survey
+
+Surveyed 2026-12-01 with anonymous HTTPS GETs (User-Agent `curl`).
+Bucket base `B` = https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/ (S3 listings and object GETs).
+Scan/volume properties (pixel size, energy, license) come from `metadata.min.json` (gzip on the wire). Zarr `.zattrs` carry no voxel size or energy.
+Dimension_separator is `/` everywhere. Fill_value is 0 everywhere. Order is C everywhere.
+
+## 1. Grand Prize / evaluation volumes (13 + 1 extra)
+
+Common to all rows: zarr_format 2. Root `.zgroup` = `{"zarr_format":2}`. Root `.zattrs` = multiscales v0.4, axes z,y,x, levels `"0".."5"` with scale 1,2,4,8,16,32. Level-0 `.zarray`: dtype `|u1` (uint8), compressor `null`, chunks `[128,128,128]`, fill 0. Level-0 `0/.zattrs` is NOT FOUND. Interior chunk HEAD (`0/80/32/32` of PHerc0125) = 200. Corner chunk `0/0/0/0` = 404, consistent with an omitted all-fill chunk (not investigated further).
+
+Reserved range = `z >= ceil(2*Z/3)`. The ceil rounding is our assumption, not a published rule.
+
+| # | PHerc | volume id | px um / keV | Z,Y,X (level 0) | reserved z >= | volume URL (B + path) |
+|---|---|---|---|---|---|---|
+| 1 | 0125 | 20250821151825 | 9.362 / 113 | 20840, 8387, 8387 | 13894 | B + `PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr/` |
+| 2 | 0191 | 20250821151635 | 9.362 / 113 | 18977, 8387, 8387 | 12652 | B + `PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked.zarr/` |
+| 3 | 0211 | 20250821151803 | 9.362 / 113 | 19416, 7948, 7948 | 12944 | B + `PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr/` |
+| 4 | 0257 | 20250821151750 | 9.362 / 113 | 18872, 8388, 8388 | 12582 | B + `PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked.zarr/` |
+| 5 | 0358 | 20250821151737 | 9.362 / 113 | 14744, 7783, 7783 | 9830 | B + `PHerc0358/volumes/20250821151737-9.362um-1.2m-113keV-masked.zarr/` |
+| 6 | 0813 | 20250821151723 | 9.362 / 113 | 16993, 7947, 7947 | 11329 | B + `PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/` |
+| 7 | 0826 | 20250821151701 | 9.362 / 113 | 16920, 8169, 8169 | 11280 | B + `PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked.zarr/` |
+| 8 | 1203 | 20250820131727 | 9.362 / 113 | 18977, 6844, 6844 | 12652 | B + `PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/` |
+| 9 | 1545 | 20250821151648 | 9.362 / 113 | 20961, 7506, 7506 | 13974 | B + `PHerc1545/volumes/20250821151648-9.362um-1.2m-113keV-masked.zarr/` |
+| 10 | 0268 | 20251110183117 | 8.640 / 116 | 14833, 12145, 12145 | 9889 | B + `PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked.zarr/` |
+| 11 | 0800 | 20250521135224 | 8.640 / 116 | 24298, 9867, 9867 | 16199 | B + `PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr/` |
+| 12 | 1218 | 20250521120456 | 8.640 / 116 | 23247, 7593, 7593 | 15498 | B + `PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked.zarr/` |
+| 13 | 1447 | 20250521151220 | 8.640 / 116 | 24297, 8343, 8343 | 16198 | B + `PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr/` |
+| x | 1203 | 20260319130212 | 2.403 / 77 | 15137, 26493, 26493 | 10092 | B + `PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr/` (not GP; 2.403 um) |
+
+Notes:
+- The metadata for PHerc1203 lists two volumes. The 9.362 um one (row 8) is the GP-scale volume the task names.
+- Pyramid levels: 6 (`0`..`5`) for every row.
+- Scan license in metadata for these scans: CC BY-NC 4.0.
+- Level-0 `.zarray` URL pattern: `B + <volume>/0/.zarray`. Root attrs: `B + <volume>/.zattrs`.
+
+## 2. Fragment volumes
+
+All rows: dtype `|u1`, compressor `null`, chunks `[128,128,128]`, dimension_separator `/`, fill 0, 6 pyramid levels (`0`..`5`), root `.zgroup`/`.zattrs` present (NOT probed beyond level-0 `.zarray`).
+
+| # | sample | volume id | px um / keV | Z,Y,X (level 0) | volume URL (B + path) |
+|---|---|---|---|---|---|
+| F1 | PHerc0343P | 20260304131111 | 2.215 / 111 | 20714, 13155, 13155 | B + `PHerc0343P/volumes/20260304131111-2.215um-0.4m-111keV-masked.zarr/` |
+| F2 | PHerc0343P | 20250521134555 | 8.640 / 116 | 5398, 5057, 5057 | B + `PHerc0343P/volumes/20250521134555-8.640um-1.2m-116keV-masked.zarr/` |
+| F3 | PHerc0500P2 | 20250526151718 | 2.215 / 111 | 28096, 18209, 18209 | B + `PHerc0500P2/volumes/20250526151718-2.215um-0.4m-111keV-masked.zarr/` |
+| F4 | PHerc0500P2 | 20250528085330 | 4.317 / 111 | 15838, 9423, 9423 | B + `PHerc0500P2/volumes/20250528085330-4.317um-1.2m-111keV-masked.zarr/` |
+| F5 | PHerc0500P2 | 20250820143440 | 9.362 / 113 | 7057, 4196, 4196 | B + `PHerc0500P2/volumes/20250820143440-9.362um-1.2m-113keV-masked.zarr/` |
+| F6 | PHerc0009B | 20250521125136 | 8.640 / 116 | 9598, 7837, 7837 | B + `PHerc0009B/volumes/20250521125136-8.640um-1.2m-116keV-masked.zarr/` |
+| F7 | PHerc0009B | 20250820154339 | 2.401 / 77 | 29112, 28259, 28259 | B + `PHerc0009B/volumes/20250820154339-2.401um-0.3m-77keV-masked.zarr/` |
+| F8 | PHerc0009B | 20260319104112 | 2.401 / 77 | 29112, 28259, 28259 | B + `PHerc0009B/volumes/20260319104112-2.401um-0.3m-77keV-masked.zarr/` |
+| F9 | PHerc0841 | 20250821151531 | 9.366 / 113 | 19400, 7703, 7703 | B + `PHerc0841/volumes/20250821151531-9.366um-1.2m-113keV-masked.zarr/` |
+| F10 | PHerc0841 | 20260319124803 | 2.403 / 77 | 15121, 30469, 30469 | B + `PHerc0841/volumes/20260319124803-2.403um-0.2m-77keV-masked.zarr/` |
+
+Other findings:
+- PHerc0841 is 9.366 um in the data, not 9.36 um.
+- PHerc0500P2 also has 0.500 um and 0.550 um volumes in the bucket (not requested).
+- PHerc0009B has no 4.317 um or 2.215 um volume.
+
+### Frag1-6 (ash2txt names, not bucket)
+
+The bucket has no `Frag1..6` prefixes. The metadata has no volumes for these six samples, but their sample prefixes exist in the bucket with `photos/` only. Ash2txt maps them as follows:
+
+| Frag | sample | ash volpkg URL | volumes_zarr (ash) |
+|---|---|---|---|
+| Frag1 | PHercParis2Fr47 | https://dl.ash2txt.org/fragments/Frag1/PHercParis2Fr47.volpkg/ | `54keV_3.24um_.zarr/`, `88keV_3.24um_.zarr/` |
+| Frag2 | PHercParis2Fr143 | https://dl.ash2txt.org/fragments/Frag2/PHercParis2Fr143.volpkg/ | `54keV_3.24um_.zarr/`, `88keV_3.24um_.zarr/` |
+| Frag3 | PHercParis1Fr34 | https://dl.ash2txt.org/fragments/Frag3/PHercParis1Fr34.volpkg/ | `54keV_3.24um_.zarr/`, `88keV_3.24um_.zarr/` |
+| Frag4 | PHercParis1Fr39 | https://dl.ash2txt.org/fragments/Frag4/PHercParis1Fr39.volpkg/ | `54keV_3.24um_.zarr/`, `88keV_3.24um_.zarr/` |
+| Frag5 | PHerc1667Cr1Fr3 | https://dl.ash2txt.org/fragments/Frag5/PHerc1667Cr1Fr3.volpkg/ | `70keV_3.24um_.zarr/`, `70keV_7.91um_.zarr/` |
+| Frag6 | PHerc51Cr4Fr8 | https://dl.ash2txt.org/fragments/Frag6/PHerc51Cr4Fr8.volpkg/ | `53keV_3.24um_.zarr/`, `53keV_7.91um_.zarr/`, `70keV_3.24um_.zarr/`, `88keV_3.24um_.zarr/` |
+
+Each volpkg also holds `config.json` (`{"materialthickness":150.0,"name":...,"version":7}` for Frag1; no pixel size in it). Zarr dimensions of the Frag volumes were not probed.
+
+### Fragment segments, meshes, labels, masks, IR
+
+Pixel sizes for segments/meshes are not stated in the metadata.
+
+| sample | segments / meshes | ink labels (GT) | mask | photo | IR / multispectral |
+|---|---|---|---|---|---|
+| PHerc0343P | 8 segments in metadata (tifxyz, obj, obj-flattened, obj-normalized, tifxyz-transformed). e.g. B + `PHerc0343P/segments/20250511003658-tifxyz/` | NOT FOUND in metadata. Bucket scan timed out (60k keys). | NOT FOUND | B + `PHerc0343P/photos/PHerc0343P_photo.jpg` | https://dl.ash2txt.org/fragments/PHerc0343P/multispectral/ (17 JPGs, 420-940 nm bands, plus `PHerc.343Cass.24_PSC.tif`) |
+| PHerc0500P2 | 46 segments in metadata (e.g. B + `PHerc0500P2/segments/20250628074500-500P2_front/`) | NOT FOUND in metadata; bucket scan not run | NOT FOUND | B + `PHerc0500P2/photos/PHerc0500P2_photo.jpg` | https://dl.ash2txt.org/fragments/PHerc0500P2/multispectral/ |
+| PHerc0009B | 19 segments in metadata; `segments/raw/` and `mesh/`. | B + `PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/ink-labels/2.401um-volume-20250820154339/20260918/inklabels.zarr/` (found by full paginated scan; other ink-labels folders may exist) | B + `PHerc0009B/photos/PHerc0009B_mask.png` (31,850 B) | B + `PHerc0009B/photos/PHerc0009B_photo.jpg` (5,516,995 B) | https://dl.ash2txt.org/fragments/PHerc0009B/multispectral/ (17 JPGs + `PHerc.9b%20BCass.1_PSC.tif`) |
+| PHerc0841 | 3 segments in metadata. e.g. B + `PHerc0841/segments/20260220213127-w00/` (has `mesh/`, `surface-volumes/`, `ink-detection/`) | B + `PHerc0841/segments/20260220213127-w00/ink-labels/2.403um-volume-20260319124803/20260918/inklabels.zarr/` (levels 0-3 seen in listing) | B + `PHerc0841/photos/PHerc0841_mask.png` (38,534 B) | B + `PHerc0841/photos/PHerc0841_photo.jpg` (23,953,041 B) | NOT FOUND (not on ash2txt; bucket has photo only) |
+| Frag1-6 | see above | NOT SURVEYED | NOT SURVEYED | NOT SURVEYED | NOT SURVEYED |
+
+Ash2txt fragments index (https://dl.ash2txt.org/fragments/): `Frag1/`..`Frag6/`, `PHerc0009B/`, `PHerc0343P/`, `PHerc0500P2/`. PHerc0841 is NOT FOUND there.
+
+## 3. Published 3D ink prediction zarr (format reference)
+
+Store: `B + PHercParis4/representations/predictions/ink-3d/20260411134726-ink3d-20260428123845-v3-78k-fullsup.zarr/`
+
+Second store in the same folder: `.../20260411134726-ink3d-20260926084000-student-v12A-25000-c7766be9-L1.zarr/`. Its level-0 `.zarray` shape is `[37892,16347,16347]`, chunks 256, blosc zstd clevel 5 shuffle 0; its root `.zattrs` has 5 pyramid levels (not 6); its `0/.zattrs` is `{}`.
+
+Files of the first store: `.zattrs`, `.zgroup`, `0/.zarray`, chunks under `0/Z/Y/X` (HTTP 200 for `0/10/100/28`). `0/.zattrs` is NOT FOUND.
+
+`.zgroup`:
+```
+{"zarr_format": 2}
+```
+
+`0/.zarray` (verbatim values):
+```
+{"chunks":[256,256,256],"compressor":{"blocksize":0,"clevel":1,"cname":"zstd","id":"blosc","shuffle":1},"dtype":"|u1","fill_value":0,"filters":null,"order":"C","shape":[75784,32693,32693],"zarr_format":2,"dimension_separator":"/"}
+```
+
+Root `.zattrs` (multiscales, verbatim structure):
+```
+{"multiscales":[{"axes":[{"name":"z","type":"space"},{"name":"y","type":"space"},{"name":"x","type":"space"}],
+ "datasets":[{"coordinateTransformations":[{"scale":[1.0,1.0,1.0],"type":"scale"}],"path":"0"},
+             {"coordinateTransformations":[{"scale":[2.0,2.0,2.0],"type":"scale"}],"path":"1"},
+             {"coordinateTransformations":[{"scale":[4.0,4.0,4.0],"type":"scale"}],"path":"2"},
+             {"coordinateTransformations":[{"scale":[8.0,8.0,8.0],"type":"scale"}],"path":"3"},
+             {"coordinateTransformations":[{"scale":[16.0,16.0,16.0],"type":"scale"}],"path":"4"},
+             {"coordinateTransformations":[{"scale":[32.0,32.0,32.0],"type":"scale"}],"path":"5"}],
+ "name":"/","version":"0.4"}]}
+```
+
+Note the difference from the GP volumes: the ink-3d store uses chunks 256 and blosc/zstd, not chunks 128 and null compression.
+
+## 4. Local copies (read-only ls/find)
+
+Volumes under `/vesuvius/nas/volcomp/` (directories; zarr sizes not measured because `du` over the 431 GB NAS was too slow):
+- `PHerc0343P/volumes/`: `20250521134555-8.640um-1.2m-116keV-masked.zarr`, `20260304131111-2.215um-0.4m-111keV-masked.zarr`
+- `PHerc0500P2/volumes/`: `20250526151718-2.215um-0.4m-111keV-masked.zarr`, `20250528085330-4.317um-1.2m-111keV-masked.zarr`, `20250820143440-9.362um-1.2m-113keV-masked.zarr`, `20250821110041-0.500um-masked.zarr`, `20250821110041-0.550um-0.1m-65keV-masked.zarr`
+- `PHerc0009B/volumes/`: `20250521125136-8.640um-1.2m-116keV-masked.zarr`, `20250820154339-2.401um-0.3m-77keV-masked.zarr`, `20260319104112-2.401um-0.3m-77keV-masked.zarr`
+- `PHerc0841/volumes/`: `20250821151531-9.366um-1.2m-113keV-masked.zarr`, `20260319124803-2.403um-0.2m-77keV-masked.zarr`
+- `PHerc0009B`, `PHerc0841`, `PHerc0343P`, `PHerc0500P2` also have `segments/`, `transforms/`, `representations/` (not listed).
+
+Under `/vesuvius/nas/fragments/`:
+- `PHerc0343P/`: `LICENSE.txt`, `cases/`, `multispectral/` (17 JPGs, about 17-19 MB each, plus `PHerc.343Cass.24_PSC.tif` 150,406,800 B), `paths/2um_front_surface/`
+- `PHerc0500P2/`: `LICENSE.txt`, `cases/`, `multispectral/`, `paths/` (`2um_front_surface/`, `front_ray_casting/`)
+- `PHerc0009B/`: `LICENSE.txt`, `cases/`, `multispectral/`
+- `Frag1/PHercParis2Fr47.volpkg/`, `Frag2/PHercParis2Fr143.volpkg/`, `Frag3/PHercParis1Fr34.volpkg/`, `Frag4/PHercParis1Fr39.volpkg/`, `Frag5/PHerc1667Cr1Fr3.volpkg/`, `Frag6/PHerc51Cr4Fr8.volpkg/` (one volpkg each)
+- `photos/` holds one directory per sample (`PHercParis2Fr47`, `PHerc0009B`, `PHerc0343P`, `PHerc0500P2`, `PHerc1667Cr1Fr3`, `PHerc51Cr4Fr8`, `PHercParis1Fr34`, `PHercParis1Fr39`, `PHercParis2Fr143`); their contents were not listed.
+- `volcomp/`: `PHerc1667Cr1Fr3`, `PHerc51Cr4Fr8`, `PHercParis1Fr34`, `PHercParis1Fr39`, `PHercParis2Fr143`, `PHercParis2Fr47`
+- No PHerc0841 under `nas2/fragments/`; it is only under `nas2/volcomp/`.
+
+Under `/vesuvius/ufsm/ufsm2/fragir/`: no fragment volumes. `p343/` holds derived arrays (`crop_L2.raw` 8,599,500,000 B, `fine_L4.raw` 877,141,055 B, `mesh_fine_L2.npy` 241,200,128 B, and others). `p500/` is empty.
+
+## 5. Not found / not checked
+
+- `Frag1..6` zarr volumes in the bucket: NOT FOUND (only ash2txt volpkgs).
+- PHerc0841 IR/multispectral: NOT FOUND.
+- PHerc0343P, PHerc0500P2 ink-label (GT) files in the bucket: NOT FOUND in metadata; the bucket listing scan was not completed.
+- Pixel sizes for tifxyz segments and for the ash2txt multispectral JPGs: not stated anywhere surveyed.
+- Metadata for PHerc0841 lists the 9.366 um volume and 2.403 um volume only.
+
+## 6. Training targets, sampler and evaluation (`src/data.c`, `src/train.c`, `src/eval.c`)
+
+Only ESRF BM18 2025-2026 volumes are accepted: a sample's `source_url` must name `/volumes/2025...` or `/volumes/2026...` (the DLS
+scans, Frag1-6 and PHerc0172 7.91 um, are refused). The evaluation guard (the 13 scrolls' reserved z ranges above) refuses any sample
+whose box reaches a reserved range.
+
+**Targets (NETSPEC 4).** Every voxel has a kind. The values come from the sample's attributes, not the configuration: `void_below`
+(T_void), `void_radius` (R_void) and `scan_*` from `ultra label --norm` / `ultra target` (the scan's `ultra norm` measurement,
+docs/LABEL.md), `band` from `ultra audit`.
+
+| kind | rule (first match) | S | weight |
+|---|---|---|---|
+| ignored | CT 0 (the mask; also everything outside the sample's box) | – (written as 7) | 0 |
+| labelled band | ink ≠ 128 and dep − 128 in [4 band_lo − 2, 4 band_hi + 1] | {ink} or {papyrus} | class weight |
+| void | CT < T_void and squared distance to the nearest material voxel (CT ≥ T_void) > R_void² | {void} | class weight |
+| ignored | CT < T_void within R_void of material (the ring at every face, labelled or not) | – (7) | 0 |
+| other material | CT ≥ T_void | {papyrus, ink} | class weight |
+
+- The distance is the exact Euclidean distance, by a separable squared-distance transform truncated at (R_void + 1)², computed per
+  window on the window's box padded by R_void on every side (the same kinds as over the whole sample: only distances ≤ R_void² decide).
+- **T_void** is the scan's air/papyrus valley (rounded); **R_void** = ceil(blur · z) with 1 − Φ(z) = noise / (papyrus − air), all the
+  scan's measured values: the distance from material beyond which the blurred edge adds less than the noise. PHerc0343P: T_void 72,
+  R_void 2 (blur 0.775, noise 0.434, papyrus − air 83.2); PHerc0500P2: T_void 69, R_void 2 (0.642, 0.351, 82.2). Before: 80 and 2.
+- **Class weights**: inverse frequency of the four supervised kinds (void, papyrus, ink, other material) among the training-zone
+  voxels of all samples; the rarest kind gets 255. In a window the u8 weight is the class weight dithered to an integer with a
+  per-voxel hash of (seed, window index): unbiased. The weights, T_void, R_void, the band, the scan levels and the augmentation ranges
+  go into the checkpoint header (`class_weight`, `target`, `augment` lines).
+
+**Memory: windows on demand, one cached streaming pass.** `data_open` holds no voxel arrays. A window is read from the sample's `ct`,
+`ink`, `dep` zarr arrays when it is drawn (RAM chunk cache capped at 512 MiB) and its kinds are computed then. What needs the whole
+sample (the labelled box and the ink per coordinate for the hold-out, kind counts per 32³ block for the class weights and the draw
+table, the evaluation tiles) comes from a streaming pass (64-plane slabs, about 1.3 GB at PHerc0500P2's width) whose result is written
+beside the sample (`X.zarr` → `X.sampler`, 3.3 MB and 16.8 MB for the two fragments). The cache is keyed by the CRC of `.zattrs` (T_void, R_void, band, everything
+`ultra label` wrote), the name, size and mtime of every file of the three arrays, the hold-out mode, the evaluation crop and a format
+number; any change rebuilds it. Before any allocation `data_open` reads MemAvailable from /proc/meminfo and refuses (message, exit 1)
+when its estimate of the data side (per loader a padded box and a window, the windows in flight, the chunk cache, 1 GiB of tables)
+would leave less than 16 GB available.
+
+Windows are identical to the earlier whole-array code (proved before it was deleted, `/usr/bin/time -v`, T_void 80): CRCs of ct, set
+and weight of training windows 0..23 at 512³ and 1000..1399 at 96³, of ct, kind, ink and dep of every earlier evaluation tile, the kind
+counts and the hold-out, per sample: all identical for both samples.
+
+| | before (whole arrays) | after (on demand) |
+|---|---|---|
+| open PHerc0343P alone | 13.0 GB peak RSS | 2.8 GB; streaming pass 20-26 s (once), then 0.1 s |
+| open PHerc0500P2 alone | 53.3 GB | 2.9 GB; streaming pass 146-189 s (once) |
+| `ultra windows --count 64`, both | 63 GB, 204 s to open | 3.3 GB, 166 s with both passes; 1.8 GB, 0.1 s from the cache; first window 1 s later, 2-3 s per 512³ window on one thread with the machine at load ~35 |
+| training data side, 4 loaders, 16 windows of 512³ | – | 5.5 GB peak, about 1.1 s per window |
+
+**Hold-out (as before).** Per training sample, the block of 15 % of the labelled extent along its longest axis that holds the most ink
+is held out; labels within 160 voxels of it on either side are not trained on (both numbers are the earlier cfg defaults, not
+tuned). Its CT stays visible as input. A `sample PATH test` line holds out the whole sample.
+
+**Sampler.** One window size, 512³ (`WIN`; tests pass smaller multiples of 32). Window i is a pure function of (seed, i): a 32³ block of
+the training zones is drawn with probability proportional to its weight mass (the sum of the class weights of its voxels, all samples
+together), the window is placed uniformly among the positions that contain that block, and one of the 48 cube symmetries (6 axis
+permutations × 8 flips) is applied. Outside the sample's box the window is 0 (mask). Windows are made by `loader_*` threads ahead of the
+training loop, in order, one window ahead per loader.
+
+**Intensity augmentation** (training ct only, from the window's random stream; ranges: min..max over the 39 ESRF scans, docs/NORM.md
+"Ranges for augmentation"; in the checkpoint header line `augment`):
+- Drift: two linear ramps across the window, centred on it. Radial: along a random direction, air moves by a draw from −15.46..5.899
+  and papyrus by one from −16.41..21.81 per window side. z: along the output axis that was the sample's z, air −25.98..42.26, papyrus
+  −19.11..9.882. Grey values between the scan's air and papyrus levels move by the interpolated amount (clamped outside). These are
+  whole-scan changes put across one window: upper bounds, as NORM.md says of them.
+- Blur: a Gaussian bringing the scan's edge sigma up to a total drawn from 0.578..1.332 voxels (none if the scan already has more),
+  normalised over non-mask voxels so the mask does not darken its neighbours.
+- Noise: white Gaussian noise bringing the noise sigma up to a total drawn from 0.351..1.021.
+- Rounded once; 0 (mask) stays 0, a real voxel never becomes 0. No stitching-band augmentation (none was found in the data).
+
+**Evaluation (`ultra eval`, and every `eval_every` steps into `eval.tsv`).** Tiles of the inference crop (NETSPEC 5: 2.5 mm, the largest
+multiple of 8 voxels within it: 288 at 8.64 µm, 264 at 9.362 µm, zero-padded to the 288 window; never larger than the training window)
+on a non-overlapping grid over the held-out block within the labelled box (and whole test samples), kept when they contain labelled band
+voxels (67 tiles on the two fragments). Reported: AUC and AP of p_ink, ink against papyrus over the labelled band voxels; the mean p_ink
+by depth below the face for ink and no-ink labels (−6 .. +12, the audit's bins); in void voxels, the mean p_ink and the share of the
+p_ink mass (over all non-mask voxels of the block) that lies in void. The stride-0.75 tent blending of inference is not applied here.
+
+**Run settings (cfg).** `sample PATH [train|test]`, `seed`, `steps`, `log_every`, `eval_every`, `ckpt_every`, `loaders` (loader
+threads), `opt` (0 AdamW, 1 NorMuon, 2 adaptive Muon; passed to the net by `net_opt`, also by `ultra eval` from the checkpoint).
+Nothing else: the network, precision, optimiser constants and the measured values above are not configurable. `ultra train --manifest
+CKPT` prints TRAINING_DATA.md (samples, targets, scan levels, class weights, augmentation ranges) from a checkpoint's header. `ultra
+windows --cfg FILE` prints the class weights, the number of evaluation tiles, timings and the make-up of training windows.
+
+**Measured on the two fragment samples** (`ultra windows --cfg frag.cfg --count 64`, seed 1), with the measured T_void (72 / 69) against
+the earlier 80 (R_void 2 both times). Training-zone voxels:
+
+| | void | labelled papyrus | labelled ink | other material |
+|---|---|---|---|---|
+| T_void 80 | 2,766,096,068 | 31,490,832 | 1,500,417 | 2,419,897,024 |
+| measured T_void | 2,627,370,774 (−5.0 %) | 31,490,832 | 1,500,417 | 2,678,390,004 (+10.7 %) |
+| class weight, 80 → measured | 0.1383 → 0.1456 | 12.15 | 255 | 0.1581 → 0.1428 |
+
+The lower threshold moves 258.5 M voxels of the blurred edge from "void or ring" to "other material"; the ring moves outward with
+it, so void loses 138.7 M and the ignored ring 119.8 M. The band counts do not depend on T_void.
+
+Make-up of 512³ training windows (share of voxels, in brackets share of the loss weight); 12 of the 64 windows came from 0343P, 52 from
+0500P2:
+
+| sample | mask | void | near face (w 0) | unlabelled material | labelled papyrus | labelled ink | held-out zone (w 0) |
+|---|---|---|---|---|---|---|---|
+| PHerc0343P 8.64 µm | 40.6 % (0) | 14.9 % (13.6 %) | 8.2 % (0) | 34.9 % (31.3 %) | 0.40 % (30.4 %) | 0.02 % (24.6 %) | 0.9 % (0) |
+| PHerc0500P2 9.362 µm | 38.7 % (0) | 22.2 % (18.4 %) | 11.5 % (0) | 23.9 % (19.4 %) | 0.36 % (25.2 %) | 0.03 % (37.0 %) | 3.4 % (0) |

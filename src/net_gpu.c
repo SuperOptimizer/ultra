@@ -1,0 +1,388 @@
+#include "net_gpu.h"
+#include "wpack.h"
+#include "gpack.h"
+#include "gopt.h"
+#include "ws.h"
+#include "conv.h"
+#include "elem.h"
+#include "wgrad.h"
+#include "mx.h"
+#include "ultra.h"
+#include <cuda_runtime_api.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+static size_t al(size_t b) { return (b + 255) & ~(size_t)255; }
+static size_t vol(const int n[3]) { return (size_t)n[0] * n[1] * n[2]; }
+static void grid(const int n[3], int l, int m[3]) { for (int k = 0; k < 3; k++) m[k] = n[k] >> l; }
+static size_t mxb(int C, const int n[3], int l) { int m[3]; grid(n, l, m); return al((size_t)C / 32 * vol(m) * 17); }
+static size_t mx(size_t a, size_t b) { return a > b ? a : b; }
+
+/* the device layout of window n (net_gpu.h); base nullptr: the size only */
+static size_t layout(gnet *g, const int n[3], int train, char *base)
+{
+    const ref *r = g->r;
+    size_t o = 0;
+#define TAKE(p, bytes) ((p) = (void *)(base ? base + o : nullptr), o += al(bytes))
+    TAKE(g->w, wpack_woff(r, REF_NCONV));
+    TAKE(g->wb, wpack_woff(r, REF_NCONV));
+    TAKE(g->bias, wpack_boff(r, REF_NCONV) * 4);
+    for (int l = 0; l < 6; l++) {
+        int m[3];
+        grid(n, l, m);
+        g->nt[l] = tiles_make(m, nullptr);
+        TAKE(g->tl[l], g->nt[l] * sizeof(tile));
+    }
+    const size_t V = vol(n);
+    TAKE(g->ct, V);
+    TAKE(g->x, mxb(32, n, 0));
+    TAKE(g->logit, REF_K * V * 4);
+    size_t in = 0, sl = 0, ws = 0, gm = 0;
+    for (int i = 0; i < REF_NCONV; i++) {
+        const refcv *c = &r->cv[i];
+        int m[3];
+        grid(n, c->lev, m);
+        if (i < REF_HEAD) { TAKE(g->a[i], mxb(c->co, n, c->lev)); sl = mx(sl, mxb(c->co, n, c->lev)); }
+        if (c->kind == RK_DA || (c->kind == RK_EA && c->l)) in = mx(in, mxb(c->ci, n, c->lev));
+        if (c->kind == RK_EA && c->l) sl = mx(sl, mxb(c->ci, n, c->lev));
+        if (c->kind == RK_DA) {   /* gradients in tensors the backward pass has consumed by the time it writes them */
+            g->gc[c->l] = g->a[i];       /* dL/dconcat_l over the outputs of d_la and d_lb (adjacent; d_lb's backward is done) */
+            g->gf[c->l] = g->a[i - 1];   /* the folded skip half over u_l's output (same shape; d_la's backward is done) */
+        }
+        ws = mx(ws, wgrad_ws(c->ci, c->co, m));
+        gm = mx(gm, 27 * (size_t)c->ci * c->co * 4);
+    }
+    TAKE(g->in, in);
+    if (!train) {
+        TAKE(g->prob, REF_K * V);
+        return o;
+    }
+    TAKE(g->set, V);
+    TAKE(g->wt, V);
+    TAKE(g->G, gm);
+    TAKE(g->gb, wpack_boff(r, REF_NCONV) * 8);
+    g->gz = g->in;   /* dL/dlogits lives until the head's backward; the next fold / concat is built for d_0a */
+    TAKE(g->s[0], sl);
+    TAKE(g->s[1], sl);
+    TAKE(g->s[2], mxb(192, n, 5));   /* the third slot only serves r_ka (dL/dm_{k-1} while dL/dm_k and dL/da are live) */
+    TAKE(g->ws, ws);
+#undef TAKE
+    return o;
+}
+/* setloss's scratch (elem.cu) on top of the layout */
+static size_t slack(const int n[3]) { return 256 + al((vol(n) + 255) / 256 * 8) + 256; }
+size_t gnet_bytes(const ref *r, const int n[3], int train)
+{
+    gnet g = {.r = (ref *)r};
+    return layout(&g, n, train, nullptr) + slack(n);
+}
+/* the arena holds the layout of window n; the tiles of its six grids uploaded */
+static void setup(gnet *g, const int n[3], int train)
+{
+    const size_t need = layout(g, n, train, nullptr);
+    if (need + slack(n) > g->cap) {
+        if (g->cap) gpu_close();
+        g->cap = need + slack(n);
+        gpu_open(g->dev, g->cap);
+        g->wok = 0;
+    }
+    gpu_reset(0);
+    layout(g, n, train, gpu_alloc(need));
+    memcpy(g->n, n, sizeof g->n);
+    g->train = train;
+    g->used = need;
+    for (int l = 0; l < 6; l++) {
+        int m[3];
+        grid(n, l, m);
+        tile *t = malloc(g->nt[l] * sizeof *t);
+        tiles_make(m, t);
+        gpu_up(g->tl[l], t, g->nt[l] * sizeof *t);
+        free(t);
+    }
+}
+
+static thread_local int nopen;   /* gpu.h has one arena per thread: one gnet per thread */
+gnet *gnet_open(ref *r, int gpu)
+{
+    if (nopen++) { fprintf(stderr, "gnet_open: a GPU net is already open on this thread\n"); abort(); }
+    gnet *g = calloc(1, sizeof *g);
+    g->r = r;
+    g->dev = gpu;
+    GPU_CK(cudaSetDevice(gpu));
+    for (int i = 0; i < 512; i++) GPU_CK(cudaEventCreate((cudaEvent_t *)&g->ev[i]));
+    g->hw = malloc(2 * wpack_woff(r, REF_NCONV));
+    g->hwb = g->hw + wpack_woff(r, REF_NCONV);
+    g->hb = malloc(wpack_boff(r, REF_NCONV) * 4);
+    GPU_CK(cudaMallocHost((void **)&g->hG, r->nwq * 4 + wpack_boff(r, REF_NCONV) * 8));   /* pinned: the copies are asynchronous */
+    g->hgb = (double *)(g->hG + r->nwq);
+    for (int i = 0; i < REF_NCONV; i++) GPU_CK(cudaEventCreateWithFlags((cudaEvent_t *)&g->dn[i], cudaEventDisableTiming));
+    return g;
+}
+void gnet_close(gnet *g)
+{
+    if (!g) return;
+    nopen--;
+    for (int i = 0; i < 512; i++) GPU_CK(cudaEventDestroy((cudaEvent_t)g->ev[i]));
+    for (int i = 0; i < REF_NCONV; i++) GPU_CK(cudaEventDestroy((cudaEvent_t)g->dn[i]));
+    if (g->cap) gpu_close();
+    GPU_CK(cudaFreeHost(g->hG));
+    gnet_opt(g, -1, nullptr, nullptr);
+    free(g->hw); free(g->hb);
+    free(g);
+}
+void gnet_stale(gnet *g) { g->wok = 0; }
+
+/* ---- the device optimiser and the device side of wpack ---- */
+static size_t dbytes(const ref *r) { return al(r->np * 4) * 3 + al(wpack_boff(r, REF_NCONV) * 24); }
+size_t gnet_obytes(const ref *r, int kind)
+{
+    opt_seg seg[REF_NCONV + 1];
+    const int ns = ref_segs(r, seg);
+    return dbytes(r) + gopt_bytes(kind, seg, ns, r->np);
+}
+void gnet_up(gnet *g, const float *p, const float *ema)
+{
+    gpu_up(g->dP, p, g->r->np * 4);
+    gpu_up(g->dE, ema, g->r->np * 4);
+    g->wok = 0;
+}
+void gnet_down(gnet *g, float *p, float *ema)
+{
+    gpu_down(p, g->dP, g->r->np * 4);
+    gpu_down(ema, g->dE, g->r->np * 4);
+}
+void gnet_opt(gnet *g, int kind, const float *p, const float *ema)
+{
+    const ref *r = g->r;
+    if (g->go) {
+        gopt_close(g->go);
+        GPU_CK(cudaFree(g->dP));
+        g->go = nullptr;
+        g->dP = nullptr;
+    }
+    if (kind < 0) return;
+    opt_seg seg[REF_NCONV + 1];
+    const int ns = ref_segs(r, seg);
+    GPU_CK(cudaMalloc((void **)&g->dP, dbytes(r)));
+    g->dE = (float *)((char *)g->dP + al(r->np * 4));
+    g->dg = (float *)((char *)g->dE + al(r->np * 4));
+    g->wst = (double *)((char *)g->dg + al(r->np * 4));
+    g->go = gopt_open(kind, seg, ns, r->np);
+    gnet_up(g, p, ema);
+}
+int gnet_apply(gnet *g)
+{
+    g->wok = 0;
+    return gopt_step(g->go, g->dP, g->dg, g->dE);
+}
+gpack_cv gnet_pcv(const ref *r, int i)
+{
+    const refcv *c = &r->cv[i];
+    return (gpack_cv){c->ci, c->co, c->rows, c->w, c->g, c->b, c->kind == RK_RB ? (long)(r->soff + c->l - 1) : -1, ws_gain(c->relu) / sqrt(27.0 * c->ci)};
+}
+/* every conv standardised and packed from the device parameters P (wb: the backward-data weights too) */
+static void dpack(gnet *g, const float *P, int wb)
+{
+    const ref *r = g->r;
+    for (int i = 0; i < REF_NCONV; i++) {
+        const gpack_cv c = gnet_pcv(r, i);
+        gpack_fwd(&c, P, g->wst + 3 * wpack_boff(r, i), g->w + wpack_woff(r, i), wb ? g->wb + wpack_woff(r, i) : nullptr, g->bias + wpack_boff(r, i));
+    }
+}
+
+static void tick(gnet *g, int ph)
+{
+    GPU_CK(cudaEventRecord((cudaEvent_t)g->ev[g->ne], 0));
+    g->ph[g->ne++] = ph;
+}
+/* the GPU time of the call per class */
+static void tally(gnet *g)
+{
+    GPU_CK(cudaEventSynchronize((cudaEvent_t)g->ev[g->ne - 1]));
+    for (int i = 1; i < g->ne; i++) {
+        float ms;
+        GPU_CK(cudaEventElapsedTime(&ms, (cudaEvent_t)g->ev[i - 1], (cudaEvent_t)g->ev[i]));
+        g->ms[g->ph[i]] += ms;
+    }
+}
+/* conv i (bwd: its backward-data) */
+static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *res, const uint8_t *mask, void *y, uint32_t seed)
+{
+    const refcv *c = &g->r->cv[i];
+    conv_p p = {.x = x, .w = (bwd ? g->wb : g->w) + wpack_woff(g->r, i), .bias = bwd ? nullptr : g->bias + wpack_boff(g->r, i), .res = res,
+                .mask = mask, .y = y, .ci = bwd ? c->co : c->ci, .co = bwd ? c->ci : c->co, .K = !bwd && i == REF_HEAD ? REF_K : 0,
+                .relu = bwd ? 0 : c->relu, .seed = seed, .tl = g->tl[c->lev], .nt = g->nt[c->lev]};
+    grid(g->n, c->lev, p.n);
+    conv(&p);
+}
+/* the stored input of conv i (pre-activation): x, a stored tensor, or fold_l / concat_l built into g->in */
+static const uint8_t *input(gnet *g, int i)
+{
+    const refcv *c = &g->r->cv[i];
+    int m[3], f[3];
+    grid(g->n, c->lev, m);
+    if (c->src < 0) return g->x;
+    if (c->kind == RK_EA) {
+        grid(g->n, c->lev - 1, f);
+        fold(g->a[c->src], c->ci / 8, 0, c->ci / 8, f, g->in, c->ci, 0);
+        return g->in;
+    }
+    if (c->kind == RK_DA) {
+        unfold(g->a[i - 1], 8 * c->co, 0, c->co, m, g->in, 2 * c->co, 0);
+        mxcopy(g->a[2 * c->l + 1], c->co, 0, g->in, 2 * c->co, c->co / 32, c->co, vol(m));
+        return g->in;
+    }
+    return g->a[c->src];
+}
+static void forward(gnet *g)
+{
+    expand(g->ct, vol(g->n), g->x);
+    tick(g, NG_ELEM);
+    for (int i = 0; i < REF_NCONV; i++) {
+        const refcv *c = &g->r->cv[i];
+        const uint8_t *u = input(g, i);
+        tick(g, NG_ELEM);
+        cv(g, i, 0, u, c->kind == RK_RB ? g->a[g->r->cv[i - 1].src] : nullptr, nullptr, i < REF_HEAD ? (void *)g->a[i] : g->logit, 0);
+        tick(g, NG_FWD);
+    }
+}
+static uint8_t *pick(gnet *g, const uint8_t *a, const uint8_t *b)
+{
+    for (int k = 0;; k++) if (g->s[k] != a && g->s[k] != b) return g->s[k];
+}
+static void tap(gnet *g, int what, int i, const uint8_t *d) { if (g->tap) { gpu_sync(); g->tap(g->tctx, what, i, d); } }
+
+double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step)
+{
+    ref *r = g->r;
+    const size_t V = vol(n);
+    memset(g->ms, 0, sizeof g->ms);
+    memset(g->hs, 0, sizeof g->hs);
+    const int dv = !P;   /* the device masters, gradient and optimiser (gnet_opt) */
+    double t = now();
+    setup(g, n, 1);
+    if (!dv) wpack(r, P, g->hw, g->hwb, g->hb);
+    g->wok = 0;
+    g->hs[NH_PACK] = 1e3 * (now() - t);
+    g->ne = 0;
+    tick(g, NG_UP);
+    if (dv) {
+        dpack(g, g->dP, 1);
+        GPU_CK(cudaMemsetAsync(g->dg + r->soff, 0, 8 * 4, 0));   /* the residual scales' gradients are summed by atomics */
+        tick(g, NG_PACK);
+    } else {
+        gpu_up(g->w, g->hw, 2 * wpack_woff(r, REF_NCONV));   /* w and wb are adjacent on both sides */
+        gpu_up(g->bias, g->hb, wpack_boff(r, REF_NCONV) * 4);
+    }
+    gpu_up(g->ct, ct, V);
+    gpu_up(g->set, set, V);
+    gpu_up(g->wt, wt, V);
+    tick(g, NG_UP);
+    forward(g);
+    const double loss = setloss(g->logit, g->set, g->wt, V, mx_seed(r->run, step, REF_NCONV, 1), g->gz);
+    tick(g, NG_LOSS);
+    tap(g, 3, 0, g->gz);
+    for (int i = 0; i < REF_HEAD && g->tap; i++) tap(g, 4, i, g->a[i]);
+    uint8_t *gy = g->gz, *prev = nullptr;
+    for (int i = REF_HEAD; i >= 0; i--) {
+        const refcv *c = &r->cv[i];
+        int m[3], f[3];
+        grid(n, c->lev, m);
+        grid(n, c->lev ? c->lev - 1 : 0, f);
+        const uint8_t *u = input(g, i);
+        tick(g, NG_ELEM);
+        wgrad_prep(gy, c->co, u, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), g->ws);
+        tick(g, NG_WPREP);
+        wgrad_mm(c->co, c->ci, m, g->ws, g->G, g->gb + wpack_boff(r, i));
+        tick(g, NG_WMM);
+        if (dv) {   /* through the standardisation into the flat device gradient */
+            const gpack_cv pc = gnet_pcv(r, i);
+            gpack_grad(&pc, g->dP, g->wst + 3 * wpack_boff(r, i), g->G, g->gb + wpack_boff(r, i), g->dg);
+            tick(g, NG_WSB);
+        } else {   /* G and gb of conv i to the host as soon as they exist: the host maps them while the GPU goes on */
+            GPU_CK(cudaMemcpyAsync(g->hG + c->wo, g->G, 27 * (size_t)c->ci * c->co * 4, cudaMemcpyDeviceToHost, 0));
+            GPU_CK(cudaMemcpyAsync(g->hgb + wpack_boff(r, i), g->gb + wpack_boff(r, i), (size_t)c->co * 8, cudaMemcpyDeviceToHost, 0));
+            GPU_CK(cudaEventRecord((cudaEvent_t)g->dn[i], 0));
+            tick(g, NG_DOWN);
+        }
+        if (!i) break;
+        const int ea = c->kind == RK_EA, w = c->ci / 8;   /* e_la (l >= 1): w = w_{l-1} */
+        const uint8_t *res = c->kind == RK_RA ? prev : nullptr;
+        if (ea) {   /* the skip half of dL/dconcat_{l-1}, folded */
+            res = g->gf[c->l - 1];
+            fold(g->gc[c->l - 1], 2 * w, w / 32, w, f, g->gf[c->l - 1], c->ci, 0);
+        }
+        tick(g, NG_ELEM);
+        uint8_t *o = c->kind == RK_DA ? g->gc[c->l] : pick(g, gy, res), *ng = o;
+        cv(g, i, 1, gy, res, u, o, mx_seed(r->run, step, i, 1));
+        tick(g, NG_BWD);
+        if (ea) {   /* dL/dfold_l -> dL/de_{l-1} */
+            tap(g, 2, c->l, o);
+            ng = gy;
+            unfold(o, c->ci, 0, w, f, ng, w, 0);
+        }
+        if (c->kind == RK_DA) {   /* dL/du_l: the fold of the up half of dL/dconcat_l */
+            tap(g, 1, c->l, o);
+            ng = pick(g, gy, nullptr);
+            fold(o, 2 * c->co, 0, c->co, m, ng, 8 * c->co, 0);
+        }
+        tick(g, NG_ELEM);
+        tap(g, 0, i - 1, ng);
+        prev = gy;
+        gy = ng;
+    }
+    r->bad = !isfinite(loss);
+    if (dv) {
+        tally(g);
+        return loss;
+    }
+    memset(r->g, 0, r->np * 8);
+    for (int i = REF_HEAD; i >= 0; i--) {   /* NH_WSB: the host's busy time, mostly hidden behind the GPU's backward */
+        GPU_CK(cudaEventSynchronize((cudaEvent_t)g->dn[i]));
+        t = now();
+        wpack_grad(r, P, i, g->hG + r->cv[i].wo, g->hgb + wpack_boff(r, i), r->g);
+        g->hs[NH_WSB] += 1e3 * (now() - t);
+    }
+    t = now();
+    r->bad = !isfinite(loss);
+    for (size_t k = 0; k < r->np && !r->bad; k++) r->bad = !isfinite(r->g[k]);
+    g->hs[NH_WSB] += 1e3 * (now() - t);
+    tally(g);
+    return loss;
+}
+
+void gnet_infer(gnet *g, const float *P, const uint8_t *ct, const int n[3], uint8_t *prob)
+{
+    const size_t V = vol(n);
+    size_t i = 0;
+    while (i < V && !ct[i]) i++;
+    if (i == V) { memset(prob, 0, V * REF_K); return; }
+    memset(g->ms, 0, sizeof g->ms);
+    memset(g->hs, 0, sizeof g->hs);
+    setup(g, n, 0);
+    g->ne = 0;
+    tick(g, NG_UP);
+    if (!g->wok && !P) {
+        dpack(g, g->dE, 0);
+        tick(g, NG_PACK);
+    } else if (!g->wok) {
+        const double t = now();
+        wpack(g->r, P, g->hw, nullptr, g->hb);
+        g->hs[NH_PACK] = 1e3 * (now() - t);
+        gpu_up(g->w, g->hw, wpack_woff(g->r, REF_NCONV));
+        gpu_up(g->bias, g->hb, wpack_boff(g->r, REF_NCONV) * 4);
+    }
+    g->wok = 1;
+    gpu_up(g->ct, ct, V);
+    tick(g, NG_UP);
+    forward(g);
+    probs(g->logit, V, g->prob);
+    tick(g, NG_LOSS);
+    gpu_down(prob, g->prob, V * REF_K);
+    tick(g, NG_DOWN);
+    tally(g);
+}

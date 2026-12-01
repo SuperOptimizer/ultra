@@ -1,0 +1,80 @@
+#include "ultra.h"
+#include <cuda_runtime_api.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static thread_local char *arena;
+static thread_local size_t cap, top;
+static thread_local cudaEvent_t ev0, ev1;
+
+void gpu_ck(int err, const char *what, const char *file, int line)
+{
+    if (err == cudaSuccess) return;
+    fprintf(stderr, "%s:%d: %s: %s\n", file, line, what, cudaGetErrorString((cudaError_t)err));
+    abort();
+}
+
+int gpu_count(void) { int n = 0; return cudaGetDeviceCount(&n) == cudaSuccess ? n : 0; }
+int gpu_test_dev(void)
+{
+    const int n = gpu_count();
+    if (n < 1) {
+        printf("  skip: no CUDA device\n");
+        return -1;
+    }
+    const char *e = getenv("ULTRA_GPU");
+    return e && *e ? atoi(e) : n > 1 ? 1 : 0;
+}
+
+void gpu_open(int dev, size_t arena_bytes)
+{
+    GPU_CK(cudaSetDevice(dev));
+    GPU_CK(cudaMalloc((void **)&arena, arena_bytes));
+    cap = arena_bytes;
+    top = 0;
+    GPU_CK(cudaEventCreate(&ev0));
+    GPU_CK(cudaEventCreate(&ev1));
+}
+
+void gpu_close(void)
+{
+    GPU_CK(cudaEventDestroy(ev0));
+    GPU_CK(cudaEventDestroy(ev1));
+    GPU_CK(cudaFree(arena));
+    arena = nullptr;
+    cap = top = 0;
+}
+
+void *gpu_alloc(size_t bytes)
+{
+    size_t at = (top + 255) & ~(size_t)255;
+    if (at + bytes > cap) {
+        fprintf(stderr, "gpu_alloc: %zu bytes do not fit (%zu of %zu used)\n", bytes, top, cap);
+        abort();
+    }
+    top = at + bytes;
+    return arena + at;
+}
+
+size_t gpu_mark(void) { return top; }
+void gpu_reset(size_t mark) { top = mark; }
+
+void gpu_up(void *dev, const void *host, size_t bytes) { GPU_CK(cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice)); }
+void gpu_down(void *host, const void *dev, size_t bytes) { GPU_CK(cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost)); }
+
+void gpu_sync_at(const char *file, int line)
+{
+    gpu_ck(cudaDeviceSynchronize(), "cudaDeviceSynchronize", file, line);
+    gpu_ck(cudaGetLastError(), "cudaGetLastError", file, line);
+}
+
+void gpu_t0(void) { GPU_CK(cudaEventRecord(ev0, 0)); }
+
+double gpu_ms(void)
+{
+    float ms;
+    GPU_CK(cudaEventRecord(ev1, 0));
+    GPU_CK(cudaEventSynchronize(ev1));
+    GPU_CK(cudaEventElapsedTime(&ms, ev0, ev1));
+    return ms;
+}

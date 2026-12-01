@@ -1,0 +1,273 @@
+/* Weight gradient: a pre-pass re-blocks gy and the three x-shifted views of relu(x) from voxel-major MX4 into per-(channel,
+   32 x of an output row) MX4 blocks (the operand quantisation of NETSPEC 3), then a GEMM over those blocks with m16n8k64 mxf4
+   MMAs: K = two blocks, A = gy (16 co), B = x (8 ci). One block of 9 warps per SM (per (ci, co) block pair) walks a fixed set of
+   row pairs; warp (kz, ky) accumulates the three kx taps of 32 co x 32 ci, its operands staged by cp.async two K-steps deep.
+   The per-block partials are summed in block order. */
+#include "ultra.h"
+#include "wgrad.h"
+#include "mx.cuh"
+#include <cuda_runtime_api.h>
+
+enum { NCH = 256, GBR = 256, SEG = 64, WST = 5120 };
+
+/* Operand tensor: per block b = R nxb + xb (R = z H + y) and 32 channels, 512 B: word w (values 32 xb + 8 w ..) of channel c at
+   word ((c & 7) 4 + w) 4 + (c >> 3), so lane (g, t) of an MMA reads channels g, g + 8, g + 16, g + 24 of word t as one uint4;
+   then the scale bytes, channel c of the 32 at (c & 7) 4 + (c >> 3). */
+__device__ __forceinline__ int perm(int c) { return (c & 7) * 4 + (c >> 3); }
+__device__ __forceinline__ void cp_async4(void *s, const void *g, bool ok)
+{
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(smem_u32(s)), "l"(g), "r"(ok ? 4 : 0) : "memory");
+}
+
+/* CTA = (output row R, segment of SEG x, channel block j): the gy voxels of the segment and the x voxels it sees through the three
+   shifts are decoded once into fp32 smem ([x][33]); warp 0 writes gy block j, warps 1 .. 3 the x views kx = 0 .. 2 (shift kx - 1)
+   of x block j. Value i of block xb = u[R][32 xb + i + shift] (0 past W or outside), relu'd for x when relu. gy: exact SR with word
+   w keyed ((c D + z) H + y) W + 32 xb + 8 w, and the segment sum into gbp[R nseg + seg][c]; x: RN */
+__global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, int co, const uint8_t *__restrict__ x, int ci, int D, int H, int W, int relu,
+                                              uint32_t seed, uint8_t *__restrict__ gq, uint8_t *__restrict__ xq, double *__restrict__ gbp)
+{
+    extern __shared__ float fs[];
+    const int nseg = (W + SEG - 1) / SEG, R = blockIdx.x / nseg, sg = blockIdx.x - R * nseg, x0 = sg * SEG, j = blockIdx.y;
+    const int nbo = co / 32, nbi = ci / 32, nxb = (W + 31) / 32, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t V = (size_t)D * H * W, NB = (size_t)D * H * nxb, r0 = (size_t)R * W;
+    /* slots of 32 fp32 at stride 33: gy voxel x0 + i at slot i, x voxel x0 - 1 + i at slot SEG + i (0 outside the window), then
+       a zero slot */
+    const int ngy = j < nbo ? SEG : 0, nxx = j < nbi ? SEG + 2 : 0, zs = (2 * SEG + 2) * 33;
+    if (threadIdx.x < 32) fs[zs + threadIdx.x] = 0.f;
+    for (int i = threadIdx.x; i < ngy + nxx; i += 128) {
+        const bool g = i < ngy;
+        const int xx = g ? x0 + i : x0 - 1 + i - ngy;
+        float *f = fs + (g ? i : SEG + i - ngy) * 33;
+        if (xx < 0 || xx >= W) {
+#pragma unroll
+            for (int k = 0; k < 32; k++) f[k] = 0.f;
+            continue;
+        }
+        const uint8_t *t = g ? gy : x;
+        const size_t v = (size_t)j * V + r0 + xx;
+        const uint4 q = __ldg((const uint4 *)(t + v * 16));
+        const float s = mx_scale(t[(size_t)(g ? nbo : nbi) * V * 16 + v]);
+        const unsigned w[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            float lo, hi;
+            e2m1_dec2(w[k >> 2] >> 8 * (k & 3), lo, hi);
+            lo *= s; hi *= s;
+            f[2 * k] = !g && relu ? fmaxf(lo, 0.f) : lo;
+            f[2 * k + 1] = !g && relu ? fmaxf(hi, 0.f) : hi;
+        }
+    }
+    __syncthreads();
+    const bool isg = warp == 0;
+    if (isg ? !ngy : !nxx) return;
+    const int xs = isg ? 0 : warp - 2, C = isg ? co : ci, c = j * 32 + lane;
+    const int so = isg ? -x0 * 33 : (SEG - x0 + 1) * 33;
+    uint8_t *o = isg ? gq : xq + (size_t)(warp - 1) * NB * ci * 17;
+    const int z = R / H, y = R - z * H;
+    float sum = 0.f, cmp = 0.f;   /* the segment sum of gy as an fp32 TwoSum pair */
+    for (int xb = x0 / 32; xb < nxb && xb < (x0 + SEG) / 32; xb++) {
+        const int lim = W - 32 * xb;   /* values i >= lim are past W: the zero slot */
+        float v[32];
+        unsigned am = 0;
+#pragma unroll
+        for (int i = 0; i < 32; i++) {
+            const int xx = 32 * xb + i, xi = xx + xs;
+            const float f = fs[(i < lim ? so + xi * 33 : zs) + lane];
+            if (isg) {
+                const float t = sum + f, bp = t - sum;
+                cmp += (sum - (t - bp)) + (f - bp);
+                sum = t;
+            }
+            v[i] = f;
+            am = amax_u(am, f);
+        }
+        const int e = mx_exp(__uint_as_float(am));
+        const float m = exp2i(-e);
+        const size_t b = (size_t)R * nxb + xb;
+        unsigned *ow = (unsigned *)(o + (b * C + j * 32) * 16);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            if (isg) {
+                uint32_t hh[4];
+                sr_hash4(seed, (((uint64_t)c * D + z) * H + y) * W + 32 * xb + 8 * k, hh);
+                ow[((lane & 7) * 4 + k) * 4 + (lane >> 3)] = sr_e2m1_word(v + 8 * k, m, hh);
+            } else ow[((lane & 7) * 4 + k) * 4 + (lane >> 3)] = cvt_e2m1x8(v + 8 * k, m);
+        }
+        o[NB * C * 16 + b * C + j * 32 + perm(lane)] = (uint8_t)(e + 127);
+    }
+    if (isg) gbp[((size_t)R * nseg + sg) * co + c] = (double)sum + (double)cmp;
+}
+
+/* part[chunk][co blk][ci blk][27][32 ci][32 co] */
+__global__ void __launch_bounds__(288, 1) wg_k(const uint8_t *__restrict__ gq, int Co, const uint8_t *__restrict__ xq, int C, int D, int H,
+                                               int nxb, int nch, float *__restrict__ part)
+{
+    extern __shared__ __align__(16) uint8_t wsm[];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int dz = warp / 3 - 1, dy = warp % 3 - 1, cbi = blockIdx.y, cbo = blockIdx.z;
+    const int NB = D * H * nxb;
+    const uint8_t *ga = gq + cbo * 512 + lane * 16, *gs = gq + (size_t)NB * Co * 16 + cbo * 32 + g * 4;
+    const uint8_t *xa[3], *xs[3];
+#pragma unroll
+    for (int k = 0; k < 3; k++) {
+        xa[k] = xq + (size_t)k * NB * C * 17 + cbi * 512 + lane * 16;
+        xs[k] = xq + (size_t)k * NB * C * 17 + (size_t)NB * C * 16 + cbi * 32 + g * 4;
+    }
+    /* groups = pairs of output rows of one plane, planes in order, so the three planes an input plane serves (kz) come one
+       after another while it is in L2; block c takes groups c, c + nch, .. */
+    const int gpp = (H + 1) / 2, ng = D * gpp;
+    int gi = blockIdx.x, z = 0, y = 0, xb = 0, e = 0, ne = 0;
+    auto group = [&]() {
+        if (gi >= ng) return;
+        z = gi / gpp; y = 2 * (gi - z * gpp); xb = 0; e = 0; ne = min(2, H - y) * nxb;
+    };
+    group();
+    auto next = [&]() {   /* the input block of entry (z, y, xb) under this warp's (dz, dy), or -1; advance the entry */
+        const int zz = z + dz, yy = y + dy, b = zz >= 0 && zz < D && yy >= 0 && yy < H ? (zz * H + yy) * nxb + xb : -1;
+        if (++xb == nxb) { xb = 0; y++; }
+        return b;
+    };
+    /* two stages per warp of the K-step operands, each lane's own: uint4 slots A0 A1 B00 B01 B10 B11 B20 B21 at k 512 + 16 lane,
+       u32 slots S0 S1 T00 .. T21 at 4096 + k 128 + 4 lane */
+    uint8_t *my = wsm + warp * 2 * WST;
+    auto issue = [&](int st) {   /* the K-step of entries e, e + 1 of the group */
+        const bool e1 = e + 1 < ne;
+        const int a0 = (z * H + y) * nxb + xb, b0 = next(), a1 = (z * H + y) * nxb + xb, b1 = e1 ? next() : -1;
+        uint8_t *q = my + st * WST;
+        cp_async16(q + lane * 16, ga + (size_t)a0 * Co * 16, true);
+        cp_async16(q + 512 + lane * 16, ga + (size_t)a1 * Co * 16, e1);
+        cp_async4(q + 4096 + lane * 4, gs + (size_t)a0 * Co, true);
+        cp_async4(q + 4096 + 128 + lane * 4, gs + (size_t)a1 * Co, e1);
+#pragma unroll
+        for (int k = 0; k < 6; k++) {
+            const int bk = k & 1 ? b1 : b0;
+            cp_async16(q + (2 + k) * 512 + lane * 16, xa[k >> 1] + (size_t)(bk < 0 ? 0 : bk) * C * 16, bk >= 0);
+            cp_async4(q + 4096 + (2 + k) * 128 + lane * 4, xs[k >> 1] + (size_t)(bk < 0 ? 0 : bk) * C, bk >= 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        e += 2;
+        if (e >= ne) { gi += nch; group(); }
+    };
+    float acc[3][2][4][4];
+#pragma unroll
+    for (int a = 0; a < 3; a++)
+#pragma unroll
+        for (int m = 0; m < 2; m++)
+#pragma unroll
+            for (int q = 0; q < 4; q++)
+#pragma unroll
+                for (int k = 0; k < 4; k++) acc[a][m][q][k] = 0.f;
+    bool more = gi < ng;
+    if (more) issue(0);
+    for (int st = 0; more; st ^= 1) {   /* the next K-step's copies are in flight during this one's MMAs */
+        more = gi < ng;
+        if (more) {
+            issue(st ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        const uint8_t *q = my + st * WST;
+        const uint4 A0 = *(const uint4 *)(q + lane * 16), A1 = *(const uint4 *)(q + 512 + lane * 16);
+        const unsigned S0 = *(const unsigned *)(q + 4096 + lane * 4), S1 = *(const unsigned *)(q + 4096 + 128 + lane * 4);
+        const unsigned a[2][4] = {{A0.x, A0.y, A1.x, A1.y}, {A0.z, A0.w, A1.z, A1.w}};
+        const unsigned sa[2] = {__byte_perm(S0, S1, (t & 1) | ((t & 1) + 4) << 4), __byte_perm(S0, S1, (2 + (t & 1)) | (6 + (t & 1)) << 4)};
+#pragma unroll
+        for (int kx = 0; kx < 3; kx++) {
+            const uint4 B0 = *(const uint4 *)(q + (2 + 2 * kx) * 512 + lane * 16), B1 = *(const uint4 *)(q + (3 + 2 * kx) * 512 + lane * 16);
+            const unsigned T0 = *(const unsigned *)(q + 4096 + (2 + 2 * kx) * 128 + lane * 4), T1 = *(const unsigned *)(q + 4096 + (3 + 2 * kx) * 128 + lane * 4);
+            const unsigned b[4][2] = {{B0.x, B1.x}, {B0.y, B1.y}, {B0.z, B1.z}, {B0.w, B1.w}};
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                const unsigned sb = __byte_perm(T0, T1, nt | (nt + 4) << 4);
+#pragma unroll
+                for (int m = 0; m < 2; m++) mma_f4<0, 0, 0, 0>(acc[kx][m][nt], a[m], b[nt], sa[m], sb);
+            }
+        }
+    }
+    float *P = part + (((size_t)blockIdx.x * gridDim.z + cbo) * gridDim.y + cbi) * 27 * 1024;
+#pragma unroll
+    for (int kx = 0; kx < 3; kx++)
+#pragma unroll
+        for (int m = 0; m < 2; m++)
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+                for (int k = 0; k < 4; k++)
+                    P[(warp * 3 + kx) * 1024 + (nt * 8 + 2 * t + (k & 1)) * 32 + m * 16 + g + 8 * (k >> 1)] = acc[kx][m][nt][k];
+}
+
+__global__ void wred_k(const float *__restrict__ part, int C, int Co, int nch, float *__restrict__ G)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 27 * C * Co) return;
+    const int co = i % Co, ci = i / Co % C, tp = i / Co / C, nbi = C / 32, nbo = Co / 32;
+    const size_t o = (((size_t)(co / 32) * nbi + ci / 32) * 27 + tp) * 1024 + (ci % 32) * 32 + co % 32, st = (size_t)nbo * nbi * 27 * 1024;
+    float s = 0.f;
+    for (int k = 0; k < nch; k++) s += part[o + k * st];
+    G[i] = s;
+}
+/* gbq[j][c] = sum of rows j GBR .. j GBR + GBR - 1; then gb[c] = sum over j (32 channels per block) */
+__global__ void gbr_k(const double *__restrict__ gbp, int Co, int rows, double *__restrict__ gbq)
+{
+    const int c = blockIdx.y * 32 + threadIdx.x, j = blockIdx.x;
+    double s = 0;
+    for (int r = j * GBR; r < rows && r < (j + 1) * GBR; r++) s += gbp[(size_t)r * Co + c];
+    gbq[(size_t)j * Co + c] = s;
+}
+__global__ void gbs_k(const double *__restrict__ gbq, int Co, int nj, double *__restrict__ gb)
+{
+    const int c = blockIdx.x * 32 + threadIdx.x;
+    double s = 0;
+    for (int j = 0; j < nj; j++) s += gbq[(size_t)j * Co + c];
+    gb[c] = s;
+}
+
+static size_t nblk(const int n[3]) { return (size_t)n[0] * n[1] * ((n[2] + 31) / 32); }
+static size_t nsegs(const int n[3]) { return (size_t)n[0] * n[1] * ((n[2] + SEG - 1) / SEG); }   /* gy segment sums */
+/* blocks of the GEMM per (ci, co) block pair: one wave over the SMs (fixed per device model), at most NCH partials in all
+   unless there are more pairs than that */
+static int nchunk(int ci, int co)
+{
+    static int nsm[64];
+    int dev;
+    GPU_CK(cudaGetDevice(&dev));
+    if (!nsm[dev]) GPU_CK(cudaDeviceGetAttribute(&nsm[dev], cudaDevAttrMultiProcessorCount, dev));
+    const int p = ci / 32 * (co / 32), k = (nsm[dev] < NCH ? nsm[dev] : NCH) / p;
+    return k < 1 ? 1 : k;
+}
+typedef struct { uint8_t *gq, *xq; double *gbp, *gbq; float *part; } wsp;
+static wsp split(void *ws, int ci, int co, const int n[3])
+{
+    const size_t NB = nblk(n), rows = nsegs(n);
+    wsp w;
+    w.gq = (uint8_t *)ws;
+    w.xq = w.gq + ((NB * co * 17 + 255) & ~(size_t)255);
+    w.gbp = (double *)(w.xq + ((3 * NB * ci * 17 + 255) & ~(size_t)255));
+    w.gbq = w.gbp + rows * co;
+    w.part = (float *)(w.gbq + (rows + GBR - 1) / GBR * co);
+    return w;
+}
+ULTRA_C size_t wgrad_ws(int ci, int co, const int n[3])
+{
+    const size_t NB = nblk(n), rows = nsegs(n), p = (size_t)(ci / 32) * (co / 32);
+    return NB * co * 17 + 3 * NB * ci * 17 + (rows + (rows + GBR - 1) / GBR) * co * 8 + (p > NCH ? p : NCH) * 27 * 4096 + 1024;
+}
+ULTRA_C void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, int ci, int relu, const int n[3], uint32_t seed, void *ws)
+{
+    const wsp w = split(ws, ci, co, n);
+    prep_k<<<dim3((unsigned)nsegs(n), (unsigned)(co > ci ? co / 32 : ci / 32)), 128, ((2 * SEG + 2) * 33 + 32) * 4>>>(
+        gy, co, x, ci, n[0], n[1], n[2], relu, seed, w.gq, w.xq, w.gbp);
+}
+ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb)
+{
+    const int D = n[0], H = n[1], rows = (int)nsegs(n), nj = (rows + GBR - 1) / GBR, nch = nchunk(ci, co);
+    const wsp w = split(ws, ci, co, n);
+    static int attr[64];
+    int dev;
+    GPU_CK(cudaGetDevice(&dev));
+    if (!attr[dev]) GPU_CK(cudaFuncSetAttribute((const void *)wg_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 18 * WST));
+    attr[dev] = 1;
+    wg_k<<<dim3((unsigned)nch, (unsigned)(ci / 32), (unsigned)(co / 32)), 288, 18 * WST>>>(w.gq, co, w.xq, ci, D, H, (n[2] + 31) / 32, nch, w.part);
+    wred_k<<<(unsigned)((27 * ci * co + 255) / 256), 256>>>(w.part, ci, co, nch, G);
+    gbr_k<<<dim3((unsigned)nj, (unsigned)(co / 32)), 32>>>(w.gbp, co, rows, w.gbq);
+    gbs_k<<<(unsigned)(co / 32), 32>>>(w.gbq, co, nj, gb);
+}

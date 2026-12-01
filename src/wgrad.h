@@ -1,0 +1,19 @@
+#pragma once
+/* Weight gradient of one conv (NETSPEC 3): G[t][ci][co] = sum_v gy[co][v] u[ci][v + off_t], u = relu(x) (x for e0a), with gy SR and
+   u RN per (channel, 32 x-consecutive voxels of an output row), as ref.c; gb[co] = sum_v gy[co][v] (the stored gy). Any multiples
+   of 32 channels. Device pointers, asynchronous. G: fp32 accumulation in the MMA, one partial per GEMM block summed in block
+   order, no atomics: deterministic for a given SM count, equal to ref.c's G whenever the fp32 sums are exact (the e2m1 products
+   are), else within fp32 summation error. gb: fp32 TwoSum per 64 x, then double in a fixed order (~1e-16 of ref.c). */
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+size_t wgrad_ws(int ci, int co, const int n[3]);   /* workspace bytes */
+/* pre-pass into ws: gy MX4 [co], x MX4 [ci]; seed: SR seed of the gy operand */
+void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, int ci, int relu, const int n[3], uint32_t seed, void *ws);
+/* GEMM and reductions from ws: G fp32 [27][ci][co], gb double [co] */
+void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb);
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,1084 @@
+#include "zarr.h"
+#include "http.h"
+#include "ultra.h"
+#include <blosc.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zstd.h>
+#include "../third_party/volcomp.h"
+
+enum { RAW, BLOSC, ZSTD, VOLCOMP };
+static const char *codec_name[] = {"raw", "blosc", "zstd", "volcomp"};
+
+struct zarr {
+    char *url, *cache;
+    int local, v3, sharded, codec, chunk[3], shard[3];
+    char sep;
+    uint8_t fill;
+    float q;
+    int64_t shape[3], cache_cap, cache_bytes;
+    double um;
+    uint64_t id;
+    pthread_mutex_t mu;
+    char desc[96];
+};
+
+static int bad(const char *what, const char *url)
+{
+    fprintf(stderr, "zarr: %s: %s\n", url, what);
+    return -1;
+}
+
+static int mkdirs(const char *path)
+{
+    char t[4096];
+    snprintf(t, sizeof t, "%s", path);
+    for (char *p = t + 1; *p; p++)
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(t, 0755) && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    return mkdir(t, 0755) && errno != EEXIST ? -1 : 0;
+}
+
+static int write_file(const char *path, const void *b, size_t n)
+{
+    char d[4096], t[4200];
+    snprintf(d, sizeof d, "%s", path);
+    char *s = strrchr(d, '/');
+    if (s) *s = 0;
+    if (s && mkdirs(d)) return -1;
+    snprintf(t, sizeof t, "%s.tmp%d.%lx", path, (int)getpid(), (unsigned long)pthread_self());
+    FILE *f = fopen(t, "wb");
+    if (!f) return -1;
+    int ok = fwrite(b, 1, n, f) == n;
+    ok &= !fclose(f);
+    if (!ok || rename(t, path)) { unlink(t); return -1; }
+    return 0;
+}
+
+/* ---------- disk object cache (https only): <cache>/<url without scheme>, empty file = absent ---------- */
+
+typedef struct { char *p; int64_t n; struct timespec t; } cfile;
+static _Thread_local cfile *walk_v;
+static _Thread_local size_t walk_n, walk_cap;
+static _Thread_local int64_t walk_sum;
+
+static int walk_cb(const char *p, const struct stat *s, int type, struct FTW *)
+{
+    if (type != FTW_F) return 0;
+    walk_sum += s->st_size;
+    if (walk_n == walk_cap) {
+        walk_cap = walk_cap ? 2 * walk_cap : 1024;
+        walk_v = realloc(walk_v, walk_cap * sizeof *walk_v);
+    }
+    walk_v[walk_n++] = (cfile){strdup(p), s->st_size, s->st_mtim};
+    return 0;
+}
+
+static int64_t walk(const char *dir)
+{
+    walk_sum = 0;
+    walk_n = 0;
+    nftw(dir, walk_cb, 16, FTW_PHYS);
+    return walk_sum;
+}
+
+static void walk_free(void)
+{
+    for (size_t i = 0; i < walk_n; i++) free(walk_v[i].p);
+    free(walk_v);
+    walk_v = nullptr;
+    walk_n = walk_cap = 0;
+}
+
+static int by_time(const void *a, const void *b)
+{
+    const struct timespec *x = &((const cfile *)a)->t, *y = &((const cfile *)b)->t;
+    double d = (double)(x->tv_sec - y->tv_sec) + 1e-9 * (double)(x->tv_nsec - y->tv_nsec);
+    return (d > 0) - (d < 0);
+}
+
+static const char *noscheme(const char *u) { const char *s = strstr(u, "://"); return s ? s + 3 : u; }
+
+static int64_t obj_get(zarr *z, const char *key, uint8_t **out)
+{
+    if (!z->cache) return http_get(key, out);
+    char p[4096];
+    snprintf(p, sizeof p, "%s/%s", z->cache, noscheme(key));
+    int64_t n = http_get(p, out);
+    if (n >= 0) {
+        utimensat(AT_FDCWD, p, nullptr, 0);
+        if (n) return n;
+        free(*out);
+        *out = nullptr;
+        return -2;
+    }
+    n = http_get(key, out);
+    if (n == -1) return -1;
+    if (write_file(p, *out, n < 0 ? 0 : (size_t)n)) return n;
+    pthread_mutex_lock(&z->mu);
+    z->cache_bytes += n < 0 ? 0 : n;
+    if (z->cache_bytes > z->cache_cap) {
+        snprintf(p, sizeof p, "%s/%s", z->cache, noscheme(z->url));
+        z->cache_bytes = walk(p);
+        qsort(walk_v, walk_n, sizeof *walk_v, by_time);
+        for (size_t i = 0; i < walk_n && z->cache_bytes > z->cache_cap / 10 * 9; i++)
+            if (!unlink(walk_v[i].p)) z->cache_bytes -= walk_v[i].n;
+        walk_free();
+    }
+    pthread_mutex_unlock(&z->mu);
+    return n;
+}
+
+/* ---------- RAM cache: decoded chunks (kind 0) and whole https shards (kind 1), LRU, byte cap ---------- */
+
+typedef struct ent {
+    struct ent *hnext, *prev, *next;
+    uint64_t id;
+    int64_t c[3], len;
+    int kind, ref, ready;
+    uint8_t *buf;   /* nullptr: absent (fill) */
+} ent;
+
+enum { NB = 1 << 16 };
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    ent *b[NB], *head, *tail;
+    int64_t bytes, cap;
+} C = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, .cap = (int64_t)2 << 30};
+
+void zarr_cache_cap(int64_t bytes) { C.cap = bytes; }
+
+static unsigned hash(uint64_t id, int kind, const int64_t c[3])
+{
+    uint64_t h = id * 0x9e3779b97f4a7c15ull ^ (uint64_t)c[0] * 0xbf58476d1ce4e5b9ull ^ (uint64_t)c[1] * 0x94d049bb133111ebull ^
+                 (uint64_t)c[2] * 0xd6e8feb86659fd93ull ^ (uint64_t)kind;
+    return (unsigned)((h ^ h >> 31) & (NB - 1));
+}
+
+static void lru_out(ent *e)
+{
+    if (e->prev) e->prev->next = e->next; else C.head = e->next;
+    if (e->next) e->next->prev = e->prev; else C.tail = e->prev;
+    e->prev = e->next = nullptr;
+}
+
+static void lru_in(ent *e)
+{
+    e->next = C.head;
+    if (C.head) C.head->prev = e; else C.tail = e;
+    C.head = e;
+}
+
+static void unlink_ent(ent *e)
+{
+    ent **p = &C.b[hash(e->id, e->kind, e->c)];
+    while (*p != e) p = &(*p)->hnext;
+    *p = e->hnext;
+    lru_out(e);
+    if (e->ready) C.bytes -= e->len + 64;
+}
+
+static void evict(void)
+{
+    for (ent *e = C.tail, *p; e && C.bytes > C.cap; e = p) {
+        p = e->prev;
+        if (e->ref || !e->ready) continue;
+        unlink_ent(e);
+        free(e->buf);
+        free(e);
+    }
+}
+
+static int64_t load(zarr *z, int kind, const int64_t c[3], uint8_t **out);
+
+static ent *cget(zarr *z, int kind, const int64_t c[3])
+{
+    unsigned h = hash(z->id, kind, c);
+    pthread_mutex_lock(&C.mu);
+    ent *e;
+    for (;;) {
+        for (e = C.b[h]; e && !(e->id == z->id && e->kind == kind && !memcmp(e->c, c, sizeof e->c)); e = e->hnext) {}
+        if (!e) break;
+        if (!e->ready) { pthread_cond_wait(&C.cv, &C.mu); continue; }
+        e->ref++;
+        lru_out(e);
+        lru_in(e);
+        pthread_mutex_unlock(&C.mu);
+        return e;
+    }
+    e = calloc(1, sizeof *e);
+    *e = (ent){.hnext = C.b[h], .id = z->id, .c = {c[0], c[1], c[2]}, .kind = kind, .ref = 1};
+    C.b[h] = e;
+    lru_in(e);
+    pthread_mutex_unlock(&C.mu);
+    uint8_t *buf = nullptr;
+    int64_t n = load(z, kind, c, &buf);
+    pthread_mutex_lock(&C.mu);
+    if (n == -1) {
+        unlink_ent(e);
+        free(e);
+        e = nullptr;
+    } else {
+        e->buf = n >= 0 ? buf : nullptr;
+        e->len = n >= 0 ? n : 0;
+        e->ready = 1;
+        C.bytes += e->len + 64;
+        evict();
+    }
+    pthread_cond_broadcast(&C.cv);
+    pthread_mutex_unlock(&C.mu);
+    return e;
+}
+
+static void cput(ent *e)
+{
+    pthread_mutex_lock(&C.mu);
+    e->ref--;
+    evict();
+    pthread_mutex_unlock(&C.mu);
+}
+
+static void cdrop(uint64_t id, const int64_t *c)   /* c nullptr: every entry of the array */
+{
+    pthread_mutex_lock(&C.mu);
+    for (ent *e = c ? C.b[hash(id, 0, c)] : C.head, *n; e; e = n) {
+        n = c ? e->hnext : e->next;
+        if (e->id != id || e->ref || !e->ready || (c && (e->kind || memcmp(e->c, c, sizeof e->c)))) continue;
+        unlink_ent(e);
+        free(e->buf);
+        free(e);
+    }
+    pthread_mutex_unlock(&C.mu);
+}
+
+/* ---------- chunks ---------- */
+
+static void okey(const zarr *z, const int64_t c[3], char *b, size_t n)   /* the object holding chunk / shard c */
+{
+    char s = z->sep;
+    long long a = c[0], b2 = c[1], c2 = c[2];
+    if (z->v3) snprintf(b, n, "%s/c%c%lld%c%lld%c%lld", z->url, s, a, s, b2, s, c2);
+    else snprintf(b, n, "%s/%lld%c%lld%c%lld", z->url, a, s, b2, s, c2);
+}
+
+static uint32_t crc_t[256];
+static pthread_once_t t_once = PTHREAD_ONCE_INIT;
+static void t_init(void)
+{
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = c & 1 ? 0x82F63B78u ^ c >> 1 : c >> 1;
+        crc_t[i] = c;
+    }
+}
+
+static uint32_t crc32c(const uint8_t *b, size_t n)
+{
+    pthread_once(&t_once, t_init);
+    uint32_t c = UINT32_MAX;
+    while (n--) c = crc_t[(c ^ *b++) & 255] ^ c >> 8;
+    return ~c;
+}
+
+/* encoded bytes of storage chunk c: length, -2 absent, -1 error */
+static int64_t enc_get(zarr *z, const int64_t c[3], uint8_t **out)
+{
+    char k[4096];
+    if (!z->sharded) {
+        okey(z, c, k, sizeof k);
+        return obj_get(z, k, out);
+    }
+    int64_t s[3], g[3];
+    for (int d = 0; d < 3; d++) g[d] = z->shard[d] / z->chunk[d], s[d] = c[d] / g[d];
+    int64_t nc = g[0] * g[1] * g[2], i = (c[0] % g[0] * g[1] + c[1] % g[1]) * g[2] + c[2] % g[2];
+    size_t il = (size_t)nc * 16 + 4;
+    uint8_t *ix = malloc(il), *sh = nullptr;
+    int64_t size = 0, r = -1;
+    int fd = -1;
+    ent *e = nullptr;
+    okey(z, s, k, sizeof k);
+    if (z->local) {
+        struct stat st;
+        if ((fd = open(k, O_RDONLY)) < 0) { free(ix); return errno == ENOENT ? -2 : bad("cannot open shard", k); }
+        if (fstat(fd, &st) || (size = st.st_size) < (int64_t)il || pread(fd, ix, il, size - (int64_t)il) != (ssize_t)il) goto out;
+    } else {
+        if (!(e = cget(z, 1, s))) goto out;
+        if (!e->buf) { r = -2; goto out; }
+        sh = e->buf;
+        if ((size = e->len) < (int64_t)il) goto out;
+        memcpy(ix, sh + size - il, il);
+    }
+    uint32_t want;
+    memcpy(&want, ix + il - 4, 4);
+    if (crc32c(ix, il - 4) != want) goto out;
+    uint64_t off, len;
+    memcpy(&off, ix + i * 16, 8);
+    memcpy(&len, ix + i * 16 + 8, 8);
+    if (off == UINT64_MAX && len == UINT64_MAX) { r = -2; goto out; }
+    if (off > (uint64_t)size - il || len > (uint64_t)size - il - off || !(*out = malloc(len + 1))) goto out;
+    if (sh) memcpy(*out, sh + off, len);
+    else if (pread(fd, *out, len, (off_t)off) != (ssize_t)len) { free(*out); *out = nullptr; goto out; }
+    r = (int64_t)len;
+out:
+    if (r == -1) bad("bad shard", k);
+    if (fd >= 0) close(fd);
+    if (e) cput(e);
+    free(ix);
+    return r;
+}
+
+static int64_t load(zarr *z, int kind, const int64_t c[3], uint8_t **out)
+{
+    if (kind) {
+        char k[4096];
+        okey(z, c, k, sizeof k);
+        return obj_get(z, k, out);
+    }
+    uint8_t *e;
+    int64_t n = enc_get(z, c, &e);
+    if (n < 0) return n;
+    size_t cv = (size_t)z->chunk[0] * z->chunk[1] * z->chunk[2];
+    if (z->codec == RAW && (size_t)n == cv) {
+        *out = e;
+        return n;
+    }
+    uint8_t *d = malloc(cv);
+    int ok = 0;
+    switch (z->codec) {
+    case BLOSC: ok = blosc_decompress_ctx(e, d, cv, 1) == (int)cv; break;
+    case ZSTD: ok = ZSTD_decompress(d, cv, e, (size_t)n) == cv; break;
+    case VOLCOMP: ok = cv == VOLCOMP_CHUNK_VOXELS && volcomp_decode(e, (size_t)n, d, cv) == VOLCOMP_OK; break;
+    }
+    free(e);
+    if (!ok) {
+        free(d);
+        return bad("cannot decode a chunk", z->url);
+    }
+    *out = d;
+    return (int64_t)cv;
+}
+
+/* ---------- open ---------- */
+
+static json *get_json(const char *url)
+{
+    uint8_t *b;
+    int64_t n = http_get(url, &b);
+    if (n < 0) return nullptr;
+    json *j = json_parse((char *)b, (size_t)n);
+    free(b);
+    return j;
+}
+
+static int dims(const json *a, int64_t *o)
+{
+    for (int d = 0; d < 3; d++) o[d] = (int64_t)json_num(json_at(a, (size_t)d), 0);
+    return !a || a->n != 3 || o[0] < 1 || o[1] < 1 || o[2] < 1;
+}
+
+static int chain(zarr *z, const json *cs)
+{
+    for (size_t i = 0; cs && i < cs->n; i++) {
+        const json *c = json_at(cs, i), *cf = json_get(c, "configuration");
+        const char *nm = json_str(json_get(c, "name"), "");
+        if (!strcmp(nm, "bytes")) continue;
+        if (!strcmp(nm, "blosc")) z->codec = BLOSC;
+        else if (!strcmp(nm, "zstd")) z->codec = ZSTD;
+        else if (!strcmp(nm, "volcomp")) z->codec = VOLCOMP, z->q = (float)json_num(json_get(cf, "q"), 0);
+        else if (!strcmp(nm, "sharding_indexed") && !z->sharded && cs->n == 1) {
+            const json *ic = json_get(cf, "index_codecs");
+            int64_t ch[3];
+            if (dims(json_get(cf, "chunk_shape"), ch) || strcmp(json_str(json_get(cf, "index_location"), "end"), "end") || !ic || ic->n != 2 ||
+                strcmp(json_str(json_get(json_at(ic, 0), "name"), ""), "bytes") || strcmp(json_str(json_get(json_at(ic, 1), "name"), ""), "crc32c"))
+                return -1;
+            z->sharded = 1;
+            for (int d = 0; d < 3; d++) {
+                z->chunk[d] = (int)ch[d];
+                if (z->shard[d] % z->chunk[d]) return -1;
+            }
+            if (chain(z, json_get(cf, "codecs"))) return -1;
+        } else return -1;
+    }
+    return 0;
+}
+
+/* "<x>um" in the parent group's name times this level's multiscales scale relative to the first level's
+   (the volcomp mirror and the published volumes store relative scales, some local copies micrometres) */
+static double group_um(const char *url)
+{
+    char p[4096];
+    snprintf(p, sizeof p, "%s", url);
+    char *s = strrchr(p, '/'), *g, *u;
+    if (!s) return 0;
+    *s = 0;
+    g = strrchr(p, '/');
+    double um = 0, s0 = 0, sl = 0;
+    for (u = strstr(g ? g : p, "um"); u && !um; u = strstr(u + 2, "um")) {
+        char *b = u;
+        while (b > p && ((b[-1] >= '0' && b[-1] <= '9') || b[-1] == '.')) b--;
+        if (b < u) um = strtod(b, nullptr);
+    }
+    json *a = um ? zarr_attrs(p) : nullptr;
+    const json *ds = json_path(a, "ome.multiscales.0.datasets");
+    if (!ds) ds = json_path(a, "multiscales.0.datasets");
+    for (size_t i = 0; ds && i < ds->n; i++) {
+        double v = json_num(json_path(json_at(ds, i), "coordinateTransformations.0.scale.0"), 0);
+        if (!i) s0 = v;
+        if (!strcmp(json_str(json_get(json_at(ds, i), "path"), ""), s + 1)) sl = v;
+    }
+    json_free(a);
+    return s0 > 0 ? um * sl / s0 : 0;
+}
+
+zarr *zarr_open(const char *url, const char *cache_dir, int64_t cache_bytes)
+{
+    static _Atomic uint64_t ids = 1;
+    char p[4096];
+    zarr *z = calloc(1, sizeof *z);
+    z->url = strdup(url);
+    for (size_t n = strlen(z->url); n > 1 && z->url[n - 1] == '/';) z->url[--n] = 0;
+    z->local = !strstr(z->url, "://");
+    z->id = atomic_fetch_add(&ids, 1);
+    pthread_mutex_init(&z->mu, nullptr);
+    snprintf(p, sizeof p, "%s/zarr.json", z->url);
+    json *j = get_json(p);
+    int64_t sh[3], ch[3];
+    if (j) {
+        z->v3 = 1;
+        const json *ke = json_get(j, "chunk_key_encoding");
+        z->sep = *json_str(json_path(ke, "configuration.separator"), "/");
+        if (strcmp(json_str(json_get(j, "node_type"), ""), "array") || strcmp(json_str(json_get(j, "data_type"), ""), "uint8") ||
+            strcmp(json_str(json_path(j, "chunk_grid.name"), ""), "regular") || strcmp(json_str(json_get(ke, "name"), ""), "default") ||
+            dims(json_get(j, "shape"), sh) || dims(json_path(j, "chunk_grid.configuration.chunk_shape"), ch))
+            goto fail;
+        for (int d = 0; d < 3; d++) z->shape[d] = sh[d], z->shard[d] = z->chunk[d] = (int)ch[d];
+        if (chain(z, json_get(j, "codecs"))) goto fail;
+        z->um = json_num(json_path(j, "attributes.voxel_size_um"), 0);
+        z->fill = (uint8_t)json_num(json_get(j, "fill_value"), 0);
+    } else {
+        snprintf(p, sizeof p, "%s/.zarray", z->url);
+        if (!(j = get_json(p))) goto fail;
+        const char *dt = json_str(json_get(j, "dtype"), ""), *id = json_str(json_path(j, "compressor.id"), "");
+        const json *f = json_get(j, "filters");
+        z->sep = *json_str(json_get(j, "dimension_separator"), ".");
+        if ((strcmp(dt, "|u1") && strcmp(dt, "<u1") && strcmp(dt, "u1")) || strcmp(json_str(json_get(j, "order"), "C"), "C") ||
+            (f && f->n) || dims(json_get(j, "shape"), sh) || dims(json_get(j, "chunks"), ch))
+            goto fail;
+        for (int d = 0; d < 3; d++) z->shape[d] = sh[d], z->shard[d] = z->chunk[d] = (int)ch[d];
+        const json *cp = json_get(j, "compressor");
+        z->codec = !cp || cp->type == J_NULL ? RAW : !strcmp(id, "blosc") ? BLOSC : !strcmp(id, "zstd") ? ZSTD : -1;
+        if (z->codec < 0) goto fail;
+        z->fill = (uint8_t)json_num(json_get(j, "fill_value"), 0);
+        json_free(j);
+        snprintf(p, sizeof p, "%s/.zattrs", z->url);
+        j = get_json(p);
+        z->um = json_num(json_get(j, "voxel_size_um"), 0);
+    }
+    json_free(j);
+    if (!z->um) z->um = group_um(z->url);
+    int o = snprintf(z->desc, sizeof z->desc, "v%d ", z->v3 ? 3 : 2);
+    if (z->sharded) o += snprintf(z->desc + o, sizeof z->desc - o, "shards %dx%dx%d / ", z->shard[0], z->shard[1], z->shard[2]);
+    o += snprintf(z->desc + o, sizeof z->desc - o, "%s", codec_name[z->codec]);
+    if (z->codec == VOLCOMP) snprintf(z->desc + o, sizeof z->desc - o, " q=%g", z->q);
+    if (cache_dir && !z->local) {
+        z->cache = strdup(cache_dir);
+        z->cache_cap = cache_bytes;
+        snprintf(p, sizeof p, "%s/%s", z->cache, noscheme(z->url));
+        z->cache_bytes = walk(p);
+        walk_free();
+    }
+    return z;
+fail:
+    json_free(j);
+    bad("not an openable 3-D u8 zarr array", url);
+    zarr_close(z);
+    return nullptr;
+}
+
+void zarr_close(zarr *z)
+{
+    if (!z) return;
+    cdrop(z->id, nullptr);
+    pthread_mutex_destroy(&z->mu);
+    free(z->url);
+    free(z->cache);
+    free(z);
+}
+
+const int64_t *zarr_shape(const zarr *z) { return z->shape; }
+const int *zarr_chunks(const zarr *z) { return z->chunk; }
+double zarr_voxel_um(const zarr *z) { return z->um; }
+const char *zarr_codec(const zarr *z) { return z->desc; }
+
+/* ---------- box read / write ---------- */
+
+typedef struct {
+    zarr *z;
+    int64_t lo[3], n[3], c0[3], nc[3];
+    uint8_t *buf;
+    int wr;
+    _Atomic int64_t next;
+    _Atomic int fail;
+} box;
+
+static int store(zarr *z, const int64_t c[3], const uint8_t *t, size_t cv)
+{
+    char k[4096];
+    okey(z, c, k, sizeof k);
+    size_t i = 0;
+    while (i < cv && t[i] == z->fill) i++;
+    if (i == cv) return unlink(k) && errno != ENOENT ? -1 : 0;
+    if (z->codec == RAW) return write_file(k, t, cv);
+    uint8_t *e = malloc(cv + BLOSC_MAX_OVERHEAD);
+    int n = blosc_compress_ctx(5, BLOSC_SHUFFLE, 1, cv, t, e, cv + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
+    int r = n > 0 ? write_file(k, e, (size_t)n) : -1;
+    free(e);
+    return r;
+}
+
+static int chunk_io(box *b, int64_t i)
+{
+    zarr *z = b->z;
+    int64_t c[3] = {b->c0[0] + i / (b->nc[1] * b->nc[2]), b->c0[1] + i / b->nc[2] % b->nc[1], b->c0[2] + i % b->nc[2]};
+    int64_t o[3], a[3], e[3];
+    int full = 1;
+    for (int d = 0; d < 3; d++) {
+        o[d] = c[d] * z->chunk[d];
+        int64_t ce = o[d] + z->chunk[d] < z->shape[d] ? o[d] + z->chunk[d] : z->shape[d];
+        a[d] = o[d] > b->lo[d] ? o[d] : b->lo[d];
+        e[d] = ce < b->lo[d] + b->n[d] ? ce : b->lo[d] + b->n[d];
+        full &= a[d] == o[d] && e[d] == ce;
+    }
+    const size_t cv = (size_t)z->chunk[0] * z->chunk[1] * z->chunk[2], w = (size_t)(e[2] - a[2]);
+    uint8_t *t = nullptr;
+    ent *en = nullptr;
+    if (!b->wr || !full) {
+        if (!(en = cget(z, 0, c))) return -1;
+        t = en->buf;
+    }
+    if (b->wr) {
+        uint8_t *u = malloc(cv);
+        if (t) memcpy(u, t, cv); else memset(u, z->fill, cv);
+        if (en) cput(en);
+        t = u;
+    }
+    for (int64_t zz = a[0]; zz < e[0]; zz++)
+        for (int64_t yy = a[1]; yy < e[1]; yy++) {
+            uint8_t *bp = b->buf + ((zz - b->lo[0]) * b->n[1] + yy - b->lo[1]) * b->n[2] + a[2] - b->lo[2];
+            size_t co = (size_t)(((zz - o[0]) * z->chunk[1] + yy - o[1]) * z->chunk[2] + a[2] - o[2]);
+            if (b->wr) memcpy(t + co, bp, w);
+            else if (t) memcpy(bp, t + co, w);
+            else memset(bp, z->fill, w);
+        }
+    if (!b->wr) {
+        cput(en);
+        return 0;
+    }
+    int r = store(z, c, t, cv);
+    free(t);
+    cdrop(z->id, c);
+    return r;
+}
+
+static void *box_main(void *a)
+{
+    box *b = a;
+    for (int64_t i, n = b->nc[0] * b->nc[1] * b->nc[2]; !b->fail && (i = atomic_fetch_add(&b->next, 1)) < n;)
+        if (chunk_io(b, i)) b->fail = 1;
+    return nullptr;
+}
+
+static int box_io(zarr *z, const int64_t lo[3], const int64_t n[3], uint8_t *buf, int wr, int threads)
+{
+    box b = {.z = z, .buf = buf, .wr = wr};
+    int out = 0;
+    for (int d = 0; d < 3; d++) {
+        b.lo[d] = lo[d];
+        b.n[d] = n[d];
+        if (n[d] < 1) return bad("empty box", z->url);
+        int64_t a = lo[d] > 0 ? lo[d] : 0, e = lo[d] + n[d] < z->shape[d] ? lo[d] + n[d] : z->shape[d];
+        if (wr && (a != lo[d] || e != lo[d] + n[d])) return bad("write outside the array", z->url);
+        out |= a != lo[d] || e != lo[d] + n[d];
+        if (e <= a) {
+            memset(buf, z->fill, (size_t)n[0] * n[1] * n[2]);
+            return 0;
+        }
+        b.c0[d] = a / z->chunk[d];
+        b.nc[d] = (e - 1) / z->chunk[d] - b.c0[d] + 1;
+    }
+    if (out) memset(buf, z->fill, (size_t)n[0] * n[1] * n[2]);
+    int64_t nch = b.nc[0] * b.nc[1] * b.nc[2];
+    int nt = nch < threads ? (int)nch : threads;
+    pthread_t th[16];
+    for (int t = 1; t < nt; t++) pthread_create(&th[t], nullptr, box_main, &b);
+    box_main(&b);
+    for (int t = 1; t < nt; t++) pthread_join(th[t], nullptr);
+    return b.fail ? -1 : 0;
+}
+
+static int nthreads(void)
+{
+    long n = ultra_threads();
+    return n < 1 ? 1 : n > 16 ? 16 : (int)n;
+}
+
+int zarr_read(zarr *z, const int64_t lo[3], const int64_t n[3], uint8_t *dst) { return box_io(z, lo, n, dst, 0, nthreads()); }
+int zarr_write(zarr *z, const int64_t lo[3], const int64_t n[3], const uint8_t *src)
+{
+    if (!z->local || z->sharded || z->codec > BLOSC) return bad("not writable", z->url);
+    return box_io(z, lo, n, (uint8_t *)src, 1, nthreads());
+}
+
+/* ---------- create, attributes, pyramid ---------- */
+
+static int put_text(const char *dir, const char *name, const char *text)
+{
+    char p[4096];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    return write_file(p, text, strlen(text));
+}
+
+/* attrs object text with voxel_size_um added (malloc'd); nullptr if attrs is not an object */
+static char *attr_text(double um, const char *attrs)
+{
+    json *j = attrs ? json_parse(attrs, strlen(attrs)) : nullptr;
+    int obj = j && j->type == J_OBJ, empty = !j || !j->n;
+    json_free(j);
+    if (attrs && !obj) return nullptr;
+    const char *in = attrs ? strchr(attrs, '{') + 1 : "}";
+    char *t = malloc(strlen(in) + 64);
+    if (um > 0) sprintf(t, "{\"voxel_size_um\": %.15g%s%s", um, empty ? "}" : ", ", empty ? "" : in);
+    else sprintf(t, "{%s", in);
+    return t;
+}
+
+zarr *zarr_create(const char *path, int v3, const int64_t s[3], const int c[3], int blosc, double um, const char *attrs)
+{
+    char m[2048], *a = attr_text(um, attrs);
+    if (!a || mkdirs(path)) {
+        free(a);
+        bad("cannot create", path);
+        return nullptr;
+    }
+    int r;
+    if (v3)
+        snprintf(m, sizeof m,
+                 "{\"zarr_format\": 3, \"node_type\": \"array\", \"shape\": [%lld, %lld, %lld], \"data_type\": \"uint8\",\n"
+                 " \"chunk_grid\": {\"name\": \"regular\", \"configuration\": {\"chunk_shape\": [%d, %d, %d]}},\n"
+                 " \"chunk_key_encoding\": {\"name\": \"default\", \"configuration\": {\"separator\": \"/\"}}, \"fill_value\": 0,\n"
+                 " \"codecs\": [{\"name\": \"bytes\"}%s], \"dimension_names\": [\"z\", \"y\", \"x\"], \"attributes\": %s}\n",
+                 (long long)s[0], (long long)s[1], (long long)s[2], c[0], c[1], c[2],
+                 blosc ? ", {\"name\": \"blosc\", \"configuration\": {\"cname\": \"zstd\", \"clevel\": 5, \"shuffle\": \"shuffle\", \"typesize\": 1, \"blocksize\": 0}}" : "",
+                 a);
+    else
+        snprintf(m, sizeof m,
+                 "{\"chunks\": [%d, %d, %d], \"compressor\": %s, \"dimension_separator\": \"/\", \"dtype\": \"|u1\", \"fill_value\": 0,"
+                 " \"filters\": null, \"order\": \"C\", \"shape\": [%lld, %lld, %lld], \"zarr_format\": 2}\n",
+                 c[0], c[1], c[2], blosc ? "{\"blocksize\": 0, \"clevel\": 5, \"cname\": \"zstd\", \"id\": \"blosc\", \"shuffle\": 1}" : "null",
+                 (long long)s[0], (long long)s[1], (long long)s[2]);
+    r = put_text(path, v3 ? "zarr.json" : ".zarray", m);
+    if (!r && !v3 && strcmp(a, "{}")) r = put_text(path, ".zattrs", a);
+    free(a);
+    return r ? (bad("cannot write metadata", path), nullptr) : zarr_open(path, nullptr, 0);
+}
+
+json *zarr_attrs(const char *url)
+{
+    char p[4096];
+    int n = (int)strlen(url);
+    while (n > 1 && url[n - 1] == '/') n--;
+    snprintf(p, sizeof p, "%.*s/zarr.json", n, url);
+    json *j = get_json(p);
+    if (!j) {
+        snprintf(p, sizeof p, "%.*s/.zattrs", n, url);
+        return get_json(p);
+    }
+    json *a = nullptr;
+    for (size_t i = 0; j->type == J_OBJ && i < j->n; i++)
+        if (!strcmp(j->keys[i], "attributes")) a = j->items[i], j->items[i] = nullptr;
+    json_free(j);
+    return a;
+}
+
+int zarr_group_create(const char *path, int v3, const char *attrs)
+{
+    char *a = attr_text(0, attrs);
+    int r = !a || mkdirs(path);
+    if (!r && v3) {
+        char *m = malloc(strlen(a) + 80);
+        sprintf(m, "{\"zarr_format\": 3, \"node_type\": \"group\", \"attributes\": %s}\n", a);
+        r = put_text(path, "zarr.json", m);
+        free(m);
+    } else if (!r) r = put_text(path, ".zgroup", "{\"zarr_format\": 2}\n") || (strcmp(a, "{}") && put_text(path, ".zattrs", a));
+    free(a);
+    return r ? bad("cannot create group", path) : 0;
+}
+
+typedef struct { zarr *s, *d; _Atomic int64_t next; _Atomic int fail; } pyr;
+
+static int any_chunk(zarr *z, const int64_t lo[3], const int64_t n[3])
+{
+    int64_t c0[3], c1[3], c[3];
+    char k[4096];
+    for (int d = 0; d < 3; d++) c0[d] = lo[d] / z->chunk[d], c1[d] = (lo[d] + n[d] - 1) / z->chunk[d];
+    for (c[0] = c0[0]; c[0] <= c1[0]; c[0]++)
+        for (c[1] = c0[1]; c[1] <= c1[1]; c[1]++)
+            for (c[2] = c0[2]; c[2] <= c1[2]; c[2]++) {
+                okey(z, c, k, sizeof k);
+                if (!access(k, F_OK)) return 1;
+            }
+    return 0;
+}
+
+static void *pyr_main(void *a)
+{
+    pyr *p = a;
+    const int *ch = p->d->chunk;
+    int64_t g[3], i;
+    for (int d = 0; d < 3; d++) g[d] = (p->d->shape[d] + ch[d] - 1) / ch[d];
+    size_t cv = (size_t)ch[0] * ch[1] * ch[2];
+    uint8_t *in = malloc(8 * cv), *out = malloc(cv);
+    while (!p->fail && (i = atomic_fetch_add(&p->next, 1)) < g[0] * g[1] * g[2]) {
+        int64_t c[3] = {i / (g[1] * g[2]), i / g[2] % g[1], i % g[2]}, lo[3], n[3], sl[3], sn[3];
+        for (int d = 0; d < 3; d++) {
+            lo[d] = c[d] * ch[d];
+            n[d] = lo[d] + ch[d] < p->d->shape[d] ? ch[d] : p->d->shape[d] - lo[d];
+            sl[d] = 2 * lo[d];
+            sn[d] = sl[d] + 2 * n[d] < p->s->shape[d] ? 2 * n[d] : p->s->shape[d] - sl[d];
+        }
+        if (!any_chunk(p->s, sl, sn)) continue;
+        if (box_io(p->s, sl, sn, in, 0, 1)) { p->fail = 1; break; }
+        for (int64_t z = 0; z < n[0]; z++)
+            for (int64_t y = 0; y < n[1]; y++)
+                for (int64_t x = 0; x < n[2]; x++) {
+                    unsigned s = 0, k = 0;
+                    for (int64_t dz = 2 * z; dz < 2 * z + 2 && dz < sn[0]; dz++)
+                        for (int64_t dy = 2 * y; dy < 2 * y + 2 && dy < sn[1]; dy++)
+                            for (int64_t dx = 2 * x; dx < 2 * x + 2 && dx < sn[2]; dx++) s += in[(dz * sn[1] + dy) * sn[2] + dx], k++;
+                    out[(z * n[1] + y) * n[2] + x] = (uint8_t)((s + k / 2) / k);
+                }
+        if (box_io(p->d, lo, n, out, 1, 1)) p->fail = 1;
+    }
+    free(in);
+    free(out);
+    return nullptr;
+}
+
+int zarr_pyramid(const char *g, int nl)
+{
+    char p[4096], m[4096];
+    snprintf(p, sizeof p, "%s/0", g);
+    zarr *s = zarr_open(p, nullptr, 0);
+    if (!s || s->v3 || !s->local) { zarr_close(s); return bad("needs a local v2 level 0", g); }
+    int o = snprintf(m, sizeof m, "{\"multiscales\": [{\"axes\": [{\"name\": \"z\", \"type\": \"space\"}, {\"name\": \"y\", \"type\": \"space\"}, "
+                                  "{\"name\": \"x\", \"type\": \"space\"}],\n \"datasets\": [");
+    for (int l = 0; l < nl; l++) {
+        double f = (double)(1 << l);
+        o += snprintf(m + o, sizeof m - o, "%s\n  {\"coordinateTransformations\": [{\"scale\": [%.1f, %.1f, %.1f], \"type\": \"scale\"}], \"path\": \"%d\"}",
+                      l ? "," : "", f, f, f, l);
+        if (!l) continue;
+        int64_t sh[3] = {(s->shape[0] + 1) / 2, (s->shape[1] + 1) / 2, (s->shape[2] + 1) / 2};
+        snprintf(p, sizeof p, "%s/%d", g, l);
+        pyr y = {.s = s, .d = zarr_create(p, 0, sh, s->chunk, s->codec == BLOSC, s->um ? s->um * 2 : 0, nullptr)};
+        if (!y.d) { zarr_close(s); return -1; }
+        int nt = nthreads();
+        pthread_t th[16];
+        for (int t = 0; t < nt; t++) pthread_create(&th[t], nullptr, pyr_main, &y);
+        for (int t = 0; t < nt; t++) pthread_join(th[t], nullptr);
+        zarr_close(s);
+        s = y.d;
+        if (y.fail) { zarr_close(s); return bad("pyramid level failed", p); }
+    }
+    zarr_close(s);
+    snprintf(m + o, sizeof m - o, "],\n \"name\": \"/\", \"version\": \"0.4\"}]}\n");
+    return put_text(g, ".zgroup", "{\"zarr_format\": 2}\n") || put_text(g, ".zattrs", m) ? bad("cannot write group metadata", g) : 0;
+}
+
+/* ---------- tests ---------- */
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+
+static uint64_t wsum(const uint8_t *b, size_t n)
+{
+    uint64_t s = 0;
+    for (size_t i = 0; i < n; i++) s += (uint64_t)b[i] * (i % 251 + 1);
+    return s;
+}
+
+static int rm_cb(const char *p, const struct stat *, int, struct FTW *) { return remove(p); }
+static void rmtree(const char *d) { nftw(d, rm_cb, 16, FTW_DEPTH | FTW_PHYS); }
+
+static void ref_box(const uint8_t *a, const int64_t s[3], const int64_t lo[3], const int64_t n[3], uint8_t *o, int wr)
+{
+    for (int64_t z = 0; z < n[0]; z++)
+        for (int64_t y = 0; y < n[1]; y++)
+            for (int64_t x = 0; x < n[2]; x++) {
+                int64_t p[3] = {lo[0] + z, lo[1] + y, lo[2] + x}, i = (z * n[1] + y) * n[2] + x;
+                int in = p[0] >= 0 && p[1] >= 0 && p[2] >= 0 && p[0] < s[0] && p[1] < s[1] && p[2] < s[2];
+                uint8_t *v = (uint8_t *)a + (in ? (p[0] * s[1] + p[1]) * s[2] + p[2] : 0);
+                if (wr) *v = o[i];
+                else o[i] = in ? *v : 0;
+            }
+}
+
+static int exists(const char *d, const char *k)
+{
+    char p[512];
+    snprintf(p, sizeof p, "%s/%s", d, k);
+    return !access(p, F_OK);
+}
+
+int test_zarr_rt(void)
+{
+    const int64_t S[3] = {37, 50, 61}, V = 37 * 50 * 61;
+    const int CH[3] = {16, 20, 13};
+    const int64_t wb[][2][3] = {{{10, 21, 14}, {20, 29, 47}}, {{25, 0, 0}, {12, 50, 61}}, {{12, 17, 29}, {5, 9, 11}}, {{32, 0, 0}, {5, 20, 13}}};
+    const int64_t rb[][2][3] = {{{-5, -7, -3}, {50, 60, 70}}, {{3, 11, 29}, {17, 23, 31}}, {{36, 49, 60}, {1, 1, 1}}, {{40, 0, 0}, {3, 3, 3}}};
+    uint8_t *ref = malloc(V), *buf = malloc(50 * 60 * 70), *want = malloc(50 * 60 * 70);
+    char root[128], d[160];
+    snprintf(root, sizeof root, "/tmp/ultra_zarr_rt_%d", (int)getpid());
+    for (int v3 = 0; v3 < 2; v3++)
+        for (int bl = 0; bl < 2; bl++) {
+            snprintf(d, sizeof d, "%s/a%d%d", root, v3, bl);
+            zarr *z = zarr_create(d, v3, S, CH, bl, 7.91, "{\"note\": \"x\", \"k\": [1, 2]}");
+            CHECK(z);
+            memset(ref, 0, V);
+            for (int k = 0; k < 4; k++) {
+                const int64_t *lo = wb[k][0], *n = wb[k][1];
+                for (int64_t i = 0; i < n[0] * n[1] * n[2]; i++) buf[i] = k == 3 ? 0 : (uint8_t)((i * 2654435761u >> 13) + k);
+                CHECK(!zarr_write(z, lo, n, buf));
+                ref_box(ref, S, lo, n, buf, 1);
+            }
+            CHECK(!exists(d, v3 ? "c/0/0/0" : "0/0/0") && !exists(d, v3 ? "c/2/0/0" : "2/0/0") && exists(d, v3 ? "c/1/1/1" : "1/1/1"));
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass) {
+                    zarr_close(z);
+                    z = zarr_open(d, nullptr, 0);
+                }
+                CHECK(z && zarr_voxel_um(z) == 7.91 && zarr_chunks(z)[2] == 13 && zarr_shape(z)[1] == 50);
+                for (int k = 0; k < 4; k++) {
+                    const int64_t *lo = rb[k][0], *n = rb[k][1];
+                    memset(buf, 77, (size_t)(n[0] * n[1] * n[2]));
+                    CHECK(!zarr_read(z, lo, n, buf));
+                    ref_box(ref, S, lo, n, want, 0);
+                    CHECK(!memcmp(buf, want, (size_t)(n[0] * n[1] * n[2])));
+                }
+            }
+            zarr_close(z);
+            json *a = zarr_attrs(d);
+            CHECK(!strcmp(json_str(json_get(a, "note"), ""), "x") && json_num(json_path(a, "k.1"), 0) == 2 &&
+                  json_num(json_get(a, "voxel_size_um"), 0) == 7.91);
+            json_free(a);
+        }
+    /* zstd chunks written by hand (zarr_create does not write zstd) */
+    for (int v3 = 0; v3 < 2; v3++) {
+        snprintf(d, sizeof d, "%s/zs%d", root, v3);
+        mkdirs(d);
+        CHECK(!put_text(d, v3 ? "zarr.json" : ".zarray",
+                        v3 ? "{\"zarr_format\": 3, \"node_type\": \"array\", \"shape\": [20, 21, 22], \"data_type\": \"uint8\", \"chunk_grid\": {\"name\": "
+                             "\"regular\", \"configuration\": {\"chunk_shape\": [8, 8, 8]}}, \"chunk_key_encoding\": {\"name\": \"default\"}, "
+                             "\"fill_value\": 0, \"codecs\": [{\"name\": \"bytes\"}, {\"name\": \"zstd\", \"configuration\": {\"level\": 3}}]}"
+                           : "{\"zarr_format\": 2, \"shape\": [20, 21, 22], \"chunks\": [8, 8, 8], \"dtype\": \"|u1\", \"compressor\": {\"id\": "
+                             "\"zstd\", \"level\": 3}, \"fill_value\": 0, \"order\": \"C\", \"filters\": null}"));
+        uint8_t c[512], e[1024];
+        for (int i = 0; i < 512; i++) c[i] = (uint8_t)(i * 7 + 1);
+        size_t en = ZSTD_compress(e, sizeof e, c, 512, 3);
+        char p[256];
+        snprintf(p, sizeof p, v3 ? "%s/c/1/1/2" : "%s/1.1.2", d);
+        CHECK(!write_file(p, e, en));
+        zarr *z = zarr_open(d, nullptr, 0);
+        CHECK(z && !zarr_read(z, (int64_t[]){6, 6, 14}, (int64_t[]){4, 4, 4}, buf));
+        for (int i = 0; i < 64; i++) {
+            int zz = 6 + i / 16, yy = 6 + i / 4 % 4, xx = 14 + i % 4;
+            int in = zz >= 8 && yy >= 8 && xx >= 16;
+            CHECK(buf[i] == (in ? c[((zz - 8) * 8 + yy - 8) * 8 + xx - 16] : 0));
+        }
+        zarr_close(z);
+    }
+    rmtree(root);
+    free(ref);
+    free(buf);
+    free(want);
+    return 0;
+}
+ULTRA_TEST(zarr_rt);
+
+typedef struct { zarr *z; const uint8_t *a; int bad; } racer;
+static void *race(void *u)
+{
+    racer *r = u;
+    const int64_t lo[3] = {5, 7, 9}, n[3] = {50, 100, 80};
+    uint8_t *b = malloc(50 * 100 * 80);
+    r->bad = zarr_read(r->z, lo, n, b);
+    for (int64_t i = 0; i < 50 * 100 * 80; i++) r->bad |= b[i] != r->a[((5 + i / 8000) * 128 + 7 + i / 80 % 100) * 96 + 9 + i % 80];
+    free(b);
+    return nullptr;
+}
+
+int test_zarr_cache(void)
+{
+    char d[128];
+    snprintf(d, sizeof d, "/tmp/ultra_zarr_cache_%d", (int)getpid());
+    const int64_t S[3] = {64, 128, 96}, V = 64 * 128 * 96, lo0[3] = {0, 0, 0};
+    uint8_t *a = malloc(V), *b = malloc(V);
+    for (int64_t i = 0; i < V; i++) a[i] = (uint8_t)(i % 253 + 1);
+    zarr *z = zarr_create(d, 1, S, (const int[3]){32, 32, 32}, 1, 0, nullptr);
+    CHECK(z && !zarr_write(z, lo0, S, a));
+    const int64_t cap = 3 * (32 * 32 * 32 + 64);
+    zarr_cache_cap(cap);
+    for (int rep = 0; rep < 2; rep++)
+        for (int64_t c = 0; c < 2 * 4 * 3; c++) {
+            int64_t lo[3] = {c / 12 * 32, c / 3 % 4 * 32, c % 3 * 32}, n[3] = {32, 32, 32};
+            CHECK(!zarr_read(z, lo, n, b));
+            for (int64_t i = 0; i < 32 * 32 * 32; i++) CHECK(b[i] == a[((lo[0] + i / 1024) * 128 + lo[1] + i / 32 % 32) * 96 + lo[2] + i % 32]);
+            CHECK(C.bytes <= cap);
+        }
+    memset(b, 0, V);
+    CHECK(!zarr_read(z, lo0, S, b) && !memcmp(a, b, V) && C.bytes <= cap);
+    for (int k = 0; k < 2; k++) {
+        zarr_cache_cap(k ? cap : (int64_t)2 << 30);
+        zarr_close(z);
+        z = zarr_open(d, nullptr, 0);
+        pthread_t th[8];
+        racer r[8];
+        for (int t = 0; t < 8; t++) r[t] = (racer){z, a, 0}, pthread_create(&th[t], nullptr, race, &r[t]);
+        for (int t = 0; t < 8; t++) pthread_join(th[t], nullptr);
+        for (int t = 0; t < 8; t++) CHECK(!r[t].bad);
+    }
+    zarr_cache_cap((int64_t)2 << 30);
+    zarr_close(z);
+    rmtree(d);
+    free(a);
+    free(b);
+    return 0;
+}
+ULTRA_TEST(zarr_cache);
+
+int test_zarr_pyramid(void)
+{
+    char g[128], p[160];
+    snprintf(g, sizeof g, "/tmp/ultra_zarr_pyr_%d", (int)getpid());
+    snprintf(p, sizeof p, "%s/0", g);
+    const int64_t S[3] = {37, 50, 61}, V = 37 * 50 * 61, lo0[3] = {0, 0, 0};
+    uint8_t *a = calloc(V, 1), *b = malloc(V), *c = malloc(V);
+    for (int64_t i = 0; i < V; i++)
+        if (i / (50 * 61) >= 32) a[i] = (uint8_t)(i * 2654435761u >> 11);
+    zarr *z = zarr_create(p, 0, S, (const int[3]){16, 16, 16}, 1, 2.0, nullptr);
+    CHECK(z && !zarr_write(z, lo0, S, a));
+    zarr_close(z);
+    CHECK(!zarr_pyramid(g, 3));
+    int64_t s[3] = {37, 50, 61};
+    for (int l = 1; l < 3; l++) {
+        int64_t t[3] = {(s[0] + 1) / 2, (s[1] + 1) / 2, (s[2] + 1) / 2};
+        for (int64_t zz = 0; zz < t[0]; zz++)
+            for (int64_t y = 0; y < t[1]; y++)
+                for (int64_t x = 0; x < t[2]; x++) {
+                    unsigned sum = 0, k = 0;
+                    for (int64_t dz = 2 * zz; dz < 2 * zz + 2 && dz < s[0]; dz++)
+                        for (int64_t dy = 2 * y; dy < 2 * y + 2 && dy < s[1]; dy++)
+                            for (int64_t dx = 2 * x; dx < 2 * x + 2 && dx < s[2]; dx++) sum += a[(dz * s[1] + dy) * s[2] + dx], k++;
+                    c[(zz * t[1] + y) * t[2] + x] = (uint8_t)((sum + k / 2) / k);
+                }
+        snprintf(p, sizeof p, "%s/%d", g, l);
+        z = zarr_open(p, nullptr, 0);
+        CHECK(z && !memcmp(zarr_shape(z), t, sizeof t) && zarr_voxel_um(z) == 2.0 * (1 << l));
+        CHECK(!zarr_read(z, lo0, t, b) && !memcmp(b, c, (size_t)(t[0] * t[1] * t[2])));
+        zarr_close(z);
+        memcpy(a, c, (size_t)(t[0] * t[1] * t[2]));
+        memcpy(s, t, sizeof s);
+    }
+    snprintf(p, sizeof p, "%s/1/0/0/0", g);
+    CHECK(access(p, F_OK));
+    json *m = zarr_attrs(g);
+    CHECK(!strcmp(json_str(json_path(m, "multiscales.0.version"), ""), "0.4") && !strcmp(json_str(json_path(m, "multiscales.0.name"), ""), "/"));
+    CHECK(!strcmp(json_str(json_path(m, "multiscales.0.datasets.2.path"), ""), "2") &&
+          json_num(json_path(m, "multiscales.0.datasets.2.coordinateTransformations.0.scale.1"), 0) == 4 &&
+          !strcmp(json_str(json_path(m, "multiscales.0.axes.2.name"), ""), "x"));
+    json_free(m);
+    rmtree(g);
+    free(a);
+    free(b);
+    free(c);
+    return 0;
+}
+ULTRA_TEST(zarr_pyramid);
+
+#define VC343 "PHerc0343P/volumes/20250521134555-8.640um-1.2m-116keV-masked.zarr"
+/* boxes read with the frozen ufsm binary (ufsm.3a9335f2 read, CPU and GPU decode agree): sum of v[i] * (i % 251 + 1) */
+static const struct { int level; int64_t lo[3], n[3]; uint64_t sum; } vc_ref[] = {
+    {0, {2000, 2000, 2000}, {200, 150, 170}, 62674770090ull},
+    {0, {5300, 4990, 5000}, {98, 67, 57}, 0},
+    {1, {1000, 1100, 1200}, {130, 140, 150}, 30446227395ull},
+    {3, {0, 0, 0}, {675, 633, 633}, 178281483952ull},
+};
+
+static int vc_check(const char *root, int i, const char *cache, int64_t cap)
+{
+    char p[512];
+    snprintf(p, sizeof p, "%s/" VC343 "/%d", root, vc_ref[i].level);
+    zarr *z = zarr_open(p, cache, cap);
+    const int64_t *n = vc_ref[i].n;
+    uint8_t *b = malloc((size_t)(n[0] * n[1] * n[2]));
+    int r = !z || zarr_read(z, vc_ref[i].lo, n, b) || wsum(b, (size_t)(n[0] * n[1] * n[2])) != vc_ref[i].sum;
+    free(b);
+    zarr_close(z);
+    return r;
+}
+
+int test_zarr_volcomp(void)
+{
+    if (access("/vesuvius/nas/volcomp/" VC343, F_OK)) {
+        printf("  skip: /vesuvius/nas/volcomp/%s absent\n", VC343);
+        return ULTRA_SKIP;
+    }
+    for (int i = 0; i < 4; i++) CHECK(!vc_check("/vesuvius/nas/volcomp", i, nullptr, 0));
+    return 0;
+}
+ULTRA_TEST(zarr_volcomp);
+
+int test_zarr_https(void)
+{
+    const char *mir = "https://dl.ash2txt.org/community-uploads/forrest/volcomp",
+               *pub = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/" VC343 "/2";
+    uint8_t *b;
+    char p[512], d[128];
+    snprintf(p, sizeof p, "%s/" VC343 "/zarr.json", mir);
+    int64_t r = http_get(p, &b);
+    if (r == -1) {
+        printf("SKIP zarr_https: offline (GET %s failed)\n", p);
+        return 0;
+    }
+    free(b);
+    CHECK(r > 0);
+    snprintf(d, sizeof d, "/tmp/ultra_zarr_https_%d", (int)getpid());
+    snprintf(p, sizeof p, "%s/%s/" VC343 "/3/c/0/0/0", d, mir + 8);
+    CHECK(!vc_check(mir, 3, d, 1) && access(p, F_OK));                 /* fetched, then evicted (cap 1 byte) */
+    CHECK(!vc_check(mir, 3, d, (int64_t)1 << 30) && !access(p, F_OK));
+    CHECK(!vc_check(mir, 3, d, (int64_t)1 << 30));                       /* from the disk cache */
+    zarr *z = zarr_open(pub, d, (int64_t)1 << 30);
+    CHECK(z && zarr_voxel_um(z) == 34.56);
+    b = malloc(128 * 128 * 128);
+    CHECK(!zarr_read(z, (int64_t[]){640, 512, 512}, (int64_t[]){128, 128, 128}, b) && wsum(b, 128 * 128 * 128) == 25808868458ull);
+    memset(b, 1, 64);
+    CHECK(!zarr_read(z, (int64_t[]){0, 0, 0}, (int64_t[]){4, 4, 4}, b) && !wsum(b, 64));   /* 404: absent */
+    struct stat st;
+    snprintf(p, sizeof p, "%s/%s/0/0/0", d, pub + 8);
+    CHECK(!stat(p, &st) && st.st_size == 0);
+    free(b);
+    zarr_close(z);
+    rmtree(d);
+    return 0;
+}
+ULTRA_TEST(zarr_https);
