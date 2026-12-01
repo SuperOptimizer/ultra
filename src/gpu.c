@@ -15,6 +15,8 @@ void gpu_ck(int err, const char *what, const char *file, int line)
 }
 
 int gpu_count(void) { int n = 0; return cudaGetDeviceCount(&n) == cudaSuccess ? n : 0; }
+static int test_dev = -1;   /* ultra test --gpu N */
+void gpu_test_set(int dev) { test_dev = dev; }
 int gpu_test_dev(void)
 {
     const int n = gpu_count();
@@ -22,8 +24,11 @@ int gpu_test_dev(void)
         printf("  skip: no CUDA device\n");
         return -1;
     }
-    const char *e = getenv("ULTRA_GPU");
-    return e && *e ? atoi(e) : n > 1 ? 1 : 0;
+    if (test_dev >= n) {
+        printf("  skip: --gpu %d, and there are %d CUDA devices\n", test_dev, n);
+        return -1;
+    }
+    return test_dev >= 0 ? test_dev : n > 1 ? 1 : 0;
 }
 
 void gpu_open(int dev, size_t arena_bytes)

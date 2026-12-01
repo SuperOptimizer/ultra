@@ -72,6 +72,42 @@ be reproducible, and tests compare against the reference with tolerances (error 
 never byte equality. Existing bit-exact tests may stay while they pass for free; none may block a faster kernel.
 What stays exact is logic, not arithmetic: 0 is mask, class sets, the reserved-region guard, array shapes.
 
+**Floating point: fast-math everywhere (user, 2026-12-01).** All code is compiled with full fast / unsafe math: host
+code with `-ffast-math` (sums reordered and vectorised, `a * b + c` rounded once, `x / c` as `x * (1 / c)`, no signed
+zeros, comparisons and arithmetic taken to see only finite numbers), device code with `--cuda-fast-math`. `main` sets
+flush-to-zero and denormals-are-zero before any thread exists (`fp_flush_denormals`), as the device has in every
+kernel. The code is written to be right under that, by construction and not by what an optimiser happens to leave
+alone. The rules, for host and device code alike (`src/fp.h` has the host helpers and says the same):
+
+- **Non-finite values are detected by their bits**: `fp_isnan`, `fp_isinf`, `fp_isfinite`, `fp_signbit` (exponent
+  field tests on the representation; `e2m1_rn`, `mx_exp`, `mx_amax` in `src/mx.h` already work this way). Never
+  `x != x`, `x - x == 0`, or a comparison written in the negative to catch NaN (`!(a > b)`): write the finiteness test
+  and the positive comparison. The training loop's skip-non-finite-step guard, the optimiser's, the loss and the
+  checkpoint and metadata validation all go through the helpers.
+- **NaN as "no value"** is allowed where the value is only stored, passed and printed until `fp_isnan` /
+  `fp_isfinite` reads it (the face map of `label.c`, the optional measurements of `norm.c`: `null` in their JSON).
+  mcc carries values faithfully - assign, select, load, store, call, bit test - under every option; only comparisons
+  and arithmetic are licensed to assume finiteness. Nothing is decided by arithmetic on a possible NaN: a decision
+  (is this scan usable, is this transform complete) tests finiteness first, then compares.
+- **No infinite seeds**: a running minimum starts at `DBL_MAX` / `FLT_MAX`, a maximum at their negatives.
+- **A cast to an integer** is preceded by a finiteness and range test (`fp_int`); a range test alone does not stop NaN.
+- **Signs** are read with `fp_signbit` and set with `fp_setsign32/64`; `-x` is not a way to make `-0`.
+- **Sorting**: comparators are `fp_cmp` (numbers ascending, NaN last), a strict weak order whatever the data.
+- **Tests** state a tolerance with `fp_lt` / `fp_le`, which are false for NaN, so a NaN result fails; no exact float
+  equality between two computations (the same formula in two files may be contracted differently). Exactness that is
+  logic stays exact and is integer arithmetic: the e2m1 / MX4 packing (`src/mx.h`: codes, scale bytes and RN ties on
+  the bits; the SR draw is products by powers of two and one rounding), so host and device bytes still agree.
+- **Strict regions**: a function whose result must be one particular IEEE rounding is marked `FP_STRICT`
+  (`__attribute__((optimize("no-fast-math")))`, which mcc honours per function and does not inline into fast code).
+  There are three, all in `norm.c`: `norm_window_u8`, `norm_window_u16`, `norm_rewindow` - the published export
+  formula `rint((f - lo) / (hi - lo) * 255)` with ties to even, a data format - and the two tests that state its
+  exact halves. `third_party/volcomp.h` marks its inverse transform the same way.
+- **Accuracy is not determinism**: sums over many terms accumulate in double (or in fixed partials, as the reference
+  and the optimiser do); that survives fast-math. No sum is ordered or compensated for reproducibility's sake.
+
+Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zero, sorting with NaN, and that an
+`FP_STRICT` function keeps a compensated sum, a 2^52 rounding and a NaN comparison at the build's own flags.
+
 ## 4. Output and loss
 
 - Ink task, K = 3 exclusive classes by softmax: `0 = void`, `1 = papyrus without ink`, `2 = ink`.
@@ -85,8 +121,9 @@ What stays exact is logic, not arithmetic: 0 is mask, class sets, the reserved-r
 
 ## 5. Windows, data, hardware
 
-- Training window 512x512x512, the only size; no crop simulation; full run on one RTX PRO 6000 (96 GB), every
-  activation stored (no recompute). Tests on 16 GB cards run the same code at a smaller multiple of 32.
+- Training window 512x512x512, the only size; no crop simulation; full run on one RTX PRO 6000 (96 GB). Activations are
+  stored for the backward pass, except the outputs of `e_0a`, `u_0` and `d_0a`, which the device computes again there (the forward
+  convs round to nearest with no random draw, so the second run gives the same bytes; 51 bytes per voxel for about 6 % of a step). Tests on 16 GB cards run the same code at a smaller multiple of 32.
 - First run trains on the two labelled fragments only (PHerc0343P, PHerc0500P2). ESRF BM18 2025-2026 scans only.
 - Inference window 2.5 mm per side: 288 voxels at 8.64 um; 264 at 9.362 um, zero-padded to 288 and cropped back.
   Stride and blending from the seam test (start: 0.75, tent). An all-zero crop outputs zero. Output `round(255·p_ink)`.
@@ -123,13 +160,14 @@ needs a reason written next to it.
 | Adapted during training | step size (DoG), cooling schedule (autocool) |
 | Learned by gradient | conv weights, biases, gains, residual scales, the grey-level curve (expand + first conv), task weights |
 | Measured from data by a command, stored in the checkpoint | `T_void`, `R_void`, label band depth (band audit), class weights, augmentation ranges (`ultra norm`), inference stride (seam test) |
-| Derived | the standardisation gain, He initialisation, window sizes (rules and memory), each matrix row's step scale (its own weight standard deviation) |
-| Hand-set (the whole list) | number of training steps (budget, set after timing); momentum 0.95, Adam betas 0.9 / 0.99, EMA 0.999 and the controllers' thresholds (ufsm's defaults, not tuned) |
+| Derived | the standardisation gain, He initialisation, window sizes (rules and memory) |
+| Measured every step | each matrix row's step scale (its own weight standard deviation), each matrix's signal ratio (its momentum against its running gradient norm) |
+| Hand-set (the whole list) | number of training steps (budget, set after timing); the base step `lr` = DoG's `eta0` = 1e-3 (`opt.c`; DoG adapts from it, cap `DOGMAX` 2 x, kappa EMA 0.98); momentum 0.95, NorMuon's row second-moment EMA 0.95, 5 Newton-Schulz iterations, Adam betas 0.9 / 0.99, EMA 0.999 and the controllers' thresholds (ufsm's defaults, not tuned); the division guards 1e-8 (Adam) and 1e-7 (Frobenius norm and row scale; they only keep a zero gradient finite); data side (`data.c`): sampler block `BS` 32 and streaming slab 64 planes (granularity, not tuned), hold-out share `HOLDOUT` 0.15 and label guard `GUARD` 160 voxels (the earlier cfg defaults, not tuned), host RAM that must stay available `KEEP` 16 GB (the user's rule), zarr chunk cache `ZCACHE` 512 MiB (a read's chunks) |
 
 - Optimiser: adaptive Muon lifted from ufsm (`admctl.h`, `nn_opt.cu`; DESIGN.md 2026-11-14 and 11-19). Conv weight
-  matrices (`Co x 27·Ci`): NorMuon, each output row's step relative to that row's own weight scale (below). Step size:
-  DoG with online kappa. Schedule: autocool. Gains, biases, scales: Adam under the same global factor. No weight
-  decay. EMA weights for inference; non-finite steps skipped.
+  matrices (`Co x 27·Ci`): NorMuon, each output row's step relative to that row's own weight scale and each matrix's
+  step scaled by its signal ratio (below). Step size: DoG with online kappa. Schedule: autocool. Gains, biases,
+  scales: Adam under the same global factor. No weight decay. EMA weights for inference; non-finite steps skipped.
 - **Matrix steps are relative (2026-12-01).** Row `c` of a matrix moves by `f · σ_c · D_c`: `D` is NorMuon's direction
   at element RMS 1, `σ_c = std(W_c)` is the population standard deviation the standardisation divides by. A
   standardised row's function depends only on the direction of `W_c − mean(W_c)`, so the quantity that matters is
@@ -138,9 +176,24 @@ needs a reason written next to it.
   `σ_c` is measured from the weights each step. Reason: the first GPU runs used a fixed element RMS `0.2 f`
   (Moonlight's AdamW-matched scale), which against He masters (`σ = sqrt(2/N)`) is a ratio `0.2 f sqrt(N/2)`: 0.4%
   to 2.6% per step at `f = 1e-3`, largest in the fold convs (N up to 34,560), 2x more under DoG's cap. The
-  pre-activations of exactly those convs ran away through the depth (RMS 1e5-1e6 by step ~170 with gains, biases
-  and residual scales still at their initial size) and left a net whose levels 2-5 are dead. ufsm trained
-  normalised nets at ratios 0.1-0.3%.
+  pre-activations ran away through the depth, starting at those convs (loss 2e4 at step 170; in the step-600
+  checkpoints, on a planted 64^3 window, RMS 1e5-1e6 with gains 0.8-1.2, biases below 0.3 and residual scales below
+  0.04) and left a net whose levels 2-5 are dead in one run. ufsm trained normalised nets at ratios 0.1-0.3%.
+- **Signal ratio (2026-12-01).** Each matrix's step is also multiplied by `q = min(1, (1 − 0.95)·|x|_F / sqrt(v̂))`,
+  `x` its Nesterov momentum and `v̂` the bias-corrected EMA (0.99) of its `|g|_F²`: Adam's `m̂ / sqrt(v̂)` for a whole
+  matrix. Reason: Muon divides `x` by its own norm, so its step does not shrink when the gradient does. With the
+  relative step alone, a fitted 64^3 window kept every row turning at the full ratio, the logit scale grew 4-5% per
+  step (about the number of convs on the path times the ratio; the learned gains stayed flat) and one step overshot:
+  loss 1.4e-5 to 0.79 at step 136 (kind 2), 2.7e-4 to 0.11 at step 101 (kind 1). AdamW's update / weight ratio on
+  the same window falls from 0.9% to 0.015% in 90 steps. `q` is `1 − 0.95^(t+1)` on the first steps (the momentum is
+  not bias-corrected, which gives a warm-up of about 45 steps), 1 for a steady gradient, about 0.17 on pure noise,
+  below that when successive gradients oppose each other. No new constant: 0.95 and 0.99 are the momentum and
+  Adam's beta2. The former hand-set element RMS 0.2 ("AdamW's typical update RMS") stood in for this ratio.
+- The network keeps one mode no optimiser rule removes: every conv on the path can raise its gain by turning its
+  rows toward the input's mean pattern, so the output scale is a product over about 36 convs and a relative change
+  `r` per conv is up to `36·r` at the logits. AdamW at step size 1e-3 diverges on the 64^3 overfit (loss 955 at
+  step 3; 3e-4 trains). The step size of kinds 1 and 2 (a ratio) and of kind 0 (Adam's element step) are different
+  quantities and are set separately.
 - That code's GPU training comparison never ran in ufsm, so the first real run pairs it against plain NorMuon and
   AdamW; the losers are deleted.
 
@@ -214,8 +267,11 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 - NorMuon: Nesterov (`m = 0.95 m + g`, `x = g + 0.95 m`), `x / (|x|_F + 1e-7)`, 5 iterations of the quintic (3.4445, −4.7750, 2.0315)
   through the `Co x Co` Gram, rows divided by sqrt of the EMA (0.95, ufsm's default, no bias correction) of their mean square, then
   rescaled to element RMS exactly 1 over the non-zero rows, then row `c` multiplied by `σ_c`, the population standard deviation of
-  master row `c` before the step (double, over its `27·Ci` values; the head's rows too, its zero rows stay zero). For kinds 1 and 2
-  `f` is therefore the matrices' update / weight ratio per step; for the Adam segments (and all of kind 0) it is Adam's step size.
+  master row `c` before the step (double, over its `27·Ci` values; the head's rows too, its zero rows stay zero), and by the matrix's
+  `q = min(1, 0.05·|x|_F / sqrt(v / (1 − 0.99^t)))`, `v = 0.99 v + 0.01 |g|_F²` (double, one per segment, in the optimiser state right
+  after its header; the state grew by 8 bytes per segment). For kinds 1 and 2 `f·q` is therefore the matrices' update / weight ratio
+  per step; for the Adam segments (and all of kind 0) `f` is Adam's step size. Kind 2's controllers pool these steps: a matrix row
+  weighs about `2 q²`, a gain or bias up to 1.
 - Kind 2: DoG, online kappa and autocool pool every parameter (matrices and Adam segments); probe = every 64th element of the flat
   array; kappa EMA 0.98, DoG cap 2·eta0, autocool windows 100 x 3, delta 0.2, c 0.2, decay 0.5, floor 0.01 (ufsm's defaults).
 - `opt_open`'s seed is unused (nothing in the optimiser is random). Matrices need `co <= k`, both multiples of 16.
@@ -229,7 +285,7 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   measured valley (`ultra norm`, rounded); R_void = ceil(blur · z) with 1 − Φ(z) = noise / (papyrus − air), the scan's measured values
   (the distance beyond which the blurred edge adds less than the noise); both fragment scans give 2.
 - Windows are read on demand from the sample's zarr arrays (kinds per window with an R_void margin, identical to the whole-sample
-  transform); block counts, hold-out and evaluation tiles come from one streaming pass cached beside the sample (`X.sampler`).
+  transform); block counts, hold-out and evaluation tiles come from one streaming pass cached beside the sample (`X.sampler`; `X.test.sampler` when it is opened as a test sample).
 - Evaluation tiles are the inference crop (section 5) on a non-overlapping grid, zero-padded to the 288 window; at most the training window.
 - Intensity augmentation of training ct only, from the window's random stream; ranges (docs/NORM.md, all 39 scans, min..max) in the
   checkpoint header line `augment`: two linear ramps across the window (radial: random direction; z: the sample's z axis) moving air and
@@ -263,6 +319,9 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 - Weight-gradient operands: per (channel, output row, 32 x from x = 0) of the operand seen through the tap's x shift (zero outside);
   gy keyed `((c D + z) H + y) W + x0`, words 8 apart. `gb` = double sum of the stored gy.
 - Loss: per voxel `log Σ_all exp z − log Σ_S exp z` by two log-sum-exps (each with its own max); bits of `S` above K are ignored.
+  The gradient is evaluated without the difference of section 2's formula: with `P = Σ_{j∉S} p_j`, `dL/dz_k ∝ p_k` for
+  `k ∉ S` and `−p(k | S)·P` for `k ∈ S` (equal algebraically; the difference cancels to zero below 1e-16 of a confident
+  voxel and may be regrouped by a fast-math compiler); exactly +0 when `S` is every class.
   Inference planes are `round(255·p_k)` with C `round` (half away from zero).
 - `net_open(gpu < 0)` is the reference in fp4 mode with optimiser kind 2.
 
@@ -277,5 +336,7 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 - The GPU conv sums the fp32 products in the tensor cores' order, not ref.c's; where every fp32 partial sum is exact the outputs
   (RN and SR) are ref.c's bytes, otherwise a rare sum rounds differently (`ultra test conv`: 0 to 3 values per shape move by one
   e2m1 step with block magnitudes spread over 2^24; head logits within an fp32 ulp).
-- `setloss` sums the per-voxel loss terms (double, as ref.c) per 256 voxels in a fixed tree order, then the partials in order on
-  the host: the loss equals ref.c's to about 1e-15 relative; dL/dlogits and `probs` are ref.c's bytes. K = 3 is `NK` in `src/elem.h`.
+- `setloss` and `probs` compute in fp32 (ref.c in double); the window's loss is summed per 256 voxels in fp32 and across blocks
+  by a double atomic. The loss equals ref.c's within 1e-7 relative (measured 6e-9); dL/dlogits is ref.c's bytes except where an
+  fp32 value sits on a rounding boundary (measured: none in 1.7 MB), and a `probs` byte moves one step in about 1 of 10^5.
+  K = 3 is `NK` in `src/elem.h`.

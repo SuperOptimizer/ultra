@@ -1,6 +1,7 @@
 /* The training loop (NETSPEC 7): one window per step, net_grad then net_apply; the step size is the optimiser's (no schedule here). */
 #include "data.h"
 #include <math.h>
+#include "fp.h"
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -65,7 +66,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         loader_next(l, &w);
         if (s == step) fprintf(stderr, "train: data open %.1f s, first window %.1f s after the start\n", topen, now() - t00);
         const double loss = net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s);
-        if (isfinite(loss)) lsum += loss, nl++;
+        if (fp_isfinite(loss)) lsum += loss, nl++;
         else bad++;
         vox += (double)w.n[0] * w.n[1] * w.n[2];
         win_free(&w);
@@ -171,9 +172,6 @@ static void rmrf(const char *p) { nftw(p, rm_cb, 16, FTW_DEPTH | FTW_PHYS); }
 
 static int test_train(void)
 {
-    net *probe = net_open(-1, 1);
-    if (!probe) { printf("  SKIP: net_open(-1) failed (the CPU reference net is not built yet)\n"); return 0; }
-    net_close(probe);
     char syn[64], r1[64], r2[64];   /* per process: test runs of other builds share /tmp */
     snprintf(syn, sizeof syn, "/tmp/ultra_test_train.%d.zarr", (int)getpid());
     snprintf(r1, sizeof r1, "/tmp/ultra_test_run.%d", (int)getpid());
@@ -200,7 +198,7 @@ static int test_train(void)
     }
     fclose(f);
     printf("  loss %.4f -> %.4f over %d log rows\n", first, last, rows);
-    CHECK(rows == 4 && isfinite(last) && last < first);
+    CHECK(rows == 4 && fp_isfinite(last) && last < first);
     /* 8 steps, then resumed to 16, give the same checkpoint as 16 straight */
     snprintf(t, sizeof t, "sample %s train\nseed 3\nsteps 8\nlog_every 4\neval_every 8\nckpt_every 8\nloaders 2\n", syn);
     cfg *c2 = cfg_parse(t);

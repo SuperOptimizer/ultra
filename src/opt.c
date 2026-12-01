@@ -10,15 +10,22 @@
    through the Co x Co Gram, rows divided by sqrt of the EMA (0.95, ufsm's --normuon-beta2 default, no bias correction: the rescale
    cancels it) of their mean square, then the matrix rescaled to element RMS 1 over its non-zero rows (ufsm kept the quintic's own RMS,
    0.83-0.91 of the nominal; here it is exact. Rows that are all zero, the head's rows >= K, do not count), then row r times sigma_r,
-   the population standard deviation of master row r (what the weight standardisation divides by).
+   the population standard deviation of master row r (what the weight standardisation divides by), and the whole matrix times its
+   signal ratio q = min(1, (1 - 0.95) |x|_F / sqrt(vhat)), vhat the bias-corrected EMA (0.99, Adam's) of |g|_F^2 of that matrix: the
+   matrix-level form of Adam's mhat / sqrt(vhat). q is 1 for a steady gradient, 1 - 0.95^(t+1) on the first steps (the momentum is not
+   bias-corrected: a warm-up of about 45 steps), about 0.17 on pure noise, and falls with the gradient when the loss is fitted.
    So a matrix step is relative: |dW_r| = f |W_r - mean W_r| x (row r's share of the direction, 1 on average), and the step size f of
    kinds 1 and 2 is the update / weight ratio per step. Why (2026-12-01, first GPU runs): a standardised row's function does not depend
    on its scale, only the angle of the step counts, and He masters have sigma = sqrt(2 / N); the fixed element RMS 0.2 f used before
    was an angle of 0.2 f sqrt(N / 2) per step: 0.4% (N = 864) to 2.6% (N = 34560) at f = 1e-3, largest in the fold convs, whose
-   outputs then ran away through the depth (pre-activation RMS 1e5 by step ~170; ufsm trained at 0.1-0.3%). */
+   outputs then ran away through the depth (loss 2e4 at step 170; pre-activation RMS 1e5-1e6 in the step-600 checkpoints; ufsm
+   trained at 0.1-0.3%). And Muon's |x|_F
+   normalisation alone makes the step blind to the gradient's size: a fitted window kept moving every row at the full ratio (output
+   scale x 1.05 per step until one step overshot), where AdamW's ratio falls 50x in 100 steps; q restores that. */
 #include "opt.h"
 #include "ultra.h"
 #include <math.h>
+#include "fp.h"
 #include "opt_k.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -157,6 +164,7 @@ struct opt {
     opt_seg *seg; piece *pc; size_t n, nv, nr, np, *voff, *roff;
     double lr, S[NST]; int64_t t;
     float *m, *v, *row, *x0, *pr;  /* state: momentum / Adam's first moment (n), Adam's second moment (nv), NorMuon row EMAs (nr), DoG origin (n), probe (4 np) */
+    double *gv, *pg;               /* state: EMA of |g|_F^2 per segment (matrices; nseg); scratch: its partials per piece */
     float *u, *X, *Y, *T, *A, *B, *G, *ps;   /* scratch: the step per unit size (n), Newton-Schulz buffers (G: the Gram's k slices), probe samples (2 np) */
     double *part;
     pool P;
@@ -182,7 +190,7 @@ opt *opt_open(int kind, const opt_seg *seg, int nseg, size_t n, uint64_t seed)
                const size_t gs = (size_t)(g->k + GKS - 1) / GKS * g->co * g->co; if (g->k > GKS && gs > bigg) bigg = gs; }
         npc += (len + CH - 1) / CH;
     }
-    o->pc = malloc(npc * sizeof *o->pc);
+    o->pc = malloc(npc * sizeof *o->pc); o->gv = calloc(nseg, sizeof(double)); o->pg = malloc(npc * sizeof(double));
     for (int s = 0; s < nseg; s++)
         for (size_t a = 0, len = seg_len(&seg[s]); a < len; a += CH) o->pc[o->npc++] = (piece){s, seg[s].off + a, seg[s].off + (a + CH < len ? a + CH : len)};
     o->m = calloc(n, 4); o->v = calloc(o->nv, 4); o->row = calloc(o->nr, 4); o->u = calloc(n, 4);
@@ -208,7 +216,7 @@ void opt_close(opt *o)
     pthread_mutex_lock(&P->mu); P->stop = 1; pthread_cond_broadcast(&P->go); pthread_mutex_unlock(&P->mu);
     for (int i = 1; i < P->nth; i++) pthread_join(P->th[i], nullptr);
     pthread_mutex_destroy(&P->mu); pthread_cond_destroy(&P->go); pthread_cond_destroy(&P->done);
-    free(o->seg); free(o->pc); free(o->voff); free(o->roff); free(o->m); free(o->v); free(o->row); free(o->x0); free(o->pr);
+    free(o->gv); free(o->pg); free(o->seg); free(o->pc); free(o->voff); free(o->roff); free(o->m); free(o->v); free(o->row); free(o->x0); free(o->pr);
     free(o->u); free(o->X); free(o->Y); free(o->T); free(o->A); free(o->B); free(o->G); free(o->ps); free(o->part); free(o);
 }
 
@@ -216,16 +224,16 @@ typedef struct { opt *o; float *p; const float *g; float *ema; float c1, c2, f; 
 static void pc_finite(void *c_, int i)
 {
     const sctx *c = c_; const piece q = c->o->pc[i]; int ok = 1;
-    for (size_t j = q.a; j < q.b; j++) ok &= isfinite(c->g[j]);
+    for (size_t j = q.a; j < q.b; j++) ok &= fp_isfinite(c->g[j]);
     c->o->part[i] = ok;
 }
 static void pc_grad(void *c_, int i)   /* Adam's u, or the matrix's Nesterov momentum into u (part: its |.|^2) */
 {
     const sctx *c = c_; opt *o = c->o; const piece q = o->pc[i]; const opt_seg *s = &o->seg[q.s]; const float *g = c->g; float *m = o->m, *u = o->u;
     if (!adam_seg(o, q.s)) {
-        double ss = 0;
-        for (size_t j = q.a; j < q.b; j++) { const float mj = MOM * m[j] + g[j]; m[j] = mj; const float x = g[j] + MOM * mj; u[j] = x; ss += (double)x * x; }
-        o->part[i] = ss;
+        double ss = 0, gg = 0;
+        for (size_t j = q.a; j < q.b; j++) { const float mj = MOM * m[j] + g[j]; m[j] = mj; const float x = g[j] + MOM * mj; u[j] = x; ss += (double)x * x; gg += (double)g[j] * g[j]; }
+        o->part[i] = ss; o->pg[i] = gg;
         return;
     }
     float *v = o->v + o->voff[q.s] + (q.a - s->off);
@@ -276,7 +284,8 @@ static void ns5(opt *o, int co, int k)
         float *t = o->X; o->X = o->Y; o->Y = t;
     }
 }
-static void normuon(opt *o, int s, const double *ss, const float *p)   /* matrix s: its Nesterov momentum in u -> NorMuon's direction x the rows' sigma in u */
+/* matrix s: its Nesterov momentum in u -> q x NorMuon's direction x the rows' sigma in u */
+static void normuon(opt *o, int s, const double *ss, const float *p, double q)
 {
     const opt_seg *g = &o->seg[s]; const int co = g->co, k = g->k; float *u = o->u + g->off, *E = o->row + o->roff[s];
     mctx c = {o, co, k, (float)(1.0 / (sqrt(*ss) + 1e-7)), nullptr, u};
@@ -290,7 +299,7 @@ static void normuon(opt *o, int s, const double *ss, const float *p)   /* matrix
     }
     const double sc = post > 0 ? sqrt((double)live * k / post) : 0;
     c.w = p + g->off; par(&o->P, co, m_rowsd, &c);
-    for (int r = 0; r < co; r++) h[r] = (float)(o->part[r] * sc * h[r]);
+    for (int r = 0; r < co; r++) h[r] = (float)(q * o->part[r] * sc * h[r]);
     c.h = h; par(&o->P, co, m_scale, &c);
 }
 typedef struct { opt *o; const float *p; float lam, ck; } kctx;
@@ -312,10 +321,15 @@ void opt_step(opt *o, float *p, const float *g, float *ema)
     c.c1 = (float)(1.0 / (1.0 - pow(B1, (double)t))); c.c2 = (float)(1.0 / (1.0 - pow(B2, (double)t)));
     par(&o->P, o->npc, pc_grad, &c);
     if (o->kind) {
-        double *ss = malloc(o->nseg * sizeof(double));
-        for (int s = 0; s < o->nseg; s++) ss[s] = 0;
-        for (int i = 0; i < o->npc; i++) if (!adam_seg(o, o->pc[i].s)) ss[o->pc[i].s] += o->part[i];
-        for (int s = 0; s < o->nseg; s++) if (!adam_seg(o, s)) normuon(o, s, &ss[s], p);
+        double *ss = malloc(2 * o->nseg * sizeof(double)), *gg = ss + o->nseg;
+        for (int s = 0; s < 2 * o->nseg; s++) ss[s] = 0;
+        for (int i = 0; i < o->npc; i++) if (!adam_seg(o, o->pc[i].s)) { ss[o->pc[i].s] += o->part[i]; gg[o->pc[i].s] += o->pg[i]; }
+        const double c2 = 1.0 / (1.0 - pow(B2, (double)t));
+        for (int s = 0; s < o->nseg; s++) if (!adam_seg(o, s)) {
+            o->gv[s] = (double)B2 * o->gv[s] + (1.0 - (double)B2) * gg[s];
+            const double vh = o->gv[s] * c2;
+            normuon(o, s, &ss[s], p, vh > 0 ? fmin(1.0, (1.0 - (double)MOM) * sqrt(ss[s] / vh)) : 0.0);
+        }
         free(ss);
     }
     c.f = (float)o->lr;
@@ -333,15 +347,16 @@ void opt_step(opt *o, float *p, const float *g, float *ema)
     o->t = t;
 }
 
-/* state: doubles [kind, n, t, lr, S], then floats m (n), v (nv), row (nr), and for kind 2 x0 (n), probe (4 np) */
+/* state: doubles [kind, n, t, lr, S, gv (nseg)], then floats m (n), v (nv), row (nr), and for kind 2 x0 (n), probe (4 np) */
 enum { HD = 4 + NST };
 size_t opt_state(const opt *o, void *buf)
 {
-    const size_t nf = o->n + o->nv + o->nr + (o->kind == 2 ? o->n + 4 * o->np : 0), sz = HD * sizeof(double) + nf * 4;
+    const size_t nf = o->n + o->nv + o->nr + (o->kind == 2 ? o->n + 4 * o->np : 0), sz = (HD + (size_t)o->nseg) * sizeof(double) + nf * 4;
     if (!buf) return sz;
     double h[HD] = {o->kind, (double)o->n, (double)o->t, o->lr};
     memcpy(h + 4, o->S, sizeof o->S);
     char *b = buf; memcpy(b, h, sizeof h); b += sizeof h;
+    memcpy(b, o->gv, o->nseg * sizeof(double)); b += o->nseg * sizeof(double);
     memcpy(b, o->m, o->n * 4); b += o->n * 4; memcpy(b, o->v, o->nv * 4); b += o->nv * 4; memcpy(b, o->row, o->nr * 4); b += o->nr * 4;
     if (o->kind == 2) { memcpy(b, o->x0, o->n * 4); b += o->n * 4; memcpy(b, o->pr, 16 * o->np); }
     return sz;
@@ -352,6 +367,7 @@ void opt_restore(opt *o, const void *buf, size_t n)
     if (n >= sizeof h) memcpy(h, b, sizeof h);
     if (n != opt_state(o, nullptr) || h[0] != o->kind || h[1] != (double)o->n) { fprintf(stderr, "opt_restore: state of another optimiser or layout\n"); exit(2); }
     o->t = (int64_t)h[2]; o->lr = h[3]; memcpy(o->S, h + 4, sizeof o->S); b += sizeof h;
+    memcpy(o->gv, b, o->nseg * sizeof(double)); b += o->nseg * sizeof(double);
     memcpy(o->m, b, o->n * 4); b += o->n * 4; memcpy(o->v, b, o->nv * 4); b += o->nv * 4; memcpy(o->row, b, o->nr * 4); b += o->nr * 4;
     if (o->kind == 2) { memcpy(o->x0, b, o->n * 4); b += o->n * 4; memcpy(o->pr, b, 16 * o->np); }
 }
@@ -459,34 +475,38 @@ static void small_grad(const opt_seg *s, size_t n, float *g, int step)
     trs = 1000 + step; fill(g, n, 1e-3);
     const opt_seg *h = &s[NSM - 2]; memset(g + h->off + 3 * (size_t)h->k, 0, (size_t)(h->co - 3) * h->k * 4);   /* the head's rows >= 3 */
 }
-/* every matrix's step is relative to its rows: RMS over the live rows' elements of (step / the row's sigma) = the step size (zero
-   rows stay), and no row moves by more than a few step sizes of its own norm; kind 2's first step is eta0 */
+/* every matrix's step is relative to its rows: RMS over the live rows' elements of (step / the row's sigma) = the step size x the
+   matrix's signal ratio q (zero rows stay), q from a double reference of the momentum and of the EMA of |g|^2 (0.0975 on the
+   first step), and no row moves by more than a few step sizes of its own norm; kind 2's first step is eta0 */
 static int test_opt_normuon(void)
 {
     int bad = 0; opt_seg s[NSM]; const size_t n = small_layout(s);
-    float *p = malloc(n * 4), *e = malloc(n * 4), *g = malloc(n * 4), *p0 = malloc(n * 4);
+    float *p = malloc(n * 4), *e = malloc(n * 4), *g = malloc(n * 4), *p0 = malloc(n * 4); double *mr = malloc(n * 8);
     for (int kind = 1; kind <= 2; kind++) {
-        trs = 7; fill(p, n, 0.05); memcpy(e, p, n * 4);
+        trs = 7; fill(p, n, 0.05); memcpy(e, p, n * 4); memset(mr, 0, n * 8); double vr[NSM] = {0}, qlo = 1, qhi = 0;
         opt *o = opt_open(kind, s, NSM, n, 1); double lo = 1e30, hi = 0, zero = 0, rowhi = 0;
         for (int t = 0; t < (kind == 1 ? 3 : 1); t++) {
             small_grad(s, n, g, t); memcpy(p0, p, n * 4); opt_step(o, p, g, e);
             for (int i = 0; i < NSM - 1; i++) {
-                const int live = i == NSM - 2 ? 3 : s[i].co; double ss = 0;
+                const int live = i == NSM - 2 ? 3 : s[i].co; double ss = 0, xx = 0, gg = 0;
+                for (size_t j = s[i].off; j < s[i].off + (size_t)s[i].co * s[i].k; j++) { mr[j] = 0.95 * mr[j] + g[j]; const double x = g[j] + 0.95 * mr[j]; xx += x * x; gg += (double)g[j] * g[j]; }
+                vr[i] = 0.99 * vr[i] + 0.01 * gg;
+                const double qr = fmin(1.0, 0.05 * sqrt(xx / (vr[i] / (1 - pow(0.99, t + 1))))); qlo = fmin(qlo, qr); qhi = fmax(qhi, qr);
                 for (int q = 0; q < s[i].co; q++) {
                     const float *w0 = p0 + s[i].off + (size_t)q * s[i].k, *w1 = p + s[i].off + (size_t)q * s[i].k; double m = 0, v = 0, dd = 0;
                     for (int j = 0; j < s[i].k; j++) m += w0[j];
                     m /= s[i].k;
                     for (int j = 0; j < s[i].k; j++) { const double d = (double)w1[j] - w0[j]; v += (w0[j] - m) * (w0[j] - m); dd += d * d; if (q >= live) zero = fmax(zero, fabs(d)); }
-                    if (q < live) { ss += dd / (v / s[i].k); rowhi = fmax(rowhi, sqrt(dd / v) / 1e-3); }
+                    if (q < live) { ss += dd / (v / s[i].k); rowhi = fmax(rowhi, sqrt(dd / v) / 1e-3 / qr); }
                 }
-                const double r = sqrt(ss / ((double)live * s[i].k)) / 1e-3; lo = fmin(lo, r); hi = fmax(hi, r);
+                const double r = sqrt(ss / ((double)live * s[i].k)) / 1e-3 / qr; lo = fmin(lo, r); hi = fmax(hi, r);
             }
         }
-        printf("normuon kind %d: RMS of step / (lr x row sigma) in [%.6f, %.6f] over %d matrices x %d steps; largest row step / (lr x row norm) %.3f; zero rows moved %.1e\n", kind, lo, hi, NSM - 1, kind == 1 ? 3 : 1, rowhi, zero);
-        CHECK(lo > 0.9999 && hi < 1.0001 && zero == 0 && rowhi < 3, "NorMuon's relative step off the target");
+        printf("normuon kind %d: RMS of step / (lr x q x row sigma) in [%.6f, %.6f] over %d matrices x %d steps, q in [%.4f, %.4f]; largest row step / (lr x q x row norm) %.3f; zero rows moved %.1e\n", kind, lo, hi, NSM - 1, kind == 1 ? 3 : 1, qlo, qhi, rowhi, zero);
+        CHECK(lo > 0.9998 && hi < 1.0002 && zero == 0 && rowhi < 3, "NorMuon's relative step off the target");
         opt_close(o);
     }
-    free(p); free(e); free(g); free(p0);
+    free(p); free(e); free(g); free(p0); free(mr);
     return bad;
 }
 ULTRA_TEST(opt_normuon);
@@ -675,9 +695,13 @@ static int test_opt_admctl(void)
 ULTRA_TEST(opt_admctl);
 
 /* kind 2 end to end on one 64 x 1728 matrix and an Adam run: a constant gradient (a straight drift) drives the online kappa to its
-   clamp and DoG's eta to its cap. Fresh white-noise gradients: the momentum makes the directions AR(~0.95) (true kappa 39, the
-   taper's estimate ~35); DoG's eta still climbs, as ufsm's AR(0.9) case did (1.65 x eta0 after 1500 updates): a kappa below the
-   truth has no fixed point (eta ~ sqrt(kappa_true / kappa_est) per doubling), so on pure noise eta sits at the cap. */
+   clamp and DoG's eta to its cap. Fresh white-noise gradients: the matrix's directions are AR(~0.95) (true kappa 39, the taper's
+   estimate ~35), the Adam run's AR(0.9) (true 19). The controllers pool every parameter's step per unit step size, and a matrix
+   element's is now sigma q (here 0.05 x 0.17) against the Adam run's ~0.2: this toy's 16 Adam probe samples outweigh its 1728
+   matrix samples, so kappa is the Adam run's (9.0 measured; 28.3 with the fixed 0.2 scale, when the matrix dominated). In the net
+   the two groups weigh about the same (matrices 2 q^2 per output row, gains and biases up to 1 each). DoG's eta still climbs, as
+   ufsm's AR(0.9) case did (1.65 x eta0 after 1500 updates): a kappa below the truth has no fixed point (eta ~
+   sqrt(kappa_true / kappa_est) per doubling), so on pure noise eta sits at the cap. */
 static int test_opt_adm(void)
 {
     int bad = 0; const opt_seg s[2] = {{1, 64, 1728, 0, 0}, {0, 0, 0, 64 * 1728, 1000}}; const size_t n = 64 * 1728 + 1000;
@@ -689,7 +713,7 @@ static int test_opt_adm(void)
         printf("adm %s: after 300 steps kappa %.2f (clamp %.0f), eta / eta0 %.3f (cap %.0f), cool f %g\n", noise ? "white noise" : "constant gradient", o->S[KAP], ad_kmax(MOM),
                o->S[ETA] / o->lr, DOGMAX, ad_cool_f(o->S));
         if (!noise) CHECK(o->S[KAP] > 0.95 * ad_kmax(MOM) && o->S[ETA] == DOGMAX * o->lr, "a drift should reach the kappa clamp and the eta cap");
-        else CHECK(o->S[KAP] > 15 && o->S[KAP] < 0.95 * ad_kmax(MOM) && o->S[ETA] <= DOGMAX * o->lr, "kappa on noise %.2f", o->S[KAP]);
+        else CHECK(o->S[KAP] > 5 && o->S[KAP] < 0.95 * ad_kmax(MOM) && o->S[ETA] <= DOGMAX * o->lr, "kappa on noise %.2f", o->S[KAP]);
         opt_close(o);
     }
     free(p); free(e); free(g);

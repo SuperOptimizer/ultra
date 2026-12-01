@@ -14,6 +14,7 @@ $(error no mcudahw at $(CUDA))
 endif
 DEPS   := libcurl libzstd blosc zlib
 CFLAGS := $(LIBC) -std=c23 -O3 -march=native -g -pthread -fno-math-errno -D_GNU_SOURCE -MMD -Isrc \
+          -DMCC_REV='"$(shell cat $(dir $(MCC))VERSION 2>/dev/null || echo unknown)"' \
           $(shell pkg-config --cflags $(DEPS)) -isystem $(CUDA)/include
 CUFLAGS := $(LIBC) -O3 -D_GNU_SOURCE -MMD -Isrc -isystem $(CUDA)/include -include $(CUDA)/include/mcuda_device.h \
           --cuda-arch=1200a --cuda-fast-math

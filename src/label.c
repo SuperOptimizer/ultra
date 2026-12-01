@@ -7,6 +7,7 @@
 #include "tiff.h"
 #include "zarr.h"
 #include <math.h>
+#include "fp.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -64,7 +65,7 @@ static double now(void)
 static float tri(const job *J, double z, double y, double x)
 {
     const int64_t *n = J->n;
-    if (!(z >= 0 && y >= 0 && x >= 0 && z <= n[0] - 1 && y <= n[1] - 1 && x <= n[2] - 1)) return 0;
+    if (!fp_isfinite(z) || !fp_isfinite(y) || !fp_isfinite(x) || z < 0 || y < 0 || x < 0 || z > n[0] - 1 || y > n[1] - 1 || x > n[2] - 1) return 0;
     int64_t z0 = (int64_t)z, y0 = (int64_t)y, x0 = (int64_t)x;
     int64_t z1 = z0 + (z0 < n[0] - 1), y1 = y0 + (y0 < n[1] - 1), x1 = x0 + (x0 < n[2] - 1);
     float fz = (float)(z - z0), fy = (float)(y - y0), fx = (float)(x - x0);
@@ -116,7 +117,7 @@ static int pn(const job *J, int r, int c, double P[3], double N[3], double *mm2)
     return 0;
 }
 
-static int fcmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+static int fcmp(const void *a, const void *b) { return fp_cmp(*(const float *)a, *(const float *)b); }
 static double median(float *v, size_t n)
 {
     qsort(v, n, sizeof *v, fcmp);
@@ -181,7 +182,7 @@ static double find_face(const job *J, const double P[3], const double N[3], int 
         for (int k = 0; k < 13; k++) s += gk[k] * raw[i + k - 6];
         g[i] = s;
     }
-    float iso = (float)J->iso, gmin = INFINITY, gmax = -INFINITY;
+    float iso = (float)J->iso, gmin = FLT_MAX, gmax = -FLT_MAX;
     for (int i = lo + 8 > 8 ? lo + 8 : 8; i <= hi - 10; i++) {
         if (g[i - 2] < iso && g[i - 1] < iso && g[i] >= iso && g[i + 1] >= iso && g[i + 2] >= iso && g[i + 3] >= iso)
             return -10 + 0.5 * (i - 1) + 0.5 * (iso - g[i - 1]) / (g[i] - g[i - 1]);
@@ -218,7 +219,7 @@ static void row(int r, void *u)
         S->n++, S->px += a, S->ink += ink * a, S->zb[zb][0] += a;
         int why;
         double tf = find_face(J, P, N, &why);
-        if (isnan(tf)) {
+        if (fp_isnan(tf)) {
             S->wpx[why] += a, S->wpx[0] += (why == NF_MASK && masked_at(J, P, N, 0)) * a, S->zb[zb][1] += a;
             continue;
         }
@@ -313,10 +314,10 @@ static void render_row(int i, void *u)
         uint8_t *o = R->img + ((size_t)i * R->w + j) * 3;
         double P[3], N[3], a;
         if (pn(J, r, c, P, N, &a)) continue;
-        double t0 = isnan(J->face[k]) ? 0 : J->face[k], s = 0;
+        double t0 = fp_isnan(J->face[k]) ? 0 : J->face[k], s = 0;
         for (int q = 1; q <= 4; q++) s += tri_at(J, P, N, t0 + 0.5 * q);
         uint8_t g = gray(s / 4);
-        if (J->msk[k] > 127 && isnan(J->face[k])) o[0] = o[1] = g / 2, o[2] = (uint8_t)(g / 2 + 100);
+        if (J->msk[k] > 127 && fp_isnan(J->face[k])) o[0] = o[1] = g / 2, o[2] = (uint8_t)(g / 2 + 100);
         else o[0] = o[1] = o[2] = g;
     }
 }
@@ -387,13 +388,13 @@ static int slices(const job *J, const char *base)
     for (int i = 0; i < h; i++)
         for (int j = 0; j < w; j++) {
             size_t k = (size_t)(4 * i + 2) * J->W + 4 * j + 2;
-            I[(size_t)(i + 1) * (w + 1) + j + 1] = (J->lab[k] > 127 && !isnan(J->face[k])) + I[(size_t)i * (w + 1) + j + 1] +
+            I[(size_t)(i + 1) * (w + 1) + j + 1] = (J->lab[k] > 127 && !fp_isnan(J->face[k])) + I[(size_t)i * (w + 1) + j + 1] +
                                                    I[(size_t)(i + 1) * (w + 1) + j] - I[(size_t)i * (w + 1) + j];
         }
     for (int i = 0; i + W <= h; i++)
         for (int j = 0; j + W <= w; j++) {
             int64_t s = I[(size_t)(i + W) * (w + 1) + j + W] - I[(size_t)i * (w + 1) + j + W] - I[(size_t)(i + W) * (w + 1) + j] + I[(size_t)i * (w + 1) + j];
-            if (s > best && !isnan(J->face[(size_t)(4 * (i + W / 2) + 2) * J->W + 4 * (j + W / 2) + 2])) best = s, bi = i + W / 2, bj = j + W / 2;
+            if (s > best && !fp_isnan(J->face[(size_t)(4 * (i + W / 2) + 2) * J->W + 4 * (j + W / 2) + 2])) best = s, bi = i + W / 2, bj = j + W / 2;
         }
     free(I);
     int64_t v[3] = {J->n[0] / 2, J->n[1] / 2, J->n[2] / 2};
@@ -552,16 +553,17 @@ static int label(int argc, char **argv)
     const int64_t *shape = zarr_shape(z);
     double um = zarr_voxel_um(z);
     J.um0 = um / (1 << level);
-    double mn3[3] = {INFINITY, INFINITY, INFINITY}, mx3[3] = {-INFINITY, -INFINITY, -INFINITY};
+    double mn3[3] = {DBL_MAX, DBL_MAX, DBL_MAX}, mx3[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
     for (size_t i = 0; i < (size_t)gw * gh; i++)
         for (int d = 0; d < 3 && g[0][i] >= 0 && g[1][i] >= 0 && g[2][i] >= 0; d++) {
             double v = (g[2 - d][i] + 0.5) / (1 << level) - 0.5;
             mn3[d] = v < mn3[d] ? v : mn3[d], mx3[d] = v > mx3[d] ? v : mx3[d];
         }
     for (int d = 0; d < 3; d++) {
-        int64_t a = (int64_t)floor(mn3[d]) - MARGIN, b = (int64_t)ceil(mx3[d]) + MARGIN + 1;
+        const int none = mn3[d] > mx3[d];   /* no mesh point in the volume: the seeds are as they were, and not cast */
+        int64_t a = none ? 0 : (int64_t)floor(mn3[d]) - MARGIN, b = none ? 0 : (int64_t)ceil(mx3[d]) + MARGIN + 1;
         a = a < 0 ? 0 : a, b = b > shape[d] ? shape[d] : b;
-        if (!(um > 0) || b <= a) {
+        if (um <= 0 || b <= a) {
             fprintf(stderr, "label: the mesh misses %s (or no voxel size)\n", p);
             return 1;
         }
@@ -733,7 +735,8 @@ static int target_of(const char *normp, const char *source, norm_scan *ns)
         fprintf(stderr, "target: cannot read the measurement %s\n", normp);
         return 1;
     }
-    if (!isfinite(ns->tvoid) || !(ns->pap > ns->air) || !(ns->noise > 0) || !(ns->blur > 0)) {
+    if (!fp_isfinite(ns->tvoid) || !fp_isfinite(ns->air) || !fp_isfinite(ns->pap) || !fp_isfinite(ns->noise) || !fp_isfinite(ns->blur) ||   /* NaN: not measured */
+        ns->pap <= ns->air || ns->noise <= 0 || ns->blur <= 0 || ns->tvoid < 0 || ns->tvoid > 255) {
         fprintf(stderr, "target: %s has no air/papyrus valley (T_void) or no levels; this scan cannot be a training sample yet\n", normp);
         return 1;
     }
@@ -898,7 +901,7 @@ int test_label(void)
                 double P[3], N[3], a;
                 if (pn(&J, r, c, P, N, &a)) continue;
                 int k;
-                n++, found += !isnan(find_face(&J, P, N, &k)), mk += k == NF_MASK;
+                n++, found += !fp_isnan(find_face(&J, P, N, &k)), mk += k == NF_MASK;
             }
         printf("label test, mask %s: faces %d / %d, profiles touching the mask %d\n", cs ? "sd > 6" : "sd < -1", found, n, mk);
         bad |= mk != n || found != (cs ? n : 0);

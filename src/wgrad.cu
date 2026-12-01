@@ -1,4 +1,4 @@
-/* Weight gradient: a pre-pass re-blocks gy and the three x-shifted views of relu(x) from voxel-major MX4 into per-(channel,
+/* Weight gradient, one slab of output planes at a time (the workspace holds a slab, not the window): a pre-pass re-blocks gy and the three x-shifted views of relu(x) from voxel-major MX4 into per-(channel,
    32 x of an output row) MX4 blocks (the operand quantisation of NETSPEC 3), then a GEMM over those blocks with m16n8k64 mxf4
    MMAs: K = two blocks, A = gy (16 co), B = x (8 ci). One block of 9 warps per SM (per (ci, co) block pair) walks a fixed set of
    row pairs; warp (kz, ky) accumulates the three kx taps of 32 co x 32 ci, its operands staged by cp.async two K-steps deep.
@@ -8,7 +8,7 @@
 #include "mx.cuh"
 #include <cuda_runtime_api.h>
 
-enum { NCH = 256, GBR = 256, SEG = 64, WST = 5120 };
+enum { NCH = 256, GBR = 256, SEG = 64, WST = 5120, SLAB = 48 };
 
 /* Operand tensor: per block b = R nxb + xb (R = z H + y) and 32 channels, 512 B: word w (values 32 xb + 8 w ..) of channel c at
    word ((c & 7) 4 + w) 4 + (c >> 3), so lane (g, t) of an MMA reads channels g, g + 8, g + 16, g + 24 of word t as one uint4;
@@ -23,16 +23,20 @@ __device__ __forceinline__ void cp_async4(void *s, const void *g, bool ok)
    shifts are decoded once into fp32 smem ([x][33]); warp 0 writes gy block j, warps 1 .. 3 the x views kx = 0 .. 2 (shift kx - 1)
    of x block j. Value i of block xb = u[R][32 xb + i + shift] (0 past W or outside), relu'd for x when relu. gy: exact SR with word
    w keyed ((c D + z) H + y) W + 32 xb + 8 w, and the segment sum into gbp[R nseg + seg][c]; x: RN */
-__global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, int co, const uint8_t *__restrict__ x, int ci, int D, int H, int W, int relu,
-                                              uint32_t seed, uint8_t *__restrict__ gq, uint8_t *__restrict__ xq, double *__restrict__ gbp)
+__global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, int co, const uint8_t *__restrict__ x, const uint8_t *__restrict__ x1, int xh,
+                                              int ci, int D, int H, int W, int relu,
+                                              uint32_t seed, int zx, int Dx, int zg, int Dg, uint8_t *__restrict__ gq, uint8_t *__restrict__ xq,
+                                              double *__restrict__ gbp)
 {
+    /* the workspace holds planes zx .. zx + Dx - 1 (row Rl of it = row R of the window); gy only of planes zg .. zg + Dg - 1 */
     extern __shared__ float fs[];
-    const int nseg = (W + SEG - 1) / SEG, R = blockIdx.x / nseg, sg = blockIdx.x - R * nseg, x0 = sg * SEG, j = blockIdx.y;
+    const int nseg = (W + SEG - 1) / SEG, Rl = blockIdx.x / nseg, R = Rl + zx * H, sg = blockIdx.x - Rl * nseg, x0 = sg * SEG, j = blockIdx.y;
     const int nbo = co / 32, nbi = ci / 32, nxb = (W + 31) / 32, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const size_t V = (size_t)D * H * W, NB = (size_t)D * H * nxb, r0 = (size_t)R * W;
+    const int z = R / H, y = R - z * H;
+    const size_t V = (size_t)D * H * W, NB = (size_t)Dx * H * nxb, r0 = (size_t)R * W;
     /* slots of 32 fp32 at stride 33: gy voxel x0 + i at slot i, x voxel x0 - 1 + i at slot SEG + i (0 outside the window), then
        a zero slot */
-    const int ngy = j < nbo ? SEG : 0, nxx = j < nbi ? SEG + 2 : 0, zs = (2 * SEG + 2) * 33;
+    const int ngy = j < nbo && z >= zg && z < zg + Dg ? SEG : 0, nxx = j < nbi ? SEG + 2 : 0, zs = (2 * SEG + 2) * 33;
     if (threadIdx.x < 32) fs[zs + threadIdx.x] = 0.f;
     for (int i = threadIdx.x; i < ngy + nxx; i += 128) {
         const bool g = i < ngy;
@@ -43,10 +47,11 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
             for (int k = 0; k < 32; k++) f[k] = 0.f;
             continue;
         }
-        const uint8_t *t = g ? gy : x;
-        const size_t v = (size_t)j * V + r0 + xx;
+        const bool lo = g || j < xh;   /* x: blocks < xh in x, the rest a tensor of their own (x1) */
+        const uint8_t *t = g ? gy : lo ? x : x1;
+        const size_t v = (size_t)(lo ? j : j - xh) * V + r0 + xx;
         const uint4 q = __ldg((const uint4 *)(t + v * 16));
-        const float s = mx_scale(t[(size_t)(g ? nbo : nbi) * V * 16 + v]);
+        const float s = mx_scale(t[(size_t)(g ? nbo : lo ? xh : nbi - xh) * V * 16 + v]);
         const unsigned w[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
         for (int k = 0; k < 16; k++) {
@@ -63,7 +68,6 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
     const int xs = isg ? 0 : warp - 2, C = isg ? co : ci, c = j * 32 + lane;
     const int so = isg ? -x0 * 33 : (SEG - x0 + 1) * 33;
     uint8_t *o = isg ? gq : xq + (size_t)(warp - 1) * NB * ci * 17;
-    const int z = R / H, y = R - z * H;
     float sum = 0.f, cmp = 0.f;   /* the segment sum of gy as an fp32 TwoSum pair */
     for (int xb = x0 / 32; xb < nxb && xb < (x0 + SEG) / 32; xb++) {
         const int lim = W - 32 * xb;   /* values i >= lim are past W: the zero slot */
@@ -83,7 +87,7 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
         }
         const int e = mx_exp(__uint_as_float(am));
         const float m = exp2i(-e);
-        const size_t b = (size_t)R * nxb + xb;
+        const size_t b = (size_t)Rl * nxb + xb;
         unsigned *ow = (unsigned *)(o + (b * C + j * 32) * 16);
 #pragma unroll
         for (int k = 0; k < 4; k++) {
@@ -95,17 +99,18 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
         }
         o[NB * C * 16 + b * C + j * 32 + perm(lane)] = (uint8_t)(e + 127);
     }
-    if (isg) gbp[((size_t)R * nseg + sg) * co + c] = (double)sum + (double)cmp;
+    if (isg) gbp[((size_t)(R - zg * H) * nseg + sg) * co + c] = (double)sum + (double)cmp;
 }
 
 /* part[chunk][co blk][ci blk][27][32 ci][32 co] */
+/* D output planes, plane z of them = plane z + zo of the workspace's Dx */
 __global__ void __launch_bounds__(288, 1) wg_k(const uint8_t *__restrict__ gq, int Co, const uint8_t *__restrict__ xq, int C, int D, int H,
-                                               int nxb, int nch, float *__restrict__ part)
+                                               int nxb, int nch, int zo, int Dx, float *__restrict__ part)
 {
     extern __shared__ __align__(16) uint8_t wsm[];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int dz = warp / 3 - 1, dy = warp % 3 - 1, cbi = blockIdx.y, cbo = blockIdx.z;
-    const int NB = D * H * nxb;
+    const int NB = Dx * H * nxb;
     const uint8_t *ga = gq + cbo * 512 + lane * 16, *gs = gq + (size_t)NB * Co * 16 + cbo * 32 + g * 4;
     const uint8_t *xa[3], *xs[3];
 #pragma unroll
@@ -123,7 +128,7 @@ __global__ void __launch_bounds__(288, 1) wg_k(const uint8_t *__restrict__ gq, i
     };
     group();
     auto next = [&]() {   /* the input block of entry (z, y, xb) under this warp's (dz, dy), or -1; advance the entry */
-        const int zz = z + dz, yy = y + dy, b = zz >= 0 && zz < D && yy >= 0 && yy < H ? (zz * H + yy) * nxb + xb : -1;
+        const int zz = z + zo + dz, yy = y + dy, b = zz >= 0 && zz < Dx && yy >= 0 && yy < H ? (zz * H + yy) * nxb + xb : -1;
         if (++xb == nxb) { xb = 0; y++; }
         return b;
     };
@@ -132,7 +137,7 @@ __global__ void __launch_bounds__(288, 1) wg_k(const uint8_t *__restrict__ gq, i
     uint8_t *my = wsm + warp * 2 * WST;
     auto issue = [&](int st) {   /* the K-step of entries e, e + 1 of the group */
         const bool e1 = e + 1 < ne;
-        const int a0 = (z * H + y) * nxb + xb, b0 = next(), a1 = (z * H + y) * nxb + xb, b1 = e1 ? next() : -1;
+        const int a0 = ((z + zo) * H + y) * nxb + xb, b0 = next(), a1 = ((z + zo) * H + y) * nxb + xb, b1 = e1 ? next() : -1;
         uint8_t *q = my + st * WST;
         cp_async16(q + lane * 16, ga + (size_t)a0 * Co * 16, true);
         cp_async16(q + 512 + lane * 16, ga + (size_t)a1 * Co * 16, e1);
@@ -195,7 +200,7 @@ __global__ void __launch_bounds__(288, 1) wg_k(const uint8_t *__restrict__ gq, i
                     P[(warp * 3 + kx) * 1024 + (nt * 8 + 2 * t + (k & 1)) * 32 + m * 16 + g + 8 * (k >> 1)] = acc[kx][m][nt][k];
 }
 
-__global__ void wred_k(const float *__restrict__ part, int C, int Co, int nch, float *__restrict__ G)
+__global__ void wred_k(const float *__restrict__ part, int C, int Co, int nch, int add, float *__restrict__ G)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 27 * C * Co) return;
@@ -203,7 +208,7 @@ __global__ void wred_k(const float *__restrict__ part, int C, int Co, int nch, f
     const size_t o = (((size_t)(co / 32) * nbi + ci / 32) * 27 + tp) * 1024 + (ci % 32) * 32 + co % 32, st = (size_t)nbo * nbi * 27 * 1024;
     float s = 0.f;
     for (int k = 0; k < nch; k++) s += part[o + k * st];
-    G[i] = s;
+    G[i] = add ? G[i] + s : s;
 }
 /* gbq[j][c] = sum of rows j GBR .. j GBR + GBR - 1; then gb[c] = sum over j (32 channels per block) */
 __global__ void gbr_k(const double *__restrict__ gbp, int Co, int rows, double *__restrict__ gbq)
@@ -213,16 +218,14 @@ __global__ void gbr_k(const double *__restrict__ gbp, int Co, int rows, double *
     for (int r = j * GBR; r < rows && r < (j + 1) * GBR; r++) s += gbp[(size_t)r * Co + c];
     gbq[(size_t)j * Co + c] = s;
 }
-__global__ void gbs_k(const double *__restrict__ gbq, int Co, int nj, double *__restrict__ gb)
+__global__ void gbs_k(const double *__restrict__ gbq, int Co, int nj, int add, double *__restrict__ gb)
 {
     const int c = blockIdx.x * 32 + threadIdx.x;
     double s = 0;
     for (int j = 0; j < nj; j++) s += gbq[(size_t)j * Co + c];
-    gb[c] = s;
+    gb[c] = add ? gb[c] + s : s;
 }
 
-static size_t nblk(const int n[3]) { return (size_t)n[0] * n[1] * ((n[2] + 31) / 32); }
-static size_t nsegs(const int n[3]) { return (size_t)n[0] * n[1] * ((n[2] + SEG - 1) / SEG); }   /* gy segment sums */
 /* blocks of the GEMM per (ci, co) block pair: one wave over the SMs (fixed per device model), at most NCH partials in all
    unless there are more pairs than that */
 static int nchunk(int ci, int co)
@@ -234,40 +237,72 @@ static int nchunk(int ci, int co)
     const int p = ci / 32 * (co / 32), k = (nsm[dev] < NCH ? nsm[dev] : NCH) / p;
     return k < 1 ? 1 : k;
 }
-typedef struct { uint8_t *gq, *xq; double *gbp, *gbq; float *part; } wsp;
-static wsp split(void *ws, int ci, int co, const int n[3])
+/* Slabs: at most SLAB output planes each, the workspace holding them and one input plane either side (prepared again by the
+   next slab: 2 / SLAB more pre-pass work). Measured, training step at 256^3 on a PRO 6000 slice: one slab 340 ms, 96 planes 343,
+   48 planes 341 - 346, 24 planes 348; the weight gradients alone at 288^3: 11 planes + 4 %, 5 planes + 15 % */
+typedef struct { int ns, Dg, Dx; size_t NB, rows; } slabs;   /* count, output planes, workspace planes, their blocks and gy segments */
+static slabs plan(int ci, int co, const int n[3])
 {
-    const size_t NB = nblk(n), rows = nsegs(n);
+    (void)ci; (void)co;
+    slabs p;
+    p.ns = (n[0] + SLAB - 1) / SLAB;
+    p.Dg = (n[0] + p.ns - 1) / p.ns;
+    p.Dx = p.Dg + 2 < n[0] ? p.Dg + 2 : n[0];
+    p.NB = (size_t)p.Dx * n[1] * ((n[2] + 31) / 32);
+    p.rows = (size_t)p.Dg * n[1] * ((n[2] + SEG - 1) / SEG);
+    return p;
+}
+typedef struct { uint8_t *gq, *xq; double *gbp, *gbq; float *part; } wsp;
+static wsp split(void *ws, int ci, int co, const slabs *p)
+{
     wsp w;
     w.gq = (uint8_t *)ws;
-    w.xq = w.gq + ((NB * co * 17 + 255) & ~(size_t)255);
-    w.gbp = (double *)(w.xq + ((3 * NB * ci * 17 + 255) & ~(size_t)255));
-    w.gbq = w.gbp + rows * co;
-    w.part = (float *)(w.gbq + (rows + GBR - 1) / GBR * co);
+    w.xq = w.gq + ((p->NB * co * 17 + 255) & ~(size_t)255);
+    w.gbp = (double *)(w.xq + ((3 * p->NB * ci * 17 + 255) & ~(size_t)255));
+    w.gbq = w.gbp + p->rows * co;
+    w.part = (float *)(w.gbq + (p->rows + GBR - 1) / GBR * co);
     return w;
 }
+/* slab s: output planes zg .. zg + Dg - 1, workspace planes zx .. zx + Dx - 1 */
+static void slab(const slabs *p, const int n[3], int s, int *zg, int *Dg, int *zx, int *Dx)
+{
+    *zg = s * p->Dg;
+    *Dg = *zg + p->Dg < n[0] ? p->Dg : n[0] - *zg;
+    *zx = *zg ? *zg - 1 : 0;
+    *Dx = (*zg + *Dg + 1 < n[0] ? *zg + *Dg + 1 : n[0]) - *zx;
+}
+ULTRA_C int wgrad_slabs(int ci, int co, const int n[3]) { return plan(ci, co, n).ns; }
 ULTRA_C size_t wgrad_ws(int ci, int co, const int n[3])
 {
-    const size_t NB = nblk(n), rows = nsegs(n), p = (size_t)(ci / 32) * (co / 32);
-    return NB * co * 17 + 3 * NB * ci * 17 + (rows + (rows + GBR - 1) / GBR) * co * 8 + (p > NCH ? p : NCH) * 27 * 4096 + 1024;
+    const slabs q = plan(ci, co, n);
+    const size_t p = (size_t)(ci / 32) * (co / 32);
+    return q.NB * co * 17 + 3 * q.NB * ci * 17 + (q.rows + (q.rows + GBR - 1) / GBR) * co * 8 + (p > NCH ? p : NCH) * 27 * 4096 + 1024;
 }
-ULTRA_C void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, int ci, int relu, const int n[3], uint32_t seed, void *ws)
+ULTRA_C void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
+                        void *ws, int s)
 {
-    const wsp w = split(ws, ci, co, n);
-    prep_k<<<dim3((unsigned)nsegs(n), (unsigned)(co > ci ? co / 32 : ci / 32)), 128, ((2 * SEG + 2) * 33 + 32) * 4>>>(
-        gy, co, x, ci, n[0], n[1], n[2], relu, seed, w.gq, w.xq, w.gbp);
+    const slabs p = plan(ci, co, n);
+    const wsp w = split(ws, ci, co, &p);
+    int zg, Dg, zx, Dx;
+    slab(&p, n, s, &zg, &Dg, &zx, &Dx);
+    prep_k<<<dim3((unsigned)(Dx * n[1] * ((n[2] + SEG - 1) / SEG)), (unsigned)(co > ci ? co / 32 : ci / 32)), 128, ((2 * SEG + 2) * 33 + 32) * 4>>>(
+        gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp);
 }
-ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb)
+ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s)
 {
-    const int D = n[0], H = n[1], rows = (int)nsegs(n), nj = (rows + GBR - 1) / GBR, nch = nchunk(ci, co);
-    const wsp w = split(ws, ci, co, n);
+    const slabs p = plan(ci, co, n);
+    const wsp w = split(ws, ci, co, &p);
+    int zg, Dg, zx, Dx;
+    slab(&p, n, s, &zg, &Dg, &zx, &Dx);
+    const int H = n[1], rows = Dg * H * ((n[2] + SEG - 1) / SEG), nj = (rows + GBR - 1) / GBR, nch = nchunk(ci, co);
     static int attr[64];
     int dev;
     GPU_CK(cudaGetDevice(&dev));
     if (!attr[dev]) GPU_CK(cudaFuncSetAttribute((const void *)wg_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 18 * WST));
     attr[dev] = 1;
-    wg_k<<<dim3((unsigned)nch, (unsigned)(ci / 32), (unsigned)(co / 32)), 288, 18 * WST>>>(w.gq, co, w.xq, ci, D, H, (n[2] + 31) / 32, nch, w.part);
-    wred_k<<<(unsigned)((27 * ci * co + 255) / 256), 256>>>(w.part, ci, co, nch, G);
+    wg_k<<<dim3((unsigned)nch, (unsigned)(ci / 32), (unsigned)(co / 32)), 288, 18 * WST>>>(w.gq, co, w.xq, ci, Dg, H, (n[2] + 31) / 32, nch, zg - zx, Dx,
+                                                                                         w.part);
+    wred_k<<<(unsigned)((27 * ci * co + 255) / 256), 256>>>(w.part, ci, co, nch, s > 0, G);
     gbr_k<<<dim3((unsigned)nj, (unsigned)(co / 32)), 32>>>(w.gbp, co, rows, w.gbq);
-    gbs_k<<<(unsigned)(co / 32), 32>>>(w.gbq, co, nj, gb);
+    gbs_k<<<(unsigned)(co / 32), 32>>>(w.gbq, co, nj, s > 0, gb);
 }

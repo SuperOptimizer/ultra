@@ -3,6 +3,7 @@
 #include "data.h"
 #include "label.h"
 #include <math.h>
+#include "fp.h"
 #include <stdlib.h>
 #include <string.h>
 

@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <ftw.h>
 #include <math.h>
+#include "fp.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,8 +174,8 @@ static double esf_width(const double *sum, const double *cnt, double cmin)
     double e[NBIN], a = 0, p = 0;
     int na = 0, np = 0;
     for (int i = 0; i < NBIN; i++) e[i] = cnt[i] >= cmin ? sum[i] / cnt[i] : NAN;
-    for (int i = 0; i < 5; i++) na += !isnan(e[i]), a += isnan(e[i]) ? 0 : e[i];
-    for (int i = 13; i < 16; i++) np += !isnan(e[i]), p += isnan(e[i]) ? 0 : e[i];
+    for (int i = 0; i < 5; i++) na += !fp_isnan(e[i]), a += fp_isnan(e[i]) ? 0 : e[i];
+    for (int i = 13; i < 16; i++) np += !fp_isnan(e[i]), p += fp_isnan(e[i]) ? 0 : e[i];
     if (!na || !np || p / np - a / na < 10) return NAN;
     a /= na, p /= np;
     double c[2];
@@ -182,11 +183,12 @@ static double esf_width(const double *sum, const double *cnt, double cmin)
         double t = k ? 0.9 : 0.1;
         c[k] = NAN;
         for (int i = 7; i < 15; i++) {
+            if (fp_isnan(e[i]) || fp_isnan(e[i + 1])) continue;   /* a sparse bin: no crossing is read from it */
             double l = (e[i] - a) / (p - a), r = (e[i + 1] - a) / (p - a);
             if (l < t && t <= r) { c[k] = i + (t - l) / (r - l); break; }
         }
     }
-    return c[1] - c[0];
+    return fp_isnan(c[0]) || fp_isnan(c[1]) ? NAN : c[1] - c[0];
 }
 /* edge spread: mean grey by signed distance to the Otsu surface (1-voxel bins, air negative), 10-90 width as a Gaussian sigma (w / 2.563) */
 static double blur_of(const uint8_t *v, int T)
@@ -294,7 +296,7 @@ static void block_measure(const uint8_t *v, int T, bstat *s)
     free(air), free(pap), free(flat);
 }
 
-static int dcmp(const void *a, const void *b) { return (*(const double *)a > *(const double *)b) - (*(const double *)a < *(const double *)b); }
+static int dcmp(const void *a, const void *b) { return fp_cmp(*(const double *)a, *(const double *)b); }
 
 /* median and 1.4826 MAD of the finite values */
 static void robust(const double *x, int n, double *med, double *sd)
@@ -302,7 +304,7 @@ static void robust(const double *x, int n, double *med, double *sd)
     double *t = malloc(n * sizeof *t);
     int k = 0;
     for (int i = 0; i < n; i++)
-        if (isfinite(x[i])) t[k++] = x[i];
+        if (fp_isfinite(x[i])) t[k++] = x[i];
     qsort(t, k, sizeof *t, dcmp);
     *med = k ? t[k / 2] : NAN;
     for (int i = 0; i < k; i++) t[i] = fabs(t[i] - *med);
@@ -334,7 +336,7 @@ static void tsen(const double *x, const double *y, int n, double *slope, double 
     double *xs = malloc((n + 1) * sizeof *xs), *ys = malloc((n + 1) * sizeof *ys), *sl = malloc(((size_t)n * n / 2 + 1) * sizeof *sl), *r = malloc((n + 1) * sizeof *r);
     int m = 0, k = 0;
     for (int i = 0; i < n; i++)
-        if (isfinite(x[i]) && isfinite(y[i])) xs[m] = x[i], ys[m++] = y[i];
+        if (fp_isfinite(x[i]) && fp_isfinite(y[i])) xs[m] = x[i], ys[m++] = y[i];
     *slope = *se = NAN;
     if (m >= 8) {
         for (int i = 0; i < m; i++)
@@ -374,15 +376,15 @@ static void zanalyse(const double *z, const double *y, int n, double pmeta, zsta
 {
     double *x = malloc(n * sizeof *x), *zz = malloc(n * sizeof *zz), *r = malloc(n * sizeof *r);
     int m = 0;
-    double zmin = INFINITY, zmax = -INFINITY;
+    double zmin = DBL_MAX, zmax = -DBL_MAX;
     for (int i = 0; i < n; i++)
-        if (isfinite(y[i])) zmin = fmin(zmin, z[i]), zmax = fmax(zmax, z[i]);
+        if (fp_isfinite(y[i])) zmin = fmin(zmin, z[i]), zmax = fmax(zmax, z[i]);
     *o = (zstat){NAN, NAN, NAN, NAN, NAN, NAN, NAN};
     if (zmax > zmin) {
         double sl, se, a, sd;
         int k = 0;
         for (int i = 0; i < n; i++)
-            if (isfinite(y[i])) x[k] = (z[i] - zmin) / (zmax - zmin), zz[k] = z[i], r[k++] = y[i];
+            if (fp_isfinite(y[i])) x[k] = (z[i] - zmin) / (zmax - zmin), zz[k] = z[i], r[k++] = y[i];
         m = k;
         if (m >= 64) {
             double *yy = malloc(m * sizeof *yy);
@@ -446,10 +448,10 @@ static void measure(const uint8_t *blk, int nb, const int64_t (*org)[3], const g
     /* T_void of the scan: the valley of the pooled histogram (its spread: over the blocks) */
     double tvp = valley(h, o->T);
     o->nvalley = 0;
-    for (int i = 0; i < nb; i++) o->nvalley += isfinite(s[i].tv);
+    for (int i = 0; i < nb; i++) o->nvalley += fp_isfinite(s[i].tv);
     o->tv = tvp;
     o->vox = (double)nb * B * B * B, o->zeros = o->iso = o->sat = o->zblocks = o->satblocks = o->satmax = o->satrad = o->satsolid = o->satr = 0;
-    o->rmin = INFINITY, o->rmax = -INFINITY;
+    o->rmin = DBL_MAX, o->rmax = -DBL_MAX;
     for (int i = 0; i < nb; i++) {
         o->zeros += s[i].zeros, o->iso += s[i].iso, o->sat += s[i].sat, o->zblocks += s[i].zeros > 0, o->satblocks += s[i].sat > 0;
         o->satmax = fmax(o->satmax, s[i].satmax), o->satrad = fmax(o->satrad, s[i].satrad), o->satsolid += s[i].satsolid;
@@ -459,6 +461,7 @@ static void measure(const uint8_t *blk, int nb, const int64_t (*org)[3], const g
         ya[i] = s[i].air, yp[i] = s[i].pap;
     }
     o->satr = o->sat > 0 ? o->satr / o->sat : NAN;
+    if (o->rmin > o->rmax) o->rmin = o->rmax = NAN;   /* no block: no radius (null in the file) */
     tsen(r, ya, nb, &o->rad[0], &o->rad_se[0]);
     tsen(r, yp, nb, &o->rad[1], &o->rad_se[1]);
     free(x), free(r), free(ya), free(yp), free(s);
@@ -535,7 +538,7 @@ static void patch_one(int i, void *u)
     const int64_t *sh = zarr_shape(j->z);
     int64_t zl = j->zlo + (int64_t)((i + 0.5) * (double)(j->zspan - PZ) / NZP), best[3] = {-1, 0, 0};
     int fp = (B >> j->sh) + 1, step = fp / 2 > 0 ? fp / 2 : 1;
-    double bd = INFINITY;
+    double bd = DBL_MAX;
     j->zpos[i] = (double)((zl + PZ / 2) << j->level), j->pap[i] = j->air[i] = NAN;
     for (int64_t oy = 0; oy + B <= sh[1]; oy += (int64_t)step << j->sh)
         for (int64_t ox = 0; ox + B <= sh[2]; ox += (int64_t)step << j->sh) {
@@ -660,7 +663,7 @@ static int measure_store(const char *url, int level, const int64_t zr[2], const 
     zanalyse(zpos, air, NZP, R->period_meta, &R->zp[0]);
     zanalyse(zpos, pap, NZP, R->period_meta, &R->zp[1]);
     R->zvalid = 0;
-    for (int i = 0; i < NZP; i++) R->zvalid += isfinite(pap[i]) && isfinite(air[i]);
+    for (int i = 0; i < NZP; i++) R->zvalid += fp_isfinite(pap[i]) && fp_isfinite(air[i]);
     free(c);
     zarr_close(z), zarr_close(zc);
     return 0;
@@ -710,19 +713,22 @@ static int measure_cmd(const char *in, int level, const int64_t zr[2], const cha
 
 /* ---- export window ---- */
 
-uint8_t norm_window_u8(double f, double lo, double hi)
+/* The published formulas, to the bit: one IEEE division, one product, ties to even. FP_STRICT: fast-math would take the
+   division for a product with 1 / (hi - lo) in a loop over f, which moves the exact halves (and with them a grey level). */
+FP_STRICT uint8_t norm_window_u8(double f, double lo, double hi)
 {
+    if (fp_isnan(f)) return 0;
     double t = (f - lo) / (hi - lo);
-    if (!(t > 0)) return 0;     /* below the window, and NaN */
+    if (fp_isnan(t) || t <= 0) return 0;     /* below the window (and an empty window) */
     return (uint8_t)rint((t > 1 ? 1 : t) * 255);
 }
 
-void norm_window_u16(double lo, double hi, double dmin, double dmax, int *u0, int *u1)
+FP_STRICT void norm_window_u16(double lo, double hi, double dmin, double dmax, int *u0, int *u1)
 {
     *u0 = (int)rint((lo - dmin) / (dmax - dmin) * 65535), *u1 = (int)rint((hi - dmin) / (dmax - dmin) * 65535);
 }
 
-void norm_rewindow(double lo, double hi, double lo2, double hi2, uint8_t lut[256])
+FP_STRICT void norm_rewindow(double lo, double hi, double lo2, double hi2, uint8_t lut[256])
 {
     lut[0] = 0;
     for (int v = 1; v < 256; v++) {
@@ -744,7 +750,7 @@ int norm_meta(const char *path, norm_win *w)
     w->dmin = json_num(json_get(c, "dataset_used_min"), NAN), w->dmax = json_num(json_get(c, "dataset_used_max"), NAN);
     w->zstep = json_num(json_get(a, "z_step"), 0), w->nb_scans = json_num(json_get(a, "nb_scans"), 0);
     json_free(j);
-    return isfinite(w->lo) && isfinite(w->hi) && w->hi > w->lo ? 0 : -1;
+    return fp_isfinite(w->lo) && fp_isfinite(w->hi) && w->hi > w->lo ? 0 : -1;
 }
 
 /* ---- recipe maths ---- */
@@ -776,7 +782,8 @@ int norm_load(const char *path, norm_scan *s)
     s->zeros_iso = json_num(json_path(j, "zeros.isolated"), NAN), s->sat = json_num(json_path(j, "sat.n255"), NAN);
     s->sat_blocks = json_num(json_path(j, "sat.blocks"), NAN), s->sat_largest = json_num(json_path(j, "sat.largest"), NAN), s->sat_rmax = json_num(json_path(j, "sat.rmax"), NAN);
     s->sat_solid = json_num(json_path(j, "sat.solid"), NAN), s->sat_r = json_num(json_path(j, "sat.r"), NAN);
-    s->sat_l5 = 1e6 * json_num(json_path(j, "sat.l5_ge250"), NAN) / json_num(json_path(j, "sat.l5_voxels"), NAN), s->sat_l5_r = json_num(json_path(j, "sat.l5_r"), NAN);
+    const double l5n = json_num(json_path(j, "sat.l5_ge250"), NAN), l5v = json_num(json_path(j, "sat.l5_voxels"), NAN);
+    s->sat_l5 = fp_isfinite(l5n) && fp_isfinite(l5v) && l5v > 0 ? 1e6 * l5n / l5v : NAN, s->sat_l5_r = json_num(json_path(j, "sat.l5_r"), NAN);
     s->rad[0] = json_num(json_path(j, "radial.air"), NAN), s->rad_se[0] = json_num(json_path(j, "radial.air_se"), NAN);
     s->rad[1] = json_num(json_path(j, "radial.pap"), NAN), s->rad_se[1] = json_num(json_path(j, "radial.pap_se"), NAN);
     s->period_meta = json_num(json_path(j, "z.period_meta"), 0);
@@ -791,7 +798,7 @@ int norm_load(const char *path, norm_scan *s)
         snprintf(q, sizeof q, "%speriod", p), s->band_period = json_num(json_path(j, q), NAN);
     }
     json_free(j);
-    return s->level_um > 0 && isfinite(s->air) && isfinite(s->pap) && isfinite(w->lo) && isfinite(w->hi) ? 0 : -1;
+    return s->level_um > 0 && fp_isfinite(s->air) && fp_isfinite(s->pap) && fp_isfinite(w->lo) && fp_isfinite(w->hi) ? 0 : -1;
 }
 
 static int eval_recipe(const norm_scan *s)
@@ -807,15 +814,15 @@ void norm_target(const norm_scan *e, int n, double um, norm_recipe *t, norm_jitt
     double *o[4] = {&t->air, &t->pap, &t->noise, &t->blur};
     t->um = um;
     for (int f = 0; f < 4; f++) {
-        double lo = INFINITY, hi = -INFINITY;
+        double lo = DBL_MAX, hi = -DBL_MAX;
         k = 0;
         for (int i = 0; i < n && k < 13; i++) {
             double x = f == 0 ? e[i].air : f == 1 ? e[i].pap : f == 2 ? e[i].noise : e[i].blur;
-            lo = fmin(lo, x), hi = fmax(hi, x);
+            if (fp_isfinite(x)) lo = fmin(lo, x), hi = fmax(hi, x);   /* a scan without this measure is not in the range */
             if (um == 0 || fabs(e[i].um - um) < 0.01 * um) v[k++] = x;
         }
         robust(v, k, o[f], &sd);
-        *r[f] = (norm_range){lo, hi};
+        *r[f] = lo <= hi ? (norm_range){lo, hi} : (norm_range){NAN, NAN};   /* no scan has it */
     }
 }
 
@@ -827,9 +834,10 @@ void norm_map(const norm_scan *s, const norm_recipe *t, uint8_t lut[256], double
     norm_rewindow(s->win.lo, s->win.hi, NORM_LO, NORM_HI, lut);
     double g = (s->win.hi - s->win.lo) / (NORM_HI - NORM_LO), r = t->um / s->level_um;   /* u8 grey levels scale by g */
     double bs = pow(s->blur * s->level_um, 2) + (r > 1 ? (t->um * t->um - s->level_um * s->level_um) / 12 : 0);
-    *xb = sqrt(fmax(pow(t->blur * t->um, 2) - bs, 0)) / t->um;
-    double ns = g * s->noise / (r > 1 ? pow(r, 1.5) : 1);
-    *xn = sqrt(fmax(t->noise * t->noise - ns * ns, 0));
+    double db = pow(t->blur * t->um, 2) - bs;
+    *xb = fp_isfinite(db) && db > 0 ? sqrt(db) / t->um : 0;   /* nothing to add when either side has no blur measured */
+    double ns = g * s->noise / (r > 1 ? pow(r, 1.5) : 1), dn = t->noise * t->noise - ns * ns;
+    *xn = fp_isfinite(dn) && dn > 0 ? sqrt(dn) : 0;
 }
 
 /* ---- ultra norm --table DIR ---- */
@@ -863,7 +871,7 @@ static void range_row(const char *name, const double *x, int n, const char *unit
     double *t = malloc(n * sizeof *t), med, sd;
     int k = 0;
     for (int i = 0; i < n; i++)
-        if (isfinite(x[i])) t[k++] = x[i];
+        if (fp_isfinite(x[i])) t[k++] = x[i];
     robust(t, k, &med, &sd);
     qsort(t, k, sizeof *t, dcmp);
     if (k) printf("| %s | %s | %d | %.4g | %.4g | %.4g (%.3g) | %.4g | %.4g |\n", name, unit, k, t[0], t[(int)(0.1 * (k - 1) + 0.5)], med, sd, t[(int)(0.9 * (k - 1) + 0.5)], t[k - 1]);
@@ -875,18 +883,20 @@ static void ranges(const norm_scan *s, int n)
     double *x = malloc(n * sizeof *x);
     printf("| measure | unit | scans | min | 10 % | median (sd) | 90 % | max |\n|---|---|---|---|---|---|---|---|\n");
 #define ROW(name, unit, expr) do { for (int i = 0; i < n; i++) x[i] = (expr); range_row(name, x, n, unit); } while (0)
+/* a row computed from two measures: only where the scan has both (nothing is computed from a missing one) */
+#define ROW2(name, unit, a, b, expr) do { for (int i = 0; i < n; i++) x[i] = fp_isfinite(a) && fp_isfinite(b) ? (expr) : NAN; range_row(name, x, n, unit); } while (0)
     ROW("air level", "u8", s[i].air);
     ROW("papyrus level", "u8", s[i].pap);
-    ROW("papyrus - air", "u8", s[i].pap - s[i].air);
+    ROW2("papyrus - air", "u8", s[i].pap, s[i].air, s[i].pap - s[i].air);
     ROW("T_void", "u8", s[i].tvoid);
     ROW("T_void spread over blocks", "u8", s[i].tvoid_sd);
     ROW("noise sigma", "u8", s[i].noise);
     ROW("edge blur sigma", "voxels", s[i].blur);
-    ROW("exact-0 voxels, no other exact-0 within 3 voxels", "per 1e6 voxels", 1e6 * s[i].zeros_iso / s[i].vox);
-    ROW("exact-0 voxels, any", "per 1e6 voxels", 1e6 * s[i].zeros / s[i].vox);
-    ROW("voxels = 255", "per 1e6 voxels", 1e6 * s[i].sat / s[i].vox);
+    ROW2("exact-0 voxels, no other exact-0 within 3 voxels", "per 1e6 voxels", s[i].zeros_iso, s[i].vox, 1e6 * s[i].zeros_iso / s[i].vox);
+    ROW2("exact-0 voxels, any", "per 1e6 voxels", s[i].zeros, s[i].vox, 1e6 * s[i].zeros / s[i].vox);
+    ROW2("voxels = 255", "per 1e6 voxels", s[i].sat, s[i].vox, 1e6 * s[i].sat / s[i].vox);
     ROW("level-5 voxels >= 250 (solid bodies >= 32 voxels across)", "per 1e6 voxels", s[i].sat_l5);
-    ROW("voxels = 255 in solid bodies (inscribed radius >= 3)", "per 1e6 voxels", 1e6 * s[i].sat_solid / s[i].vox);
+    ROW2("voxels = 255 in solid bodies (inscribed radius >= 3)", "per 1e6 voxels", s[i].sat_solid, s[i].vox, 1e6 * s[i].sat_solid / s[i].vox);
     ROW("radial change of air, axis to r = 1", "u8", s[i].rad[0]);
     ROW("radial change of papyrus, axis to r = 1", "u8", s[i].rad[1]);
     ROW("z drift of air over the scan", "u8", s[i].zdrift[0]);
@@ -895,9 +905,9 @@ static void ranges(const norm_scan *s, int n)
     ROW("z sd of papyrus about the trend", "u8", s[i].zsd[1]);
     ROW("z band amplitude, air (strongest period)", "u8", s[i].band[0]);
     ROW("z band amplitude, papyrus (strongest period)", "u8", s[i].band[1]);
-    ROW("z band amplitude / floor, papyrus", "ratio", s[i].band[1] / s[i].band_floor[1]);
+    ROW2("z band amplitude / floor, papyrus", "ratio", s[i].band[1], s[i].band_floor[1], s[i].band[1] / s[i].band_floor[1]);
     ROW("z band amplitude at the z_step period, papyrus", "u8", s[i].band_meta[1]);
-    ROW("z band amplitude at the z_step period / floor, papyrus", "ratio", s[i].band_meta[1] / s[i].band_floor[1]);
+    ROW2("z band amplitude at the z_step period / floor, papyrus", "ratio", s[i].band_meta[1], s[i].band_floor[1], s[i].band_meta[1] / s[i].band_floor[1]);
     free(x);
 #undef ROW
 }
@@ -970,7 +980,7 @@ static int table_cmd(const char *dir)
         const norm_win *w = &s[i].win;
         norm_rewindow(w->lo, w->hi, NORM_LO, NORM_HI, lut);
         const norm_recipe *tg = &t;
-        int has = isfinite(w->dmin) && isfinite(w->dmax);
+        int has = fp_isfinite(w->dmin) && fp_isfinite(w->dmax);
         if (has) norm_window_u16(w->lo, w->hi, w->dmin, w->dmax, &u0, &u1);
         printf("| %.*s | %g | %g | %g..%g | %d..%d | ", l, p, s[i].um, s[i].kev, w->lo, w->hi, w->u0, w->u1);
         if (has) printf("%d..%d%s", u0, u1, u0 == w->u0 && u1 == w->u1 ? "" : " DIFF");
@@ -1065,7 +1075,7 @@ int test_norm_synth(void)
     printf("synthetic air %.2f papyrus %.2f noise %.3f (3.0) blur %.3f (%.1f) T %d T_void %.0f (100) zeros %.0f\n", m.air, m.pap, m.noise, m.blur, sb, m.T, m.tv, m.zeros);
     free(blk);
     int bad = fabs(m.air - 55) > 1 || fabs(m.pap - 145) > 1 || fabs(m.noise - sn) > 0.15 * sn || fabs(m.blur - sb) > 0.2 * sb;
-    bad |= !(fabs(m.tv - 100) <= 6) || m.zeros != 0 || m.iso != 0 || m.sat != 0;   /* the valley of two peaks at 55 and 145 lies at their middle */
+    bad |= !fp_le(fabs(m.tv - 100), 6) || m.zeros != 0 || m.iso != 0 || m.sat != 0;   /* the valley of two peaks at 55 and 145 lies at their middle */
     if (bad) fprintf(stderr, "FAIL norm_synth: outside tolerance\n");
     return bad;
 }
@@ -1118,13 +1128,13 @@ int test_norm_trend(void)
     printf("tsen slope %.2f (20) se %.2f | drift %.2f (-8) sd %.2f band %.2f (5) period %.0f (4000) floor %.2f meta %.2f | noise only: band %.2f floor %.2f ratio %.1f\n", sl, se,
            a.drift, a.sd, a.band, a.period, a.floor, a.meta, b.band, b.floor, b.band / b.floor);
     int bad = fabs(sl - 20) > 3 * se + 0.1 || se > 0.5 || fabs(a.drift + 8) > 0.5 || fabs(a.band - 5) > 0.5 || fabs(a.period - 4000) > 120 || fabs(a.meta - 5) > 0.5;
-    bad |= !(a.band / a.floor > 6) || !(b.band / b.floor < 4) || !isnan(b.meta) || fabs(b.drift) > 0.5 || fabs(a.sd - 5.2) > 0.6;   /* sd about the trend: the sinusoid's 1.4826 MAD, 5 * 1.0 */
+    bad |= !fp_lt(6, a.band / a.floor) || !fp_lt(b.band / b.floor, 4) || !fp_isnan(b.meta) || fabs(b.drift) > 0.5 || fabs(a.sd - 5.2) > 0.6;   /* sd about the trend: the sinusoid's 1.4826 MAD, 5 * 1.0 */
     if (bad) fprintf(stderr, "FAIL norm_trend\n");
     return bad;
 }
 ULTRA_TEST(norm_trend);
 
-int test_norm_window(void)
+FP_STRICT int test_norm_window(void)   /* the test's own halves are exact only in IEEE arithmetic */
 {
     /* docs/SCANS.md: Paris 4 */
     int u0, u1, bad = 0;
@@ -1144,7 +1154,7 @@ int test_norm_window(void)
 }
 ULTRA_TEST(norm_window);
 
-int test_norm_lut(void)
+FP_STRICT int test_norm_lut(void)
 {
     uint8_t lut[256], id[256];
     int bad = 0;
@@ -1321,9 +1331,9 @@ int test_norm_store(void)
            "period %.0f (40) floor %.2f meta %.2f | iso %.2e (8.3e-5) sat %.0f\n",
            m->nb, m->air, m->pap, m->tv, mid, m->rad[0], m->rad[1], m->rad_se[1], R.zvalid, R.zp[0].drift, R.zp[1].drift, R.zp[1].band, R.zp[1].period, R.zp[1].floor,
            R.zp[1].meta, iso, m->sat);
-    int bad = !(m->nb >= 24) || fabs(m->tv - mid) > 8 || !(m->rad[1] > 11 && m->rad[1] < 21) || fabs(m->rad[0]) > 3 * m->rad_se[0] + 1 || R.zvalid < 128;
+    int bad = m->nb < 24 || !fp_le(fabs(m->tv - mid), 8) || !fp_lt(11, m->rad[1]) || !fp_lt(m->rad[1], 21) || !fp_le(fabs(m->rad[0]), 3 * m->rad_se[0] + 1) || R.zvalid < 128;
     bad |= fabs(R.zp[0].drift - 10) > 1.5 || fabs(R.zp[1].drift) > 2 || fabs(R.zp[1].band - 6) > 1.5 || fabs(R.zp[1].period - SBAND) > 4 || fabs(R.zp[1].meta - 6) > 1.5;
-    bad |= !(R.zp[1].band / R.zp[1].floor > 4) || fabs(iso / 8.34e-5 - 1) > 0.1;   /* 1e-4 less the cube-mates (7^3 * 1e-4) and the 3-voxel margin of each block, (122 / 128)^3 */
+    bad |= !fp_lt(4, R.zp[1].band / R.zp[1].floor) || !fp_le(fabs(iso / 8.34e-5 - 1), 0.1);   /* 1e-4 less the cube-mates (7^3 * 1e-4) and the 3-voxel margin of each block, (122 / 128)^3 */
     if (bad) fprintf(stderr, "FAIL norm_store: outside tolerance\n");
     return bad;
 }

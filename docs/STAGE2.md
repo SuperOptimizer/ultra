@@ -133,7 +133,7 @@ the canary, and the prototype rows.
 | 64³ windows, 3 labelled 64³ windows used whole | 32³ windows; the same 3 labelled 64³ windows, as random 32³ crops | CPU budget (about 2 h on 16 threads of a shared machine); keeps the labelled data |
 | 4 + 12 + 4 held-out windows | 8 + 96 + 8 at 32³ | about the same shifted voxel count |
 | teacher margin 8 | 4 | 12 % of B was gated at 32³ |
-| teacher = stage-1 EMA; `t*` and the measurements on it | the raw stage-1 weights | the EMA was 37-60 % random initialisation after a short stage 1 (its band AUC 0.53-0.60 against the raw 0.72-0.78 at 64³) |
+| teacher = stage-1 EMA; `t*` and the measurements on it | the raw stage-1 weights | the EMA was 37-60 % random initialisation after a short stage 1 (at step 500 of the 64³ run its band AUC was 0.56-0.60, the raw weights 0.72-0.78) |
 | wall clock from 4 + 4 steps, one arm after the other | 10 + 10 interleaved | measured factors ranged 1.9-3.5 on the loaded machine |
 | every core | 16 threads | the machine is shared |
 | `blur` buffer of side `M` | side `L` | the 64³ labelled windows overran it |
@@ -181,6 +181,88 @@ wall-clock factor noisy.
   and per seed.
 - **`emul2.log`:** the seconds of each run and the verdict line.
 
-## Results
+## Results (2026-12-01, `/vesuvius/ultra/runs/emul2-32`)
 
-RESULTS
+Run: `--seeds 3 --steps1 1000 --steps2 250 --every 250`, 16 threads on CPUs 16-31, under a 6 GB memory cap.
+- Peak RSS 3.1 GB.
+- Wall time 3 h 40 min, not the planned 2 h. Other jobs held the load average at 40-70, so the same step took 0.56-1.9 s
+  (control) and 1.4-5.6 s (mean teacher) depending on the hour.
+- The ctlB factor (2.03: 506 steps) was measured on seed 1 by interleaved timing and applied to all seeds. It is a
+  matched-cost control, not a literal one for seeds 2-3.
+
+### Kill measurement 1: pseudo-label precision over all material
+
+| seed | lab band AUC | t* (log p_ink) | band precision / recall at t* | **precision over shifted material** | material ≥ t* | pi0 (p_ink > 0.5) | pi on zero contrast |
+|---|---|---|---|---|---|---|---|
+| 1 | 0.779 | −0.045 | 0.846 / 0.20 | **0.0052** | 8.9 % | 36 % | 38 % |
+| 2 | 0.785 | −0.041 | 0.856 / 0.20 | **0.0043** | 10.6 % | 40 % | 41 % |
+| 3 | 0.765 | −0.050 | 0.833 / 0.20 | **0.0045** | 10.8 % | 39 % | 41 % |
+
+- Mean precision is **0.0047**, against a bar of 0.5. It is about twice the prevalence (0.24 %), and the AUC over the
+  shifted band is 0.61-0.63.
+- The teacher's pseudo-positives per window are the same on the zero-contrast domain as on the real shifted one: 815 / 818,
+  887 / 887 and 1196 / 1197. They come from sheet geometry, not from ink contrast.
+- No threshold reached 0.90 band precision at 20 % recall, so `t*` is the recall-0.20 point.
+- This is the red-team's B1 in its clearest form. Under NETSPEC 4, sheet interiors are `{papyrus, ink}` and so carry no
+  ink-vs-papyrus signal at all. The ink class weight (255 against papyrus 89.5) then leaves `p_ink > 0.5` on 36-40 % of
+  material.
+
+### Kill measurement 2: mean teacher against the matched-wall-clock control
+
+Raw weights at each arm's last step; paired differences, mean ± SE over 3 seeds (per seed in `summary.tsv`).
+
+| metric | mt − ctlB | mt − ctlA | neg − ctlA | ctlB − ctlA |
+|---|---|---|---|---|
+| **sh_auc_band (kill metric)** | **−0.0033 ± 0.0039** | −0.0007 ± 0.0027 | −0.0017 ± 0.0030 | +0.0027 ± 0.0014 |
+| sh_auc | +0.0035 ± 0.0040 | +0.0066 ± 0.0030 | +0.0058 ± 0.0032 | +0.0031 ± 0.0012 |
+| sh_ap (base 0.0042) | +0.00067 ± 0.00016 | +0.00066 ± 0.00017 | +0.00063 ± 0.00016 | −0.00001 ± 0.00002 |
+| pi (shifted) | −0.071 ± 0.014 | −0.068 ± 0.010 | −0.070 ± 0.009 | +0.003 ± 0.004 |
+| lab_auc_band (labelled domain) | **−0.028 ± 0.005** | −0.013 ± 0.007 | −0.012 ± 0.007 | +0.015 ± 0.003 |
+
+- The kill metric is a loss inside noise, not a gain of more than 2 SE. Per seed it is −0.011, +0.001 and +0.000.
+  EMA weights give −0.0013 ± 0.0010.
+- The zero-contrast arm `neg` does what `mt` does on every metric.
+  - mt − neg on `sh_auc_band`: +0.0011 ± 0.0005. On `sh_ap`: +0.00002.
+  - The small `sh_ap` gain and the 7-point drop in `pi` therefore come from pseudo-negatives teaching the student the
+    shifted domain's papyrus prior, not from ink.
+- The mean teacher costs 0.028 of held-out labelled band AUC against the matched control (more than 5 SE). It hurts the
+  domain that has labels.
+- The views are not a no-op (red-team C2). At the start of stage 2, teacher and student had the same weights, and 52-57 % of
+  gated voxels still differed by more than 0.1 in p_ink. That fell to about 50 % by the end. About 30 % of B is gated, with
+  about 930-1050 pseudo-positives per 32³ window.
+
+### Verdict
+
+**KILL. Both conditions fire.**
+- Precision over all material is 0.005, not ≥ 0.5.
+- The mean teacher does not beat the matched-wall-clock control: −0.003 ± 0.004.
+
+Do not build the prototype / DINO loss. On this evidence, the mean-teacher stage should not go into the real run either.
+Its only measurable effects are the same with the ink signal removed, and it costs labelled-domain AUC.
+
+### How far a 32³ synthetic result can be trusted
+
+**What transfers:**
+- **The precision failure is structural, not a matter of scale.** It follows from the target definition, which is the same
+  at any window size: material interiors are `{papyrus, ink}`, ink is class-weighted, and the threshold is calibrated on
+  band voxels. A real stage 1 trained under NETSPEC 4 will have the same blind spot in sheet interiors unless interiors get
+  negatives. The real-data check the red-team proposed (precision over all material of held-out fragment windows) is cheap
+  and should be run on the first real checkpoint.
+- **The `neg` = `mt` result is a clean negative control.** Whatever self-training did here did not use ink.
+
+**What does not transfer:**
+- **The network barely sees anything at this size.** A 32³ window drives the U-Net's 1/32 level to one voxel, and every
+  voxel is within 16 of a zero-padded border. The field of about 1,500 voxels is wasted, and the long-range context the
+  real design relies on (shift, detail-erase) is absent.
+- **The teacher is weak.** Labelled band AUC is 0.77-0.79 and shifted band AUC 0.61-0.63, after 1,000 steps on 3 windows.
+  A stronger teacher could pass the precision bar where this one cannot. But with interiors unconstrained, an AUC gain alone
+  would not get precision near 0.5 at 0.24 % prevalence.
+- **Stage 2 was short.** 250 steps at lr 1e-4 is about 1/40 of the planned 10,000-step real stage 2. The EMA teacher moved
+  only about 22 % of the way to the student. A slow-building effect cannot be excluded.
+- **The data is synthetic.** The generators, the domain shift and the 0.24 % prevalence are stand-ins. Absolute AUCs mean
+  nothing for scrolls; only the paired signs and the precision mechanism do.
+- **fp32, not fp4,** and AdamW, not the adaptive Muon of NETSPEC 6.
+
+Within those limits, the experiment answers "is there a cheap, visible gain that would justify building `dino_k`?" with no.
+It does not prove that self-training can never help on real scrolls. That would need a teacher that is precise over all
+material, which stage 1 does not currently train for.

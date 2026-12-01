@@ -45,7 +45,9 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
     unsigned sreg[NI];
     auto issue = [&](int c) {
         uint8_t *sx = sm + (c & 1) * BUF;
-        const uint8_t *xq = p.x + (size_t)c * V * 16, *xs = p.x + (size_t)nch * V * 16 + (size_t)c * V;
+        const int xh = p.xh ? p.xh : nch, cc = c < xh ? c : c - xh;   /* block cc of the part that holds input block c */
+        const uint8_t *xt = c < xh ? p.x : p.x1;
+        const uint8_t *xq = xt + (size_t)cc * V * 16, *xs = xt + (size_t)(c < xh ? xh : nch - xh) * V * 16 + (size_t)cc * V;
 #pragma unroll
         for (int k = 0; k < NI; k++) {
             if (off[k] == -2) continue;
@@ -130,6 +132,10 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
         const float4 b = p.bias ? __ldg((const float4 *)(p.bias + c0) + k) : make_float4(0.f, 0.f, 0.f, 0.f);
         bias[4 * k] = b.x; bias[4 * k + 1] = b.y; bias[4 * k + 2] = b.z; bias[4 * k + 3] = b.w;
     }
+    /* this block's part of the mask and of the output: its data and scale rows */
+    const int mh = p.mh ? p.mh : nbo, yh = p.yh ? p.yh : nbo, mcb = cb < mh ? cb : cb - mh, ycb = cb < yh ? cb : cb - yh;
+    const uint8_t *mk = (cb < mh ? p.mask : p.mask1) + (size_t)mcb * V * 16;
+    uint8_t *yt = (uint8_t *)(cb < yh ? p.y : p.y1), *yq = yt + (size_t)ycb * V * 16, *ys = yt + (size_t)(cb < yh ? yh : nbo - yh) * V * 16 + (size_t)ycb * V;
     int vv[4];   /* voxel of this lane's point in row r, -1 past the box */
     uint2 rq[4], mq[4];
     unsigned rs[4];
@@ -141,7 +147,7 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
         rq[r] = mq[r] = make_uint2(0u, 0u);
         rs[r] = 0u;
         if (vv[r] >= 0 && (E & 1)) { rq[r] = __ldg((const uint2 *)(p.res + row * 16) + qd); rs[r] = __ldg(p.res + (size_t)nbo * V * 16 + row); }
-        if (vv[r] >= 0 && (E & 2)) mq[r] = __ldg((const uint2 *)(p.mask + row * 16) + qd);
+        if (vv[r] >= 0 && (E & 2)) mq[r] = __ldg((const uint2 *)(mk + (size_t)vv[r] * 16) + qd);
     }
 #pragma unroll
     for (int r = 0; r < 4; r++) {
@@ -162,8 +168,9 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
         __syncwarp();
         const bool ok = vv[r] >= 0;
         if constexpr (E == 4) {
+            float *hy = (float *)p.y + (size_t)c0 * V + vv[r];   /* a running pointer: no multiply per store */
 #pragma unroll
-            for (int j = 0; j < 16; j++) if (ok && c0 + j < p.K) ((float *)p.y)[(c0 + j) * V + vv[r]] = bias[j] + v[j];
+            for (int j = 0; j < 16; j++, hy += V) if (ok && c0 + j < p.K) *hy = bias[j] + v[j];
         } else {
             float rv[16];
             const float s = mx_scale(rs[r]);
@@ -187,9 +194,8 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
             unsigned w[2];
             mx4_enc16(v, exp2i(-e), p.seed, row * 4 + 2 * qd, w);
             if (ok) {
-                uint8_t *y = (uint8_t *)p.y;
-                *(uint2 *)(y + row * 16 + 8 * qd) = make_uint2(w[0], w[1]);
-                if (!qd) y[(size_t)nbo * V * 16 + row] = (uint8_t)(e + 127);
+                *(uint2 *)(yq + (size_t)vv[r] * 16 + 8 * qd) = make_uint2(w[0], w[1]);
+                if (!qd) ys[vv[r]] = (uint8_t)(e + 127);
             }
         }
     }

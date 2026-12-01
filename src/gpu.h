@@ -17,9 +17,10 @@ double gpu_ms(void);
 void gpu_sync_at(const char *file, int line);
 #define GPU_CK(x) gpu_ck((x), #x, __FILE__, __LINE__)
 void gpu_ck(int err, const char *what, const char *file, int line);
-/* the GPU a test uses: $ULTRA_GPU, else 1 when there are two or more (the desk's second card), else 0; -1 with a "skip: no CUDA
+/* the GPU a test uses: the N of "ultra test [name] --gpu N" (gpu_test_set), else 1 when there are two or more (the desk's second card), else 0; -1 with a "skip: no CUDA
    device" line when there is none. GPU_TEST_DEV(d) declares d and returns ULTRA_SKIP from the test when there is no GPU */
 int gpu_test_dev(void);
+void gpu_test_set(int dev);
 int gpu_count(void);   /* CUDA devices; 0 when there is no driver or no device */
 #define GPU_TEST_DEV(d) const int d = gpu_test_dev(); if (d < 0) return ULTRA_SKIP
 #ifdef __cplusplus

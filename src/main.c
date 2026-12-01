@@ -1,4 +1,5 @@
 #include "ultra.h"
+#include "fp.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -6,6 +7,7 @@ extern const ultra_cmd __start_ultra_cmds[], __stop_ultra_cmds[];
 
 int main(int argc, char **argv)
 {
+    fp_flush_denormals();   /* before any thread exists: every thread inherits it */
     /* if the machine runs out of memory, the kernel must kill this process first, never the session or desktop it was started from */
     FILE *oom = fopen("/proc/self/oom_score_adj", "w");
     if (oom) fputs("1000", oom), fclose(oom);

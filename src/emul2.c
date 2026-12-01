@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "fp.h"
 #include <time.h>
 #include <sys/stat.h>
 
@@ -155,7 +156,7 @@ static void lab_build(uint8_t *lab, double wk[4])
         voidmap(c, L, vm);
         for (int i = 0; i < LV; i++) if ((st[i] = lab_set(code[i], vm[i]))) cnt[kind_of(st[i])]++;
     }
-    double mn = INFINITY;
+    double mn = DBL_MAX;
     for (int q = 0; q < 4; q++) mn = fmin(mn, cnt[q]);
     for (int q = 0; q < 4; q++) wk[q] = 255 * mn / cnt[q];
     for (int k = 0; k < NLAB; k++) {
@@ -321,7 +322,7 @@ static double disagree(const float *zs, const bufs *b, double *ng)
 }
 
 typedef struct { float s; uint8_t y; } sc;
-static int by_s(const void *a, const void *b) { const float x = ((const sc *)a)->s, y = ((const sc *)b)->s; return (x > y) - (x < y); }
+static int by_s(const void *a, const void *b) { return fp_cmp(((const sc *)a)->s, ((const sc *)b)->s); }
 static double auc(sc *a, size_t n)   /* Mann-Whitney with tied ranks; leaves a sorted ascending */
 {
     qsort(a, n, sizeof *a, by_s);
@@ -626,7 +627,7 @@ static int emul2(int argc, char **argv)
     fclose(f);
     for (int i = 0; i < seeds; i++) prec += s1[i][0][7] / seeds;
     printf("stage-1 precision over all material %.4f; mt - ctlB sh_auc_band %+.4f +- %.4f\n%s\n", prec, kill_d, kill_se,
-           prec < 0.5 || !(kill_d > 2 * kill_se) ? "KILL: do not build the prototype loss" : "PASS: the kill rule does not fire");
+           prec < 0.5 || !fp_isfinite(kill_se) || kill_d <= 2 * kill_se ? "KILL: do not build the prototype loss" : "PASS: the kill rule does not fire");
     free(fin); free(s1); free(lab);
     free(ev.ct); free(ev.code); free(ev.vm);
     return 0;

@@ -177,9 +177,11 @@ docs/LABEL.md), `band` from `ultra audit`.
 `ink`, `dep` zarr arrays when it is drawn (RAM chunk cache capped at 512 MiB) and its kinds are computed then. What needs the whole
 sample (the labelled box and the ink per coordinate for the hold-out, kind counts per 32³ block for the class weights and the draw
 table, the evaluation tiles) comes from a streaming pass (64-plane slabs, about 1.3 GB at PHerc0500P2's width) whose result is written
-beside the sample (`X.zarr` → `X.sampler`, 3.3 MB and 16.8 MB for the two fragments). The cache is keyed by the CRC of `.zattrs` (T_void, R_void, band, everything
+beside the sample (`X.zarr` → `X.sampler`, 3.3 MB and 16.8 MB for the two fragments; a sample opened as a test sample has its own
+`X.test.sampler`, so that training and test runs do not rebuild each other's). The cache is keyed by the CRC of `.zattrs` (T_void, R_void, band, everything
 `ultra label` wrote), the name, size and mtime of every file of the three arrays, the hold-out mode, the evaluation crop and a format
-number; any change rebuilds it. Before any allocation `data_open` reads MemAvailable from /proc/meminfo and refuses (message, exit 1)
+number; any change rebuilds it. Before any allocation `data_open` reads MemAvailable from /proc/meminfo and what the process's control group still allows (cgroup v2:
+the least `memory.max` − `memory.current` from its own group up to the root) and refuses (message, exit 1)
 when its estimate of the data side (per loader a padded box and a window, the windows in flight, the chunk cache, 1 GiB of tables)
 would leave less than 16 GB available.
 

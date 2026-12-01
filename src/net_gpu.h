@@ -2,13 +2,16 @@
 /* The network of NETSPEC 2-4 on one GPU, behind net.c's net_* (gpu >= 0). The ref r (ref.h, FP4) holds the layout, the conv table,
    the thread count and the gradient: gnet_grad leaves dL/dP in r->g (and r->bad) exactly as ref_grad does; the masters, the
    optimiser and the EMA stay on the host (net.c). One arena (gpu.h) on the thread that opened the gnet, grown to the largest window
-   seen; every activation of the step is stored (no recompute). Device layout of a call: packed forward / backward-data weights and
-   biases (wpack.h), the weight gradient G [27][ci][co] of one conv (the widest) and gb [co] of every conv, the tiles of the six grids, x, a[0..42]
-   (stored, pre-activation, as ref.h), the logits, three gradient slots (dL/da, dL/dfold), a scratch for the input of e_la / d_la
-   (fold / concat, rebuilt in the backward), the wgrad workspace (one, sized for the widest conv). Gradients that outlive a slot sit
-   in tensors the backward has consumed: dL/dlogits in the fold / concat scratch, dL/dconcat_l over the outputs of d_la and d_lb,
-   its folded skip half over u_l's output; after gnet_grad those activations are gone (337 bytes per voxel in all at 320^3, 45.0 GB
-   at 512^3; docs/QUEUE.md item 11 has the table). Each conv's G and gb go to the host
+   seen. Device layout of a call: packed forward / backward-data weights and
+   biases (wpack.h), the weight gradient G [27][ci][co] of one conv (the widest) and gb [co] of every conv, the tiles of the six grids, a[0..42]
+   (stored, pre-activation, as ref.h; u_l's is kept unfolded, uu[l], the up part of d_la's input, whose skip part is e_lb's output:
+   the concat is never built, conv.h), the logits, three gradient slots (dL/da, dL/dfold), a scratch (the fold that e_la reads,
+   rebuilt in the backward; the thermometer input x, expanded from the CT bytes each time e_0a reads it; u_l's output until it is
+   unfolded; d_0a's output), the wgrad workspace (one slab of planes of the widest conv, wgrad.h). Gradients that outlive a slot
+   sit in tensors the backward has consumed (dL/dlogits in the scratch, the two parts of dL/dconcat_l and its folded skip part
+   over decoder outputs), and at level 0 the outputs of e_0a, u_0 and d_0a are not kept but computed again in the backward
+   (layout()): after gnet_grad the stored activations are gone. 155 bytes per voxel in all at 256^3, 138 at 544^3 (22.2 GB);
+   docs/QUEUE.md item 11 has the table. Each conv's G and gb go to the host
    (pinned, asynchronous) as soon as its weight gradient exists, and the host maps them through the standardisation (wpack_grad)
    while the GPU runs the rest of the backward. Results are the same on devices of one SM count (wgrad.h; two 5060 Ti: bit-identical).
 
@@ -23,7 +26,7 @@
 #include "gpack.h"
 
 /* GPU time classes (events; UP / DOWN: copies; PACK / WSB: standardise + pack and the gradient through it, on the device) */
-enum { NG_ELEM, NG_FWD, NG_LOSS, NG_WPREP, NG_WMM, NG_BWD, NG_UP, NG_DOWN, NG_PACK, NG_WSB, NG_N };
+enum { NG_ELEM, NG_FWD, NG_LOSS, NG_WPREP, NG_WMM, NG_BWD, NG_UP, NG_DOWN, NG_PACK, NG_WSB, NG_N, NG_EV = 8192 };
 enum { NH_PACK, NH_WSB, NH_N };   /* host: standardise + pack the weights; the gradient through the standardisation (busy time, overlapped) */
 typedef struct gnet {
     ref *r;
@@ -41,13 +44,13 @@ typedef struct gnet {
     double *wst;
     tile *tl[6];
     size_t nt[6];
-    uint8_t *ct, *set, *wt, *prob, *x, *a[REF_HEAD], *gz, *gc[5], *gf[5], *s[3], *in;
+    uint8_t *ct, *set, *wt, *prob, *x, *a[REF_HEAD], *gz, *uu[5], *gs[5], *gf[5], *s[3], *in;
     float *logit;
     void *ws;
-    void *ev[512], *dn[REF_NCONV];  /* timing events; per conv: its G and gb are on the host */
-    int ph[512], ne;
+    void *ev[NG_EV], *dn[REF_NCONV];  /* timing events; per conv: its G and gb are on the host */
+    int ph[NG_EV], ne;
     double ms[NG_N], hs[NH_N];      /* the last call: ms per GPU class, host ms per class */
-    void (*tap)(void *ctx, int what, int i, const uint8_t *dev);   /* test hook, called after each stored gradient: what 0 dL/da[i], 1 gc[i], 2 gf[i], 3 gz, 4 a[i] (after the forward) */
+    void (*tap)(void *ctx, int what, int i, const uint8_t *dev);   /* test hook, called after each stored gradient: what 0 dL/da[i], 1 / 5 the up / skip part of gc[i], 2 gf[i], 3 gz, 4 a[i] (after its conv) */
     void *tctx;
 } gnet;
 gnet *gnet_open(ref *r, int gpu);

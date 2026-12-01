@@ -6,6 +6,7 @@
 #include "label.h"
 #include <ftw.h>
 #include <math.h>
+#include "fp.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -146,13 +147,43 @@ static int64_t mem_need(const int n[3], int loaders)
     const int64_t V = (int64_t)n[0] * n[1] * n[2], PV = (int64_t)(n[0] + 18) * (n[1] + 18) * (n[2] + 18);
     return loaders * (2 * PV + 4 * V) + (loaders + 2) * 3 * V + ZCACHE + ((int64_t)1 << 30);
 }
-static int mem_refuse(int64_t need, int64_t avail)
+/* what this process's control group still allows: the least of memory.max - memory.current over the group named in `self`
+   (/proc/self/cgroup, the "0::/path" line of cgroup v2) and each group above it under `root` (/sys/fs/cgroup); -1 when none of them
+   has a limit ("max") or nothing can be read. A limit is a wall of its own: past it this process is killed whatever the machine has. */
+static int64_t cgroup_headroom(const char *self, const char *root)
 {
-    if (avail >= 0 && avail - need >= KEEP) return 0;
+    char l[4096], path[4096] = "", p[8300];
+    FILE *f = fopen(self, "r");
+    while (f && fgets(l, sizeof l, f))
+        if (!strncmp(l, "0::/", 4)) { l[strcspn(l, "\n")] = 0; snprintf(path, sizeof path, "%s", l + 3); break; }
+    if (f) fclose(f);
+    int64_t room = -1;
+    for (size_t n = strlen(path); n > 0;) {   /* "/a/b/c", "/a/b", "/a" */
+        long long mx = -1, cur = -1;
+        snprintf(p, sizeof p, "%s%s/memory.max", root, path);
+        if ((f = fopen(p, "r"))) { if (fscanf(f, "%lld", &mx) != 1) mx = -1; fclose(f); }   /* "max": no number, no limit */
+        snprintf(p, sizeof p, "%s%s/memory.current", root, path);
+        if ((f = fopen(p, "r"))) { if (fscanf(f, "%lld", &cur) != 1) cur = -1; fclose(f); }
+        if (mx >= 0 && cur >= 0) { const int64_t r = mx > cur ? mx - cur : 0; room = room < 0 || r < room ? r : room; }
+        while (n > 0 && path[n - 1] != '/') n--;
+        if (n > 0) path[--n] = 0;
+    }
+    return room;
+}
+/* the machine must keep KEEP available after this process has what it needs, and the process must fit under its group's limit */
+static int mem_refuse2(int64_t need, int64_t avail, int64_t room)
+{
+    if (avail >= 0 && avail - need >= KEEP && (room < 0 || need <= room)) return 0;
+    if (room >= 0 && need > room) {
+        fprintf(stderr, "data: refused: this process needs about %.1f GB of host RAM and its control group allows %.1f GB more (memory.max less "
+                "memory.current): it would be killed; raise the limit or use fewer loaders / a smaller window\n", need / 1e9, room / 1e9);
+        return 1;
+    }
     fprintf(stderr, "data: refused: this process needs about %.1f GB of host RAM, MemAvailable is %.1f GB, and at least %.0f GB must stay available "
             "for the rest of the machine; wait for other jobs or use fewer loaders / a smaller window\n", need / 1e9, avail / 1e9, KEEP / 1e9);
     return 1;
 }
+static int mem_refuse(int64_t need, int64_t avail) { return mem_refuse2(need, avail, -1); }
 
 /* ---- targets ---- */
 /* a box of the sample read through zarr (zero outside the sample) with its target kinds. The squared distance to the nearest material voxel
@@ -190,7 +221,15 @@ static void edt_yz(void *c_, int64_t i)
         for (int64_t k = -R; k <= R; k++) {
             if (l + k < 0 || l + k >= L) continue;
             const uint8_t *q = t + (l + k) * X;
-            for (int64_t x = 0; x < X; x++) { const int64_t v = q[x] + k * k; if (v < o[x]) o[x] = (uint8_t)v; }
+            /* a running minimum in 8 bits, saturating, so that it is byte lanes (0.12 ns a voxel; 0.56 as a 64-bit compare and
+               a conditional store). The same result: R <= 9 (load), so k * k <= 81 and o starts at cap <= 100; a sum above
+               255 could never be below that, and 255 is not either. */
+            const unsigned kk = (unsigned)(k * k);
+            for (int64_t x = 0; x < X; x++) {
+                const unsigned s = q[x] + kk;
+                const uint8_t v = (uint8_t)(s > 255 ? 255 : s);
+                o[x] = v < o[x] ? v : o[x];
+            }
         }
     }
     free(t);
@@ -342,7 +381,7 @@ static int stream(sample *s)
     return 0;
 }
 
-/* the cache beside the sample ("X.zarr" -> "X.sampler"): keyed by the sample's attributes, the size and time of every file of its arrays,
+/* the cache beside the sample ("X.zarr" -> "X.sampler", "X.test.sampler" when it is a test sample): keyed by the sample's attributes, the size and time of every file of its arrays,
    the hold-out mode, the evaluation crop and the cache format */
 static _Thread_local uint64_t dsig;
 static _Thread_local size_t droot;
@@ -368,13 +407,15 @@ static uint64_t cache_key(const sample *s, const char *path)
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) k = rng(&k) ^ (uint64_t)v[i];
     return k;
 }
-static void cache_name(const char *path, char *f, size_t n)
+/* one file per way a sample is opened: a training sample's X.sampler, a test sample's X.test.sampler (its hold-out is the whole
+   sample, so its tables are others). One file for both made each kind of run rebuild the other's, a streaming pass every time. */
+static void cache_name(const char *path, int test, char *f, size_t n)
 {
     snprintf(f, n, "%s", path);
     size_t l = strlen(f);
     while (l > 1 && f[l - 1] == '/') f[--l] = 0;
     if (l > 5 && !strcmp(f + l - 5, ".zarr")) f[l - 5] = 0;
-    strncat(f, ".sampler", n - strlen(f) - 1);
+    strncat(f, test ? ".test.sampler" : ".sampler", n - strlen(f) - 1);
 }
 typedef struct { uint8_t *p; size_t n, cap; } buf;
 static void put(buf *b, const void *d, size_t n)
@@ -461,7 +502,9 @@ static int load(const char *path, int test, const int n[3], sample *s)
     if (!s->source || !*s->source) { fprintf(stderr, "data: %s: refused, no \"source_url\" attribute (provenance is required)\n", path); return -1; }
     if (data_guard(s->source, hasbox ? s->box : nullptr, why, sizeof why)) { fprintf(stderr, "data: %s: refused: %s\n", path, why); return -1; }
     if (!esrf(s->source)) { fprintf(stderr, "data: %s: refused, %s is not an ESRF BM18 2025-2026 volume\n", path, s->source); return -1; }
-    if (s->tvoid < 1 || s->rvoid < 0 || s->rvoid > 9 || !hasband || s->band[1] < s->band[0] || !(s->pap > s->air) || !(s->noise >= 0) || !(s->blur >= 0)) {
+    if (s->tvoid < 1 || s->rvoid < 0 || s->rvoid > 9 || !hasband || s->band[1] < s->band[0] ||
+        !fp_isfinite(s->air) || !fp_isfinite(s->pap) || !fp_isfinite(s->noise) || !fp_isfinite(s->blur) ||   /* NaN: the attribute is absent */
+        s->pap <= s->air || s->noise < 0 || s->blur < 0) {
         fprintf(stderr, "data: %s: no void_below / void_radius / scan_* attributes (ultra target) or no band (ultra audit)\n", path);
         return -1;
     }
@@ -487,7 +530,7 @@ static int load(const char *path, int test, const int n[3], sample *s)
     const int crop = 8 * (int)floor(2500 / (8 * s->voxel_um)), side = (crop + 31) / 32 * 32;
     for (int a = 0; a < 3; a++) s->ec[a] = side <= n[a] ? crop : n[a], s->en[a] = side <= n[a] ? side : n[a];
     for (int a = 0; a < 3; a++) s->bn[a] = (s->S[a] + BS - 1) / BS;
-    cache_name(path, f, sizeof f);
+    cache_name(path, s->test, f, sizeof f);
     const uint64_t key = cache_key(s, path);
     if (!cache_load(s, f, key)) return 0;
     const double t0 = now();
@@ -514,7 +557,7 @@ void data_close(data *d)
 data *data_open(const cfg *c, const int n[3])
 {
     for (int a = 0; a < 3; a++) if (n[a] < 32 || n[a] % 32) { fprintf(stderr, "data: window sides must be multiples of 32\n"); return nullptr; }
-    if (mem_refuse(mem_need(n, c->loaders), mem_available("/proc/meminfo"))) return nullptr;
+    if (mem_refuse2(mem_need(n, c->loaders), mem_available("/proc/meminfo"), cgroup_headroom("/proc/self/cgroup", "/sys/fs/cgroup"))) return nullptr;
     zarr_cache_cap(ZCACHE);
     data *d = calloc(1, sizeof *d);
     d->c = c;
@@ -527,7 +570,7 @@ data *data_open(const cfg *c, const int n[3])
         for (int k = 0; k < T_N; k++) d->cnt[k] += d->s[i].cnt[k];
     }
     /* class weights: inverse kind frequency in the training zones, the rarest supervised kind at 255 */
-    double mn = INFINITY;
+    double mn = DBL_MAX;
     for (int k = T_VOID; k <= T_MAT; k++) if (d->cnt[k] > 0 && d->cnt[k] < mn) mn = d->cnt[k];
     for (int k = T_VOID; k <= T_MAT; k++) d->cw[k] = d->cnt[k] > 0 ? 255 * mn / d->cnt[k] : 0;
     for (int i = 0; i < d->ns; i++) d->s[i].b0 = d->nb, d->nb += d->s[i].bn[0] * d->s[i].bn[1] * d->s[i].bn[2];
@@ -942,7 +985,9 @@ static void syn_rm(void)
 {
     char f[1100];
     rmrf(syn_path());
-    cache_name(syn_path(), f, sizeof f);
+    cache_name(syn_path(), 0, f, sizeof f);
+    unlink(f);
+    cache_name(syn_path(), 1, f, sizeof f);
     unlink(f);
 }
 #define SYN syn_path()
@@ -1005,7 +1050,7 @@ static int test_targets(void)
     }
     CHECK(got == best);
     /* the streaming pass's block counts and class weights: inverse frequency over the training zone, the rarest at 255 */
-    double cnt[T_N] = {}, mn = INFINITY;
+    double cnt[T_N] = {}, mn = DBL_MAX;
     for (int z = 0; z < SZ; z++)
         for (int y = 0; y < SY; y++)
             for (int x = 0; x < SX; x++) {
@@ -1087,7 +1132,7 @@ static int test_cache(void)
     CHECK(!data_synth(SYN, SRC, 0));
     cfg *c = tcfg(SYN, "");
     char f[1100];
-    cache_name(SYN, f, sizeof f);
+    cache_name(SYN, 0, f, sizeof f);
     struct stat st;
     data *a = data_open(c, (int[3]){32, 32, 64});
     CHECK(a && !stat(f, &st));
@@ -1105,6 +1150,22 @@ static int test_cache(void)
         win_free(&u), win_free(&v);
     }
     data_close(b);
+    {   /* the same sample opened as a test sample has a cache file of its own: neither kind of run rebuilds the other's */
+        char ft[1100], t[2048];
+        struct stat s2;
+        cache_name(SYN, 1, ft, sizeof ft);
+        snprintf(t, sizeof t, "sample %s train\nsample %s test\nseed 5\n", SYN, SYN);   /* (a run needs a training sample) */
+        cfg *ct = cfg_parse(t);
+        data *e = data_open(ct, (int[3]){32, 32, 64});
+        CHECK(e && strcmp(f, ft) && !stat(ft, &s2) && !stat(f, &st) && st.st_mtim.tv_sec == t0.tv_sec && st.st_mtim.tv_nsec == t0.tv_nsec);
+        const struct timespec tt = s2.st_mtim;
+        data_close(e);
+        b = data_open(c, (int[3]){32, 32, 64}), e = data_open(ct, (int[3]){32, 32, 64});
+        CHECK(b && e && e->ns == 2 && e->s[1].test && !stat(f, &st) && st.st_mtim.tv_sec == t0.tv_sec && st.st_mtim.tv_nsec == t0.tv_nsec && !stat(ft, &s2) && s2.st_mtim.tv_sec == tt.tv_sec &&
+              s2.st_mtim.tv_nsec == tt.tv_nsec);
+        data_close(b), data_close(e);
+        cfg_free(ct);
+    }
     /* a changed T_void (attributes) and a rewritten chunk (arrays) each rebuild it */
     char at[1100];
     snprintf(at, sizeof at, "%s/.zattrs", SYN);
@@ -1172,6 +1233,34 @@ static int test_memguard(void)
     unlink(p);
     CHECK(a == (int64_t)20 << 30 && mem_available("/nonexistent/meminfo") == -1);
     CHECK(!mem_refuse(a - KEEP, a) && mem_refuse(a - KEEP + 1, a) && mem_refuse(0, -1));
+    {   /* a control group tree: /a (no limit) / b (4 GiB, 1 used) / c (2 GiB, 512 MiB used): 1.5 GiB of room, the least */
+        char d[64], q[200], s[100];
+        snprintf(d, sizeof d, "/tmp/ultra_test_cg.%d", (int)getpid());
+        const char *dirs[] = {"", "/a", "/a/b", "/a/b/c"}, *mx[] = {nullptr, "max\n", "4294967296\n", "2147483648\n"}, *cur[] = {nullptr, "9000000000\n", "1073741824\n", "536870912\n"};
+        for (int i = 0; i < 4; i++) {
+            snprintf(q, sizeof q, "%s%s", d, dirs[i]), mkdir(q, 0700);
+            for (int k = 0; k < 2 && mx[i]; k++) {
+                snprintf(q, sizeof q, "%s%s/%s", d, dirs[i], k ? "memory.current" : "memory.max");
+                FILE *g = fopen(q, "w");
+                fputs(k ? cur[i] : mx[i], g), fclose(g);
+            }
+        }
+        snprintf(s, sizeof s, "%s/self", d);
+        FILE *g = fopen(s, "w");
+        fputs("0::/a/b/c\n", g), fclose(g);
+        const int64_t room = cgroup_headroom(s, d);
+        g = fopen(s, "w"), fputs("0::/a\n", g), fclose(g);
+        const int64_t none = cgroup_headroom(s, d), missing = cgroup_headroom("/nonexistent/cgroup", d);
+        for (int i = 3; i >= 0; i--) {
+            for (int k = 0; k < 2; k++) snprintf(q, sizeof q, "%s%s/%s", d, dirs[i], k ? "memory.current" : "memory.max"), unlink(q);
+            snprintf(q, sizeof q, "%s%s", d, dirs[i]), i ? rmdir(q) : 0;
+        }
+        unlink(s), rmdir(d);
+        CHECK(room == ((int64_t)3 << 29) && none == -1 && missing == -1);
+        const int64_t big = (int64_t)100 << 30;   /* a machine with plenty: only the group decides */
+        CHECK(!mem_refuse2(room, big, room) && mem_refuse2(room + 1, big, room) && !mem_refuse2(room + 1, big, -1) && mem_refuse2(1, big, 0));
+        printf("  this process's control group allows %.1f GB more (-0.0: no limit)\n", cgroup_headroom("/proc/self/cgroup", "/sys/fs/cgroup") / 1e9);
+    }
     const int64_t need = mem_need((int[3]){512, 512, 512}, 4);
     printf("  data side of a 512^3 run with 4 loaders: about %.1f GB\n", need / 1e9);
     CHECK(need > (int64_t)4 << 30 && need < (int64_t)8 << 30);
@@ -1187,7 +1276,7 @@ static int test_augment(void)
 {
     sample s = {.air = 20, .pap = 150, .noise = 0, .blur = 0};
     double lo[6], hi[6];
-    for (int k = 0; k < 6; k++) lo[k] = INFINITY, hi[k] = -INFINITY;
+    for (int k = 0; k < 6; k++) lo[k] = DBL_MAX, hi[k] = -DBL_MAX;
     for (uint64_t r = 0; r < 2000; r++) {
         augp p;
         aug_draw(&s, r, &p);

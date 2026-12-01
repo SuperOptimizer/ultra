@@ -1,5 +1,6 @@
 #include "ultra.h"
 #include "http.h"
+#include "fp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +32,8 @@ static int line(cfg *c, char **t, int nt)
     for (int i = 0; i < 6; i++) {
         double v;
         if (strcmp(t[0], keys[i])) continue;
-        if (nt != 2 || !num(t[1], &v) || v != (int)v || v < (i == 5 ? 0 : 1)) return -1;
+        /* strtod also reads "nan" and "inf": finite and in range before the cast, which is undefined otherwise */
+        if (nt != 2 || !num(t[1], &v) || !fp_isfinite(v) || v < (i == 5 ? 0 : 1) || v > 0x7fffffff || v != (int)v) return -1;
         *dst[i] = (int)v;
         return 0;
     }

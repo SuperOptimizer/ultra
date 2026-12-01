@@ -44,9 +44,28 @@ Measured at 320^3 on one 5060 Ti: step 2.13 s = optimiser 1.22 s + GPU 0.67 s + 
    arena 1.13 GB with kind 2 (512^3: 55.49 + 1.13 GB).
    Left: the staging loads still bound the products (about 10 TMAC/s of fp16 tensor cores on the slice); the element-wise
    passes (about 10 ms) could be fused.
-2. Loss kernel without double-precision fixed-order sums (61 ms -> about 10 ms).
+2. DONE 2026-12-01 (`loss_k`, `probs_k` in `src/elem.cu`): loss and probabilities in fp32, the window's loss one double
+   atomic per 256 voxels, only the first word of the logit gradient rounded. PRO 6000 slice, 256^3: loss 29.9 -> 1.7 ms,
+   step 0.394 -> 0.365 s; 480^3 2.336 -> 2.090 s; inference 288^3 0.108 -> 0.094 s per window. The gradient is written
+   without the cancellation of p_k - p(k | S) (the reference lost every gradient below 1e-16 that way; `ref.c` now
+   uses the same form and the device's logit gradient is byte-identical to it); loss within 1e-7 (measured 6e-9).
 3. Weight gradient: tune the GEMM (31-52 TMAC/s now; target above the forward conv's 111 TMAC/s) and the
    preparation pass (109 ms, three re-rounded shifted copies of every input); atomics allowed.
+   Measured 2026-12-01 on a PRO 6000 slice (all 44 convs at 288^3, product only unless said; baseline 261 ms with the
+   preparation, e0a product 9.6 ms): the product is not memory-bound (every block reading the same two rows: 9.9 ms).
+   Variants that lost and are not in the tree: operands staged in tensor-core layout (+9 %); one staged copy shared by
+   the nine warps (+60 %); two blocks per SM (spills, 2.8x); one tap plane per block with 18 or 27 warps per SM
+   (+45 %, +66 %); a deeper prefetch needs more than the 100 KB of shared memory. Per warp the product runs at the
+   forward conv's rate (63 TMAC/s with 9 warps against 126 with 16).
+   Decomposition (same slice, e0a product at 288^3, 9.63 ms): without the products (loads kept) 9.57; without the
+   async copies 6.12; with a third of the input copies (half the bytes) 6.42; the copies' addresses as running pointers
+   9.55; operands loaded straight into registers, no shared memory, 9.62. So the time is set by the bytes each warp
+   loads (5120 per 24 products, 9 warps each loading the same gy and every input row nine times over a window), not by
+   the products, the address arithmetic or the copy mechanism; the floor without loads is 6.1 ms (- 36 %; d0a - 43 %).
+   Next: load each operand once per block (gy shared by the nine warps is 25 % of the bytes), and find why the first
+   shared-staging variant was slower although it loaded 45 % of the bytes.
+   Conv epilogue (item 10a) measured the same way: with requantise / encode / stores replaced by one byte store the
+   forward conv is 9 % faster and the backward-data 23 %: that is all an epilogue rewrite can give.
 4. DONE 2026-12-01 (`src/gpack.cu`): weight standardisation and packing on the GPU, and the gradient through the
    standardisation; no weight or gradient crosses the bus in a training step. One 5060 Ti: standardise + pack 174 ms host
    -> 6.8 ms, packed bytes identical to wpack.c's; gradient map 5.8 ms (was host time hidden behind the backward);
@@ -91,6 +110,26 @@ Measured at 320^3 on one 5060 Ti: step 2.13 s = optimiser 1.22 s + GPU 0.67 s + 
     g. thermometer input expanded from the CT bytes inside the stem conv (-17);
     h. logits as fp16 or loss fused into the head epilogue (-6 to -12, with speed item 2).
     Then towards ufsm's ~40 B/voxel: recompute estimate for the level-0/1 activations (102 of the remaining 111).
+    Progress 2026-12-01 (PRO 6000 slice; training arena, bytes/voxel at 256^3 / model GB at 320^3 / 512^3):
+    start 419 / 13.63 / 55.49; a + b + logit gradient in the scratch (part of c) 341 / 11.06 / 44.96;
+    d as slabs, not fusion: the weight gradient runs 48 output planes at a time (`wgrad_slabs`, `src/wgrad.cu`), so the
+    workspace holds 50 planes instead of the window: 240 / 7.64 / 30.03, step + 1 to 2 % (256^3: 340 -> 341-346 ms of
+    net_grad; 24 planes 348, 96 planes 343), results unchanged up to fp32 summation order of G;
+    g as reuse, not a kernel change: the input is expanded into the fold / concat scratch each time e_0a reads it
+    (forward, and again for its weight gradient): 223 / 7.08 / 27.75, time unchanged; inference 288^3 4.31 -> 3.91 GB.
+    Largest cubic training window now: 448^3 on a 24 GB slice held 20.26 GB before g (480^3 holds 24.14 of 25.37 GB
+    after g); a 16 GB card fits 384^3 by the model (12.01 + 1.13 GB), not yet run on one.
+    f, first step (`conv_p.x1 / mask1 / y1`, `wgrad_prep`'s `x1`): d_la's concat is read by the conv, the backward mask and
+    the weight-gradient preparation as two tensors and its gradient written as two, so it is never built; u_l's output is
+    kept unfolded: 206 at 256^3 (480^3 on the slice: 23.00 -> 21.12 GB), copies 19.4 -> 13.4 ms at 256^3, step
+    0.361 -> 0.360 s, bit-identical. Left of f: the fold that e_la reads and the gradient folds / unfolds (13 ms).
+    Recompute (user: allowed), level 0: the outputs of e_0a and d_0a are not kept; two forward convs run again in the
+    backward: 172 at 256^3, 156 at 512^3 = 20.90 GB measured (512^3 now trains on the 24 GB slice: 2.456 s per step,
+    22.04 GB held); cost + 9.7 ms of conv at 256^3 (3.1 % of net_grad), bit-identical. Inference 288^3: 2.69 GB.
+    u_0's output too (main: go), with e_0a's output and uu[0] in a gradient slot during the forward: 155 at 256^3,
+    138 at 544^3 = 22.16 GB measured on the 24 GB slice (3.349 s per step); cost + 8.4 ms conv + 1.6 ms unfold at 256^3
+    (3.1 % of net_grad), bit-identical.
+    Left of the list: e (segment sums, small now: per slab), rest of f, h (fp16 logits, 6).
 Each item reports before/after timings from `ultra gbench` and stays within tolerance of the CPU reference.
 
 ## Swap to microc's own SASS (user, 2026-12-01: production ultra uses only our compiler stack)

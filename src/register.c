@@ -7,6 +7,7 @@
 #include "tiff.h"
 #include <fcntl.h>
 #include <math.h>
+#include "fp.h"
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -50,7 +51,7 @@ static void say(const char *f, ...)
     fflush(stdout);
 }
 
-static int dcmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static int dcmp(const void *a, const void *b) { return fp_cmp(*(const double *)a, *(const double *)b); }
 static double pct(const double *v, int n, double q)   /* numpy percentile (linear); v is sorted in place */
 {
     if (n <= 0) return NAN;
@@ -106,7 +107,7 @@ static img pool(img a, int P, int bin)   /* bin: pool (a > 0) instead of a */
 }
 static double bil0(const float *a, int h, int w, double y, double x)   /* scipy order 1, mode constant 0 */
 {
-    if (!(y >= 0 && x >= 0 && y <= h - 1 && x <= w - 1)) return 0;
+    if (!fp_isfinite(y) || !fp_isfinite(x) || y < 0 || x < 0 || y > h - 1 || x > w - 1) return 0;
     int y0 = (int)y, x0 = (int)x, y1 = y0 + (y0 < h - 1), x1 = x0 + (x0 < w - 1);
     double fy = y - y0, fx = x - x0;
     return (1 - fy) * ((1 - fx) * a[(size_t)y0 * w + x0] + fx * a[(size_t)y0 * w + x1]) + fy * ((1 - fx) * a[(size_t)y1 * w + x0] + fx * a[(size_t)y1 * w + x1]);
@@ -158,7 +159,7 @@ static void tile(int i, void *u)
     if (cnt < 0.4 * t * t) return;
     double p[2];
     pred(c->pr, v + c->T / 2.0, uu + c->T / 2.0, p);
-    if (!(fabs(p[0]) < 1e6 && fabs(p[1]) < 1e6)) return;
+    if (!fp_isfinite(p[0]) || !fp_isfinite(p[1]) || fabs(p[0]) >= 1e6 || fabs(p[1]) >= 1e6) return;
     int z0 = (int)nearbyint((v + p[0]) / P) - W, x0 = (int)nearbyint((uu + p[1]) / P) - W;
     if (z0 < 0 || x0 < 0 || z0 + t + 2 * W > c->Rp.h || x0 + t + 2 * W > c->Rp.w) return;
     mean /= cnt;
@@ -436,14 +437,16 @@ int xform_open(xform *x, const char *dir)
     int bad = !t || !f;
     for (int r = 0; r < 3 && !bad; r++)
         for (int c = 0; c < 4; c++) x->T[r][c] = fnum(json_at(json_get(t, "transformation_matrix"), r), c);
-    for (int k = 0; k < 3 && !bad; k++) x->n[k] = (int)fnum(json_get(f, "shape"), k), x->o[k] = fnum(json_get(f, "origin_xyz"), k);
+    for (int k = 0; k < 3 && !bad; k++) x->n[k] = fp_int(fnum(json_get(f, "shape"), k), 1, 1 << 20, 0), x->o[k] = fnum(json_get(f, "origin_xyz"), k);
     x->h = bad ? 0 : json_num(json_get(f, "spacing"), 0);
     json_free(t), json_free(f);
     size_t n = bad ? 0 : (size_t)x->n[0] * x->n[1] * x->n[2] * 3;
     snprintf(p, sizeof p, "%s/field.f32", dir);
     FILE *fp = bad ? nullptr : fopen(p, "rb");
     x->D = malloc(sizeof(float) * (n + 1));
-    bad = !fp || fread(x->D, sizeof(float), n, fp) != n || !(x->h > 0) || isnan(x->T[2][3]);
+    bad = !fp || !n || fread(x->D, sizeof(float), n, fp) != n || x->h <= 0;
+    for (int r = 0; r < 3 && !bad; r++)
+        for (int c = 0; c < 4; c++) bad |= !fp_isfinite(x->T[r][c]) || !fp_isfinite(x->o[r]);   /* NaN: an entry the file does not have */
     if (fp) fclose(fp);
     return bad;
 }
@@ -836,7 +839,7 @@ int test_register(void)
         }
     double p50 = pct(e, n, 50), p90 = pct(e, n, 90);
     printf("  register synthetic: %d grid points, error p50 %.3f p90 %.3f max %.3f px (tolerance p90 < 0.5, max < 2)\n", n, p50, p90, mx);
-    int bad = mp.flip || !(p90 < 0.5 && mx < 2);
+    int bad = mp.flip || !(fp_lt(p90, 0.5) && fp_lt(mx, 2));
     /* the transform's own worked example: moving_m -> fixed_p */
     xform xf;
     if (!xform_open(&xf, "/vesuvius/nas/volcomp/PHerc0343P/transforms/20260304131111_to_20250521134555")) {
@@ -844,7 +847,7 @@ int test_register(void)
         xform_m2f(&xf, mv, q);
         double d = hypot(hypot(q[0] - fp[0], q[1] - fp[1]), q[2] - fp[2]);
         printf("  transform worked example: |m2f(moving_m) - fixed_p| = %.5f voxels\n", d);
-        bad |= !(d < 1e-3);
+        bad |= !fp_lt(d, 1e-3);
         xform_close(&xf);
     }
     const char *tp = "/tmp/ultra_test_reg.tif";

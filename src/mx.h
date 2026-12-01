@@ -5,6 +5,7 @@
 #include <string.h>
 #include <math.h>
 #include <float.h>
+#include "fp.h"
 
 static inline uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -45,7 +46,7 @@ static inline unsigned e2m1_rn(float x)
    conversion semantics for the non-finite inputs of a 0xFF block (NaN -> 0, the device's canonical NaN is positive) */
 static inline unsigned e2m1_sr(float x, unsigned u16)
 {
-    if (isnan(x)) return 0u;
+    if (fp_isnan(x)) return 0u;   /* by its bits: (unsigned)NaN is undefined, and what the conversion instruction gives would spill into the next nibble */
     const float a = fabsf(x), m = a + a < a + 2.f ? a + a : a + 2.f, h = a * 0.5f + 4.f;   /* a / 2 is exact: one rounding, as fmaf */
     const float t = m < h ? m : h;
     const float u = u2f(0x3f800000u | (u16 << 7)) - 1.f, s = t + u;
@@ -54,7 +55,7 @@ static inline unsigned e2m1_sr(float x, unsigned u16)
 static inline float e2m1_dec(unsigned n)
 {
     static const float g[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    return n & 8u ? -g[n & 7u] : g[n & 7u];
+    return u2f(f2u(g[n & 7u]) | (n & 8u) << 28);   /* the sign by its bit: code 8 is -0 */
 }
 /* scale exponent: ceil(log2(amax * inv_qmax)) in [-126, 126]; 128 (byte 0xFF) for a non-finite amax */
 static inline int mx_exp(float amax, float inv_qmax)
@@ -71,8 +72,8 @@ static inline float mx_amax(float *v, int n)
 {
     uint32_t a = 0;
     for (int i = 0; i < n; i++) {
-        if (fabsf(v[i]) < FLT_MIN) v[i] = u2f(f2u(v[i]) & 0x80000000u);
-        const uint32_t b = f2u(v[i]) & 0x7fffffffu;
+        uint32_t b = f2u(v[i]) & 0x7fffffffu;
+        if (b < 0x00800000u) v[i] = u2f(f2u(v[i]) & 0x80000000u), b = 0;   /* |v| < FLT_MIN, on the bits: a NaN is never taken for small */
         a = b > a ? b : a;
     }
     return u2f(a);

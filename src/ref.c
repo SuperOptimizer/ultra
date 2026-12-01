@@ -11,6 +11,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
+#include "fp.h"
 
 /* ---- a persistent pool: par(threads, n, fn, ctx) runs fn(ctx, 0 .. n - 1) on up to threads threads ---- */
 static struct {
@@ -309,7 +310,7 @@ void ref_infer(ref *r, const uint8_t *ct, const int n[3], uint8_t *prob)
     if (r->mode == REF_F64) run_d(r, ct, nullptr, nullptr, 0, 0);
     else run_f(r, ct, nullptr, nullptr, 0, 0);
     for (size_t v = 0; v < V; v++) {
-        double z[REF_K], m = -INFINITY, Z = 0;
+        double z[REF_K], m = -DBL_MAX, Z = 0;
         for (int k = 0; k < REF_K; k++) { z[k] = r->logit[k * V + v]; m = fmax(m, z[k]); }
         for (int k = 0; k < REF_K; k++) Z += (z[k] = exp(z[k] - m));
         for (int k = 0; k < REF_K; k++) prob[k * V + v] = (uint8_t)round(255 * z[k] / Z);
@@ -603,7 +604,7 @@ static double F(loss)(const T *z, const uint8_t *set, const uint8_t *wt, size_t 
         T *gv = g + v * 32;
         for (int k = 0; k < 32; k++) gv[k] = 0;
         if (!wt[v]) continue;
-        double e[REF_K], es[REF_K], m = -INFINITY, ms = -INFINITY, Z = 0, ZS = 0;   /* log-sum-exps over all classes and over S */
+        double e[REF_K], es[REF_K], m = -DBL_MAX, ms = -DBL_MAX, Z = 0, ZS = 0;   /* log-sum-exps over all classes and over S */
         for (int k = 0; k < REF_K; k++) {
             m = fmax(m, (double)z[v * 32 + k]);
             if (set[v] >> k & 1) ms = fmax(ms, (double)z[v * 32 + k]);
@@ -613,7 +614,14 @@ static double F(loss)(const T *z, const uint8_t *set, const uint8_t *wt, size_t 
             ZS += (es[k] = set[v] >> k & 1 ? exp((double)z[v * 32 + k] - ms) : 0);
         }
         loss += wt[v] * ((m + log(Z)) - (ms + log(ZS)));
-        for (int k = 0; k < REF_K; k++) gv[k] = (T)(wt[v] * (e[k] / Z - es[k] / ZS) * nrm);
+        /* dL/dz_k = p_k outside S and -p(k | S) P inside, P = the probability outside S: p_k - p(k | S) without its cancellation
+           (which lost every gradient below 1e-16 of a confident voxel, and which a fast-math compiler may regroup); exactly 0
+           when S is every class */
+        double zn = 0;
+        for (int k = 0; k < REF_K; k++) if (!(set[v] >> k & 1)) zn += e[k];
+        const int all = (set[v] & ((1u << REF_K) - 1)) == (1u << REF_K) - 1;
+        const double ps = zn / Z / ZS;
+        for (int k = 0; k < REF_K; k++) gv[k] = (T)(wt[v] * (all ? 0 : set[v] >> k & 1 ? -(es[k] * ps) : e[k] / Z) * nrm);
     }
     return loss * nrm;
 }
@@ -724,7 +732,7 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
     if (!set) return 0;
     const double loss = F(loss)(tmp, set, wt, V, r->gz.f);
     if (!bwd) return loss;
-    r->bad = !isfinite(loss);
+    r->bad = !fp_isfinite(loss);
     memset(r->g, 0, r->np * 8);
     if (sizeof(T) == 4 && q4) t_quant(th, &r->gz, mx_seed(r->run, step, REF_NCONV, 1));
     double gb[1280];
@@ -756,7 +764,7 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
         if (c->kind == RK_EA && c->l) t_fold(o, &r->ga[c->src], 0, r->ga[c->src].C, 1);
         if (c->kind == RK_DA) t_fold(&r->ga[i - 1], o, 0, o->C / 2, 0);
     }
-    for (size_t k = 0; k < r->np && !r->bad; k++) r->bad = !isfinite(r->g[k]);
+    r->bad = r->bad || !fp_all_finite(r->g, r->np);
     return loss;
 }
 #undef VL

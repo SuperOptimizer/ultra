@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "fp.h"
 #include <cuda_runtime_api.h>
 
 static uint64_t rng(uint64_t *s)
@@ -109,10 +110,10 @@ static int cmpx(const char *what, const uint8_t *dev, const uint8_t *want, int C
             int bd = 0;
             for (int c = 0; c < 32; c++) am = fmaxf(am, fabsf(y[c]));
             for (int c = 0; c < 32; c++) {
-                if (x[c] == y[c] || (isnan(x[c]) && isnan(y[c]))) continue;
+                if (fp_isnan(x[c]) || fp_isnan(y[c]) ? fp_isnan(x[c]) && fp_isnan(y[c]) : x[c] == y[c]) continue;   /* NaN equals NaN and nothing else */
                 nd++; bd = 1;
-                const double e = am > 0 ? fabs(x[c] - y[c]) / am : INFINITY;
-                if (!(e <= worst)) worst = e;
+                const double e = am > 0 ? fabs(x[c] - y[c]) / am : DBL_MAX;
+                if (!fp_le(e, worst)) worst = e;
             }
             nblk += bd;
         }
@@ -257,7 +258,7 @@ static int conv_case(const shape *c, const int n[3], int exact, uint64_t s)
         for (size_t i = 0; i < V * REF_K; i++) { ne += memcmp(got + i, want + i, 4) != 0; md = fmax(md, fabs(got[i] - want[i])); ma = fmax(ma, fabs(want[i])); }
         printf("  %-4s %4d -> %4d fwd fp32 logits        %7zu of %9zu not identical, max |diff| %.3g (max |logit| %.3g)\n", c->name, c->ci,
                c->co, ne, V * REF_K, md, ma);
-        bad += exact ? ne != 0 : !(md <= 1e-5 * ma);
+        bad += exact ? ne != 0 : !fp_le(md, 1e-5 * ma);
         free(want); free(got);
     } else {
         uint8_t *want = malloc(bo), *dy = gpu_alloc(bo);
@@ -303,7 +304,8 @@ ULTRA_TEST(convx);
 static int test_conv(void) { return conv_all(0); }
 ULTRA_TEST(conv);
 
-/* setloss and probs against ref_loss and the reference's rounding of the probabilities */
+/* setloss and probs (fp32) against ref_loss and the reference's rounding of the probabilities (double): the loss within 1e-7,
+   a gradient value or a probability byte moves one step where the fp32 result sits on a rounding boundary of the double one */
 static int test_loss(void)
 {
     GPU_TEST_DEV(dev);
@@ -323,13 +325,19 @@ static int test_loss(void)
     uint8_t *dg = gpu_alloc(ref_mxbytes(32, V)), *dp = gpu_alloc(V * REF_K);
     const double lg_ = setloss(dl, up(set, V), up(wt, V), V, seed, dg);
     printf("  loss %.15f ref %.15f (rel %.2e)\n", lg_, lr, fabs(lg_ - lr) / lr);
-    int bad = !(fabs(lg_ - lr) <= 1e-12 * lr);
-    bad += cmpx("dL/dlogits (SR)", dg, want, 32, V, 1);
+    int bad = !fp_le(fabs(lg_ - lr), 1e-7 * lr);
+    uint8_t *got = malloc(ref_mxbytes(32, V));
+    gpu_down(got, dg, ref_mxbytes(32, V));
+    size_t gd = 0;
+    for (size_t i = 0; i < ref_mxbytes(32, V); i++) gd += got[i] != want[i];
+    printf("  dL/dlogits (SR): %zu of %zu bytes differ\n", gd, ref_mxbytes(32, V));
+    bad += gd > 4 + V / 10000;
+    free(got);
     probs(dl, V, dp);
     gpu_down(prob, dp, V * REF_K);
     size_t nd = 0;
     for (size_t v = 0; v < V; v++) {   /* as ref_infer */
-        double z[REF_K], m = -INFINITY, Z = 0;
+        double z[REF_K], m = -DBL_MAX, Z = 0;
         for (int k = 0; k < REF_K; k++) { z[k] = lg[k * V + v]; m = fmax(m, z[k]); }
         for (int k = 0; k < REF_K; k++) Z += (z[k] = exp(z[k] - m));
         for (int k = 0; k < REF_K; k++) nd += prob[k * V + v] != (uint8_t)round(255 * z[k] / Z);
@@ -337,7 +345,7 @@ static int test_loss(void)
     printf("  probs: %zu of %zu differ\n", nd, V * REF_K);
     gpu_close();
     free(lg); free(set); free(wt); free(prob); free(want);
-    return bad + (nd != 0);
+    return bad + (nd > 4 + V / 10000);
 }
 ULTRA_TEST(loss);
 

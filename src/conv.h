@@ -16,6 +16,11 @@ static inline size_t conv_wbytes(int ci, int co) { return (size_t)(ci / 32) * (c
 void conv_wpack(const float *W, int ci, int co, int rows, int bwd, uint8_t *w);
 typedef struct {
     const uint8_t *x, *w;   /* MX4 input of ci channels; packed weights (device) */
+    /* a tensor in two parts (a concat never built): x, mask and y hold the first xh / mh / yh 32-channel blocks, x1 / mask1 / y1
+       (each an MX4 tensor of its own) the rest; 0: all of it in the first */
+    const uint8_t *x1, *mask1;
+    void *y1;
+    int xh, mh, yh;
     const float *bias;      /* [co] or nullptr */
     const uint8_t *res;     /* MX4 [co] added to the result (residual stream / incoming gradient) or nullptr */
     const uint8_t *mask;    /* MX4 [co]: the conv term only where mask > 0 (backward-data) or nullptr */

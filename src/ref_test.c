@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "fp.h"
 #include <time.h>
 
 static uint64_t rng(uint64_t *s)
@@ -98,7 +99,7 @@ static int test_refgrad(void)
             double nn = 0;
             for (size_t i = a; i < e; i++) nn += an[i] * an[i];
             nn = sqrt(nn);
-            double best = INFINITY, bfd = 0;
+            double best = DBL_MAX, bfd = 0;
             for (int k = 0; k < 4 && nn > 0; k++) {
                 const double h = pow(10, -4 - k);
                 double sv[2];
@@ -112,7 +113,7 @@ static int test_refgrad(void)
             memcpy(r->pd + a, p0 + a, (e - a) * 8);
             probes++;
             worst = fmax(worst, best);
-            const int fail = !(best < 3e-4);   /* e0a and e0b W: 1.2e-4 and 1.7e-5 at h 1e-7, still falling with h (relu kinks of the whole net) */
+            const int fail = !fp_lt(best, 3e-4);   /* e0a and e0b W: 1.2e-4 and 1.7e-5 at h 1e-7, still falling with h (relu kinks of the whole net) */
             bad += fail;
             if (fail) fprintf(stderr, "  conv %d %c: |g| %.9g fd %.9g rel %.1e\n", j < NC ? cs[j] : -1, j == NC ? 's' : "Wbg"[kind], nn, bfd, best);
         }
@@ -323,13 +324,13 @@ static int test_reffp4(void)
         n2 += dg * dg + db * db;
         const double we = n2 > 0 ? sqrt(e2 / n2) : sqrt(e2);
         werr = fmax(werr, we);
-        if (!(we < 1e-4)) { fprintf(stderr, "  conv %d row %d: parameter gradient relative error %.2e (|g| %.3g)\n", i, co, we, sqrt(n2)); bad++; }
+        if (!fp_lt(we, 1e-4)) { fprintf(stderr, "  conv %d row %d: parameter gradient relative error %.2e (|g| %.3g)\n", i, co, we, sqrt(n2)); bad++; }
         free(G); free(gq); free(uq); free(We); free(be); free(wq);
     }
     printf("  reffp4 vs naive: forward %d of %d stored values differ, logits %.1e rel, backward-data %d of %d differ, "
            "parameter-gradient rows worst %.2e\n", fd, fn, lerr, bd, bn, werr);
     ref_close(r);
-    return bad + (fd > fn / 200) + (bd > bn / 200) + !(lerr < 1e-4);
+    return bad + (fd > fn / 200) + (bd > bn / 200) + !fp_lt(lerr, 1e-4);
 }
 ULTRA_TEST(reffp4);
 
@@ -440,15 +441,15 @@ static int test_refmx(void)
         for (int k = 0; k < 16; k++) {
             float v[32] = {0};
             v[0] = 6.f * exp2i(e);   /* fixes the block scale at e */
-            v[1] = (k & 8 ? -grid[k & 7] : grid[k & 7]) * exp2i(e);
+            v[1] = fp_setsign32(grid[k & 7] * exp2i(e), k & 8);   /* k = 8 is -0, by its bit */
             for (int sr = 0; sr < 2; sr++) {
                 float w[32];
                 memcpy(w, v, sizeof w);
                 uint8_t q[16];
                 const unsigned s = mx4_enc(w, sr ? 12345u : 0u, 77, 1, q);
                 mx4_dec(q, s, w);
-                const float want = fabsf(v[1]) < FLT_MIN ? copysignf(0.f, v[1]) : v[1];   /* subnormals flush (device FTZ) */
-                if (s != (unsigned)(e + 127) || w[0] != v[0] || w[1] != want || signbit(w[1]) != signbit(want)) {
+                const float want = fabsf(v[1]) < FLT_MIN ? fp_setsign32(0.f, fp_signbit(v[1])) : v[1];   /* subnormals flush (device FTZ) */
+                if (s != (unsigned)(e + 127) || w[0] != v[0] || w[1] != want || fp_signbit(w[1]) != fp_signbit(want)) {
                     if (bad++ < 5) fprintf(stderr, "  round trip e %d k %d sr %d: s %u %g -> %g\n", e, k, sr, s, v[1], w[1]);
                 }
             }
@@ -463,7 +464,7 @@ static int test_refmx(void)
             const float dk = fabsf(a - grid[k]), db = fabsf(a - grid[best]);
             if (dk < db || (dk == db && !(k & 1))) best = k;
         }
-        const unsigned want = (unsigned)best | (signbit(y) ? 8u : 0u), got = e2m1_rn(y);
+        const unsigned want = (unsigned)best | (fp_signbit(y) ? 8u : 0u), got = e2m1_rn(y);
         if (got != want && bad++ < 5) fprintf(stderr, "  rn %.9g: %u want %u\n", y, got, want);
     }
     if (e2m1_rn(INFINITY) != 7 || e2m1_rn(-INFINITY) != 15 || e2m1_rn(NAN) != 7 || e2m1_rn(-NAN) != 7 || e2m1_rn(1e30f) != 7) {
@@ -492,13 +493,13 @@ static int test_refmx(void)
         for (int k = 0; k < nd; k++) {
             const unsigned nib = e2m1_sr(x, (unsigned)(sr_hash(0xabcdu, (uint64_t)i * nd + k) & 0xffff));
             const int m = (int)(nib & 7);
-            if ((m != lo && m != hi) || (m && (nib >> 3) != (unsigned)signbit(x))) {
+            if ((m != lo && m != hi) || (m && (nib >> 3) != (unsigned)fp_signbit(x))) {
                 if (bad++ < 5) fprintf(stderr, "  sr %g -> %u (lo %d hi %d)\n", x, nib, lo, hi);
             }
             sum += e2m1_dec(nib);
         }
         const double gap = grid[hi] - grid[lo], p = gap > 0 ? (a - grid[lo]) / gap : 0;
-        const double sd = gap * sqrt(p * (1 - p) / nd), want = copysign(a, x), err = fabs(sum / nd - want);
+        const double sd = gap * sqrt(p * (1 - p) / nd), want = fp_setsign64(a, fp_signbit(x)), err = fabs(sum / nd - want);
         if (err > 5 * sd + 2.0 * gap / 65536) { if (bad++ < 5) fprintf(stderr, "  sr mean %g: %g (sd %g)\n", x, sum / nd, sd); }
     }
     {   /* whole blocks through mx4_qdq: the magnitude error sum(err sign v) must be within 5 sigma of 0 */
@@ -558,7 +559,7 @@ static int test_ref32(void)
     printf("  ref32: fp32 vs fp64: loss %.3e rel, gradient %.3e rel (L2), logits %.3e max abs; relu masks differ at %zu of %zu "
            "stored values (each flip moves the gradient by ~1e-3 relative)\n", rl, rg, lg, flips, nact);
     ref_close(a); ref_close(b);
-    return !(rl < 1e-5 && rg < 1e-2 && lg < 1e-3);
+    return !(fp_lt(rl, 1e-5) && fp_lt(rg, 1e-2) && fp_lt(lg, 1e-3));
 }
 ULTRA_TEST(ref32);
 
@@ -583,7 +584,7 @@ static int test_refinit(void)
             const refcv *ca = &r->cv[10 + 2 * k], *cb = &r->cv[11 + 2 * k];
             for (size_t i = ca->w; i < cb->w + (size_t)cb->co * 27 * cb->ci; i++) zg += r->g[i] != 0;
             for (int o = 0; o < 192; o++) zg += (r->g[ca->b + o] != 0) + (r->g[ca->g + o] != 0) + (r->g[cb->b + o] != 0) + (r->g[cb->g + o] != 0);
-            sg += !(r->g[r->soff + k - 1] != 0 && isfinite(r->g[r->soff + k - 1]));
+            sg += !(r->g[r->soff + k - 1] != 0 && fp_isfinite(r->g[r->soff + k - 1]));
         }
         for (int l = 0; l < 5; l++) {
             const ref_t *u = &r->a[28 + 3 * (4 - l)];
@@ -616,7 +617,7 @@ static int test_refdet(void)
     double d = 0, s = 0;
     for (size_t i = 0; i < a->np; i++) { d += (a->g[i] - b->g[i]) * (a->g[i] - b->g[i]); s += a->g[i] * a->g[i]; }
     printf("  refdet: 3 threads vs %d: %s; step 5 vs 6 gradient change %.3f (L2 rel)\n", b->threads, bad ? "DIFFER" : "identical", sqrt(d / s));
-    bad += !(d > 0);
+    bad += !fp_lt(0, d);
     ref_close(a); ref_close(b);
     return bad;
 }
@@ -754,7 +755,7 @@ static int test_refoverfit(void)
         double l0;
         const double l = plant_run(m, 32, 60, 1, 0, 3e-4, 1, 10, &l0);
         printf("  refoverfit %s: loss %.4f -> %.4f\n", m == REF_F32 ? "fp32" : "fp4", l0, l);
-        bad += !(l < 0.05 * l0);
+        bad += !fp_lt(l, 0.05 * l0);
     }
     return bad;
 }

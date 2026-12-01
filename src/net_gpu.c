@@ -1,3 +1,4 @@
+#include "fp.h"
 #include "net_gpu.h"
 #include "wpack.h"
 #include "gpack.h"
@@ -39,24 +40,45 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
     }
     const size_t V = vol(n);
     TAKE(g->ct, V);
-    TAKE(g->x, mxb(32, n, 0));
     TAKE(g->logit, REF_K * V * 4);
     size_t in = 0, sl = 0, ws = 0, gm = 0;
     for (int i = 0; i < REF_NCONV; i++) {
         const refcv *c = &r->cv[i];
         int m[3];
         grid(n, c->lev, m);
-        if (i < REF_HEAD) { TAKE(g->a[i], mxb(c->co, n, c->lev)); sl = mx(sl, mxb(c->co, n, c->lev)); }
-        if (c->kind == RK_DA || (c->kind == RK_EA && c->l)) in = mx(in, mxb(c->ci, n, c->lev));
+        /* u_l's output lives in the scratch only until it is unfolded into uu[l], the up part of d_la's input */
+        /* level 0 in training keeps three tensors fewer (17 bytes per voxel each) and runs three convs again in the backward:
+           the outputs of e_0a and u_0 (unfolded: uu[0]) are written to a gradient slot in the forward, dead by the loss, and
+           d_0a's goes to the scratch (dead once d_0b has read it). When the head's backward is done u_0 and d_0a are computed
+           again (uu[0] into the free slot, d_0a's output over d_0b's); e_0a's again before e_0b's backward, over the same
+           buffer, which held the skip part of dL/dconcat_0 in between */
+        if (c->kind == RK_U) {
+            in = mx(in, mxb(c->co, n, c->lev));
+            if (c->l) TAKE(g->uu[c->l], mxb(c->co / 8, n, c->l));
+            else g->uu[0] = g->a[0];
+        } else if (i < REF_HEAD && !(c->kind == RK_DA && !c->l) && (i || !train)) TAKE(g->a[i], mxb(c->co, n, c->lev));
+        if (i < REF_HEAD) sl = mx(sl, mxb(c->co, n, c->lev));
+        if (c->kind == RK_EA && c->l) in = mx(in, mxb(c->ci, n, c->lev));
+        if (c->src < 0) in = mx(in, mxb(c->ci, n, c->lev));
         if (c->kind == RK_EA && c->l) sl = mx(sl, mxb(c->ci, n, c->lev));
         if (c->kind == RK_DA) {   /* gradients in tensors the backward pass has consumed by the time it writes them */
-            g->gc[c->l] = g->a[i];       /* dL/dconcat_l over the outputs of d_la and d_lb (adjacent; d_lb's backward is done) */
-            g->gf[c->l] = g->a[i - 1];   /* the folded skip half over u_l's output (same shape; d_la's backward is done) */
+            g->gs[c->l] = g->a[i];       /* the skip part of dL/dconcat_l over d_la's output, the up part over d_lb's (i + 1) */
+            g->gf[c->l] = (uint8_t *)1;  /* the folded skip part over d_lb's output once the up part is folded away: set below */
         }
         ws = mx(ws, wgrad_ws(c->ci, c->co, m));
         gm = mx(gm, 27 * (size_t)c->ci * c->co * 4);
     }
     TAKE(g->in, in);
+    for (int i = 0; i < REF_HEAD; i++) {
+        if (r->cv[i].kind == RK_U) g->a[i] = g->in;
+        if (r->cv[i].kind == RK_DA) g->gf[r->cv[i].l] = g->a[i + 1];
+        if (r->cv[i].kind == RK_DA && !r->cv[i].l) {   /* level 0: see above */
+            g->a[i] = g->in;
+            g->gs[0] = g->a[i + 1];
+            g->gf[0] = nullptr;   /* a slot, chosen when it is written */
+        }
+    }
+    g->x = g->in;   /* the thermometer input is expanded from ct where e_0a reads it (input()): no other use of the scratch is live then */
     if (!train) {
         TAKE(g->prob, REF_K * V);
         return o;
@@ -68,6 +90,7 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
     g->gz = g->in;   /* dL/dlogits lives until the head's backward; the next fold / concat is built for d_0a */
     TAKE(g->s[0], sl);
     TAKE(g->s[1], sl);
+    g->a[0] = g->uu[0] = g->s[0];   /* level 0: see above */
     TAKE(g->s[2], mxb(192, n, 5));   /* the third slot only serves r_ka (dL/dm_{k-1} while dL/dm_k and dL/da are live) */
     TAKE(g->ws, ws);
 #undef TAKE
@@ -113,7 +136,7 @@ gnet *gnet_open(ref *r, int gpu)
     g->r = r;
     g->dev = gpu;
     GPU_CK(cudaSetDevice(gpu));
-    for (int i = 0; i < 512; i++) GPU_CK(cudaEventCreate((cudaEvent_t *)&g->ev[i]));
+    for (int i = 0; i < NG_EV; i++) GPU_CK(cudaEventCreate((cudaEvent_t *)&g->ev[i]));
     g->hw = malloc(2 * wpack_woff(r, REF_NCONV));
     g->hwb = g->hw + wpack_woff(r, REF_NCONV);
     g->hb = malloc(wpack_boff(r, REF_NCONV) * 4);
@@ -126,7 +149,7 @@ void gnet_close(gnet *g)
 {
     if (!g) return;
     nopen--;
-    for (int i = 0; i < 512; i++) GPU_CK(cudaEventDestroy((cudaEvent_t)g->ev[i]));
+    for (int i = 0; i < NG_EV; i++) GPU_CK(cudaEventDestroy((cudaEvent_t)g->ev[i]));
     for (int i = 0; i < REF_NCONV; i++) GPU_CK(cudaEventDestroy((cudaEvent_t)g->dn[i]));
     if (g->cap) gpu_close();
     GPU_CK(cudaFreeHost(g->hG));
@@ -196,6 +219,7 @@ static void dpack(gnet *g, const float *P, int wb)
 
 static void tick(gnet *g, int ph)
 {
+    if (g->ne == NG_EV) { fprintf(stderr, "net_gpu: more than %d timing events in a call\n", NG_EV); abort(); }
     GPU_CK(cudaEventRecord((cudaEvent_t)g->ev[g->ne], 0));
     g->ph[g->ne++] = ph;
 }
@@ -210,44 +234,61 @@ static void tally(gnet *g)
     }
 }
 /* conv i (bwd: its backward-data) */
-static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *res, const uint8_t *mask, void *y, uint32_t seed)
+/* x1, xh: the input of the forward conv in two parts (input()); bwd: they are the mask's parts, and y1 the output's second */
+static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *res, const uint8_t *mask, void *y, uint32_t seed,
+               const uint8_t *x1, int xh, void *y1)
 {
     const refcv *c = &g->r->cv[i];
     conv_p p = {.x = x, .w = (bwd ? g->wb : g->w) + wpack_woff(g->r, i), .bias = bwd ? nullptr : g->bias + wpack_boff(g->r, i), .res = res,
                 .mask = mask, .y = y, .ci = bwd ? c->co : c->ci, .co = bwd ? c->ci : c->co, .K = !bwd && i == REF_HEAD ? REF_K : 0,
                 .relu = bwd ? 0 : c->relu, .seed = seed, .tl = g->tl[c->lev], .nt = g->nt[c->lev]};
     grid(g->n, c->lev, p.n);
+    if (bwd) { p.mask1 = x1; p.mh = xh / 32; p.y1 = y1; p.yh = y1 ? xh / 32 : 0; }
+    else { p.x1 = x1; p.xh = xh / 32; }
     conv(&p);
 }
-/* the stored input of conv i (pre-activation): x, a stored tensor, or fold_l / concat_l built into g->in */
-static const uint8_t *input(gnet *g, int i)
+/* the stored input of conv i (pre-activation): x, a stored tensor, fold_l built into g->in, or concat_l in its two parts
+   (*x1 the skip part, *h the channels of the first) */
+static const uint8_t *input(gnet *g, int i, const uint8_t **x1, int *h)
 {
+    *x1 = nullptr;
+    *h = 0;
     const refcv *c = &g->r->cv[i];
     int m[3], f[3];
     grid(g->n, c->lev, m);
-    if (c->src < 0) return g->x;
+    if (c->src < 0) {
+        expand(g->ct, vol(g->n), g->x);
+        return g->x;
+    }
     if (c->kind == RK_EA) {
         grid(g->n, c->lev - 1, f);
         fold(g->a[c->src], c->ci / 8, 0, c->ci / 8, f, g->in, c->ci, 0);
         return g->in;
     }
     if (c->kind == RK_DA) {
-        unfold(g->a[i - 1], 8 * c->co, 0, c->co, m, g->in, 2 * c->co, 0);
-        mxcopy(g->a[2 * c->l + 1], c->co, 0, g->in, 2 * c->co, c->co / 32, c->co, vol(m));
-        return g->in;
+        *x1 = g->a[2 * c->l + 1];
+        *h = c->co;
+        return g->uu[c->l];
     }
     return g->a[c->src];
 }
+static void tap(gnet *g, int what, int i, const uint8_t *d);
 static void forward(gnet *g)
 {
-    expand(g->ct, vol(g->n), g->x);
-    tick(g, NG_ELEM);
     for (int i = 0; i < REF_NCONV; i++) {
         const refcv *c = &g->r->cv[i];
-        const uint8_t *u = input(g, i);
+        const uint8_t *x1;
+        int h;
+        const uint8_t *u = input(g, i, &x1, &h);
         tick(g, NG_ELEM);
-        cv(g, i, 0, u, c->kind == RK_RB ? g->a[g->r->cv[i - 1].src] : nullptr, nullptr, i < REF_HEAD ? (void *)g->a[i] : g->logit, 0);
+        cv(g, i, 0, u, c->kind == RK_RB ? g->a[g->r->cv[i - 1].src] : nullptr, nullptr, i < REF_HEAD ? (void *)g->a[i] : g->logit, 0, x1, h, nullptr);
         tick(g, NG_FWD);
+        if (i < REF_HEAD) tap(g, 4, i, g->a[i]);
+        if (c->kind == RK_U) {   /* the up part of concat_l */
+            int m[3];
+            grid(g->n, c->l, m);
+            unfold(g->a[i], c->co, 0, c->co / 8, m, g->uu[c->l], c->co / 8, 0);
+        }
     }
 }
 static uint8_t *pick(gnet *g, const uint8_t *a, const uint8_t *b)
@@ -286,19 +327,42 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
     const double loss = setloss(g->logit, g->set, g->wt, V, mx_seed(r->run, step, REF_NCONV, 1), g->gz);
     tick(g, NG_LOSS);
     tap(g, 3, 0, g->gz);
-    for (int i = 0; i < REF_HEAD && g->tap; i++) tap(g, 4, i, g->a[i]);
     uint8_t *gy = g->gz, *prev = nullptr;
     for (int i = REF_HEAD; i >= 0; i--) {
         const refcv *c = &r->cv[i];
         int m[3], f[3];
         grid(n, c->lev, m);
         grid(n, c->lev ? c->lev - 1 : 0, f);
-        const uint8_t *u = input(g, i);
+        const uint8_t *x1;
+        int h;
+        if (c->kind == RK_DB && !c->l) {   /* u_0's and d_0a's outputs again (the head's backward has consumed d_0b's and gz) */
+            int f0[3];
+            grid(n, 0, f0);
+            g->uu[0] = pick(g, gy, nullptr);
+            cv(g, i - 2, 0, input(g, i - 2, &x1, &h), nullptr, nullptr, g->a[i - 2], 0, nullptr, 0, nullptr);
+            tick(g, NG_FWD);
+            unfold(g->a[i - 2], r->cv[i - 2].co, 0, r->cv[i - 2].co / 8, f0, g->uu[0], r->cv[i - 2].co / 8, 0);
+            tick(g, NG_ELEM);
+            const uint8_t *q = input(g, i - 1, &x1, &h);
+            g->a[i - 1] = g->a[i];
+            cv(g, i - 1, 0, q, nullptr, nullptr, g->a[i - 1], 0, x1, h, nullptr);
+            tick(g, NG_FWD);
+        }
+        if (i == 1) {   /* e_0a's output again, over the consumed dL/dfold_1 */
+            g->a[0] = g->gs[0];
+            const uint8_t *q = input(g, 0, &x1, &h);
+            tick(g, NG_ELEM);
+            cv(g, 0, 0, q, nullptr, nullptr, g->a[0], 0, x1, h, nullptr);
+            tick(g, NG_FWD);
+        }
+        const uint8_t *u = input(g, i, &x1, &h);
         tick(g, NG_ELEM);
-        wgrad_prep(gy, c->co, u, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), g->ws);
-        tick(g, NG_WPREP);
-        wgrad_mm(c->co, c->ci, m, g->ws, g->G, g->gb + wpack_boff(r, i));
-        tick(g, NG_WMM);
+        for (int s = 0, ns = wgrad_slabs(c->ci, c->co, m); s < ns; s++) {
+            wgrad_prep(gy, c->co, u, x1, h, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), g->ws, s);
+            tick(g, NG_WPREP);
+            wgrad_mm(c->co, c->ci, m, g->ws, g->G, g->gb + wpack_boff(r, i), s);
+            tick(g, NG_WMM);
+        }
         if (dv) {   /* through the standardisation into the flat device gradient */
             const gpack_cv pc = gnet_pcv(r, i);
             gpack_grad(&pc, g->dP, g->wst + 3 * wpack_boff(r, i), g->G, g->gb + wpack_boff(r, i), g->dg);
@@ -312,13 +376,17 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
         if (!i) break;
         const int ea = c->kind == RK_EA, w = c->ci / 8;   /* e_la (l >= 1): w = w_{l-1} */
         const uint8_t *res = c->kind == RK_RA ? prev : nullptr;
-        if (ea) {   /* the skip half of dL/dconcat_{l-1}, folded */
+        if (ea) {   /* the skip part of dL/dconcat_{l-1}, folded */
+            if (c->l == 1) g->gf[0] = pick(g, gy, nullptr);
             res = g->gf[c->l - 1];
-            fold(g->gc[c->l - 1], 2 * w, w / 32, w, f, g->gf[c->l - 1], c->ci, 0);
+            fold(g->gs[c->l - 1], w, 0, w, f, g->gf[c->l - 1], c->ci, 0);
         }
         tick(g, NG_ELEM);
-        uint8_t *o = c->kind == RK_DA ? g->gc[c->l] : pick(g, gy, res), *ng = o;
-        cv(g, i, 1, gy, res, u, o, mx_seed(r->run, step, i, 1));
+        const int da = c->kind == RK_DA;   /* dL/dconcat_l in its two parts: up over d_lb's output, skip in gs[l] */
+        /* level 0: d_0b's buffer holds the skip part; d_0b writes to the scratch (the free slot holds uu[0]); e_1a over the
+           skip part it has just folded */
+        uint8_t *o = da && c->l ? g->a[i + 1] : c->kind == RK_DB && !c->l ? g->in : ea && c->l == 1 ? g->gs[0] : pick(g, gy, res), *ng = o;
+        cv(g, i, 1, gy, res, u, o, mx_seed(r->run, step, i, 1), x1, h, da ? g->gs[c->l] : nullptr);
         tick(g, NG_BWD);
         if (ea) {   /* dL/dfold_l -> dL/de_{l-1} */
             tap(g, 2, c->l, o);
@@ -327,15 +395,16 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
         }
         if (c->kind == RK_DA) {   /* dL/du_l: the fold of the up half of dL/dconcat_l */
             tap(g, 1, c->l, o);
-            ng = pick(g, gy, nullptr);
-            fold(o, 2 * c->co, 0, c->co, m, ng, 8 * c->co, 0);
+            tap(g, 5, c->l, g->gs[c->l]);
+            ng = c->l ? pick(g, gy, nullptr) : g->in;   /* level 0: o is a slot, the scratch is free */
+            fold(o, c->co, 0, c->co, m, ng, 8 * c->co, 0);
         }
         tick(g, NG_ELEM);
         tap(g, 0, i - 1, ng);
         prev = gy;
         gy = ng;
     }
-    r->bad = !isfinite(loss);
+    r->bad = !fp_isfinite(loss);
     if (dv) {
         tally(g);
         return loss;
@@ -348,8 +417,8 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
         g->hs[NH_WSB] += 1e3 * (now() - t);
     }
     t = now();
-    r->bad = !isfinite(loss);
-    for (size_t k = 0; k < r->np && !r->bad; k++) r->bad = !isfinite(r->g[k]);
+    r->bad = !fp_isfinite(loss);
+    for (size_t k = 0; k < r->np && !r->bad; k++) r->bad = !fp_isfinite(r->g[k]);
     g->hs[NH_WSB] += 1e3 * (now() - t);
     tally(g);
     return loss;

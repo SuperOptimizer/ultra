@@ -9,11 +9,16 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* The window is done in wgrad_slabs slabs of output planes, s = 0 .. in order, each a wgrad_prep then a wgrad_mm: the workspace
+   holds the operands of one slab only */
+int wgrad_slabs(int ci, int co, const int n[3]);
 size_t wgrad_ws(int ci, int co, const int n[3]);   /* workspace bytes */
-/* pre-pass into ws: gy MX4 [co], x MX4 [ci]; seed: SR seed of the gy operand */
-void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, int ci, int relu, const int n[3], uint32_t seed, void *ws);
-/* GEMM and reductions from ws: G fp32 [27][ci][co], gb double [co] */
-void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb);
+/* pre-pass of slab s into ws: gy MX4 [co], x MX4 [ci], or in two tensors (a concat never built): x the first xh channels, x1 the
+   rest (xh = 0: all in x); seed: SR seed of the gy operand */
+void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
+                void *ws, int s);
+/* GEMM and reductions of slab s from ws, summed into (s = 0: stored to) G fp32 [27][ci][co], gb double [co] */
+void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s);
 #ifdef __cplusplus
 }
 #endif

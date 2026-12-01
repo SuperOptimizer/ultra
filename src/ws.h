@@ -8,6 +8,7 @@
      dg_c = s gain / sqrt(N) r_c,   db = s db',   ds = sum_c g_c gain / sqrt(N) r_c + sum_c b_c db'_c. */
 #include <stddef.h>
 #include <math.h>
+#include "fp.h"
 
 static inline double ws_gain(int relu) { return relu ? sqrt(2 / (1 - 1 / M_PI)) : 1; }
 static inline double ws_a(double s, double g, double gain, size_t N) { return s * g * gain / sqrt((double)N); }

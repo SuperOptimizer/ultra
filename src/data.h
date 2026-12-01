@@ -4,7 +4,7 @@
 
 /* Training samples, targets (NETSPEC 4) and the sampler (NETSPEC 5). Windows are read on demand from the sample's zarr arrays; what needs a
    pass over a whole sample (kind counts per 32^3 block, the hold-out, the evaluation tiles) is computed once by a streaming pass and cached
-   beside the sample ("X.zarr" -> "X.sampler", rebuilt when the sample or the target parameters change). docs/DATA.md section 6.
+   beside the sample ("X.zarr" -> "X.sampler", or "X.test.sampler" for a test sample; rebuilt when the sample or the target parameters change). docs/DATA.md section 6.
    Sample group attributes read here (as written by `ultra label`, `ultra target` and `ultra audit`, docs/LABEL.md):
      source_url     required: the CT volume the sample was cut from (names the scroll and volume; the object is the path part before /volumes/)
      box_level0     required: [[z0, z1], [y0, y1], [x0, x1]], the sample's box in level-0 voxels of that volume, z1 exclusive

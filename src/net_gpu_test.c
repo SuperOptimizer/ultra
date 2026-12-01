@@ -8,6 +8,7 @@
 #include "ultra.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
+#include "fp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +51,7 @@ static cmpr cmpmx(const uint8_t *got, const uint8_t *want, int C, size_t V)
         float m = 0;
         for (int c = 0; c < 32; c++) m = fmaxf(m, fabsf(b[i + c]));
         for (int c = 0; c < 32; c++)
-            if (a[i + c] != b[i + c] && !(isnan(a[i + c]) && isnan(b[i + c]))) {
+            if (fp_isnan(a[i + c]) || fp_isnan(b[i + c]) ? !(fp_isnan(a[i + c]) && fp_isnan(b[i + c])) : a[i + c] != b[i + c]) {   /* NaN equals NaN and nothing else */
                 r.nd++;
                 r.worst = fmax(r.worst, fabs((double)a[i + c] - b[i + c]) / (m > 0 ? m : 1));
             }
@@ -74,7 +75,16 @@ static void cap(void *c_, int what, int i, const uint8_t *dev)
     const refcv *cv = &c->r->cv[act ? i : what == 3 ? 0 : 2 * i];
     int m[3];
     grid(c->n, act ? cv->lev : what == 3 ? 0 : i, m);
-    const int C = act ? cv->co : what == 1 ? 2 * cv->co : what == 2 ? cv->ci : 32;
+    const int C = act ? cv->co : what == 1 || what == 5 ? 2 * cv->co : what == 2 ? cv->ci : 32;
+    if (what == 1 || what == 5) {   /* dL/dconcat_i arrives as its up part, then its skip part */
+        uint8_t *h = down(dev, ref_mxbytes(C / 2, vol(m)));
+        if (what == 1) { free(c->t[1][i]); c->t[1][i] = h; return; }
+        uint8_t *both = malloc(ref_mxbytes(C, vol(m)));
+        ref_concat(c->t[1][i], h, C / 2, vol(m), both);
+        free(h); free(c->t[1][i]);
+        c->t[1][i] = both;
+        return;
+    }
     free(c->t[what][i]);
     c->t[what][i] = down(dev, ref_mxbytes(C, vol(m)));
 }
@@ -207,7 +217,9 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
         free(u);
     }
     const double gall = relerr(Q->g, R->g, Q->np);
-    const int gzs = !memcmp(C.t[3][0], R->gz.q, ref_mxbytes(32, V));
+    size_t gzd = 0;   /* fp32 loss on the device: a gradient value on an SR boundary may round the other way */
+    for (size_t i = 0; i < ref_mxbytes(32, V); i++) gzd += C.t[3][0][i] != R->gz.q[i];
+    const int gzs = gzd <= 4 + V / 10000;
     /* the scale of an end-to-end difference: the reference against itself with the SR draws of the next step */
     double *g0 = malloc(R->np * 8);
     memcpy(g0, R->g, R->np * 8);
@@ -215,14 +227,14 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
     const double noise = relerr(R->g, g0, R->np);
     free(g0);
     printf("  totals: activations %zu values, e2e %zu differ (worst %.3f of the block amax), local %zu (worst %.3f); gradients %zu values, e2e %zu (%.3f), "
-           "local %zu (%.3f); G local max rel %.2e, gb %.2e; dL/dP e2e rel %.2e (the reference's own SR noise: %.2e); gz %s\n",
+           "local %zu (%.3f); G local max rel %.2e, gb %.2e; dL/dP e2e rel %.2e (the reference's own SR noise: %.2e); gz %zu bytes differ%s\n",
            nval[0], tot[0], worst[0], tot[1], worst[1], nval[1], tot[2], worst[2], tot[3], worst[3], gwl, gbl, gall, noise,
-           gzs ? "identical" : "DIFFERS");
+           gzd, gzs ? "" : " (TOO MANY)");
     /* local parity: rare one-step moves of a sum the tensor cores order differently (NETSPEC, conv.cu); fp32 G within summation error.
        End to end, such a move changes the SR rounding of everything downstream in the backward: the gradient may then differ from the
        reference's by no more than two draws of the reference's own SR differ */
     bad |= tot[1] > 4 + nval[0] / 100000 || worst[1] > 0.34 || tot[3] > 4 + nval[1] / 100000 || worst[3] > 0.34 || gwl > 1e-5 || gbl > 1e-12;
-    bad |= fabs(lg - lr) > 1e-12 * fabs(lr) || gall > noise || !gzs || R->bad || Q->bad;
+    bad |= fabs(lg - lr) > 1e-7 * fabs(lr) || gall > noise || !gzs || R->bad || Q->bad;
     *loss_out = lg;
     *g_out = malloc(Q->np * 8);
     memcpy(*g_out, Q->g, Q->np * 8);
@@ -252,7 +264,7 @@ static int test_gparity(void)
     l0 = gnet_grad(g, Q->p, ct, set, wt, na, 3);
     z0 = (float *)down(g->logit, REF_K * V * 4);
     g0 = Q->g;
-    const int same = l0 == l1 && !memcmp(z0, z1, REF_K * V * 4) && !memcmp(g0, g1, Q->np * 8);
+    const int same = fabs(l0 - l1) <= 1e-12 * l1 && !memcmp(z0, z1, REF_K * V * 4) && !memcmp(g0, g1, Q->np * 8);   /* the loss: atomics */
     printf("  GPU 0 against GPU %d (%dx%dx%d): loss, logits and dL/dP %s\n", dev, na[0], na[1], na[2], same ? "bit-identical" : "DIFFER");
     gnet_close(g);
     ref_close(Q);
@@ -312,7 +324,7 @@ ULTRA_TEST(gnet);
 
 /* N steps of net.c on the GPU against N steps of the CPU net (same seed, same windows); then the checkpoints interchanged: the
    CPU's loaded into a GPU net and the GPU's into a CPU net and a GPU net, one more step each. Measured tolerances (2026-12-01):
-   one step from the same state: the loss within 1e-12 relative (setloss's sum order), p and ema within 3e-5 of max |p| (measured
+   one step from the same state: the loss within 1e-7 relative (setloss is fp32, measured 6e-9), p and ema within 3e-5 of max |p| (measured
    3.8e-6: the device optimiser's fp16 Newton-Schulz products, about 1e-3 of the update, and its atomics; a lost momentum or row
    EMA would show as 1e-3). Later steps of two nets part: a master that rounds to another e2m1 code, or a backward-data sum that
    rounds one step differently (gparity), changes what the SR roundings downstream do, the gradients differ by about the SR noise
@@ -342,7 +354,7 @@ static int ckdiff(const char *what, const ckpt *a, const ckpt *b, double tol)
         }
     }
     printf("  %s: p %zu, ema %zu, optimiser state %zu values differ; worst |diff| %.2e of max |p|\n", what, nd[0], nd[1], nd[2], d / m);
-    return !(d <= tol * m);
+    return !fp_le(d, tol * m);
 }
 static int test_gsteps(void)
 {
@@ -356,7 +368,7 @@ static int test_gsteps(void)
         ckpt *a = snap(g), *b = snap(c);
         char what[64];
         snprintf(what, sizeof what, "step %d GPU / CPU (loss %.6f, rel %.1e)", k, lg, fabs(lg - lc) / lc);
-        bad |= ckdiff(what, a, b, k ? 1 : 3e-5) || fabs(lg - lc) > (k ? 5e-2 : 1e-12) * lc;
+        bad |= ckdiff(what, a, b, k ? 1 : 3e-5) || fabs(lg - lc) > (k ? 5e-2 : 1e-7) * lc;
         ckpt_free(a); ckpt_free(b);
     }
     ckpt *G = snap(g), *C = snap(c);
@@ -373,7 +385,7 @@ static int test_gsteps(void)
     ckpt *b = snap(cg), *f = snap(gg);
     printf("  step %d after the interchange: loss CPU %.9f, GPU from the CPU's checkpoint %.9f; GPU from its own %.9f, CPU from the GPU's %.9f\n", N, l0, l2, l3, l1);
     bad |= ckdiff("GPU net from the CPU's checkpoint / CPU net", e, a, 3e-5) || ckdiff("CPU net from the GPU's checkpoint / GPU net from it", b, f, 3e-5);
-    bad |= fabs(l2 - l0) > 1e-12 * l0 || fabs(l1 - l3) > 1e-12 * l3;
+    bad |= fabs(l2 - l0) > 1e-7 * l0 || fabs(l1 - l3) > 1e-7 * l3;
     ckpt_free(G); ckpt_free(C); ckpt_free(a); ckpt_free(b); ckpt_free(e); ckpt_free(f);
     net_close(c); net_close(cg); net_close(gg);
     return bad;
@@ -546,7 +558,7 @@ static int test_goverfit(void)
     /* 24 steps: with the matrices' relative step (opt.c, 0.1 % of a row per step at the default rate) 12 steps reach 0.29 */
     const double q = overfit(dev, 64, 24, 8);
     printf("  64^3 planted window, 24 steps: loss down to %.3f of the first\n", q);
-    return !(q < 0.25);
+    return !fp_lt(q, 0.25);
 }
 ULTRA_TEST(goverfit);
 static int goverfit(int argc, char **argv)

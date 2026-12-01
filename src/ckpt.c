@@ -1,5 +1,6 @@
 #include "ultra.h"
 #include <math.h>
+#include "fp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,14 +9,13 @@
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "checkpoints are little endian");
 
+#ifndef MCC_REV
+#define MCC_REV "unknown"
+#endif
+
 const char *ckpt_mcc(void)
 {
-    static const char rev[] = {
-#embed "../cmake/mcc.version"
-        , 0};
-    static char out[16];
-    snprintf(out, sizeof out, "%.*s", (int)strcspn(rev, "\r\n"), rev);
-    return out;
+    return MCC_REV; /* the Makefile passes the compiler's VERSION file */
 }
 
 ckpt *ckpt_new(void) { return calloc(1, sizeof(ckpt)); }

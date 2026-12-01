@@ -126,47 +126,54 @@ __global__ void wsum_k(const uint8_t *w, size_t V, unsigned long long *sum)
     }
     if (!threadIdx.x) atomicAdd(sum, (unsigned long long)r[0]);   /* integers: any order is exact */
 }
-/* per voxel as ref.c's loss: log-sum-exp over all classes and over S, each with its own max; each exp once */
+/* per voxel ref.c's loss in fp32: log-sum-exp over all classes and over S, each with its own max; each exp once. Only the first
+   word of the gradient block is non-zero (NK <= 8 classes of 32 channels) and only it is rounded. The window's loss: one double
+   atomic per block of 256 voxels */
 __global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, const uint8_t *__restrict__ set, const uint8_t *__restrict__ wt,
-                                              size_t V, const unsigned long long *sw, uint32_t seed, uint8_t *__restrict__ g, double *__restrict__ part)
+                                              size_t V, const unsigned long long *sw, uint32_t seed, uint8_t *__restrict__ g, double *__restrict__ sum)
 {
-    __shared__ double r[256];
+    __shared__ float r[256];
     const size_t v = (size_t)blockIdx.x * 256 + threadIdx.x;
-    const double nrm = 1 / fmax((double)*sw, 1);
-    double loss = 0;
+    const float nrm = 1.f / fmaxf((float)*sw, 1.f);
+    float loss = 0.f;
     if (v < V) {
-        float gz[32];
+        float gz[8];
         const unsigned S = set[v], w = wt[v];
-        double z[NK], e[NK], es[NK], m = -INFINITY, ms = -INFINITY, Z = 0, ZS = 0;
+        float z[NK], e[NK], es[NK], m = -INFINITY, ms = -INFINITY, Z = 0.f, ZS = 0.f;
 #pragma unroll
-        for (int k = 0; k < 32; k++) gz[k] = 0.f;
+        for (int k = 0; k < 8; k++) gz[k] = 0.f;
 #pragma unroll
         for (int k = 0; k < NK; k++) {
             z[k] = lg[k * V + v];
-            m = fmax(m, z[k]);
-            if (S >> k & 1) ms = fmax(ms, z[k]);
+            m = fmaxf(m, z[k]);
+            if (S >> k & 1) ms = fmaxf(ms, z[k]);
         }
-        if (w) {
+        if (w) {   /* with P = the probability outside S: loss = -log(1 - P), dL/dz_k = p_k outside S, -p(k | S) P inside: no cancellation */
+            float ZN = 0.f;
 #pragma unroll
             for (int k = 0; k < NK; k++) {
-                Z += (e[k] = exp(z[k] - m));
-                ZS += (es[k] = S >> k & 1 ? exp(z[k] - ms) : 0);
+                Z += (e[k] = expf(z[k] - m));
+                ZS += (es[k] = S >> k & 1 ? expf(z[k] - ms) : 0.f);
+                if (!(S >> k & 1)) ZN += e[k];
             }
-            loss = w * ((m + log(Z)) - (ms + log(ZS)));
+            const float iz = 1.f / Z, pn = ZN * iz, ps = pn / ZS, wn = (float)w * nrm;
+            loss = (float)w * (pn < 0.5f ? -log1pf(-pn) : (m - ms) + (logf(Z) - logf(ZS)));
+            const bool all = (S & ((1u << NK) - 1)) == (1u << NK) - 1;   /* S = every class: the gradient is +0, as the host's */
 #pragma unroll
             for (int k = 0; k < NK; k++) {
-                const float q = (float)(w * (e[k] / Z - es[k] / ZS) * nrm);
-                gz[k] = fabsf(q) < 1.17549435e-38f ? copysignf(0.f, q) : q;   /* mx_amax's flush, as the host */
+                const bool in = S >> k & 1;
+                const float q = all ? 0.f : in ? -(wn * es[k] * ps) : wn * e[k] * iz;
+                /* mx_amax's flush, with the sign the host's double result has (the sign is a code of its own in e2m1) */
+                gz[k] = fabsf(q) < 1.17549435e-38f ? __uint_as_float(in && !all ? 0x80000000u : 0u) : q;
             }
         }
         unsigned am = 0;
 #pragma unroll
-        for (int k = 0; k < 32; k++) am = amax_u(am, gz[k]);
+        for (int k = 0; k < NK; k++) am = amax_u(am, gz[k]);
         const int ex = mx_exp(__uint_as_float(am));
-        unsigned q[4];
-        mx4_enc16(gz, exp2i(-ex), seed, v * 4, q);
-        mx4_enc16(gz + 16, exp2i(-ex), seed, v * 4 + 2, q + 2);
-        *(uint4 *)(g + v * 16) = make_uint4(q[0], q[1], q[2], q[3]);
+        uint32_t hh[4];
+        sr_hash4(seed, v * 4, hh);
+        *(uint4 *)(g + v * 16) = make_uint4(sr_e2m1_word(gz, exp2i(-ex), hh), 0u, 0u, 0u);
         g[V * 16 + v] = (uint8_t)(ex + 127);
     }
     r[threadIdx.x] = loss;
@@ -175,34 +182,31 @@ __global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, cons
         if (threadIdx.x < o) r[threadIdx.x] += r[threadIdx.x + o];
         __syncthreads();
     }
-    if (!threadIdx.x) part[blockIdx.x] = r[0];
+    if (!threadIdx.x) atomicAdd(sum, (double)r[0]);
 }
 ULTRA_C double setloss(const float *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g)
 {
     const size_t nb = nblk(V), mark = gpu_mark();
-    unsigned long long *sw = (unsigned long long *)gpu_alloc(8), hs;
-    double *part = (double *)gpu_alloc(nb * 8), *h = (double *)malloc(nb * 8), loss = 0;
-    GPU_CK(cudaMemset(sw, 0, 8));
-    wsum_k<<<(unsigned)nb, 256>>>(weight, V, sw);
-    loss_k<<<(unsigned)nb, 256>>>(logit, set, weight, V, sw, seed, g, part);
-    gpu_down(h, part, nb * 8);
-    gpu_down(&hs, sw, 8);
-    for (size_t i = 0; i < nb; i++) loss += h[i];
-    free(h);
+    struct { unsigned long long sw; double sum; } *d = (decltype(d))gpu_alloc(16), h;
+    GPU_CK(cudaMemsetAsync(d, 0, 16, 0));
+    wsum_k<<<(unsigned)nb, 256>>>(weight, V, &d->sw);
+    loss_k<<<(unsigned)nb, 256>>>(logit, set, weight, V, &d->sw, seed, g, &d->sum);
+    gpu_down(&h, d, 16);
     gpu_reset(mark);
-    return loss * (1 / fmax((double)hs, 1));
+    return h.sum * (1 / fmax((double)h.sw, 1));
 }
 
 __global__ void probs_k(const float *__restrict__ lg, size_t V, uint8_t *__restrict__ prob)
 {
     const size_t v = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= V) return;
-    double z[NK], m = -INFINITY, Z = 0;
+    float z[NK], m = -INFINITY, Z = 0.f;
 #pragma unroll
-    for (int k = 0; k < NK; k++) m = fmax(m, z[k] = lg[k * V + v]);
+    for (int k = 0; k < NK; k++) m = fmaxf(m, z[k] = lg[k * V + v]);
 #pragma unroll
-    for (int k = 0; k < NK; k++) Z += (z[k] = exp(z[k] - m));
+    for (int k = 0; k < NK; k++) Z += (z[k] = expf(z[k] - m));
+    const float s = 255.f / Z;
 #pragma unroll
-    for (int k = 0; k < NK; k++) prob[k * V + v] = (uint8_t)round(255 * z[k] / Z);
+    for (int k = 0; k < NK; k++) prob[k * V + v] = (uint8_t)(s * z[k] + 0.5f);
 }
 ULTRA_C void probs(const float *logit, size_t V, uint8_t *prob) { probs_k<<<nblk(V), 256>>>(logit, V, prob); }

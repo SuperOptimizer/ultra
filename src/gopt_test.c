@@ -1,5 +1,5 @@
 /* Tests of the device optimiser (gopt.h) and the device side of wpack (gpack.h) against the host's (opt.c, wpack.c): tolerances, not
-   bits (NETSPEC 3). Device: ULTRA_GPU (default 1). */
+   bits (NETSPEC 3). Device: ultra test --gpu N (default 1). */
 #include "gopt.h"
 #include "gpack.h"
 #include "net_gpu.h"
@@ -7,6 +7,7 @@
 #include "ultra.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
+#include "fp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +16,7 @@
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 static uint64_t rs;
 static double ur(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (double)(rs >> 11) * 0x1p-53 - 0.5; }
-static int dev(void) { return gpu_test_dev(); }   /* $ULTRA_GPU, else 1 with two GPUs, else 0; -1: none */
+static int dev(void) { return gpu_test_dev(); }   /* --gpu N, else 1 with two GPUs, else 0; -1: none */
 static void *dnew(size_t bytes) { void *p; GPU_CK(cudaMalloc(&p, bytes)); return p; }
 static double rel(const float *a, const float *b, const float *base, size_t n)   /* |a - b| / |b - base| (L2; base nullptr: |b|) */
 {

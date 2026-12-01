@@ -83,10 +83,16 @@ S=(ssh -p "$PORT" -i "$PRIV" -o BatchMode=yes -o StrictHostKeyChecking=no -o Use
    -o ConnectTimeout=20 -o ServerAliveInterval=30 "root@$HOST")
 printf 'ssh -p %s -i %s -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@%s "$@"\n' "$PORT" "$PRIV" "$HOST" > "$L/ssh"; chmod +x "$L/ssh"
 for i in $(seq 1 30); do "${S[@]}" true 2> /dev/null && break; sleep 10; done
-"${S[@]}" 'cat /usr/VERSION; gpuinfo; ultra_cpus=$(awk "{ if (\$1 == \"max\") print 0; else print int((\$1 + \$2 - 1) / \$2) }" /sys/fs/cgroup/cpu.max 2> /dev/null); echo "cgroup cpus $ultra_cpus"; df -h /root | tail -1' > "$L/pod.txt" 2>&1 ||
+"${S[@]}" 'cat /usr/VERSION; gpuinfo; ultra_cpus=$(awk "{ if (\$1 == \"max\") print 0; else print int((\$1 + \$2 - 1) / \$2) }" /sys/fs/cgroup/cpu.max 2> /dev/null); echo "cgroup cpus $ultra_cpus"; df -h /root | tail -1; grep -m1 "model name" /proc/cpuinfo' > "$L/pod.txt" 2>&1 ||
   die "ssh login failed (ssh root@$HOST -p $PORT)"
 REV=$(head -1 "$L/pod.txt"); NJ=$(awk '/^cgroup cpus/ { print $3 }' "$L/pod.txt"); [ "${NJ:-0}" -gt 0 ] || NJ=8
-say "ssh root@$HOST -p $PORT: microc $REV, $(grep -m1 '^gpu 0' "$L/pod.txt" | cut -c1-120), $NJ CPUs"
+CPU=$(sed -n 's/^model name[[:space:]]*: //p' "$L/pod.txt")
+say "ssh root@$HOST -p $PORT: microc $REV, $(grep -m1 '^gpu 0' "$L/pod.txt" | cut -c1-120), $NJ CPUs of $CPU"
+# host classes (docs/POD.md): on EPYC 7352 (Zen 2) hosts, 2026-12-01, vector float code ran ~150x slower than on the desk and a
+# CPU-bound single-threaded loop was killed from outside the container; GPU-only checks there
+case $CPU in *"EPYC 7352"*|*"EPYC 7"[0-9][0-9]2*)
+    say "WARNING: $CPU (Zen 2): CPU-side work is ~100x slow and may be killed on this host class; use it for GPU-only checks" ;;
+esac
 # --- 3. source + build ---
 t=$(date +%s)
 tar -C "$SRC" --exclude='build*' -czf - Makefile src cmake third_party NETSPEC.md docs | "${S[@]}" 'rm -rf /root/ultra.new && mkdir -p /root/ultra.new && tar -xzf - -C /root/ultra.new && rm -rf /root/ultra && mv /root/ultra.new /root/ultra' ||

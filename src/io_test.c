@@ -3,6 +3,7 @@
 #include "png.h"
 #include "tiff.h"
 #include <math.h>
+#include "fp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

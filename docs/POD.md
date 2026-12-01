@@ -64,6 +64,14 @@ older vN (`podman tag ...:vN ...:current && podman push ...:current`), never by 
 Stock was "Low" for every secure type and none for community on 2026-12-01. The CLI (`runpodctl get cloud`) shows prices as
 "Reserved"; the GraphQL `gpuTypes { lowestPrice(input: {gpuCount: 1, secureCloud: true}) { uninterruptablePrice stockStatus } }` has them.
 
+**Host classes.** Prefer the MIG slices: every one seen was on an EPYC 9554 (Zen 4) host. The RTX PRO 4000 pods in
+EU-RO-1 were all on EPYC 7352 (Zen 2) hosts, and two things were observed there (2026-12-01). Vector float code ran about
+150x slower than on the desk, although mcc's `-march=native` did enable AVX2 and FMA; ultra's host Newton-Schulz took 47 s
+per step against 1.5 s on the 9554. A single-threaded CPU-bound loop was SIGKILLed from outside the container about 0.2 s
+in. ultra's own CPU-heavy tests were not killed. The cause is not established. Use those hosts for GPU-only checks;
+`pod_setup.sh` prints the CPU model and warns on them. The gpuinfo kill on these hosts is in microc's
+`tests/hostfs/gpukill.md`.
+
 ## On the pod
 
 - **ssh**: direct TCP (`ssh -p PORT root@IP`, from `runpodctl ssh connect ID` or the script's `~/pods/<name>/ssh`) and RunPod's

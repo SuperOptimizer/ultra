@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "fp.h"
 
 /* the distinct (ci, co, level, relu) of the 44 convs: e0a, e0b (and d0b, head), e_l a / b, r, u_l (on level l + 1), d_l a */
 typedef struct { const char *name; int ci, co, lev, relu, k; } wshape;   /* k: convs of this shape */
@@ -72,8 +73,10 @@ static int wg_shape(const wshape *s, const int n[3], uint64_t seed, int sp, int 
     gpu_up(dx, hx, V * ci / 32 * 17);
     for (int r = 0; r < 2; r++) {
         GPU_CK(cudaMemset(ws, r ? 0x5A : 0xAB, wgrad_ws(ci, co, n)));
-        wgrad_prep(dg, co, dx, ci, s->relu, n, sd, ws);
-        wgrad_mm(co, ci, n, ws, dG, dgb);
+        for (int k = 0, ns = wgrad_slabs(ci, co, n); k < ns; k++) {
+            wgrad_prep(dg, co, dx, nullptr, 0, ci, s->relu, n, sd, ws, k);
+            wgrad_mm(co, ci, n, ws, dG, dgb, k);
+        }
         gpu_sync();
         gpu_down(G[r], dG, nG * 4);
         gpu_down(gb[r], dgb, co * 8);
@@ -88,9 +91,9 @@ static int wg_shape(const wshape *s, const int n[3], uint64_t seed, int sp, int 
     printf("  %-13s %4d -> %4d relu %d %2dx%2dx%2d span 2^%-2d: G max|diff|/max|G| %.2e (%zu of %zu differ), gb %.2e, rerun %s\n", s->name, ci,
            co, s->relu, n[0], n[1], n[2], sp, eg, nd, nG, eb, det ? "identical" : "DIFFERS");
     free(gy); free(x); free(hg); free(hx); free(want); free(G[0]); free(G[1]);
-    return !((exact ? !nd : eg < 1e-5) && eb < 1e-12 && det && mw > 0);
+    return !((exact ? !nd : fp_lt(eg, 1e-5)) && fp_lt(eb, 1e-12) && det && fp_lt(0, mw));
 }
-/* every shape at three small non-cubic windows: exact sums (span 2^0: one operand scale per tensor), fp32 rounding (span 2^8),
+/* every shape at three small non-cubic windows (the small shapes also at two deep ones): exact sums (span 2^0: one operand scale per tensor), fp32 rounding (span 2^8),
    and a row shorter than 32 x with an odd row count (the deepest grids) */
 static int test_wgrad(void)
 {
@@ -102,6 +105,10 @@ static int test_wgrad(void)
         bad += wg_shape(&SH[i], big ? (const int[3]){3, 5, 70} : (const int[3]){6, 11, 45}, 11 + i, 0, 1);
         bad += wg_shape(&SH[i], big ? (const int[3]){4, 7, 70} : (const int[3]){9, 14, 77}, 41 + i, 8, 0);
         bad += wg_shape(&SH[i], (const int[3]){5, 3, 9}, 71 + i, 8, 0);
+        if (SH[i].ci * SH[i].co <= 64 * 64) {   /* three slabs of planes (wgrad.h) */
+            bad += wg_shape(&SH[i], (const int[3]){101, 3, 40}, 91 + i, 0, 1);
+            bad += wg_shape(&SH[i], (const int[3]){101, 2, 37}, 95 + i, 8, 0);
+        }
     }
     gpu_close();
     return bad;
@@ -193,9 +200,12 @@ static int test_wpack(void)
         wpack_grad(r, r->p, i, G, gb, g);
         tg += now_ms() - t0;
         size_t d = 0, m = (size_t)c->rows * 27 * c->ci;
-        for (size_t j = c->w; j < c->w + m; j++) d += g[j] != r->g[j];
-        for (int o = 0; o < c->rows; o++) d += (g[c->g + o] != r->g[c->g + o]) + (g[c->b + o] != r->g[c->b + o]);
-        if (c->kind == RK_RB) d += g[r->soff + c->l - 1] != r->g[r->soff + c->l - 1], m++;
+        /* the same formulas compiled in two files: equal to rounding (1e-12 relative), not to the bit, since each may be contracted or reordered its own way */
+#define DIFF(a, b) (!fp_le(fabs((a) - (b)), 1e-12 * (fabs(a) + fabs(b))))
+        for (size_t j = c->w; j < c->w + m; j++) d += DIFF(g[j], r->g[j]);
+        for (int o = 0; o < c->rows; o++) d += DIFF(g[c->g + o], r->g[c->g + o]) + DIFF(g[c->b + o], r->g[c->b + o]);
+        if (c->kind == RK_RB) d += DIFF(g[r->soff + c->l - 1], r->g[r->soff + c->l - 1]), m++;
+#undef DIFF
         gbad += d;
         ng += m + 2 * (size_t)c->rows;
         free(x); free(G);
@@ -254,12 +264,15 @@ static int wgradbench(int argc, char **argv)
         gpu_up(dg, h, ng);
         double tp = 0, tm = 0;
         for (int it = 0; it < 4; it++) {
-            gpu_t0();
-            wgrad_prep(dg, s->co, dx, s->ci, s->relu, n, 12345u, ws);
-            const double a = gpu_ms();
-            gpu_t0();
-            wgrad_mm(s->co, s->ci, n, ws, G, gb);
-            const double b = gpu_ms();
+            double a = 0, b = 0;
+            for (int k = 0, ns = wgrad_slabs(s->ci, s->co, n); k < ns; k++) {
+                gpu_t0();
+                wgrad_prep(dg, s->co, dx, nullptr, 0, s->ci, s->relu, n, 12345u, ws, k);
+                a += gpu_ms();
+                gpu_t0();
+                wgrad_mm(s->co, s->ci, n, ws, G, gb, k);
+                b += gpu_ms();
+            }
             if (it) { tp += a / 3; tm += b / 3; }
         }
         gpu_sync();

@@ -1,9 +1,12 @@
 #pragma once
 /* The optimiser's constants and adaptive Muon's scalar controllers: one definition for the host optimiser (opt.c, the reference) and
    the device optimiser (gopt.cu). Plain C that is also C++; needs the double fmin, fmax, sqrt and fabs declared. */
+#include <string.h>
 enum { PS = 64 };                 /* probe stride (ufsm's default when --muon-probe is unset) */
 static const float B1 = 0.9f, B2 = 0.99f, EPS = 1e-8f, EMA = 0.999f, MOM = 0.95f, NMB = 0.95f;
 static const float NSA = 3.4445f, NSB = -4.7750f, NSC = 2.0315f;   /* the quintic x -> a x + b x^3 + c x^5 (modded-nanogpt) */
+/* 0 < x <= DBL_MAX by its bits: NaN, inf, 0 and negatives are not (the build is fast-math: no comparison catches a NaN) */
+static inline int ad_pos(double x) { unsigned long long u; memcpy(&u, &x, 8); return u - 1ull < 0x7fefffffffffffffull; }
 
 /* ---- adaptive Muon's scalar controllers: ufsm src/admctl.h (2026-11-19), double precision, defaults of ufsm train.c ----
    online kappa: on the probe (every PS-th element of u), e = lam e + v, c = <v, e_prev>, q = |v|^2, EMAs (KAPB) of c and q,
@@ -22,7 +25,7 @@ static double ad_kmax(double beta) { return (1.0 + beta) / (1.0 - beta); }
 static double ad_ckeep(coolcfg c) { return 1.0 / ((double)c.n * c.m); }
 static void ad_kap(double *S, double c, double q, double beta, double bk)
 {
-    if (!(q > 0.0)) return;
+    if (!ad_pos(q)) return;
     S[CBAR] = bk * S[CBAR] + (1.0 - bk) * c; S[QBAR] = bk * S[QBAR] + (1.0 - bk) * q;
     S[KAP] = fmin(fmax(1.0 + 2.0 * S[CBAR] / S[QBAR], 1.0), ad_kmax(beta));
 }
@@ -47,7 +50,7 @@ static void ad_cool(double *S, double a1, double a2, double yy, double pw, coolc
     S[WZ] += 2.0 * a1 - a2 + cy * yy; S[WQ] += a2; S[WK] += 1.0;
     if (S[WK] < c.n) return;
     S[WS] = 1.0;
-    if (!(S[WQ] > 0.0)) return;
+    if (!ad_pos(S[WQ])) return;
     S[BZ] += S[WZ]; S[BQ] += S[WQ]; S[BR] = fmax(S[BR], pw / (S[WK] * S[WQ])); S[STAT] += 1.0;
     if (S[STAT] < c.m) return;
     if (fabs(S[BZ] / S[BQ]) < c.delta && S[BR] < c.c) { S[COOL] = fmax(S[COOL] * c.decay, c.floor); S[NDEC] += 1.0; }
