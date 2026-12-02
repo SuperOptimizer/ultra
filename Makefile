@@ -19,13 +19,14 @@ $(error no mcudahw at $(CUDA): MCC must be an install with the hostfs layout (mc
 endif
 # what -march=native means on this machine, once per build
 $(info $(MCC): $(shell $(MCC) -march=native -v 2>/dev/null | grep 'x86-64 extensions'))
-# FPFLAGS: how host floating point is compiled, in one place. Full fast math (-ffast-math, user, 2026-12-01) once the
-# compiler honours the sources' strict regions (`ultra test fp`: its strict part PASS, not SKIP); until then fused
-# multiply-adds and no errno. The GPU kernels have their own, --cuda-fast-math.
-FPFLAGS := -ffp-contract=fast -fno-math-errno
+# FPFLAGS: how host floating point is compiled, in one place: full fast math (user, 2026-12-01; NETSPEC 3). It needs a
+# compiler that honours the sources' strict regions (FP_STRICT in src/fp.h; microc a7f342b or later): `ultra test fp`
+# must PASS its strict part, not SKIP it. `make FPFLAGS=-fno-math-errno` is the IEEE build, for comparing. The host
+# code of the .cu files takes the same flags; their device code has --cuda-fast-math.
+FPFLAGS := -ffast-math
 CFLAGS := $(LIBC) -std=c23 -O3 -march=native $(FPFLAGS) -g -pthread -D_GNU_SOURCE -MMD -Isrc \
           -DMCC_REV='"$(shell cat $(dir $(MCC))VERSION 2>/dev/null || echo unknown)"' -isystem $(CUDA)/include
-CUFLAGS := $(LIBC) -O3 -D_GNU_SOURCE -MMD -Isrc -isystem $(CUDA)/include -include $(CUDA)/include/mcuda_device.h \
+CUFLAGS := $(LIBC) -O3 $(FPFLAGS) -D_GNU_SOURCE -MMD -Isrc -isystem $(CUDA)/include -include $(CUDA)/include/mcuda_device.h \
           --cuda-arch=1200a --cuda-fast-math
 LIBS   := -L$(CUDA)/lib64 -lcudart -lcurl -lzstd -lblosc -lz -lm -lpthread
 OBJ    := $(patsubst src/%.c,$(B)/%.o,$(wildcard src/*.c)) $(patsubst src/%.cu,$(B)/%.cu.o,$(wildcard src/*.cu))
