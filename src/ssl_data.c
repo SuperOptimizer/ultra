@@ -35,9 +35,12 @@ const int ssld_perm[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 
 
 typedef struct {
     char path[384], scroll[48], id[16];
+    char rd[384];              /* the local copy the voxels are read from (corpus_root); "": path itself. path stays the identity (guard, norm,
+                                  index, manifest) */
     int level;
     double um;                 /* voxel size at the level */
     int64_t S[3], zlim;        /* shape at the level; exclusive z limit (norm_z_limit and data_guard, whichever is lower) */
+    int64_t czlim;             /* read from a local copy: the z limit it was copied to (its shards end at or above it); 0: not a copy */
     int64_t cn[3];             /* cells of SSLD_CELL voxels */
     uint8_t *fill;             /* per cell: share of its level-5 voxels that are not mask, x 255 rounded up; 0 for cells not wholly below zlim */
     double *zc, tot, p;        /* inclusive prefix of the fill over cell planes; non-mask voxels; draw probability */
@@ -155,7 +158,24 @@ static int parse_vol(const char *name, char id[16], int *level, double *um)
         if (u * (1 << L) >= UM_LO && u * (1 << L) < UM_HI) { *level = L, *um = u * (1 << L); return 0; }
     return -1;
 }
-static void scan_root(const char *root, const char *exclude, const char *held, svol **v, int *nv)
+/* the local copy of a volume under the corpus root (<corpus>/<scroll>/<name>, written by the corpus copy with a ".copied" line "SRC LEVEL ZLIM
+   BYTES" once its size check passed): 1 and its path and copied z limit (exclusive, level voxels) when complete for this level, else 0. A copy
+   without the marker (in progress) is not used: its missing shards would read as 0 */
+static int local_copy(const char *corpus, const char *scroll, const char *name, int level, char *path, size_t n, int64_t *czlim)
+{
+    if (!corpus || !*corpus || (size_t)snprintf(path, n, "%s/%s/%s", corpus, scroll, name) >= n) return 0;
+    char m[700], a[700], b[700], src[600];
+    snprintf(m, sizeof m, "%s/.copied", path), snprintf(a, sizeof a, "%s/%d", path, level), snprintf(b, sizeof b, "%s/5", path);
+    FILE *f = fopen(m, "r");
+    if (!f) return 0;
+    int L = -1;
+    long long z = -1;
+    const int ok = fscanf(f, "%599s %d %lld", src, &L, &z) == 3 && L == level && z > 0 && is_dir(a) && is_dir(b);
+    fclose(f);
+    *czlim = ok ? (int64_t)z : 0;
+    return ok;
+}
+static void scan_root(const char *root, const char *exclude, const char *held, const char *corpus, svol **v, int *nv)
 {
     DIR *d = opendir(root);
     if (!d) { fprintf(stderr, "ssl: cannot list %s\n", root); return; }
@@ -173,9 +193,11 @@ static void scan_root(const char *root, const char *exclude, const char *held, s
                 if ((size_t)snprintf(s.path, sizeof s.path, "%s/%s", dir, f->d_name) >= sizeof s.path || listed(exclude, s.path)) continue;
                 char why[600];
                 if (ssld_held(held, s.path, why, sizeof why)) { fprintf(stderr, "ssl: %s, left out\n", why); continue; }
-                char a[420], b[420];
+                char a[420], b[420], lp[384];
+                int64_t cz;
                 snprintf(a, sizeof a, "%s/%d", s.path, s.level), snprintf(b, sizeof b, "%s/5", s.path);
-                if (!is_dir(a) || !is_dir(b)) continue;
+                if (!is_dir(a) || !is_dir(b)) continue;   /* this root lacks the levels: a later one may have them (and is the copy's source) */
+                if (local_copy(corpus, e->d_name, f->d_name, s.level, lp, sizeof lp, &cz)) snprintf(s.rd, sizeof s.rd, "%s", lp), s.czlim = cz;
                 snprintf(s.scroll, sizeof s.scroll, "%s", e->d_name);
                 int dup = 0;
                 for (int k = 0; k < *nv; k++) dup |= !strcmp((*v)[k].scroll, s.scroll) && !strcmp(strrchr((*v)[k].path, '/') + 1, f->d_name);
@@ -192,7 +214,7 @@ static void scan_root(const char *root, const char *exclude, const char *held, s
 static int vol_index(svol *v)
 {
     char arr[420];
-    snprintf(arr, sizeof arr, "%s/5", v->path);
+    snprintf(arr, sizeof arr, "%s/5", v->rd[0] ? v->rd : v->path);
     zarr *z5 = zarr_open(arr, nullptr, 0);
     if (!z5) return fprintf(stderr, "ssl: cannot open %s\n", arr), -1;
     const int64_t *S5 = zarr_shape(z5), k = (int64_t)1 << v->level, ncz = v->zlim / SSLD_CELL, cs = k >= 64 ? 1 : 64 / k;   /* k: level-5 voxels per cell side */
@@ -363,7 +385,7 @@ ssld_src *ssld_open(const ssld_opt *o)
         const char *e = strchr(p, ',');
         char root[300];
         snprintf(root, sizeof root, "%.*s", (int)(e ? e - p : (long)strlen(p)), p);
-        scan_root(root, o->exclude, o->held, &S->v, &S->nv);
+        scan_root(root, o->exclude, o->held, o->corpus_root, &S->v, &S->nv);
         p = e ? e + 1 : nullptr;
     }
     if (S->nv) qsort(S->v, (size_t)S->nv, sizeof *S->v, by_vol);
@@ -373,10 +395,11 @@ ssld_src *ssld_open(const ssld_opt *o)
     for (int k = 0; k < S->nv; k++) {
         svol *v = &S->v[k];
         char arr[420];
-        snprintf(arr, sizeof arr, "%s/%d", v->path, v->level);
+        snprintf(arr, sizeof arr, "%s/%d", v->rd[0] ? v->rd : v->path, v->level);
         if (!(v->z = zarr_open(arr, nullptr, 0))) { fprintf(stderr, "ssl: cannot open %s, left out\n", arr); continue; }
         memcpy(v->S, zarr_shape(v->z), sizeof v->S);
         v->zlim = z_limit(o->held, v->path, v->level, v->S);
+        if (v->czlim && v->zlim > v->czlim) v->zlim = v->czlim;   /* never past what was copied (missing shards would read as 0) */
         if (v->zlim < need || v->S[1] < need || v->S[2] < need) {
             fprintf(stderr, "ssl: %s level %d (%ld x %ld x %ld, z < %ld allowed) is smaller than the %d box, left out\n", v->path, v->level, (long)v->S[0], (long)v->S[1],
                     (long)v->S[2], (long)v->zlim, need);
@@ -703,8 +726,8 @@ int ssld_manifest(const ssld_sample *s, char *line, size_t n)
 }
 int ssld_manifest_head(const ssld_src *S, char *line, size_t n)
 {
-    return snprintf(line, n, "ssld_head\tseed %llu\theld %s\texclude %s\teq %s\tlong_every %d", (unsigned long long)S->o.seed, S->o.held ? S->o.held : SSLD_HELD,
-                    S->o.exclude ? S->o.exclude : "", S->o.eq_json ? S->o.eq_json : "", S->o.long_every);
+    return snprintf(line, n, "ssld_head\tseed %llu\theld %s\texclude %s\teq %s\tlong_every %d\tcorpus_root %s", (unsigned long long)S->o.seed, S->o.held ? S->o.held : SSLD_HELD,
+                    S->o.exclude ? S->o.exclude : "", S->o.eq_json ? S->o.eq_json : "", S->o.long_every, S->o.corpus_root ? S->o.corpus_root : "");
 }
 
 /* ---- voxels ---- */
@@ -1012,7 +1035,7 @@ static int ssld_main(int argc, char **argv)
 {
     ssld_opt o = {.roots = "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .norm_dir = "/vesuvius/ultra/norm", .seed = 1};
     const char *manifest = nullptr;
-    int list = 0, bench = 0, threads = 4, plan = 0;
+    int list = 0, bench = 0, threads = 4, plan = 0, cap = 0, verify = 0;
     uint64_t first = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--list")) { list = 1; continue; }
@@ -1022,6 +1045,7 @@ static int ssld_main(int argc, char **argv)
         else if (!strcmp(argv[i], "--norm")) o.norm_dir = argv[++i];
         else if (!strcmp(argv[i], "--eq")) o.eq_json = argv[++i];
         else if (!strcmp(argv[i], "--exclude")) o.exclude = argv[++i];
+        else if (!strcmp(argv[i], "--corpus-root")) o.corpus_root = argv[++i];
         else if (!strcmp(argv[i], "--held")) o.held = argv[++i];
         else if (!strcmp(argv[i], "--seed")) o.seed = strtoull(argv[++i], nullptr, 10);
         else if (!strcmp(argv[i], "--long-every")) o.long_every = atoi(argv[++i]);
@@ -1029,14 +1053,17 @@ static int ssld_main(int argc, char **argv)
         else if (!strcmp(argv[i], "--plan")) plan = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first")) first = strtoull(argv[++i], nullptr, 10);
         else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cap")) cap = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--verify")) verify = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--manifest")) manifest = argv[++i];
         else { fprintf(stderr, "ssl: unknown option %s\n", argv[i]); return 1; }
     }
-    if (!list && bench <= 0 && plan <= 0) {
-        fprintf(stderr, "ssl [--roots DIR,DIR] [--index FILE] [--norm DIR] [--eq eq.json] [--exclude SUBSTR,SUBSTR] [--seed N] [--long-every K]\n"
+    if (!list && bench <= 0 && plan <= 0 && verify <= 0) {
+        fprintf(stderr, "ssl [--roots DIR,DIR] [--index FILE] [--norm DIR] [--eq eq.json] [--exclude SUBSTR,SUBSTR] [--corpus-root DIR] [--seed N] [--long-every K]\n"
                         "    --list                      the volumes found, their level, non-mask non-reserved voxels and draw probability\n"
                         "    --plan N                    N draws without reading voxels: volumes drawn, masked and scored tokens\n"
-                        "    --bench N [--threads T] [--first I] [--manifest FILE]   N draws through the loader: draws per second\n");
+                        "    --bench N [--threads T] [--cap C] [--first I] [--manifest FILE]   N draws through the loader: draws per second\n"
+                        "    --verify K                  each local copy against its root: K random 128^3 boxes of the level and level 5, byte for byte\n");
         return 1;
     }
     if (threads < 1 || threads > 8) { fprintf(stderr, "ssl: --threads 1..8\n"); return 1; }
@@ -1068,10 +1095,51 @@ static int ssld_main(int argc, char **argv)
         printf("%d draws: %.3f of the globals masked, %.0f masked tokens per masked global, %.1f scored tokens per draw\n", plan, nm / (2.0 * plan), nm > 0 ? mk / nm : 0, sc / plan);
         free(cnt);
     }
+    if (verify > 0) {   /* each local copy against its root: `verify` random 128^3 boxes of the level below the z limit, and the whole level 5 below it */
+        int nbad = 0, nloc = 0;
+        double cmp = 0, nzv = 0;
+        for (int k = 0; k < S->nv; k++) {
+            const svol *v = &S->v[k];
+            if (!v->rd[0]) continue;
+            nloc++;
+            int vb = 0;
+            for (int lev = 0; lev < 2; lev++) {
+                const int L = lev ? 5 : v->level;
+                char a[420], b[420];
+                snprintf(a, sizeof a, "%s/%d", v->rd, L), snprintf(b, sizeof b, "%s/%d", v->path, L);
+                zarr *za = zarr_open(a, nullptr, 0), *zb = zarr_open(b, nullptr, 0);
+                if (!za || !zb) { vb++; if (za) zarr_close(za); if (zb) zarr_close(zb); continue; }
+                const int64_t *SA = zarr_shape(za), zl = lev ? (v->zlim << v->level) >> 5 : v->zlim;
+                uint64_t rs = 0x5eed ^ (uint64_t)k;
+                for (int q = 0; q < (lev ? 1 : verify); q++) {
+                    int64_t lo[3], n[3];
+                    for (int x = 0; x < 3; x++) {
+                        const int64_t hi = x ? SA[x] : (zl < SA[0] ? zl : SA[0]);
+                        n[x] = lev ? hi : (hi < 128 ? hi : 128);
+                        lo[x] = lev || hi <= 128 ? 0 : 128 * (int64_t)(rng(&rs) % (uint64_t)(hi / 128));
+                        if (lo[x] + n[x] > hi) lo[x] = hi - n[x];
+                    }
+                    const size_t V = (size_t)n[0] * (size_t)n[1] * (size_t)n[2];
+                    uint8_t *ba = malloc(V), *bb = malloc(V);
+                    const int e = !ba || !bb || zarr_read(za, lo, n, ba) || zarr_read(zb, lo, n, bb) || memcmp(ba, bb, V);
+                    vb += e;
+                    if (!e) { cmp += (double)V; for (size_t t = 0; t < V; t++) nzv += ba[t] != 0; }
+                    free(ba), free(bb);
+                }
+                zarr_close(za), zarr_close(zb);
+            }
+            nbad += vb != 0;
+            printf("verify\t%s\t%s\n", v->rd, vb ? "DIFFERS" : "ok");
+        }
+        printf("%d local copies, %d differ from their roots (%d boxes of 128^3 of the level each, and level 5 below the limit; %.3g voxels compared, %.3g "
+               "not 0)\n", nloc, nbad, verify, cmp, nzv);
+        ssld_close(S);
+        return nbad != 0;
+    }
     if (bench > 0) {
         FILE *mf = manifest ? fopen(manifest, "w") : nullptr;
         if (mf) { char head[1200]; ssld_manifest_head(S, head, sizeof head); fprintf(mf, "%s\n", head); }
-        ssld_loader *l = ssld_loader_open(S, first, threads, threads + 2);
+        ssld_loader *l = ssld_loader_open(S, first, threads, cap > 0 ? cap : threads + 2);
         const double t0 = now();
         double vox = 0, first_t = 0;
         int bad = 0, crops = 0;
@@ -1564,7 +1632,7 @@ int test_ssld_draw(void)
     int nscan = 0;
     {
         svol *sv = nullptr;
-        scan_root(roots, nullptr, nullptr, &sv, &nscan);
+        scan_root(roots, nullptr, nullptr, nullptr, &sv, &nscan);
         free(sv);
     }
     ssld_opt o = {.roots = roots, .index = ix, .seed = 9, .std = {96, 64, 2, 32, 3, 0}, .lng = {128, 128, 2, 0, 0, 1}, .long_every = 5, .threads = 2};
@@ -1652,3 +1720,88 @@ int test_ssld_draw(void)
     return bad != 0;
 }
 ULTRA_TEST(ssld_draw);
+
+/* The local corpus copy: a volume found under the roots is read from <corpus_root>/<scroll>/<name> only when that copy has a ".copied" marker for
+   its level; its identity (the manifest's ct) stays the root's path; the draws are then the same voxels as from the root; the z limit never passes
+   the marker's; without a marker, or with one for another level, the root's store is used. A copy that differs from the root (bias) gives other
+   voxels: the copy is what is read. */
+static int corpus_store(const char *g, int SZ, int SY, int bias)
+{
+    char p[400];
+    snprintf(p, sizeof p, "%s/0", g);
+    if (zarr_group_create(g, 0, nullptr)) return 1;
+    const int64_t sh[3] = {SZ, SY, SY};
+    zarr *z = zarr_create(p, 0, sh, (const int[3]){64, 64, 64}, 0, 9, nullptr);
+    uint8_t *vol = malloc((size_t)SZ * SY * SY);
+    uint64_t r = 5;
+    for (int zz = 0; zz < SZ; zz++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SY; x++) {
+                const double m = fmod(0.8 * zz + 0.5 * y + 0.33 * x, 24);
+                vol[((size_t)zz * SY + y) * SY + x] = hypot(y - SY / 2., x - SY / 2.) > 0.95 * SY / 2 ? 0 : (uint8_t)lrint((m > 8 && m < 16 ? 140 : 56) + bias + 2 * gaus(&r));
+            }
+    int rc = !z || zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
+    if (z) zarr_close(z);
+    free(vol);
+    return rc || zarr_pyramid(g, 6);
+}
+static int views_equal(const ssld_sample *a, const ssld_sample *b)
+{
+    if (a->nv != b->nv || memcmp(a->src.box, b->src.box, sizeof a->src.box)) return 0;
+    for (int j = 0; j < a->nv; j++) {
+        const ssld_view *x = &a->v[j], *y = &b->v[j];
+        const size_t V = (size_t)x->n * (size_t)x->n * (size_t)x->n;
+        if (x->n != y->n || memcmp(x->ct, y->ct, V) || (x->global && (memcmp(x->tch, y->tch, V) || memcmp(x->ref, y->ref, V)))) return 0;
+    }
+    return 1;
+}
+int test_ssld_corpus(void)
+{
+    enum { SZ = 192, SY = 224, ND = 6, NC = 5 };
+    static const char *NAME = "20250101000000-9.000um-masked.zarr";
+    char d[96], g[400], lg[400], lg2[400], roots[200], corpus[200], corpus2[200], q[600];
+    snprintf(d, sizeof d, "/tmp/ultra_ssld_corpus_%d", (int)getpid());
+    snprintf(roots, sizeof roots, "%s/a", d), snprintf(corpus, sizeof corpus, "%s/local", d), snprintf(corpus2, sizeof corpus2, "%s/other", d);
+    snprintf(g, sizeof g, "%s/PHercTEST2/volumes/%s", roots, NAME), snprintf(lg, sizeof lg, "%s/PHercTEST2/%s", corpus, NAME);
+    snprintf(lg2, sizeof lg2, "%s/PHercTEST2/%s", corpus2, NAME);
+    mkdir(d, 0700), mkdir(roots, 0700), mkdir(corpus, 0700), mkdir(corpus2, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST2", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST2/volumes", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST2", corpus), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST2", corpus2), mkdir(q, 0700);
+    int bad = corpus_store(g, SZ, SY, 0) || corpus_store(lg, SZ, SY, 0) || corpus_store(lg2, SZ, SY, 20);
+    char mk[700], mk2[700];
+    snprintf(mk, sizeof mk, "%s/.copied", lg), snprintf(mk2, sizeof mk2, "%s/.copied", lg2);
+    ssld_opt o = {.roots = roots, .corpus_root = corpus, .seed = 4, .std = {96, 64, 2, 32, 3, 0}, .threads = 1};
+    /* marker: none, another level, this level and the whole z range, this level and z < 128; then the differing copy, whole */
+    static const char *mark[NC] = {nullptr, "%s 1 %d 1\n", "%s 0 %d 1\n", "%s 0 128 1\n", "%s 0 %d 1\n"};
+    int local[NC] = {}, eq = 0, ne = 0;
+    int64_t zl[NC] = {};
+    ssld_sample ref[ND] = {};
+    { FILE *f = fopen(mk2, "w"); if (!f) bad++; else fprintf(f, mark[4], g, SZ), fclose(f); }
+    for (int c = 0; c < NC && !bad; c++) {
+        unlink(mk);
+        if (mark[c] && c < 4) { FILE *f = fopen(mk, "w"); if (!f) { bad++; break; } fprintf(f, mark[c], g, SZ); fclose(f); }
+        o.corpus_root = c == 4 ? corpus2 : corpus;
+        ssld_src *S = ssld_open(&o);
+        if (!S) { bad++; break; }
+        local[c] = S->v[0].rd[0] != 0, zl[c] = S->v[0].zlim;
+        bad += !!strcmp(S->v[0].path, g);
+        for (int i = 0; i < ND && (c == 0 || c == 2 || c == 4); i++) {
+            ssld_sample s;
+            if (ssld_draw(S, (uint64_t)i, &s)) { bad++; break; }
+            bad += !!strcmp(s.src.ct, g);
+            if (c == 0) ref[i] = s;
+            else (c == 2 ? (eq += views_equal(&ref[i], &s)) : (ne += !views_equal(&ref[i], &s))), ssld_free(&s);
+        }
+        ssld_close(S);
+    }
+    for (int i = 0; i < ND; i++) if (ref[i].nv) ssld_free(&ref[i]);
+    bad += local[0] || local[1] || !local[2] || !local[3] || !local[4] || zl[0] != SZ || zl[2] != SZ || zl[3] != 128 || eq != ND || ne != ND;
+    printf("ssld_corpus: local copy used %d %d %d %d %d (no marker, other level, whole, z < 128, differing copy), z limits %ld %ld %ld %ld; %d of %d draws "
+           "from the copy equal those from the root, %d of %d from the differing copy differ\n", local[0], local[1], local[2], local[3], local[4], (long)zl[0],
+           (long)zl[1], (long)zl[2], (long)zl[3], eq, ND, ne, ND);
+    rm_tree(d);
+    return bad != 0;
+}
+ULTRA_TEST(ssld_corpus);

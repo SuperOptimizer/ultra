@@ -29,6 +29,9 @@ typedef struct {
     const char *norm_dir;   /* ultra norm JSON directory (each scan's noise and levels); nullptr: corpus medians */
     const char *eq_json;    /* ultra eq --table constants; nullptr: no equalisation, each view's look is a jitter about the scan's own */
     const char *exclude;    /* comma list of substrings: volumes whose path contains one are left out (e.g. "PHercParis4,pag0") */
+    const char *corpus_root; /* local corpus copy (<corpus_root>/<scroll>/<name>.zarr with a ".copied" marker): a volume found under the roots
+                                is read from there when its copy is complete for the level, else from the root; it keeps its root path as its
+                                identity (guard, norm, index, manifest); nullptr or "": roots only */
     const char *held;       /* held-out list, "scroll" or "scroll/volume id" entries, comma separated; nullptr: SSLD_HELD; "": none */
     uint64_t seed;
     ssld_shape std, lng;     /* box = 0: SSLD_SHAPE_STD / SSLD_SHAPE_LONG */
@@ -89,7 +92,7 @@ void ssld_free(ssld_sample *);
 void ssld_cellmap(const ssld_view *a, const ssld_view *b, int32_t *map);
 /* "ssl\t<i>\t<seed>\t<volume>\t<level>\t<z0> <y0> <x0>\t<side>\t<redraws>": with the corpus index, everything needed to remake the draw */
 int ssld_manifest(const ssld_sample *, char *line, size_t n);   /* ... "\t<offset redraws> <mask redraws>" */
-/* the manifest's first line: "ssld_head\tseed S\theld LIST\texclude LIST\teq FILE\tlong_every N" (the held-out list in force) */
+/* the manifest's first line: "ssld_head\tseed S\theld LIST\texclude LIST\teq FILE\tlong_every N\tcorpus_root DIR" (the held-out list in force) */
 int ssld_manifest_head(const ssld_src *, char *line, size_t n);
 
 typedef struct ssld_loader ssld_loader;

@@ -374,6 +374,12 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   0.5 / 0.55 um). A scroll is drawn in proportion to its non-mask non-reserved voxels (the largest of its volumes), a volume of the scroll in proportion
   to its own. Non-mask: per 32^3 cell of the level, the share of its level-5 voxels that are not 0, read once from the level-5 array and cached in the
   `index` file; only cells wholly below the z limit count.
+- **Local corpus copy** (option `corpus_root` / `--corpus-root DIR`; the desk's copy is /scratch/ultra-corpus): a volume found under the roots is
+  read from `DIR/<scroll>/<name>.zarr` when that copy holds a `.copied` marker (`SRC LEVEL ZLIM BYTES`, written after the copy's size check) for
+  its level; otherwise from the root. The volume keeps its root path as its identity (guard, norm, index cache, manifest `ct`); the manifest head
+  names the corpus root. The copy holds the group and level `zarr.json`, the level's shards below the z limit and level 5, unchanged; the z limit
+  is never above the marker's. `ultra ssl --corpus-root DIR --verify K` compares every copy with its root byte for byte (K random 128^3 boxes of
+  the level, and level 5, below the limit). Test `ssld_corpus`.
 - **Reserved guard.** A volume's limit is the lower of `norm_z_limit` and what `data_guard` accepts (the 2.403 um scan of PHerc1203 is known to
   `data_guard` by its id only: `norm_z_limit` returns the 9.362 um scan's limit for it, which is too high at level 2, 3163 against 2523). Boxes are
   placed below the limit, the context read around them is cut at it, and `ssld_load` checks both ranges again and reads through `norm_read`.
@@ -402,7 +408,7 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   token; `score[a][t]`: masked, mapped, and 32 voxels from every face of both views.
 - **Descriptor** (`src/wdesc.h`): `{ct, level, box, tgt, tgt_level, kind}`; this loader fills ct, level, box, tgt_level = level, tgt = "" and
   `kind` = `WK_NONE`. Manifest: a header line
-  `ssld_head seed S held LIST exclude LIST eq FILE long_every N` (the held-out list in force), then per draw
+  `ssld_head seed S held LIST exclude LIST eq FILE long_every N corpus_root DIR` (the held-out list in force), then per draw
   `ssl <i> <seed> <volume> <level> <z0 y0 x0> <side> <offset redraws> <mask redraws>`.
 
 Tests (`ultra test ssld_*`): `ssld_cellmap` (48 symmetries on either side, against voxel content), `ssld_reserved` (60,000 draws over the 14 reserved
