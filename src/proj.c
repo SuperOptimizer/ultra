@@ -2,6 +2,7 @@
    HDF5, and the codec measurement (docs/PCODEC.md) */
 #include "h5.h"
 #include "pcodec.h"
+#include "upc.h"
 #include "ultra.h"
 #include "json.h"
 #include "zarr.h"
@@ -265,24 +266,7 @@ static int pack(const obj *o, const uint8_t *b, int kind, float step, const pc_n
     return kind;
 }
 /* the text value of key in a container */
-static int field(const uint8_t *c, size_t n, const char *key, char *out, size_t cap)
-{
-    if (n < 8 || memcmp(c, "UPF1", 4)) return -1;
-    uint32_t tl;
-    memcpy(&tl, c + 4, 4);
-    if (tl > n - 8) return -1;
-    const size_t kl = strlen(key);
-    for (const char *p = (const char *)c + 8, *e = p + tl; p < e;) {
-        const char *nl = memchr(p, '\n', (size_t)(e - p));
-        if (!nl) break;
-        if ((size_t)(nl - p) > kl && !strncmp(p, key, kl) && p[kl] == ' ') {
-            snprintf(out, cap, "%.*s", (int)(nl - p - (ptrdiff_t)kl - 1), p + kl + 1);
-            return 0;
-        }
-        p = nl + 1;
-    }
-    return -1;
-}
+static int field(const uint8_t *c, size_t n, const char *key, char *out, size_t cap) { return upc_field(c, n, key, out, cap); }
 static int container_ok(const uint8_t *c, size_t n) { uint32_t v; return n >= 16 && !memcmp(c + n - 4, "UPFE", 4) && (memcpy(&v, c + n - 8, 4), v == (uint32_t)crc32(0, c, (uInt)(n - 8))); }
 /* rebuild the source file (out != nullptr) or only check the container (out == nullptr); *lossless = every frame matched its stored
    CRC (then the rebuilt bytes are the source's). f32 != nullptr: also the frames' float decode (the cell values a reconstruction should

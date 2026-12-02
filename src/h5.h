@@ -13,3 +13,8 @@ typedef struct {
 int h5_dataset(const uint8_t *b, uint64_t n, const char *path, h5ds *D);
 /* a scalar (or one-element) fixed-point dataset, compact or contiguous, e.g. /2.1/technique/image_key. 0 / -1 */
 int h5_int(const uint8_t *b, uint64_t n, const char *path, int64_t *v);
+/* a whole numeric dataset (fixed point or IEEE float; contiguous, compact, or chunked 1-D with deflate / shuffle) as doubles, *count
+   elements in C order; nullptr if absent or unsupported. Caller frees. */
+double *h5_read(const uint8_t *b, uint64_t n, const char *path, uint64_t *count);
+/* one scalar numeric dataset as a double. 0 / -1 */
+int h5_double(const uint8_t *b, uint64_t n, const char *path, double *v);

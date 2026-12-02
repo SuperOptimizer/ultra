@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 typedef struct { const uint8_t *b; uint64_t n; } img;
 static uint64_t le(const uint8_t *p, int k) { uint64_t v = 0; for (int i = k - 1; i >= 0; i--) v = v << 8 | p[i]; return v; }
@@ -178,7 +179,7 @@ static int child_of(const img *F, uint64_t ohdr, const char *name, uint64_t *out
     return group_find(F, L.btree, F->b + ha, hn, name, out, 0);
 }
 
-typedef struct { h5ds *D; uint64_t btree; int lay, filt; const uint8_t *base; } dsinfo;
+typedef struct { h5ds *D; uint64_t btree; int lay, filt, cls, nfilt, fid[8]; const uint8_t *base; } dsinfo;
 static int ds_msg(void *u, int t, const uint8_t *d, uint64_t sz)
 {
     dsinfo *I = u;
@@ -188,9 +189,11 @@ static int ds_msg(void *u, int t, const uint8_t *d, uint64_t sz)
         if (nd > 4 || sz < (uint64_t)o + 8 * nd) return -1;
         D->ndim = nd;
         for (int i = 0; i < nd; i++) D->dim[i] = le(d + o + 8 * i, 8);
-    } else if (t == 0x3) {                                    /* datatype: fixed point only */
-        if ((d[0] & 15) != 0 || (d[1] & 1)) return -1;        /* class 0, little endian */
-        D->esize = (int)le(d + 4, 4), D->sign = d[1] >> 3 & 1;
+    } else if (t == 0x3) {                                    /* datatype: fixed point (class 0) or IEEE float (class 1) */
+        I->cls = d[0] & 15;
+        if ((I->cls != 0 && I->cls != 1) || (d[1] & 1)) return -1;   /* little endian */
+        D->esize = (int)le(d + 4, 4), D->sign = I->cls == 0 ? d[1] >> 3 & 1 : 1;
+        if (I->cls == 1 && D->esize != 4 && D->esize != 8) return -1;
     } else if (t == 0x8) {                                    /* layout v3: contiguous or chunked */
         if (d[0] != 3) return -1;
         I->lay = d[1];
@@ -202,7 +205,24 @@ static int ds_msg(void *u, int t, const uint8_t *d, uint64_t sz)
             I->btree = le(d + 3, 8);
             for (int i = 0; i < nd; i++) D->chunk[i] = (uint32_t)le(d + 11 + 4 * i, 4);
         } else return -1;
-    } else if (t == 0xB) I->filt = 1;
+    } else if (t == 0xB) {                                    /* filter pipeline v1 / v2: the filter ids */
+        I->filt = 1;
+        const int v = d[0], nf = d[1];
+        uint64_t p = v == 1 ? 8 : 2;
+        for (int i = 0; i < nf && i < 8; i++) {
+            if (p + 6 > sz) return -1;
+            const int id = (int)le(d + p, 2);
+            uint64_t q = p + 2, nl = 0;
+            if (v == 1 || id >= 256) nl = le(d + q, 2), q += 2;
+            const uint64_t ncv = le(d + q + 2, 2);
+            q += 4;
+            if (v == 1) nl = (nl + 7) & ~7ull;
+            q += nl + 4 * ncv;
+            if (v == 1 && (ncv & 1)) q += 4;
+            I->fid[I->nfilt++] = id;
+            p = q;
+        }
+    }
     return 0;
 }
 /* collect chunk addresses of a chunk B-tree (node type 1) whose chunks span all dims but the first (one chunk per frame) */
@@ -251,8 +271,8 @@ int h5_int(const uint8_t *b, uint64_t n, const char *path, int64_t *v)
     static thread_local h5ds D;
     memset(&D, 0, sizeof D);
     uint64_t o;
-    dsinfo I = {&D, ~0ull, -1, 0, b};
-    if (open_path(F, path, &o) || messages(F, o, ds_msg, &I) || I.filt || (I.lay != 0 && I.lay != 1) || D.esize < 1 || D.esize > 8) return -1;
+    dsinfo I = {.D = &D, .btree = ~0ull, .lay = -1, .base = b};
+    if (open_path(F, path, &o) || messages(F, o, ds_msg, &I) || I.filt || I.cls || (I.lay != 0 && I.lay != 1) || D.esize < 1 || D.esize > 8) return -1;
     for (int i = 0; i < D.ndim; i++)
         if (D.dim[i] != 1) return -1;
     NEED(D.addr, (uint64_t)D.esize);
@@ -267,8 +287,8 @@ int h5_dataset(const uint8_t *b, uint64_t n, const char *path, h5ds *D)
     memset(D, 0, sizeof *D);
     uint64_t o;
     if (open_path(F, path, &o)) return -1;
-    dsinfo I = {D, ~0ull, 0, 0, b};
-    if (messages(F, o, ds_msg, &I) || I.filt || !D->ndim || !D->esize) return -1;
+    dsinfo I = {.D = D, .btree = ~0ull, .base = b};
+    if (messages(F, o, ds_msg, &I) || I.filt || I.cls || !D->ndim || !D->esize) return -1;
     uint64_t fb = (uint64_t)D->esize;
     for (int i = 1; i < D->ndim; i++) fb *= D->dim[i];
     D->fbytes = fb;
@@ -285,4 +305,110 @@ int h5_dataset(const uint8_t *b, uint64_t n, const char *path, h5ds *D)
     }
     for (uint64_t f = 0; f < D->dim[0]; f++) D->ok[f] = D->frame[f] != ~0ull && D->frame[f] <= n && fb <= n - D->frame[f];
     return 0;
+}
+
+/* collect every chunk of a chunk B-tree: (logical offset along dim 0 in elements, address, stored size, filter mask) */
+typedef struct { uint64_t off, addr, size; uint32_t mask; } chunkref;
+static int all_chunks(const img *F, uint64_t node, int ndim, chunkref *c, int *nc, int cap, int depth)
+{
+    NEED(node, 24);
+    const uint8_t *t = F->b + node;
+    if (memcmp(t, "TREE", 4) || t[4] != 1 || depth > 32) return -1;
+    const int lvl = t[5], n = (int)le(t + 6, 2), ks = 8 + 8 * (ndim + 1);
+    NEED(node, 24 + (uint64_t)n * (ks + 8) + ks);
+    for (int i = 0; i < n; i++) {
+        const uint8_t *k = t + 24 + (uint64_t)i * (ks + 8);
+        const uint64_t child = le(k + ks, 8);
+        if (lvl) {
+            if (all_chunks(F, child, ndim, c, nc, cap, depth + 1)) return -1;
+            continue;
+        }
+        if (*nc >= cap) return -1;
+        c[*nc].off = le(k + 8, 8), c[*nc].addr = child, c[*nc].size = le(k, 4), c[*nc].mask = (uint32_t)le(k + 4, 4);
+        (*nc)++;
+    }
+    return 0;
+}
+static double elem(const uint8_t *p, int cls, int es, int sign)
+{
+    if (cls == 1) {
+        if (es == 4) { float f; memcpy(&f, p, 4); return f; }
+        double d; memcpy(&d, p, 8); return d;
+    }
+    uint64_t v = le(p, es);
+    if (sign && es < 8 && v >> (8 * es - 1)) return (double)((int64_t)v - ((int64_t)1 << 8 * es));
+    return sign ? (double)(int64_t)v : (double)v;
+}
+double *h5_read(const uint8_t *b, uint64_t n, const char *path, uint64_t *count)
+{
+    img Fi = {b, n}, *F = &Fi;
+    h5ds *D = calloc(1, sizeof *D);
+    uint64_t o;
+    dsinfo I = {.D = D, .btree = ~0ull, .lay = -1, .base = b};
+    double *out = nullptr;
+    uint8_t *raw = nullptr, *tmp = nullptr;
+    chunkref *c = nullptr;
+    if (!D || open_path(F, path, &o) || messages(F, o, ds_msg, &I) || !D->esize) goto fail;
+    uint64_t N = 1;
+    for (int i = 0; i < D->ndim; i++) N *= D->dim[i];
+    const uint64_t bytes = N * (uint64_t)D->esize;
+    if (bytes > n * 64 + (1u << 20)) goto fail;   /* implausible for this file */
+    raw = malloc(bytes + 1);
+    if (!raw) goto fail;
+    if (I.lay == 0 || I.lay == 1) {
+        if (I.filt || D->csize < bytes || D->addr > n || bytes > n - D->addr) goto fail;
+        memcpy(raw, b + D->addr, bytes);
+    } else if (I.lay == 2) {
+        if (D->ndim != 1) goto fail;   /* chunked: 1-D arrays only (motor and counter arrays) */
+        for (int i = 0; i < I.nfilt; i++)
+            if (I.fid[i] != 1 && I.fid[i] != 2) goto fail;   /* deflate and shuffle */
+        const uint64_t ce = D->chunk[0], cb = ce * (uint64_t)D->esize;
+        const int cap = (int)(D->dim[0] / (ce ? ce : 1)) + 2;
+        c = malloc(sizeof *c * (size_t)cap);
+        tmp = malloc(2 * cb + 2);
+        int nc = 0;
+        if (!c || !tmp || !ce || all_chunks(F, I.btree, 1, c, &nc, cap, 0)) goto fail;
+        memset(raw, 0, bytes);
+        for (int k = 0; k < nc; k++) {
+            if (c[k].addr > n || c[k].size > n - c[k].addr || c[k].off >= D->dim[0]) goto fail;
+            const uint8_t *src = b + c[k].addr;
+            uint8_t *buf = raw + c[k].off * (uint64_t)D->esize;
+            const uint64_t want = (D->dim[0] - c[k].off < ce ? D->dim[0] - c[k].off : ce) * (uint64_t)D->esize;
+            uint64_t got = c[k].size;
+            const uint8_t *cur = src;
+            for (int f = I.nfilt - 1; f >= 0; f--) {   /* filters undone in reverse order, ping-pong between two buffers */
+                if (c[k].mask >> f & 1) continue;
+                uint8_t *dec = cur == tmp ? tmp + cb + 1 : tmp;
+                if (I.fid[f] == 1) {
+                    uLongf dl = (uLongf)cb;
+                    if (uncompress(dec, &dl, cur, (uLong)got) != Z_OK) goto fail;
+                    got = dl;
+                } else {                                /* shuffle: byte planes back to elements */
+                    const int es = D->esize;
+                    const uint64_t ne = got / es;
+                    for (uint64_t e = 0; e < ne; e++)
+                        for (int j = 0; j < es; j++) dec[e * es + j] = cur[j * ne + e];
+                }
+                cur = dec;
+            }
+            if (got < want) goto fail;
+            memcpy(buf, cur, want);
+        }
+    } else goto fail;
+    out = malloc(sizeof *out * (N ? N : 1));
+    if (!out) goto fail;
+    for (uint64_t i = 0; i < N; i++) out[i] = elem(raw + i * D->esize, I.cls, D->esize, D->sign);
+    *count = N;
+fail:
+    free(D), free(raw), free(tmp), free(c);
+    return out;
+}
+int h5_double(const uint8_t *b, uint64_t n, const char *path, double *v)
+{
+    uint64_t k = 0;
+    double *a = h5_read(b, n, path, &k);
+    const int ok = a && k == 1;
+    if (ok) *v = a[0];
+    free(a);
+    return ok ? 0 : -1;
 }

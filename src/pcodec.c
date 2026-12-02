@@ -313,12 +313,16 @@ static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *
     return x == RL && p == pe ? 0 : -1;
 }
 
-int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16)
+/* frames 0 .. upto-1 into f32 / u16 (full frames), or with r1 > r0 only rows [r0, r1) of each frame into f32 (frame stride (r1 - r0) W) */
+static int decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16, int r0, int r1)
 {
     int H, W, n;
     float step;
     if (pc_info(s, len, &H, &W, &n, &step) || upto > n) return -1;
     const size_t N = (size_t)H * W;
+    const int band = r1 > r0;
+    if (band && (r0 < 0 || r1 > H || u16)) return -1;
+    const size_t i0 = band ? (size_t)r0 * W : 0, i1 = band ? (size_t)r1 * W : N, NO = i1 - i0;
     const int lossy = s[5] == 1;
     int32_t w[3][NT];
     memcpy(w, s + 36, sizeof w);
@@ -340,24 +344,27 @@ int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16)
         if (s[5] == 2) {   /* raw fallback */
             if (b - a != N * 2) { rc = -1; break; }
             const uint8_t *d = pay + a;
-            for (size_t i = 0; i < N; i++) {
+            for (size_t i = i0; i < i1; i++) {
                 const uint16_t v = (uint16_t)(d[2 * i] | d[2 * i + 1] << 8);
-                if (f32) f32[f * N + i] = v;
-                if (u16) u16[f * N + i] = v;
+                if (f32) f32[f * NO + i - i0] = v;
+                if (u16) u16[f * NO + i - i0] = v;
             }
             continue;
         }
         uint16_t *c = ring + (size_t)(f % 3) * N, *p1 = f ? ring + (size_t)((f + 2) % 3) * N : nullptr, *p2 = f > 1 ? ring + (size_t)((f + 1) % 3) * N : nullptr;
         rc = dec_frame(pay + a, b - a, c, p1, p2, H, W, w[f < 2 ? f : 2], qmax, rr);
-        for (size_t i = 0; !rc && i < N; i++) {
+        for (size_t i = i0; !rc && i < i1; i++) {
             const float v = lossy ? cell[c[i]] : c[i];
-            if (f32) f32[f * N + i] = v;
-            if (u16) u16[f * N + i] = lossy ? (uint16_t)lrintf(fminf(fmaxf(v, 0), 65535)) : c[i];
+            if (f32) f32[f * NO + i - i0] = v;
+            if (u16) u16[f * NO + i - i0] = lossy ? (uint16_t)lrintf(fminf(fmaxf(v, 0), 65535)) : c[i];
         }
     }
     free(ring), free(rr), free(cell);
     return rc;
 }
+
+int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16) { return decode(s, len, upto, f32, u16, 0, 0); }
+int pc_decode_rows(const uint8_t *s, size_t len, int upto, int r0, int r1, float *f32) { return r1 > r0 ? decode(s, len, upto, f32, nullptr, r0, r1) : -1; }
 
 /* ---------- noise model ---------- */
 static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
@@ -517,3 +524,34 @@ static int test_pcodec_noise(void)
     return 0;
 }
 ULTRA_TEST(pcodec_noise);
+
+/* a row band decodes to the same values as the full frames */
+static int test_pcodec_rows(void)
+{
+    const int H = 37, W = 53, n = 5;
+    uint16_t *fr = malloc(sizeof *fr * (size_t)H * W * n);
+    const uint16_t *fp[5];
+    uint64_t s = 99;
+    for (int i = 0; i < H * W * n; i++) {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        fr[i] = (uint16_t)(3000 + (i % W) * 40 + (s >> 58));
+    }
+    for (int f = 0; f < n; f++) fp[f] = fr + (size_t)f * H * W;
+    const pc_noise m = {1.5f, 290.0f, 23.0f};
+    int bad = 0;
+    for (int lossy = 0; lossy < 2; lossy++) {
+        uint8_t *e = malloc(pc_bound(H, W, n));
+        const size_t len = pc_encode(fp, n, H, W, lossy ? 1.0f : 0.0f, &m, e);
+        float *full = malloc(sizeof(float) * H * W * n), *band = malloc(sizeof(float) * H * W * n);
+        bad |= pc_decode(e, len, n, full, nullptr) != 0;
+        const int r0 = 5, r1 = 19;
+        bad |= pc_decode_rows(e, len, n, r0, r1, band) != 0;
+        for (int f = 0; f < n && !bad; f++)
+            for (int r = r0; r < r1; r++)
+                bad |= memcmp(band + ((size_t)f * (r1 - r0) + r - r0) * W, full + ((size_t)f * H + r) * W, sizeof(float) * W) != 0;
+        free(e), free(full), free(band);
+    }
+    free(fr);
+    return bad;
+}
+ULTRA_TEST(pcodec_rows);
