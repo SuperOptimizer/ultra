@@ -27,6 +27,9 @@ typedef struct {
     void *y;                /* MX4 [co] out, or fp32 [K][V] when K > 0 */
     int ci, co, K, relu;    /* relu: of the input */
     uint32_t seed;          /* output rounding: 0 RN, else exact SR (key (blk V + v) 4 + word) */
+    const uint8_t *tskip;   /* the skip mask (NETSPEC 5) per tile, or nullptr. 1: every voxel of the tile is masked: zeros are written and
+                               nothing is computed. Tiles with some masked voxels (2) are computed whole: the caller zeroes their
+                               masked voxels afterwards (elem.h mzero_mx, mzero_f) */
     const tile *tl;         /* device tiles of n */
     size_t nt;
     int n[3];

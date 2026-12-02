@@ -48,7 +48,6 @@ typedef struct ref {
     ref_t gx;                   /* want_gx: dL/dx (expand channels), not quantised */
     float *logit;               /* [K][V] */
     uint8_t *mk[6], *wm;        /* the skip mask per level (non-zero = masked; level 0: ct == 0), the loss weights outside it */
-    int mask;                   /* the skip mask applies (NETSPEC 5). Off by default until the device kernels have it: then always on */
     int want_gx, bad;           /* bad: a non-finite loss or gradient in the last ref_grad */
     void *sc;                   /* scratch: 6 scn + 4 scg values */
     size_t scn, scg;
@@ -67,6 +66,8 @@ void ref_infer(ref *, const uint8_t *ct, const int n[3], uint8_t *prob);  /* K p
 static inline size_t ref_mxbytes(int C, size_t V) { return (size_t)C / 32 * V * 17; }
 void ref_mxenc(const float *x, int C, size_t V, uint32_t seed, uint8_t *m);   /* [V][C] -> MX4 (seed 0: RN) */
 void ref_mxdec(const uint8_t *m, int C, size_t V, float *x);
+/* the masked cells of an MX4 tensor (m: a byte per cell, non-zero = masked) set to zero blocks */
+void ref_mzero(uint8_t *q, int C, size_t V, const uint8_t *m);
 void ref_expand(const uint8_t *ct, size_t V, uint8_t *m);                     /* 32 channels, scale byte 127 */
 void ref_fold(const uint8_t *x, int C, const int n[3], uint8_t *y);           /* n: fine grid; y: 8 C channels on n / 2 */
 void ref_unfold(const uint8_t *y, int C, const int n[3], uint8_t *x);         /* inverse: y 8 C on n / 2 -> x C on n */

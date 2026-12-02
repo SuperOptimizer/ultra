@@ -13,6 +13,11 @@ __global__ void expand_k(const uint8_t *__restrict__ ct, size_t V, uint8_t *__re
     const size_t v = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= V) return;
     const int c = ct[v];
+    if (!c) {   /* mask (NETSPEC 5): a zero block */
+        *(uint4 *)(x + v * 16) = make_uint4(0u, 0u, 0u, 0u);
+        x[V * 16 + v] = (uint8_t)(mx_exp(0.f) + 127);
+        return;
+    }
     unsigned w[4] = {0, 0, 0, 0};
 #pragma unroll
     for (int k = 0; k < 32; k++) {
@@ -32,7 +37,86 @@ __device__ __forceinline__ void blk(uint8_t *d, int nd, size_t Vd, int db, size_
     d[(size_t)nd * Vd * 16 + (size_t)db * Vd + dv] = __ldg(s + (size_t)ns * Vs * 16 + (size_t)sb * Vs + sv);
 }
 /* thread per (block b of the C channels, fine voxel): fine D x H x W, coarse half of it */
-__global__ void fold_k(uint8_t *f, int nf, int fb, int nb, int D, int H, int W, uint8_t *c, int nc, int cb, int un)
+/* the skip mask (NETSPEC 5), one byte per cell, non-zero = masked: level 0 is ct == 0, a coarser cell when its eight children are */
+__global__ void mask0_k(const uint8_t *__restrict__ ct, size_t V, uint8_t *__restrict__ m)
+{
+    const size_t v = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (v < V) m[v] = !ct[v];
+}
+__global__ void maskdn_k(const uint8_t *__restrict__ f, int D, int H, int W, uint8_t *__restrict__ c)   /* D x H x W: the coarse grid */
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)D * H * W) return;
+    const size_t zy = i / W;
+    const int x = (int)(i - zy * W), z = (int)(zy / H), y = (int)(zy - (size_t)z * H);
+    unsigned a = 1;
+#pragma unroll
+    for (int s = 0; s < 8; s++) a &= f[((size_t)(2 * z + (s >> 2)) * 2 * H + 2 * y + (s >> 1 & 1)) * 2 * W + 2 * x + (s & 1)];
+    c[i] = (uint8_t)a;
+}
+ULTRA_C void masks(const uint8_t *ct, const int n[3], uint8_t *const m[6])
+{
+    mask0_k<<<nblk((size_t)n[0] * n[1] * n[2]), 256>>>(ct, (size_t)n[0] * n[1] * n[2], m[0]);
+    for (int l = 1; l < 6; l++) maskdn_k<<<nblk((size_t)(n[0] >> l) * (n[1] >> l) * (n[2] >> l)), 256>>>(m[l - 1], n[0] >> l, n[1] >> l, n[2] >> l, m[l]);
+}
+/* fl[t] = 1: every cell of tile t is masked (the convs write zeros there and do nothing else); 2: some are; 0: none */
+__global__ void tskip_k(const tile *__restrict__ tl, size_t nt, const uint8_t *__restrict__ m, int H, int W, uint8_t *__restrict__ fl, unsigned *cnt)
+{
+    const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= nt) return;
+    const tile q = tl[t];
+    const int bz = q.b & 1023, by = q.b >> 10 & 1023, bx = q.b >> 20;
+    unsigned a = 1, o = 0;
+    for (int z = q.z; z < q.z + bz; z++)
+        for (int y = q.y; y < q.y + by; y++)
+            for (int x = q.x; x < q.x + bx; x++) { const unsigned k = m[((size_t)z * H + y) * W + x] != 0; a &= k; o |= k; }
+    fl[t] = (uint8_t)(a ? 1 : o ? 2 : 0);
+    if (o) atomicAdd(cnt + (a ? 0 : 1), 1u);
+}
+ULTRA_C void mask_tiles(const tile *tl, size_t nt, const uint8_t *m, const int n[3], uint8_t *fl, unsigned *cnt)
+{
+    tskip_k<<<nblk(nt), 256>>>(tl, nt, m, n[1], n[2], fl, cnt);
+}
+/* the masked voxels of the tiles that have some (fl = 2) set to zero blocks in blocks b0 .. b0 + nbk - 1 of the MX4 tensor y (nb
+   blocks); thread per (tile, block). f: fp32 planes [nbk][V] instead */
+__global__ void mzmx_k(uint8_t *__restrict__ y, int nb, int b0, int nbk, const uint8_t *__restrict__ m, const tile *__restrict__ tl, size_t nt,
+                       const uint8_t *__restrict__ fl, int H, int W, size_t V, float *__restrict__ f)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, t = i / nbk;
+    if (t >= nt || fl[t] != 2) return;
+    const int b = b0 + (int)(i - t * nbk);
+    const tile q = tl[t];
+    const int bz = q.b & 1023, by = q.b >> 10 & 1023, bx = q.b >> 20;
+    for (int z = q.z; z < q.z + bz; z++)
+        for (int yy = q.y; yy < q.y + by; yy++)
+            for (int x = q.x; x < q.x + bx; x++) {
+                const size_t v = ((size_t)z * H + yy) * W + x;
+                if (!m[v]) continue;
+                if (f) f[(size_t)b * V + v] = 0.f;
+                else {
+                    *(uint4 *)(y + ((size_t)b * V + v) * 16) = make_uint4(0u, 0u, 0u, 0u);
+                    y[(size_t)nb * V * 16 + (size_t)b * V + v] = (uint8_t)(mx_exp(0.f) + 127);
+                }
+            }
+}
+ULTRA_C void mzero_mx(uint8_t *y, int C, int cb, int Ck, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3])
+{
+    mzmx_k<<<nblk(nt * (Ck / 32)), 256>>>(y, C / 32, cb, Ck / 32, m, tl, nt, fl, n[1], n[2], (size_t)n[0] * n[1] * n[2], nullptr);
+}
+ULTRA_C void mzero_f(float *y, int K, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3])
+{
+    mzmx_k<<<nblk(nt * K), 256>>>(nullptr, 0, 0, K, m, tl, nt, fl, n[1], n[2], (size_t)n[0] * n[1] * n[2], y);
+}
+/* planes [k][V] of bytes set to 0 at the masked voxels (loss weights, probabilities) */
+__global__ void mzero8_k(uint8_t *__restrict__ p, const uint8_t *__restrict__ m, size_t V, int planes)
+{
+    const size_t v = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= V || !m[v]) return;
+    for (int k = 0; k < planes; k++) p[(size_t)k * V + v] = 0;
+}
+ULTRA_C void mzero8(uint8_t *p, const uint8_t *m, size_t V, int planes) { mzero8_k<<<nblk(V), 256>>>(p, m, V, planes); }
+/* mk (unfold only, or nullptr): the fine grid's mask; a masked fine voxel gets a zero block */
+__global__ void fold_k(uint8_t *f, int nf, int fb, int nb, int D, int H, int W, uint8_t *c, int nc, int cb, int un, const uint8_t *mk)
 {
     const size_t Vf = (size_t)D * H * W, i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= Vf * nb) return;
@@ -41,17 +125,21 @@ __global__ void fold_k(uint8_t *f, int nf, int fb, int nb, int D, int H, int W, 
     const int x = (int)(fv - zy * W), z = (int)(zy / H), y = (int)(zy - (size_t)z * H);
     const int s = (z & 1) * 4 + (y & 1) * 2 + (x & 1);
     const size_t Vc = Vf / 8, cv = ((size_t)(z >> 1) * (H >> 1) + (y >> 1)) * (W >> 1) + (x >> 1);
-    if (un) blk(f, nf, Vf, fb + b, fv, c, nc, Vc, cb + s * nb + b, cv);
+    if (un && mk && mk[fv]) {
+        *(uint4 *)(f + ((size_t)(fb + b) * Vf + fv) * 16) = make_uint4(0u, 0u, 0u, 0u);
+        f[(size_t)nf * Vf * 16 + (size_t)(fb + b) * Vf + fv] = (uint8_t)(mx_exp(0.f) + 127);
+    } else if (un) blk(f, nf, Vf, fb + b, fv, c, nc, Vc, cb + s * nb + b, cv);
     else blk(c, nc, Vc, cb + s * nb + b, cv, f, nf, Vf, fb + b, fv);
 }
 ULTRA_C void fold(const uint8_t *f, int Cf, int fb, int C, const int n[3], uint8_t *c, int Cc, int cb)
 {
-    fold_k<<<nblk((size_t)n[0] * n[1] * n[2] * (C / 32)), 256>>>((uint8_t *)f, Cf / 32, fb, C / 32, n[0], n[1], n[2], c, Cc / 32, cb, 0);
+    fold_k<<<nblk((size_t)n[0] * n[1] * n[2] * (C / 32)), 256>>>((uint8_t *)f, Cf / 32, fb, C / 32, n[0], n[1], n[2], c, Cc / 32, cb, 0, nullptr);
 }
-ULTRA_C void unfold(const uint8_t *c, int Cc, int cb, int C, const int n[3], uint8_t *f, int Cf, int fb)
+ULTRA_C void unfold_m(const uint8_t *c, int Cc, int cb, int C, const int n[3], uint8_t *f, int Cf, int fb, const uint8_t *mk)
 {
-    fold_k<<<nblk((size_t)n[0] * n[1] * n[2] * (C / 32)), 256>>>(f, Cf / 32, fb, C / 32, n[0], n[1], n[2], (uint8_t *)c, Cc / 32, cb, 1);
+    fold_k<<<nblk((size_t)n[0] * n[1] * n[2] * (C / 32)), 256>>>(f, Cf / 32, fb, C / 32, n[0], n[1], n[2], (uint8_t *)c, Cc / 32, cb, 1, mk);
 }
+ULTRA_C void unfold(const uint8_t *c, int Cc, int cb, int C, const int n[3], uint8_t *f, int Cf, int fb) { unfold_m(c, Cc, cb, C, n, f, Cf, fb, nullptr); }
 __global__ void copy_k(const uint8_t *s, int ns, int sb, uint8_t *d, int nd, int db, int nb, size_t V)
 {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

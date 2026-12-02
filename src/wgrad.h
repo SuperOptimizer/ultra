@@ -15,10 +15,14 @@ int wgrad_slabs(int ci, int co, const int n[3]);
 size_t wgrad_ws(int ci, int co, const int n[3]);   /* workspace bytes */
 /* pre-pass of slab s into ws: gy MX4 [co], x MX4 [ci], or in two tensors (a concat never built): x the first xh channels, x1 the
    rest (xh = 0: all in x); seed: SR seed of the gy operand */
+/* wm (or nullptr): the skip mask of grid n as wgrad_mask wrote it (gy and x are zero at masked voxels, NETSPEC 5): segments that
+   are all masked are not decoded and K-steps whose gy is all masked are not multiplied */
+size_t wgrad_maskbytes(const int n[3]);
+void wgrad_mask(const uint8_t *mk, const int n[3], void *wm);   /* mk: a byte per voxel of n, non-zero = masked */
 void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
-                void *ws, int s);
+                void *ws, int s, const void *wm);
 /* GEMM and reductions of slab s from ws, summed into (s = 0: stored to) G fp32 [27][ci][co], gb double [co] */
-void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s);
+void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s, const void *wm);
 #ifdef __cplusplus
 }
 #endif

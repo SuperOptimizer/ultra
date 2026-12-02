@@ -30,6 +30,21 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
     const int bz = tl.b & 1023, by = tl.b >> 10 & 1023, bx = tl.b >> 20, hx = bx + 2, hy = by + 2, NH = hx * hy * (bz + 2), P = bx * by * bz;
     const int bxy = bx * by, hxy = hx * hy;
     const float ibx = __frcp_rn((float)bx), ibxy = __frcp_rn((float)bxy), ihx = __frcp_rn((float)hx), ihxy = __frcp_rn((float)hxy);
+    if (p.tskip && p.tskip[blockIdx.x] == 1) {   /* a tile inside the mask: zeros, and done */
+        const int yh = p.yh ? p.yh : nbo, ycb = cb < yh ? cb : cb - yh;
+        uint8_t *yt = (uint8_t *)(cb < yh ? p.y : p.y1), *yq = yt + (size_t)ycb * V * 16, *ys = yt + (size_t)(cb < yh ? yh : nbo - yh) * V * 16 + (size_t)ycb * V;
+        for (int pt = threadIdx.x; pt < P; pt += 256) {
+            const int pz = fdiv(pt, ibxy), rm = pt - pz * bxy, py = fdiv(rm, ibx);
+            const size_t v = (size_t)((tl.z + pz) * H + tl.y + py) * W + tl.x + rm - py * bx;
+            if constexpr (E == 4) {
+                for (int k = cb * 32; k < cb * 32 + 32 && k < p.K; k++) ((float *)p.y)[(size_t)k * V + v] = 0.f;
+            } else {
+                *(uint4 *)(yq + v * 16) = make_uint4(0u, 0u, 0u, 0u);
+                ys[v] = (uint8_t)(mx_exp(0.f) + 127);
+            }
+        }
+        return;
+    }
     int *toff = (int *)(sm + (MC ? 2 : 1) * BUF);   /* halo offset of tap t (27 .. 29: tap 26) */
     if (threadIdx.x < 30) {
         const int tt = threadIdx.x < 27 ? threadIdx.x : 26;

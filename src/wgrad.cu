@@ -23,10 +23,12 @@ __device__ __forceinline__ void cp_async4(void *s, const void *g, bool ok)
    shifts are decoded once into fp32 smem ([x][33]); warp 0 writes gy block j, warps 1 .. 3 the x views kx = 0 .. 2 (shift kx - 1)
    of x block j. Value i of block xb = u[R][32 xb + i + shift] (0 past W or outside), relu'd for x when relu. gy: exact SR with word
    w keyed ((c D + z) H + y) W + 32 xb + 8 w, and the segment sum into gbp[R nseg + seg][c]; x: RN */
+/* SK: with the skip mask (sf); without it the kernel is the unmasked one, instruction for instruction */
+template <bool SK>
 __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, int co, const uint8_t *__restrict__ x, const uint8_t *__restrict__ x1, int xh,
                                               int ci, int D, int H, int W, int relu,
                                               uint32_t seed, int zx, int Dx, int zg, int Dg, uint8_t *__restrict__ gq, uint8_t *__restrict__ xq,
-                                              double *__restrict__ gbp)
+                                              double *__restrict__ gbp, const uint8_t *__restrict__ sf)
 {
     /* the workspace holds planes zx .. zx + Dx - 1 (row Rl of it = row R of the window); gy only of planes zg .. zg + Dg - 1 */
     extern __shared__ float fs[];
@@ -38,7 +40,9 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
        a zero slot */
     const int ngy = j < nbo && z >= zg && z < zg + Dg ? SEG : 0, nxx = j < nbi ? SEG + 2 : 0, zs = (2 * SEG + 2) * 33;
     if (threadIdx.x < 32) fs[zs + threadIdx.x] = 0.f;
-    for (int i = threadIdx.x; i < ngy + nxx; i += 128) {
+    /* every voxel the block reads (x0 - 1 .. x0 + SEG) is in the skip mask or outside the row: zero blocks, nothing decoded */
+    const bool dead = SK && sf[(size_t)R * nseg + sg];
+    for (int i = threadIdx.x; i < (dead ? 0 : ngy + nxx); i += 128) {
         const bool g = i < ngy;
         const int xx = g ? x0 + i : x0 - 1 + i - ngy;
         float *f = fs + (g ? i : SEG + i - ngy) * 33;
@@ -72,6 +76,13 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
                           while the voxel scales of a segment span less than 2^13, else within 64 ulp of the sum of their magnitudes); double from the segments on. fp64 here costs 45 % of a training step */
     for (int xb = x0 / 32; xb < nxb && xb < (x0 + SEG) / 32; xb++) {
         const int lim = W - 32 * xb;   /* values i >= lim are past W: the zero slot */
+        if (dead) {
+            unsigned *ow = (unsigned *)(o + (((size_t)Rl * nxb + xb) * C + j * 32) * 16);
+#pragma unroll
+            for (int k = 0; k < 4; k++) ow[((lane & 7) * 4 + k) * 4 + (lane >> 3)] = 0u;
+            o[NB * C * 16 + ((size_t)Rl * nxb + xb) * C + j * 32 + perm(lane)] = (uint8_t)(mx_exp(0.f) + 127);
+            continue;
+        }
         float v[32];
         unsigned am = 0;
 #pragma unroll
@@ -99,10 +110,52 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
     if (isg) gbp[((size_t)(R - zg * H) * nseg + sg) * co + c] = (double)sum;
 }
 
+/* The skip mask of a grid as the weight gradient reads it (wgrad_mask; once per window and level):
+   fl[group], group = a pair of rows (z, 2 yp), (z, 2 yp + 1) as wg_k walks them: bit s = the gy blocks of its K-step s (entries 2 s,
+   2 s + 1 of its blocks in row order) are all masked: gy is zero there and the product skips the step (rows of more than 32 steps,
+   W > 1024: no step is skipped);
+   then sf[row R][segment of SEG x] = every voxel prep_k's block reads there (x0 - 1 .. x0 + SEG) is masked or outside the row */
+__global__ void gflag_k(const uint8_t *__restrict__ mk, int D, int H, int W, int nxb, unsigned *__restrict__ fl)
+{
+    const int gi = blockIdx.x * blockDim.x + threadIdx.x, gpp = (H + 1) / 2;
+    if (gi >= D * gpp) return;
+    const int z = gi / gpp, y = 2 * (gi - z * gpp), ne = min(2, H - y) * nxb;
+    unsigned w = 0;
+    for (int e = 0; e < ne && ne <= 64; e += 2) {
+        unsigned a = 1;
+        for (int q = e; a && q < e + 2 && q < ne; q++) {
+            const size_t r = ((size_t)z * H + y + q / nxb) * W;
+            for (int x = 32 * (q % nxb); a && x < 32 * (q % nxb) + 32 && x < W; x++) a &= mk[r + x] != 0;
+        }
+        w |= a << (e >> 1);
+    }
+    fl[gi] = w;
+}
+__global__ void sflag_k(const uint8_t *__restrict__ mk, size_t rows, int W, uint8_t *__restrict__ sf)
+{
+    const int nseg = (W + SEG - 1) / SEG;
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * nseg) return;
+    const size_t R = i / nseg;
+    const int x0 = (int)(i - R * nseg) * SEG;
+    unsigned a = 1;
+    for (int x = max(x0 - 1, 0); a && x <= x0 + SEG && x < W; x++) a &= mk[R * W + x] != 0;
+    sf[i] = (uint8_t)a;
+}
+static size_t mgroups(const int n[3]) { return (size_t)n[0] * ((n[1] + 1) / 2); }
+ULTRA_C size_t wgrad_maskbytes(const int n[3]) { return mgroups(n) * 4 + (size_t)n[0] * n[1] * ((n[2] + SEG - 1) / SEG); }
+ULTRA_C void wgrad_mask(const uint8_t *mk, const int n[3], void *wm)
+{
+    gflag_k<<<(unsigned)((mgroups(n) + 255) / 256), 256>>>(mk, n[0], n[1], n[2], (n[2] + 31) / 32, (unsigned *)wm);
+    const size_t rows = (size_t)n[0] * n[1];
+    sflag_k<<<(unsigned)((rows * ((n[2] + SEG - 1) / SEG) + 255) / 256), 256>>>(mk, rows, n[2], (uint8_t *)wm + mgroups(n) * 4);
+}
 /* part[chunk][co blk][ci blk][27][32 ci][32 co] */
 /* D output planes, plane z of them = plane z + zo of the workspace's Dx */
+/* SK: with the skip mask (fl) */
+template <bool SK>
 __global__ void __launch_bounds__(288, 1) wg_k(const uint8_t *__restrict__ gq, int Co, const uint8_t *__restrict__ xq, int C, int D, int H,
-                                               int nxb, int nch, int zo, int Dx, float *__restrict__ part)
+                                               int nxb, int nch, int zo, int Dx, float *__restrict__ part, const unsigned *__restrict__ fl)
 {
     extern __shared__ __align__(16) uint8_t wsm[];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -119,11 +172,27 @@ __global__ void __launch_bounds__(288, 1) wg_k(const uint8_t *__restrict__ gq, i
        after another while it is in L2; block c takes groups c, c + nch, .. */
     const int gpp = (H + 1) / 2, ng = D * gpp;
     int gi = blockIdx.x, z = 0, y = 0, xb = 0, e = 0, ne = 0;
+    unsigned gm = 0;   /* the group's K-steps from the next on that have only masked gy (gflag_k), bit 0 the next */
     auto group = [&]() {
         if (gi >= ng) return;
         z = gi / gpp; y = 2 * (gi - z * gpp); xb = 0; e = 0; ne = min(2, H - y) * nxb;
+        if constexpr (SK) gm = fl[gi];
     };
     group();
+    /* past the K-steps whose gy blocks are all in the skip mask (zero products); the same for every warp of every block */
+    auto skip = [&]() {
+        if constexpr (!SK) {
+            if (e >= ne) { gi += nch; group(); }
+        } else while (gi < ng) {
+            if (e >= ne) { gi += nch; group(); continue; }
+            if (!(gm & 1u)) break;
+            if (++xb == nxb) { xb = 0; y++; }
+            if (e + 1 < ne && ++xb == nxb) { xb = 0; y++; }
+            e += 2;
+            gm >>= 1;
+        }
+    };
+    skip();
     auto next = [&]() {   /* the input block of entry (z, y, xb) under this warp's (dz, dy), or -1; advance the entry */
         const int zz = z + zo + dz, yy = y + dy, b = zz >= 0 && zz < Dx && yy >= 0 && yy < H ? (zz * H + yy) * nxb + xb : -1;
         if (++xb == nxb) { xb = 0; y++; }
@@ -148,7 +217,8 @@ __global__ void __launch_bounds__(288, 1) wg_k(const uint8_t *__restrict__ gq, i
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
         e += 2;
-        if (e >= ne) { gi += nch; group(); }
+        if constexpr (SK) gm >>= 1;
+        skip();
     };
     float acc[3][2][4][4];
 #pragma unroll
@@ -276,16 +346,19 @@ ULTRA_C size_t wgrad_ws(int ci, int co, const int n[3])
     return q.NB * co * 17 + 3 * q.NB * ci * 17 + (q.rows + (q.rows + GBR - 1) / GBR) * co * 8 + (p > NCH ? p : NCH) * 27 * 4096 + 1024;
 }
 ULTRA_C void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
-                        void *ws, int s)
+                        void *ws, int s, const void *wm)
 {
     const slabs p = plan(ci, co, n);
     const wsp w = split(ws, ci, co, &p);
     int zg, Dg, zx, Dx;
     slab(&p, n, s, &zg, &Dg, &zx, &Dx);
-    prep_k<<<dim3((unsigned)(Dx * n[1] * ((n[2] + SEG - 1) / SEG)), (unsigned)(co > ci ? co / 32 : ci / 32)), 128, ((2 * SEG + 2) * 33 + 32) * 4>>>(
-        gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp);
+    const dim3 gr((unsigned)(Dx * n[1] * ((n[2] + SEG - 1) / SEG)), (unsigned)(co > ci ? co / 32 : ci / 32));
+    const size_t sm = ((2 * SEG + 2) * 33 + 32) * 4;
+    if (wm) prep_k<true><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp,
+                                         (const uint8_t *)wm + mgroups(n) * 4);
+    else prep_k<false><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp, nullptr);
 }
-ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s)
+ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s, const void *wm)
 {
     const slabs p = plan(ci, co, n);
     const wsp w = split(ws, ci, co, &p);
@@ -295,10 +368,14 @@ ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double
     static int attr[64];
     int dev;
     GPU_CK(cudaGetDevice(&dev));
-    if (!attr[dev]) GPU_CK(cudaFuncSetAttribute((const void *)wg_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 18 * WST));
+    if (!attr[dev]) {
+        GPU_CK(cudaFuncSetAttribute((const void *)wg_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 18 * WST));
+        GPU_CK(cudaFuncSetAttribute((const void *)wg_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 18 * WST));
+    }
     attr[dev] = 1;
-    wg_k<<<dim3((unsigned)nch, (unsigned)(ci / 32), (unsigned)(co / 32)), 288, 18 * WST>>>(w.gq, co, w.xq, ci, Dg, H, (n[2] + 31) / 32, nch, zg - zx, Dx,
-                                                                                         w.part);
+    const dim3 gr((unsigned)nch, (unsigned)(ci / 32), (unsigned)(co / 32));
+    if (wm) wg_k<true><<<gr, 288, 18 * WST>>>(w.gq, co, w.xq, ci, Dg, H, (n[2] + 31) / 32, nch, zg - zx, Dx, w.part, (const unsigned *)wm + (size_t)zg * ((H + 1) / 2));
+    else wg_k<false><<<gr, 288, 18 * WST>>>(w.gq, co, w.xq, ci, Dg, H, (n[2] + 31) / 32, nch, zg - zx, Dx, w.part, nullptr);
     wred_k<<<(unsigned)((27 * ci * co + 255) / 256), 256>>>(w.part, ci, co, nch, s > 0, G);
     gbr_k<<<dim3((unsigned)nj, (unsigned)(co / 32)), 32>>>(w.gbp, co, rows, w.gbq);
     gbs_k<<<(unsigned)(co / 32), 32>>>(w.gbq, co, nj, s > 0, gb);

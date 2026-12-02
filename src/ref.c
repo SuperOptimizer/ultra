@@ -149,7 +149,7 @@ static void t_mzero(const ref_t *t, const uint8_t *m)
     const unsigned zs = mx4_enc(z, 0, 0, 1, zq);
     for (size_t v = 0; v < t->V; v++) {
         if (!m[v]) continue;
-        memset((char *)t->f + v * t->C * t->es, 0, t->C * t->es);
+        if (t->f) memset((char *)t->f + v * t->C * t->es, 0, t->C * t->es);
         if (t->q) for (int b = 0; b < nb; b++) { memcpy(t->q + ((size_t)b * t->V + v) * 16, zq, 16); t->q[(size_t)nb * t->V * 16 + (size_t)b * t->V + v] = (uint8_t)zs; }
     }
 }
@@ -157,7 +157,7 @@ static void t_mzero(const ref_t *t, const uint8_t *m)
 static void masks(ref *r, const uint8_t *ct)
 {
     const size_t V = r->x.V;
-    for (size_t v = 0; v < V; v++) r->mk[0][v] = r->mask && !ct[v];
+    for (size_t v = 0; v < V; v++) r->mk[0][v] = !ct[v];
     for (int l = 1; l < 6; l++) {
         const int D = r->n[0] >> l, H = r->n[1] >> l, W = r->n[2] >> l;
         const uint8_t *f = r->mk[l - 1];
@@ -169,6 +169,11 @@ static void masks(ref *r, const uint8_t *ct)
                     r->mk[l][((size_t)z * H + y) * W + x] = a;
                 }
     }
+}
+void ref_mzero(uint8_t *q, int C, size_t V, const uint8_t *m)
+{
+    const ref_t t = {C, {0}, V, 4, nullptr, q};
+    t_mzero(&t, m);
 }
 static int nthreads(int t) { return t > 0 ? t : ultra_threads(); }
 
@@ -346,7 +351,7 @@ void ref_infer(ref *r, const uint8_t *ct, const int n[3], uint8_t *prob)
         double z[REF_K], m = -DBL_MAX, Z = 0;
         for (int k = 0; k < REF_K; k++) { z[k] = r->logit[k * V + v]; m = fmax(m, z[k]); }
         for (int k = 0; k < REF_K; k++) Z += (z[k] = exp(z[k] - m));
-        for (int k = 0; k < REF_K; k++) prob[k * V + v] = ct[v] || !r->mask ? (uint8_t)round(255 * z[k] / Z) : 0;   /* masked voxels: 0 */
+        for (int k = 0; k < REF_K; k++) prob[k * V + v] = ct[v] ? (uint8_t)round(255 * z[k] / Z) : 0;   /* masked voxels: 0 */
     }
 }
 
@@ -378,6 +383,10 @@ void ref_expand(const uint8_t *ct, size_t V, uint8_t *m)
     expand_f(ct, V, x);
     ref_mxenc(x, 32, V, 0, m);
     free(x);
+    uint8_t *mk = malloc(V);   /* mask (NETSPEC 5): zero blocks where ct == 0 */
+    for (size_t v = 0; v < V; v++) mk[v] = !ct[v];
+    ref_mzero(m, 32, V, mk);
+    free(mk);
 }
 void ref_fold(const uint8_t *x, int C, const int n[3], uint8_t *y)
 {

@@ -74,8 +74,8 @@ static int wg_shape(const wshape *s, const int n[3], uint64_t seed, int sp, int 
     for (int r = 0; r < 2; r++) {
         GPU_CK(cudaMemset(ws, r ? 0x5A : 0xAB, wgrad_ws(ci, co, n)));
         for (int k = 0, ns = wgrad_slabs(ci, co, n); k < ns; k++) {
-            wgrad_prep(dg, co, dx, nullptr, 0, ci, s->relu, n, sd, ws, k);
-            wgrad_mm(co, ci, n, ws, dG, dgb, k);
+            wgrad_prep(dg, co, dx, nullptr, 0, ci, s->relu, n, sd, ws, k, nullptr);
+            wgrad_mm(co, ci, n, ws, dG, dgb, k, nullptr);
         }
         gpu_sync();
         gpu_down(G[r], dG, nG * 4);
@@ -267,10 +267,10 @@ static int wgradbench(int argc, char **argv)
             double a = 0, b = 0;
             for (int k = 0, ns = wgrad_slabs(s->ci, s->co, n); k < ns; k++) {
                 gpu_t0();
-                wgrad_prep(dg, s->co, dx, nullptr, 0, s->ci, s->relu, n, 12345u, ws, k);
+                wgrad_prep(dg, s->co, dx, nullptr, 0, s->ci, s->relu, n, 12345u, ws, k, nullptr);
                 a += gpu_ms();
                 gpu_t0();
-                wgrad_mm(s->co, s->ci, n, ws, G, gb, k);
+                wgrad_mm(s->co, s->ci, n, ws, G, gb, k, nullptr);
                 b += gpu_ms();
             }
             if (it) { tp += a / 3; tm += b / 3; }

@@ -23,7 +23,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static void rnd_data(uint8_t *ct, uint8_t *set, uint8_t *wt, size_t V, uint64_t s)
 {
     for (size_t i = 0; i < V; i++) {
-        ct[i] = (uint8_t)(rng(&s) & 255);
+        ct[i] = (uint8_t)(1 + rng(&s) % 255);   /* no mask (ct == 0): refmask and refgrad plant theirs */
         set[i] = (uint8_t)(1 + rng(&s) % 7);
         wt[i] = rng(&s) % 4 ? (uint8_t)(1 + rng(&s) % 255) : 0;
     }
@@ -91,7 +91,6 @@ static int test_refmask(void)
         for (size_t v = 0; v < V; v++) if (!ct[v]) ct[v] = 1;   /* no stray zeros: the mask is the planted one */
         plant_mask(ct, N);
         ref *r = ref_open(mode, 3, 0);
-        r->mask = 1;
         perturb(r, 4);
         const double l0 = ref_grad(r, ct, set, wt, n, 7);
         double *g0 = malloc(r->np * 8);
@@ -154,7 +153,6 @@ static int test_refgrad(void)
     rnd_data(ct, set, wt, V, 5);
     plant_mask(ct, 32);   /* the skip mask's forced zeros are part of the function that is differentiated */
     ref *r = ref_open(REF_F64, 11, 0);
-    r->mask = 1;
     perturb(r, 12);
     const double t0 = now();
     ref_grad(r, ct, set, wt, n, 0);

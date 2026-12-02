@@ -40,7 +40,13 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
     }
     const size_t V = vol(n);
     TAKE(g->ct, V);
-    TAKE(g->logit, REF_K * V * 4);
+    for (int l = 0; l < 6; l++) {
+        int m[3];
+        grid(n, l, m);
+        TAKE(g->mk[l], vol(m));
+        TAKE(g->tsk[l], g->nt[l]);
+    }
+    TAKE(g->mcnt, sizeof g->hm);
     size_t in = 0, sl = 0, ws = 0, gm = 0;
     for (int i = 0; i < REF_NCONV; i++) {
         const refcv *c = &r->cv[i];
@@ -80,8 +86,14 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
     }
     g->x = g->in;   /* the thermometer input is expanded from ct where e_0a reads it (input()): no other use of the scratch is live then */
     if (!train) {
+        TAKE(g->logit, REF_K * V * 4);
         TAKE(g->prob, REF_K * V);
         return o;
+    }
+    for (int l = 0; l < 6; l++) {
+        int m[3];
+        grid(n, l, m);
+        TAKE(g->wm[l], wgrad_maskbytes(m));
     }
     TAKE(g->set, V);
     TAKE(g->wt, V);
@@ -91,6 +103,7 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
     TAKE(g->s[0], sl);
     TAKE(g->s[1], sl);
     g->a[0] = g->uu[0] = g->s[0];   /* level 0: see above */
+    g->logit = (float *)g->s[1];    /* the second slot is free from the forward until the loss has read the logits (12 of its 17 bytes per voxel) */
     TAKE(g->s[2], mxb(192, n, 5));   /* the third slot only serves r_ka (dL/dm_{k-1} while dL/dm_k and dL/da are live) */
     TAKE(g->ws, ws);
 #undef TAKE
@@ -241,11 +254,19 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
     const refcv *c = &g->r->cv[i];
     conv_p p = {.x = x, .w = (bwd ? g->wb : g->w) + wpack_woff(g->r, i), .bias = bwd ? nullptr : g->bias + wpack_boff(g->r, i), .res = res,
                 .mask = mask, .y = y, .ci = bwd ? c->co : c->ci, .co = bwd ? c->ci : c->co, .K = !bwd && i == REF_HEAD ? REF_K : 0,
-                .relu = bwd ? 0 : c->relu, .seed = seed, .tl = g->tl[c->lev], .nt = g->nt[c->lev]};
+                .relu = bwd ? 0 : c->relu, .seed = seed, .tskip = g->hm[c->lev][0] ? g->tsk[c->lev] : nullptr, .tl = g->tl[c->lev], .nt = g->nt[c->lev]};
     grid(g->n, c->lev, p.n);
     if (bwd) { p.mask1 = x1; p.mh = xh / 32; p.y1 = y1; p.yh = y1 ? xh / 32 : 0; }
     else { p.x1 = x1; p.xh = xh / 32; }
     conv(&p);
+    /* the masked voxels of the tiles the conv computed (NETSPEC 5: every stored tensor is zero in the mask) */
+    const uint8_t *mk = g->mk[c->lev], *ts = g->tsk[c->lev];
+    if (!g->hm[c->lev][1]) return;   /* no tile of this level is partly masked */
+    if (p.K) mzero_f(y, p.K, mk, p.tl, p.nt, ts, p.n);
+    else if (p.yh) {
+        mzero_mx(y, 32 * p.yh, 0, 32 * p.yh, mk, p.tl, p.nt, ts, p.n);
+        mzero_mx(y1, p.co - 32 * p.yh, 0, p.co - 32 * p.yh, mk, p.tl, p.nt, ts, p.n);
+    } else mzero_mx(y, p.co, 0, p.co, mk, p.tl, p.nt, ts, p.n);
 }
 /* the stored input of conv i (pre-activation): x, a stored tensor, fold_l built into g->in, or concat_l in its two parts
    (*x1 the skip part, *h the channels of the first) */
@@ -273,6 +294,26 @@ static const uint8_t *input(gnet *g, int i, const uint8_t **x1, int *h)
     return g->a[c->src];
 }
 static void tap(gnet *g, int what, int i, const uint8_t *d);
+/* the mask of level l where the level has masked cells, else nullptr */
+static const uint8_t *lmask(const gnet *g, int l) { return g->hm[l][0] || g->hm[l][1] ? g->mk[l] : nullptr; }
+static const void *wmask(const gnet *g, int l) { return g->hm[l][0] || g->hm[l][1] ? g->wm[l] : nullptr; }
+/* the skip mask of the uploaded ct: per cell of every level, and per tile */
+static void gmask(gnet *g)
+{
+    masks(g->ct, g->n, g->mk);
+    GPU_CK(cudaMemsetAsync(g->mcnt, 0, sizeof g->hm, 0));
+    for (int l = 0; l < 6; l++) {
+        int m[3];
+        grid(g->n, l, m);
+        mask_tiles(g->tl[l], g->nt[l], g->mk[l], m, g->tsk[l], g->mcnt + 2 * l);
+    }
+    gpu_down(g->hm, g->mcnt, sizeof g->hm);   /* 48 bytes: which levels have a mask at all */
+    for (int l = 0; l < 6; l++) {
+        int m[3];
+        grid(g->n, l, m);
+        if (g->train && (g->hm[l][0] || g->hm[l][1])) wgrad_mask(g->mk[l], m, g->wm[l]);
+    }
+}
 static void forward(gnet *g)
 {
     for (int i = 0; i < REF_NCONV; i++) {
@@ -284,10 +325,11 @@ static void forward(gnet *g)
         cv(g, i, 0, u, c->kind == RK_RB ? g->a[g->r->cv[i - 1].src] : nullptr, nullptr, i < REF_HEAD ? (void *)g->a[i] : g->logit, 0, x1, h, nullptr);
         tick(g, NG_FWD);
         if (i < REF_HEAD) tap(g, 4, i, g->a[i]);
+        else tap(g, 6, 0, (const uint8_t *)g->logit);
         if (c->kind == RK_U) {   /* the up part of concat_l */
             int m[3];
             grid(g->n, c->l, m);
-            unfold(g->a[i], c->co, 0, c->co / 8, m, g->uu[c->l], c->co / 8, 0);
+            unfold_m(g->a[i], c->co, 0, c->co / 8, m, g->uu[c->l], c->co / 8, 0, lmask(g, c->l));
         }
     }
 }
@@ -323,6 +365,9 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
     gpu_up(g->set, set, V);
     gpu_up(g->wt, wt, V);
     tick(g, NG_UP);
+    gmask(g);
+    if (lmask(g, 0)) mzero8(g->wt, g->mk[0], V, 1);   /* no loss at masked voxels */
+    tick(g, NG_ELEM);
     forward(g);
     const double loss = setloss(g->logit, g->set, g->wt, V, mx_seed(r->run, step, REF_NCONV, 1), g->gz);
     tick(g, NG_LOSS);
@@ -341,7 +386,7 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
             g->uu[0] = pick(g, gy, nullptr);
             cv(g, i - 2, 0, input(g, i - 2, &x1, &h), nullptr, nullptr, g->a[i - 2], 0, nullptr, 0, nullptr);
             tick(g, NG_FWD);
-            unfold(g->a[i - 2], r->cv[i - 2].co, 0, r->cv[i - 2].co / 8, f0, g->uu[0], r->cv[i - 2].co / 8, 0);
+            unfold_m(g->a[i - 2], r->cv[i - 2].co, 0, r->cv[i - 2].co / 8, f0, g->uu[0], r->cv[i - 2].co / 8, 0, lmask(g, 0));
             tick(g, NG_ELEM);
             const uint8_t *q = input(g, i - 1, &x1, &h);
             g->a[i - 1] = g->a[i];
@@ -358,9 +403,9 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
         const uint8_t *u = input(g, i, &x1, &h);
         tick(g, NG_ELEM);
         for (int s = 0, ns = wgrad_slabs(c->ci, c->co, m); s < ns; s++) {
-            wgrad_prep(gy, c->co, u, x1, h, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), g->ws, s);
+            wgrad_prep(gy, c->co, u, x1, h, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), g->ws, s, wmask(g, c->lev));
             tick(g, NG_WPREP);
-            wgrad_mm(c->co, c->ci, m, g->ws, g->G, g->gb + wpack_boff(r, i), s);
+            wgrad_mm(c->co, c->ci, m, g->ws, g->G, g->gb + wpack_boff(r, i), s, wmask(g, c->lev));
             tick(g, NG_WMM);
         }
         if (dv) {   /* through the standardisation into the flat device gradient */
@@ -391,7 +436,7 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
         if (ea) {   /* dL/dfold_l -> dL/de_{l-1} */
             tap(g, 2, c->l, o);
             ng = gy;
-            unfold(o, c->ci, 0, w, f, ng, w, 0);
+            unfold_m(o, c->ci, 0, w, f, ng, w, 0, lmask(g, c->lev - 1));
         }
         if (c->kind == RK_DA) {   /* dL/du_l: the fold of the up half of dL/dconcat_l */
             tap(g, 1, c->l, o);
@@ -448,8 +493,11 @@ void gnet_infer(gnet *g, const float *P, const uint8_t *ct, const int n[3], uint
     g->wok = 1;
     gpu_up(g->ct, ct, V);
     tick(g, NG_UP);
+    gmask(g);
+    tick(g, NG_ELEM);
     forward(g);
     probs(g->logit, V, g->prob);
+    if (lmask(g, 0)) mzero8(g->prob, g->mk[0], V, REF_K);   /* masked voxels: 0 for every class */
     tick(g, NG_LOSS);
     gpu_down(prob, g->prob, V * REF_K);
     tick(g, NG_DOWN);

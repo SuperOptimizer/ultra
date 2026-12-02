@@ -142,8 +142,12 @@ Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zer
   at its masked cells, so nothing flows into or out of the mask and masked outputs add nothing to a weight or bias gradient.
   Weight standardisation is over weights and is unchanged. The kernels may skip any tile whose output cells are all masked; tensors
   stay dense. A net trained before this computes a different function near and inside masked regions: such checkpoints are refused
-  (checkpoint key `net`). State: the CPU reference has it (`ref.mask`, test `refmask`; the fp64 gradient check runs with it); the
-  device kernels and the checkpoint key follow, and until then training and inference run without it.
+  by `net_load` (checkpoint tensor `net` = 2, `NET_VERSION`; the header line `net 2`). Tests: `refmask` (zeros, invariance,
+  probabilities), the fp64 gradient check with a planted mask, `gparity` with a planted mask on the device. On the device the mask
+  is built from the uploaded CT each window (per cell of every level, per tile); a conv writes zeros for a fully masked tile and
+  computes nothing, the masked voxels of partly masked tiles are zeroed after it, the weight gradient skips masked segments and
+  K-steps whose gradient is all masked, and a level with no masked cell runs the unmasked kernels. Measured (24 GB slice, real
+  512^3 training windows): 2.65 s per step with no mask, 2.62 at 10 % mask, 2.05 at 36 % (the median window), 1.13 at 79 %.
 - **Ingest once (planned, `ultra ingest`).** Each source volume is downloaded once from the published uncompressed
   zarr, repaired (`zfill`), mapped onto the evaluation recipe if it was exported with another recipe (window LUT plus
   the measured gain, `ultra norm`), compressed and written with its provenance (source URL, operations, tables). All

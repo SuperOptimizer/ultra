@@ -3,15 +3,29 @@
    (pointer, channel count C, grid); "block b" is its channels 32 b .. 32 b + 31. Copies move whole blocks (16 bytes + scale). */
 #include <stddef.h>
 #include <stdint.h>
+#include "tiles.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* x = expand(ct): 32 channels of the thermometer code (NETSPEC 2), scale byte 127 */
+/* x = expand(ct): 32 channels of the thermometer code (NETSPEC 2), scale byte 127; a zero block where ct == 0 (mask, NETSPEC 5) */
 void expand(const uint8_t *ct, size_t V, uint8_t *x);
 /* fold (NETSPEC 2): C channels of the fine f (Cf channels on grid n, from block fb) -> 8 C channels of the coarse c (Cc channels on
    n / 2, from block cb; sub-voxel s = (z&1) 4 + (y&1) 2 + (x&1) at channel s C + k). unfold: the inverse copy */
 void fold(const uint8_t *f, int Cf, int fb, int C, const int n[3], uint8_t *c, int Cc, int cb);
 void unfold(const uint8_t *c, int Cc, int cb, int C, const int n[3], uint8_t *f, int Cf, int fb);
+/* unfold with zero blocks at the fine voxels masked in mk (one byte per voxel of n, non-zero = masked) */
+void unfold_m(const uint8_t *c, int Cc, int cb, int C, const int n[3], uint8_t *f, int Cf, int fb, const uint8_t *mk);
+/* the skip mask of window n from ct (NETSPEC 5): m[l], one byte per cell of level l, non-zero = masked */
+void masks(const uint8_t *ct, const int n[3], uint8_t *const m[6]);
+/* fl[t] = 1: every cell of tile t (grid n) is masked in m; 2: some are; 0: none. cnt[0], cnt[1] (device, zeroed by the caller): the
+   tiles of each kind are added */
+void mask_tiles(const tile *tl, size_t nt, const uint8_t *m, const int n[3], uint8_t *fl, unsigned *cnt);
+/* after a conv with tskip: the masked voxels of the tiles that have some (fl = 2) set to zero blocks in the Ck channels from block
+   cb of the MX4 tensor y (C channels on grid n); mzero_f: the same for fp32 planes y[K][V] */
+void mzero_mx(uint8_t *y, int C, int cb, int Ck, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3]);
+void mzero_f(float *y, int K, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3]);
+/* byte planes p[planes][V] set to 0 at the masked voxels */
+void mzero8(uint8_t *p, const uint8_t *m, size_t V, int planes);
 /* C channels of s (Cs channels, from block sb) -> d (Cd channels, from block db), same V */
 void mxcopy(const uint8_t *s, int Cs, int sb, uint8_t *d, int Cd, int db, int C, size_t V);
 void concat(const uint8_t *a, const uint8_t *b, int C, size_t V, uint8_t *y);     /* y = [a | b], C channels each */

@@ -76,7 +76,18 @@ Measured at 320^3 on one 5060 Ti: step 2.13 s = optimiser 1.22 s + GPU 0.67 s + 
    net_grad's wall time beyond the GPU's events 0 ms.
 5. Fuse fold / unfold / concat copies into conv staging and epilogues.
 6. Forward and backward conv toward tensor-core peak (now about 60 %).
-7. Skip tiles that are entirely mask (fragment windows are 38-46 % mask).
+7. DONE 2026-12-01: masked regions are skipped (NETSPEC 5; user decision). The mask is ct == 0 alone (the 38-46 % once quoted
+   was mask plus the weight-0 ring). `ultra maskstat` on real training windows: ct == 0 on 22 % of the voxels at 256^3 (median
+   13 %, p90 60 %), 41 % at 512^3 (median 36 %, p10 10 %, p90 80 %); fully masked level-0 tiles 20 % and 39 %. Step on the 24 GB
+   slice, real 512^3 masks: 2.648 s with none, 2.615 at 9.7 %, 2.556 at 15.8 %, 2.277 at 27.1 %, 2.054 at 35.8 %, 1.695 at
+   55.1 %, 1.134 at 79.2 %; over 30 sampler draws (mean mask 33 %) 2.15 s by interpolation, 19 % less. With no mask the step is
+   within 1 % of the tree before it (256^3 0.382-0.387 s against 0.382; 544^3 3.25-3.29 against 3.22-3.29). Variants that cost
+   more with no mask: per-voxel zeroing in the conv epilogue (forward conv +5 %), per-step flag bytes in the product (+8 %),
+   masks read per voxel in the preparation (+12 %).
+   PARKED by the user 2026-12-01 (GPU speed work stops here; the effort goes to the code generator): items 3 (weight-gradient
+   product: load-bound, numbers above), 5 (copies fused), 6, 9, 10 (conv epilogue: at most 9 % forward, 23 % backward-data), and
+   on memory (item 11) 24-plane slabs (-11.7 bytes/voxel at 256^3 for about 1-2 % of a step), level-1 recompute (-12.8, not
+   measured), the scratch removal (-17, four kernel changes).
 8. Remove determinism-only code everywhere (NETSPEC 3 "Closeness, not exactness"), each removal with its measured gain.
 9. Inference: probability kernel, transfers, then stride from the seam test.
 10. Source-level findings from the SASS comparison (2026-12-01, hold under NVIDIA's compiler too): (a) in the conv kernel
@@ -133,7 +144,14 @@ Measured at 320^3 on one 5060 Ti: step 2.13 s = optimiser 1.22 s + GPU 0.67 s + 
     u_0's output too (main: go), with e_0a's output and uu[0] in a gradient slot during the forward: 155 at 256^3,
     138 at 544^3 = 22.16 GB measured on the 24 GB slice (3.349 s per step); cost + 8.4 ms conv + 1.6 ms unfold at 256^3
     (3.1 % of net_grad), bit-identical.
-    Left of the list: e (segment sums, small now: per slab), rest of f, h (fp16 logits, 6).
+    Masks of item 7: + 1.2 (156 / 139). Logits in the second gradient slot, free from the forward until the loss (layout only,
+    training): - 12: 144 at 256^3, 127 at 544^3 = 20.42 GB (17.17 GB at 512^3 by the layout model), step unchanged (0.386 s,
+    3.259 s). Tests read the logits through tap 6.
+    What is left needs time or kernels and is PARKED (user, 2026-12-01): 24-plane slabs (- 11.7 at 256^3, - 5.5 at 544^3, about
+    1-2 % of a step), level-1 recompute (- 12.8, not measured), the scratch removed (- 17: four kernel changes that only pay
+    together), fp16 logits (inference only now). No saving in: the remaining level-0 tensors (e_0b is needed at both ends of the
+    backward), the two slots (they are level-0 activations in the forward), unallocated masked tiles (the arena must fit the
+    least-masked window).
 Each item reports before/after timings from `ultra gbench` and stays within tolerance of the CPU reference.
 
 ## Swap to microc's own SASS (user, 2026-12-01: production ultra uses only our compiler stack)

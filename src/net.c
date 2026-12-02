@@ -67,10 +67,18 @@ void net_save(const net *n, ckpt *c)
     put(c, "ema", n->ema, n->r->np * 4);
     put(c, "opt", s, ns);
     put(c, "seed", &n->seed, 8);
+    const float ver = NET_VERSION;
+    put(c, "net", &ver, 4);
     free(s);
 }
 void net_load(net *n, const ckpt *c)
 {
+    const ckpt_t *v = ckpt_get(c, "net");
+    if (!v || v->n != 1 || v->d[0] != (float)NET_VERSION) {
+        fprintf(stderr, "net_load: the checkpoint is of net version %d, this build computes version %d (2: masked regions are skipped, NETSPEC 5): "
+                "its weights were trained for another function\n", v && v->n == 1 ? (int)v->d[0] : 1, NET_VERSION);
+        exit(2);
+    }
     const size_t ns = n->gn ? gopt_state(n->gn->go, nullptr) : opt_state(n->o, nullptr);
     void *s = malloc(ns);
     get(c, "p", n->r->p, n->r->np * 4);
@@ -123,7 +131,7 @@ static int test_net(void)
     bad |= la != lb || memcmp(a->r->p, b->r->p, a->r->np * 4) || memcmp(a->ema, b->ema, a->r->np * 4);
     net_infer(a, ct, s, pa);
     int sum = 0;   /* the K planes of each voxel sum to about 255 */
-    for (size_t v = 0; v < V; v++) { const int t = pa[v] + pa[V + v] + pa[2 * V + v]; sum += t < 253 || t > 257; }
+    for (size_t v = 0; v < V; v++) { const int t = pa[v] + pa[V + v] + pa[2 * V + v]; sum += ct[v] ? t < 253 || t > 257 : t != 0; }   /* masked voxels: 0 */
     memset(ct, 0, V);
     memset(pb, 1, sizeof pb);
     net_infer(b, ct, s, pb);

@@ -34,7 +34,11 @@ static void window(const int n[3], uint64_t s, uint8_t *ct, uint8_t *set, uint8_
                 const size_t v = ((size_t)z * n[1] + y) * n[2] + x;
                 const double d = fabs(z - n[0] * 0.5 - 0.3 * (y - n[1] * 0.5) - 0.2 * sin(x * 0.2) * 4);
                 const int c = (int)(40 + 150 * exp(-d * d / 30) + (double)(rng(&s) % 40));
-                ct[v] = z < 4 && y < 8 && x < 8 ? 0 : (uint8_t)(c > 255 ? 255 : c);
+                /* mask: a corner box inside one tile, and a column through z (32 x 32 where the window allows: whole cells of every
+                   level) with one live voxel in it */
+                const int cy = n[1] > 32 ? 32 : n[1] / 2, cx = n[2] > 32 ? 32 : n[2] / 2;
+                const int mk = (z < 4 && y < 8 && x < 8) || (y >= n[1] - cy && x >= n[2] - cx && !(z == n[0] - 3 && y == n[1] - 5 && x == n[2] - 9));
+                ct[v] = mk ? 0 : (uint8_t)(c > 255 ? 255 : c);
                 set[v] = (uint8_t)(1 + rng(&s) % 7);
                 wt[v] = rng(&s) % 5 ? (uint8_t)(rng(&s) % 256) : 0;
             }
@@ -67,10 +71,19 @@ static double relerr(const double *a, const double *b, size_t n)   /* |a - b| / 
 }
 
 /* captured gradient tensors of one gnet_grad (tap): [0][i] dL/da[i], [1][l] gc[l], [2][l] gf[l], [3][0] gz */
-typedef struct { const ref *r; int n[3]; uint8_t *t[5][REF_HEAD]; } capt;
+typedef struct { const ref *r; int n[3]; uint8_t *t[5][REF_HEAD]; float *lg; } capt;
+/* the logits of a training call: they live in a gradient slot until the loss (tap what 6) */
+typedef struct { float *lg; size_t bytes; } lgc;
+static void lgtap(void *c_, int what, int i, const uint8_t *dev)
+{
+    lgc *c = c_;
+    (void)i;
+    if (what == 6) gpu_down(c->lg, dev, c->bytes);
+}
 static void cap(void *c_, int what, int i, const uint8_t *dev)
 {
     capt *c = c_;
+    if (what == 6) { free(c->lg); c->lg = (float *)down(dev, REF_K * vol(c->n) * 4); return; }
     const int act = what == 0 || what == 4;
     const refcv *cv = &c->r->cv[act ? i : what == 3 ? 0 : 2 * i];
     int m[3];
@@ -89,7 +102,7 @@ static void cap(void *c_, int what, int i, const uint8_t *dev)
     c->t[what][i] = down(dev, ref_mxbytes(C, vol(m)));
 }
 /* the stored input of conv i built on the host from the GPU's tensors (a: GPU's a[], x) */
-static uint8_t *hinput(const ref *r, int i, const int n[3], uint8_t *const *a, const uint8_t *x)
+static uint8_t *hinput(const ref *r, int i, const int n[3], uint8_t *const *a, const uint8_t *x, const uint8_t *mk)
 {
     const refcv *c = &r->cv[i];
     int m[3], f[3];
@@ -101,6 +114,7 @@ static uint8_t *hinput(const ref *r, int i, const int n[3], uint8_t *const *a, c
     else if (c->kind == RK_DA) {
         uint8_t *u = malloc(ref_mxbytes(c->co, vol(m)));
         ref_unfold(a[i - 1], c->co, m, u);
+        if (mk) ref_mzero(u, c->co, vol(m), mk);   /* the up part is zero at masked voxels (NETSPEC 5) */
         ref_concat(u, a[2 * c->l + 1], c->co, vol(m), b);
         free(u);
     } else memcpy(b, a[c->src], ref_mxbytes(c->ci, vol(m)));
@@ -126,14 +140,14 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
     const double lr = ref_grad(R, ct, set, wt, n, step);
     const double tr = now() - t;
     gnet *g = gnet_open(Q, gpu);
-    capt C = {Q, {n[0], n[1], n[2]}, {{0}}};
+    capt C = {Q, {n[0], n[1], n[2]}, {{0}}, nullptr};
     g->tap = cap;
     g->tctx = &C;
     t = now();
     const double lg = gnet_grad(g, Q->p, ct, set, wt, n, step);
     const double tg = now() - t;
     uint8_t *x = down(g->x, ref_mxbytes(32, V)), **a = C.t[4];   /* the activations as the forward left them (the backward reuses some) */
-    float *lgt = (float *)down(g->logit, REF_K * V * 4);
+    float *lgt = C.lg;
     int bad = memcmp(x, R->x.q, ref_mxbytes(32, V)) != 0;
     double lmax = 0, ldiff = 0;
     size_t lnd = 0;
@@ -154,7 +168,8 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
         grid(n, c->lev, m);
         grid(n, c->lev ? c->lev - 1 : 0, f);
         const size_t Vl = vol(m);
-        uint8_t *u = hinput(Q, i, n, a, x);
+        uint8_t *u = hinput(Q, i, n, a, x, R->mk[c->lev]);
+        const uint8_t *msk = R->mk[c->lev];   /* the local references get the mask's zeros as the device's outputs have them */
         const float *W = (const float *)R->weff + c->w, *bias = g->hb + wpack_boff(Q, i);
         /* forward */
         cmpr fe = {0}, fl = {0};
@@ -163,6 +178,7 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
             uint8_t *y = malloc(ref_mxbytes(c->co, Vl));
             ref_conv(&(ref_conv_p){u, c->kind == RK_RB ? a[Q->cv[i - 1].src] : nullptr, nullptr, W, bias, y, c->ci, c->co, c->rows, 0, c->relu, 0, 0,
                                    {m[0], m[1], m[2]}}, 0);
+            ref_mzero(y, c->co, Vl, msk);
             fe = cmpmx(a[i], R->a[i].q, c->co, Vl);
             fl = cmpmx(a[i], y, c->co, Vl);
             free(y);
@@ -172,7 +188,7 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
             float *y = malloc(REF_K * V * 4);
             ref_conv(&(ref_conv_p){u, nullptr, nullptr, W, bias, y, c->ci, c->co, c->rows, 0, c->relu, REF_K, 0, {m[0], m[1], m[2]}}, 0);
             double d = 0;
-            for (size_t k = 0; k < REF_K * V; k++) d = fmax(d, fabs((double)lgt[k] - y[k]));
+            for (size_t k = 0; k < REF_K * V; k++) d = fmax(d, fabs((double)lgt[k] - (msk[k % V] ? 0 : y[k])));
             free(y);
             snprintf(fs, sizeof fs, "logits local max|diff| %.2g", d);
         }
@@ -194,6 +210,7 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
             }
             uint8_t *y = malloc(ref_mxbytes(c->ci, Vl));
             ref_conv(&(ref_conv_p){gy, res, u, W, nullptr, y, c->ci, c->co, c->rows, 1, 0, 0, mx_seed(Q->run, step, i, 1), {m[0], m[1], m[2]}}, 0);
+            ref_mzero(y, c->ci, Vl, msk);
             be = cmpmx(got, want, c->ci, Vl);
             bl = cmpmx(got, y, c->ci, Vl);
             free(y); free(tmp);
@@ -261,8 +278,11 @@ static int test_gparity(void)
     uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V);
     window(na, 5 + 11, ct, set, wt);
     gnet *g = gnet_open(Q, 0);
+    z0 = malloc(REF_K * V * 4);
+    lgc L = {z0, REF_K * V * 4};   /* the only tap: the logits */
+    g->tap = lgtap;
+    g->tctx = &L;
     l0 = gnet_grad(g, Q->p, ct, set, wt, na, 3);
-    z0 = (float *)down(g->logit, REF_K * V * 4);
     g0 = Q->g;
     const int same = fabs(l0 - l1) <= 1e-12 * l1 && !memcmp(z0, z1, REF_K * V * 4) && !memcmp(g0, g1, Q->np * 8);   /* the loss: atomics */
     printf("  GPU 0 against GPU %d (%dx%dx%d): loss, logits and dL/dP %s\n", dev, na[0], na[1], na[2], same ? "bit-identical" : "DIFFER");
@@ -304,7 +324,7 @@ static int test_gnet(void)
     net_save(b, cb);
     int bad = la != lb || ca->nt != cb->nt || ckdiff("continued / loaded and continued", ca, cb, 3e-5);
     int sum = 0;
-    for (size_t v = 0; v < V; v++) { const int t = pa[v] + pa[V + v] + pa[2 * V + v]; sum += t < 253 || t > 257; }
+    for (size_t v = 0; v < V; v++) { const int t = pa[v] + pa[V + v] + pa[2 * V + v]; sum += ct[v] ? t < 253 || t > 257 : t != 0; }   /* masked voxels: 0 */
     memset(ct, 0, V);
     memset(pa, 1, sizeof pa);
     net_infer(b, ct, s, pa);
@@ -314,7 +334,7 @@ static int test_gnet(void)
     net *r = net_open(-1, 7);
     const double lr = net_grad(r, ct, set, wt, s, 0);
     net_close(r);
-    printf("  GPU net: loss %.6f (CPU net %.6f, rel %.1e) then %.6f; save / load / continue %s; %d voxels whose planes do not sum to 255 +- 2\n", l0, lr,
+    printf("  GPU net: loss %.6f (CPU net %.6f, rel %.1e) then %.6f; save / load / continue %s; %d voxels whose planes do not sum to 255 +- 2 (0 in the mask)\n", l0, lr,
            fabs(l0 - lr) / lr, la, bad ? "DIFFER" : "alike", sum);
     ckpt_free(c); ckpt_free(ca); ckpt_free(cb);
     return bad || sum || fabs(l0 - lr) > 1e-3 * lr;
@@ -513,10 +533,12 @@ static void overfit_trace(int gpu, int side, int steps, int kind, double lr)
     gnet *g = gnet_open(r, gpu);
     gnet_opt(g, kind, r->p, ema);
     gopt_lr(g->go, lr);
+    lgc L = {lg, REF_K * V * 4};
+    g->tap = lgtap;
+    g->tctx = &L;
     printf("# step loss eta/eta0 kappa cool | logit rms max | gain mean min max | bias rms | s rms max | weights: rel step, rel distance from init (all, e5a, u4)\n");
     for (int s = 0; s < steps; s++) {
         const double l = gnet_grad(g, nullptr, ct, set, wt, n, (uint64_t)s);
-        gpu_down(lg, g->logit, REF_K * V * 4);
         gnet_apply(g);
         double eta, kap, cool, l2 = 0, lm = 0, gm = 0, glo = 1e30, ghi = -1e30, b2 = 0, s2 = 0, sm = 0, d2 = 0, w2 = 0, dd[3] = {0}, ww[3] = {0};
         gopt_ctl(g->go, &eta, &kap, &cool);
@@ -587,10 +609,27 @@ static const char *GN[NG_N] = {"elem", "conv fwd", "loss", "wgrad prep", "wgrad 
 static int gbench(int argc, char **argv)
 {
     int dev = gpu_test_dev(), host = 0;
+    double mask = 0;   /* --mask F: the first F of the window's z planes are mask (ct = 0), for the timing of the skip (NETSPEC 5) */
+    const char *mfile = nullptr;   /* --maskfile FILE: a real window's mask (ultra maskstat --dump), a bit per voxel; only that size is timed */
+    uint8_t *mbits = nullptr;
+    int mside = 0;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 < argc && !strcmp(argv[i], "--gpu")) dev = atoi(argv[i + 1]);
         else if (i + 1 < argc && !strcmp(argv[i], "--host")) host = atoi(argv[i + 1]);
-        else { fprintf(stderr, "usage: ultra gbench [--gpu G] [--host 1]\n"); return 2; }
+        else if (i + 1 < argc && !strcmp(argv[i], "--mask")) mask = atof(argv[i + 1]);
+        else if (i + 1 < argc && !strcmp(argv[i], "--maskfile")) mfile = argv[i + 1];
+        else { fprintf(stderr, "usage: ultra gbench [--gpu G] [--host 1] [--mask F | --maskfile FILE]\n"); return 2; }
+    }
+    if (mfile) {
+        FILE *fp = fopen(mfile, "rb");
+        if (!fp) { fprintf(stderr, "gbench: cannot read %s\n", mfile); return 1; }
+        fseek(fp, 0, SEEK_END);
+        const long nb = ftell(fp);
+        rewind(fp);
+        while ((long)mside * mside * mside / 8 < nb) mside += 32;
+        mbits = malloc((size_t)nb);
+        if ((long)mside * mside * mside / 8 != nb || fread(mbits, 1, (size_t)nb, fp) != (size_t)nb) { fprintf(stderr, "gbench: %s is not the mask of a cubic window\n", mfile); return 1; }
+        fclose(fp);
     }
     ref *r = ref_open(REF_FP4, 1, 0);
     opt_seg seg[REF_NCONV + 1];
@@ -645,6 +684,7 @@ static int gbench(int argc, char **argv)
     int sz[4] = {128, 192, 256}, ns = 3, big = 256;
     while (gnet_bytes(r, (const int[3]){big + 32, big + 32, big + 32}, 1) + ob + ((size_t)400 << 20) < f0) big += 32;
     if (big > 256) sz[ns++] = big;
+    if (mfile) { sz[0] = mside; ns = 1; }
     printf("GPU %d: %.2f of %.2f GB free with this process's context; training steps with optimiser kind 2 (net.c's), %s\n", dev, f0 * 1e-9, tot * 1e-9,
            host ? "the host path (wpack.c, opt.c)" : "masters, gradient and optimiser on the device");
     for (int k = 0; k < ns; k++) {
@@ -652,6 +692,14 @@ static int gbench(int argc, char **argv)
         const size_t V = vol(n);
         uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V);
         window(n, 9, ct, set, wt);
+        size_t nz = 0;
+        for (size_t v = 0; v < V; v++) {
+            if (mbits) ct[v] = mbits[v >> 3] >> (v & 7) & 1 ? 0 : ct[v] ? ct[v] : 1;   /* exactly the file's mask */
+            else if (mask < 0) ct[v] = ct[v] ? ct[v] : 1;   /* --mask -1: no mask at all */
+            else if (v < (size_t)(mask * n[0]) * n[1] * n[2]) ct[v] = 0;
+            nz += !ct[v];
+        }
+        printf("\nwindow %d^3: %.1f %% of the voxels are mask (ct == 0)", sz[k], 100.0 * nz / V);
         double ms[NG_N] = {0}, hs[NH_N] = {0}, tg = 0, ta = 0;
         enum { REP = 3 };
         for (int s = 0; s <= REP; s++) {

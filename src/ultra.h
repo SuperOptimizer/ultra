@@ -14,6 +14,8 @@ typedef struct net net;                          /* NETSPEC 7 */
 net   *net_open(int gpu, uint64_t seed);         /* gpu < 0: CPU reference */
 void   net_close(net *);
 void   net_load(net *, const ckpt *);
+/* what the net computes, stored in a checkpoint (tensor "net") and required by net_load: 2 = masked regions are skipped (NETSPEC 5) */
+enum { NET_VERSION = 2 };
 void   net_save(const net *, ckpt *);
 /* forward + backward for one window; leaves the gradient in the net; returns the loss */
 double net_grad(net *, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3], uint64_t step);

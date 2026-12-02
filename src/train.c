@@ -19,7 +19,7 @@ static int save(const net *n, const data *d, const cfg *c, int step, const char 
     char *man = data_manifest(d);
     const size_t len = strlen(man) + strlen(c->text) + 256;
     k->header = malloc(len);
-    snprintf(k->header, len, "step %d\nseed %llu\nopt %d\nmcc %s\n%scfg\n%s", step, (unsigned long long)c->seed, c->opt, ckpt_mcc(), man, c->text);
+    snprintf(k->header, len, "step %d\nseed %llu\nopt %d\nnet %d\nmcc %s\n%scfg\n%s", step, (unsigned long long)c->seed, c->opt, NET_VERSION, ckpt_mcc(), man, c->text);
     free(man);
     net_save(n, k);
     char p[1100];
