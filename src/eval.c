@@ -1,4 +1,4 @@
-/* Evaluation on the held-out blocks and test samples (NETSPEC 8): voxel AUC / AP of p_ink, ink against papyrus in the labelled band; the
+/* Evaluation on the cfg's test samples (NETSPEC 8): voxel AUC / AP of p_ink, ink against papyrus in the labelled band; the
    depth profile of p_ink under ink and no-ink labels; the p_ink mass in void. */
 #include "data.h"
 #include "label.h"
@@ -94,7 +94,7 @@ static int cmd_eval(int argc, char **argv)
     net *m = d ? net_open(gpu, c->seed) : nullptr;
     if (!m) return 1;
     net_opt(m, atoi(ckpt_key(k, "opt")));   /* the checkpoint's optimiser state has that kind's size */
-    if (!data_neval(d)) { fprintf(stderr, "eval: no held-out or test voxels in this configuration\n"); return 1; }
+    if (!data_neval(d)) { fprintf(stderr, "eval: this configuration has no `test` sample, so there is nothing to evaluate (add a line: sample PATH test)\n"); return 1; }
     net_load(m, k);
     eval_run(m, d, 1);
     net_close(m);
@@ -106,4 +106,4 @@ usage:
     fprintf(stderr, "usage: ultra eval --ckpt CKPT [--cfg FILE] [--gpu G]\n");
     return 2;
 }
-ULTRA_CMD(eval, cmd_eval, "eval: --ckpt CKPT [--cfg FILE] [--gpu G]: AUC, AP, depth profile and void mass of p_ink on held-out voxels");
+ULTRA_CMD(eval, cmd_eval, "eval: --ckpt CKPT [--cfg FILE] [--gpu G]: AUC, AP, depth profile and void mass of p_ink on the cfg's test samples");

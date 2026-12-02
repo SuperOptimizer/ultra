@@ -304,7 +304,7 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   measured valley (`ultra norm`, rounded); R_void = ceil(blur · z) with 1 − Φ(z) = noise / (papyrus − air), the scan's measured values
   (the distance beyond which the blurred edge adds less than the noise); both fragment scans give 2.
 - Windows are read on demand from the sample's zarr arrays (kinds per window with an R_void margin, identical to the whole-sample
-  transform); block counts, hold-out and evaluation tiles come from one streaming pass cached beside the sample (`X.sampler`; `X.test.sampler` when it is opened as a test sample).
+  transform); block counts and (for a test sample) evaluation tiles come from one streaming pass cached beside the sample (`X.sampler`; `X.test.sampler` when it is opened as a test sample).
 - Evaluation tiles are the inference crop (section 5) on a non-overlapping grid, zero-padded to the 288 window; at most the training window.
 - Intensity augmentation of training ct only, from the window's random stream; ranges (docs/NORM.md, all 39 scans, min..max) in the
   checkpoint header line `augment`: two linear ramps across the window (radial: random direction; z: the sample's z axis) moving air and

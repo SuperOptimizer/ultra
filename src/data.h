@@ -3,7 +3,7 @@
 #include <stdio.h>
 
 /* Training samples, targets (NETSPEC 4) and the sampler (NETSPEC 5). Windows are read on demand from the sample's zarr arrays; what needs a
-   pass over a whole sample (kind counts per 32^3 block, the hold-out, the evaluation tiles) is computed once by a streaming pass and cached
+   pass over a whole sample (kind counts per 32^3 block, the evaluation tiles of a test sample) is computed once by a streaming pass and cached
    beside the sample ("X.zarr" -> "X.sampler", or "X.test.sampler" for a test sample; rebuilt when the sample or the target parameters change). docs/DATA.md section 6.
    Sample group attributes read here (as written by `ultra label`, `ultra target` and `ultra audit`, docs/LABEL.md):
      source_url     required: the CT volume the sample was cut from (names the scroll and volume; the object is the path part before /volumes/)
@@ -18,7 +18,7 @@ enum {
     T_PAP,     /* labelled band, no ink: S = {papyrus} */
     T_INK,     /* labelled band, ink: S = {ink} */
     T_MAT,     /* other material: S = {papyrus, ink} */
-    T_OUT,     /* in a window: outside the zone it may use (training: the held-out block and its guard; evaluation: outside the block) */
+    T_OUT,     /* in a window: outside the zone it may use (training: a test sample; evaluation: a training sample) */
     T_N
 };
 enum { WIN = 512 };   /* the training window side (NETSPEC 5); tests pass a smaller multiple of 32 to data_open */
@@ -42,7 +42,7 @@ int data_guard(const char *source, const double box[6] /* z0 z1 y0 y1 x0 x1 */, 
 const double *data_class_weight(const data *);       /* T_N weights, T_IGN 0, the rarest kind 255 (inverse frequency in the training zones) */
 const double *data_kind_count(const data *);         /* T_N voxel counts in the training zones */
 void data_window(const data *, uint64_t i, win *);   /* training window i: a pure function of (seed, i) */
-int data_neval(const data *);                        /* evaluation tiles (held-out blocks and test samples) */
+int data_neval(const data *);                        /* evaluation tiles: of the cfg's test samples; 0 without one */
 void data_eval(const data *, int k, win *);
 char *data_manifest(const data *);                   /* checkpoint header lines: "sample\t...", "target\t...", "class_weight ..." (malloc'd) */
 /* test fixture: a planted-face sample group (64 x 64 x 448) at dir, box z offset zoff; 0 / -1 */

@@ -175,11 +175,11 @@ docs/LABEL.md), `band` from `ultra audit`.
 
 **Memory: windows on demand, one cached streaming pass.** `data_open` holds no voxel arrays. A window is read from the sample's `ct`,
 `ink`, `dep` zarr arrays when it is drawn (RAM chunk cache capped at 512 MiB) and its kinds are computed then. What needs the whole
-sample (the labelled box and the ink per coordinate for the hold-out, kind counts per 32³ block for the class weights and the draw
+sample (the labelled box, kind counts per 32³ block for the class weights and the draw
 table, the evaluation tiles) comes from a streaming pass (64-plane slabs, about 1.3 GB at PHerc0500P2's width) whose result is written
 beside the sample (`X.zarr` → `X.sampler`, 3.3 MB and 16.8 MB for the two fragments; a sample opened as a test sample has its own
 `X.test.sampler`, so that training and test runs do not rebuild each other's). The cache is keyed by the CRC of `.zattrs` (T_void, R_void, band, everything
-`ultra label` wrote), the name, size and mtime of every file of the three arrays, the hold-out mode, the evaluation crop and a format
+`ultra label` wrote), the name, size and mtime of every file of the three arrays, the split mode, the evaluation crop and a format
 number; any change rebuilds it. Before any allocation `data_open` reads MemAvailable from /proc/meminfo and what the process's control group still allows (cgroup v2:
 the least `memory.max` − `memory.current` from its own group up to the root) and refuses (message, exit 1)
 when its estimate of the data side (per loader a padded box and a window, the windows in flight, the chunk cache, 1 GiB of tables)
@@ -187,7 +187,7 @@ would leave less than 16 GB available.
 
 Windows are identical to the earlier whole-array code (proved before it was deleted, `/usr/bin/time -v`, T_void 80): CRCs of ct, set
 and weight of training windows 0..23 at 512³ and 1000..1399 at 96³, of ct, kind, ink and dep of every earlier evaluation tile, the kind
-counts and the hold-out, per sample: all identical for both samples.
+counts and the hold-out of that time, per sample: all identical for both samples.
 
 | | before (whole arrays) | after (on demand) |
 |---|---|---|
@@ -196,9 +196,12 @@ counts and the hold-out, per sample: all identical for both samples.
 | `ultra windows --count 64`, both | 63 GB, 204 s to open | 3.3 GB, 166 s with both passes; 1.8 GB, 0.1 s from the cache; first window 1 s later, 2-3 s per 512³ window on one thread with the machine at load ~35 |
 | training data side, 4 loaders, 16 windows of 512³ | – | 5.5 GB peak, about 1.1 s per window |
 
-**Hold-out (as before).** Per training sample, the block of 15 % of the labelled extent along its longest axis that holds the most ink
-is held out; labels within 160 voxels of it on either side are not trained on (both numbers are the earlier cfg defaults, not
-tuned). Its CT stays visible as input. A `sample PATH test` line holds out the whole sample.
+**Split (2026-12-01: no hold-out inside a sample).** The split is the cfg's. A `sample PATH train` line is trained on over its whole labelled extent; a
+`sample PATH test` line is evaluated whole and never trained on (its CT is not drawn either). There is no held-out block inside a training sample any more
+(user: "we dont really need holdouts for the fragments we need as much training data from them as possible"); before, each training sample lost the 15 % of
+its labelled extent along its longest axis that held the most ink plus 160 guard voxels on either side (29-35 % of the long axis of the Frag1 pieces, 68 % of
+PHerc0343P's ink labels). A cfg without a `test` line has no in-run evaluation (no eval.tsv rows; not an error) and `ultra eval` on it says so. The sampler cache
+key carries the split mode (2), so caches written under the old rule are rebuilt.
 
 **Sampler.** One window size, 512³ (`WIN`; tests pass smaller multiples of 32). Window i is a pure function of (seed, i): a 32³ block of
 the training zones is drawn with probability proportional to its weight mass (the sum of the class weights of its voxels, all samples
@@ -219,7 +222,7 @@ training loop, in order, one window ahead per loader.
 
 **Evaluation (`ultra eval`, and every `eval_every` steps into `eval.tsv`).** Tiles of the inference crop (NETSPEC 5: 2.5 mm, the largest
 multiple of 8 voxels within it: 288 at 8.64 µm, 264 at 9.362 µm, zero-padded to the 288 window; never larger than the training window)
-on a non-overlapping grid over the held-out block within the labelled box (and whole test samples), kept when they contain labelled band
+on a non-overlapping grid over the labelled box of every test sample, kept when they contain labelled band
 voxels (67 tiles on the two fragments). Reported: AUC and AP of p_ink, ink against papyrus over the labelled band voxels; the mean p_ink
 by depth below the face for ink and no-ink labels (−6 .. +12, the audit's bins); in void voxels, the mean p_ink and the share of the
 p_ink mass (over all non-mask voxels of the block) that lies in void. The stride-0.75 tent blending of inference is not applied here.

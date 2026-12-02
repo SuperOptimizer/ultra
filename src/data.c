@@ -19,10 +19,11 @@
 enum {
     BS = 32,          /* sampler block side: a window is placed around a block drawn by its weight mass */
     SLAB = 64,        /* z planes per step of the streaming pass (a multiple of BS) */
-    GUARD = 160,      /* voxels on each side of the held-out block whose labels are not trained on (the earlier cfg default, not tuned) */
     CACHE_V = 1,      /* sampler cache format: bump when anything the cache holds is computed differently */
 };
-static const double HOLDOUT = 0.15;   /* held-out share of the labelled extent along its longest axis (the earlier cfg default, not tuned) */
+/* The split is the cfg's: a `train` sample is trained on over its whole labelled extent, a `test` sample is evaluated whole and never trained on.
+   There is no held-out block inside a training sample (user, 2026-12-01: the fragments give as much training data as they have). */
+enum { SPLIT_MODE = 2 };   /* enters the sampler cache key: 1 was the per-sample held-out block (15 % of the labelled extent, guard 160 voxels) */
 static const uint8_t SETS[T_N] = {7, 1, 2, 4, 6, 7};   /* allowed-class bitmask per kind; 7 (loss 0) where the weight is 0 */
 static const int64_t ZCACHE = (int64_t)512 << 20;      /* zarr RAM chunk cache: windows rarely share chunks, so it only needs the chunks of a read */
 static const int64_t KEEP = 16000000000;               /* bytes of RAM that must stay available to the rest of the machine (the user's rule) */
@@ -43,7 +44,8 @@ typedef struct {
     int64_t S[3];
     zarr *z[3];                    /* ct, ink, dep: windows are read on demand */
     int test, ax, tvoid, rvoid, band[2], ec[3], en[3];   /* ec: evaluation crop per axis, en: its window (ec padded to 32) */
-    int64_t ex_lo, ex_hi, hold_lo, hold_hi, lab_lo[3], lab_hi[3];   /* along ax: eval zone [hold_lo, hold_hi), no training in [ex_lo, ex_hi) */
+    int64_t ex_lo, ex_hi, hold_lo, hold_hi, lab_lo[3], lab_hi[3];   /* along ax: eval zone [hold_lo, hold_hi), no training in [ex_lo, ex_hi): both the whole
+                                                                       sample for a test sample, both empty (0, 0) for a training sample */
     int64_t bn[3], b0;             /* sampler blocks per axis; offset of the first in data.cum */
     int32_t (*bc)[T_N];            /* training-zone kind counts per block */
     double cnt[T_N];
@@ -312,8 +314,8 @@ static void lab_plane(void *c_, int64_t z)   /* plane z0 + z: labelled box and i
     pthread_mutex_unlock(&c->mu);
     free(h);
 }
-/* evaluation tiles: crops of ec voxels stepping over the held-out block within the labelled box (tlo..thi), kept if they hold labelled band
-   voxels; nt tiles per axis */
+/* evaluation tiles: crops of ec voxels stepping over the evaluation zone (a test sample: all of it; a training sample: none) within the labelled
+   box (tlo..thi), kept if they hold labelled band voxels; nt tiles per axis */
 typedef struct { int64_t tlo[3], thi[3], nt[3]; } tgrid;
 static void tile_grid(const sample *s, tgrid *g)
 {
@@ -359,17 +361,7 @@ static int stream(sample *s)
     if (s->lab_hi[0] <= s->lab_lo[0]) { fprintf(stderr, "data: %s: no labelled voxels\n", s->id); return -1; }
     int64_t ext = 0;
     for (int a = 0; a < 3; a++) if (s->lab_hi[a] - s->lab_lo[a] > ext) ext = s->lab_hi[a] - s->lab_lo[a], s->ax = a;
-    if (s->test) s->hold_lo = s->ex_lo = 0, s->hold_hi = s->ex_hi = S[s->ax];
-    else {   /* the block of the labelled extent along its longest axis that holds the most ink (the latest of equals) */
-        const int64_t w = (int64_t)ceil(HOLDOUT * ext), lo = s->lab_lo[s->ax], hi = s->lab_hi[s->ax];
-        int64_t sum = 0, best = -1, at = hi - w;
-        for (int64_t i = lo; i < hi; i++) {
-            sum += hist[s->ax][i];
-            if (i - lo >= w) sum -= hist[s->ax][i - w];
-            if (i - lo >= w - 1 && sum >= best) best = sum, at = i - w + 1;
-        }
-        s->hold_lo = at, s->hold_hi = at + w, s->ex_lo = at - GUARD, s->ex_hi = at + w + GUARD;
-    }
+    s->hold_lo = s->ex_lo = 0, s->hold_hi = s->ex_hi = s->test ? S[s->ax] : 0;   /* test: all of it evaluated, none trained on; train: the reverse */
     for (int a = 0; a < 3; a++) free(hist[a]);
     tgrid g;
     tile_grid(s, &g);
@@ -416,7 +408,7 @@ static uint64_t cache_key(const sample *s, const char *path)
         nftw(p, dsig_cb, 16, FTW_PHYS);
         k = rng(&k) ^ dsig;
     }
-    const int64_t v[] = {s->crc, s->test, s->ec[0], s->ec[1], s->ec[2], s->tvoid, s->rvoid, s->band[0], s->band[1], BS, GUARD, (int64_t)(HOLDOUT * 1e6)};
+    const int64_t v[] = {s->crc, s->test, s->ec[0], s->ec[1], s->ec[2], s->tvoid, s->rvoid, s->band[0], s->band[1], BS, SPLIT_MODE};
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) k = rng(&k) ^ (uint64_t)v[i];
     return k;
 }
@@ -617,7 +609,7 @@ char *data_manifest(const data *d)
         const sample *s = &d->s[i];
         char split[160];
         if (s->test) snprintf(split, sizeof split, "test (whole sample)");
-        else snprintf(split, sizeof split, "train, held out %c %ld:%ld, guard %d", "zyx"[s->ax], (long)s->hold_lo, (long)s->hold_hi, GUARD);
+        else snprintf(split, sizeof split, "train (whole labelled extent)");
         len += snprintf(out + len, 4096, "sample\t%s\t%08x\t%s\t%s\t%.2000s\t%g\t%.0f:%.0f %.0f:%.0f %.0f:%.0f\t%g\n"
                         "target\t%s\tt_void %d\tr_void %d\tband %d %d\tair %g\tpapyrus %g\tnoise %g\tblur %g\n",
                         s->id, s->crc, split, s->object ? s->object : "?", s->source, s->voxel_um, s->box[0], s->box[1], s->box[2], s->box[3], s->box[4],
@@ -807,7 +799,7 @@ void data_window(const data *d, uint64_t i, win *w)
     aug_apply(&d->s[w->sample], &p, w->ct, w->n, za);
 }
 
-/* evaluation tile k: the crop at its origin, zero-padded to the evaluation window (kinds only inside the held-out block) */
+/* evaluation tile k: the crop at its origin, zero-padded to the evaluation window (a test sample: kinds everywhere in it) */
 void data_eval(const data *d, int k, win *w)
 {
     const sample *s = &d->s[d->ev[k].s];
@@ -1055,16 +1047,8 @@ static int test_targets(void)
     printf("  kinds: ignored %ld, void %ld, papyrus %ld, ink %ld, material %ld; mismatches %ld\n", (long)n[T_IGN], (long)n[T_VOID], (long)n[T_PAP],
            (long)n[T_INK], (long)n[T_MAT], (long)bad);
     CHECK(!bad && n[T_VOID] > 0 && n[T_PAP] > 0 && n[T_INK] > 0 && n[T_MAT] > 0);
-    /* the hold-out block: 68 = ceil(0.15 x 448) voxels of x holding the most ink, guard 160 */
-    CHECK(s->ax == 2 && s->hold_hi - s->hold_lo == 68 && s->ex_lo == s->hold_lo - GUARD && s->ex_hi == s->hold_hi + GUARD && s->crc);
-    int64_t best = 0, got = 0;
-    for (int x0 = 0; x0 + 68 <= SX; x0++) {
-        int64_t t = 0;
-        for (int x = x0; x < x0 + 68; x++) t += (x / 24) % 2 == 0;
-        best = t > best ? t : best;
-        if (x0 == s->hold_lo) got = t;
-    }
-    CHECK(got == best);
+    /* a training sample: no held-out block and no guard, every labelled voxel is in the training zone, no evaluation tile */
+    CHECK(s->ax == 2 && s->hold_lo == 0 && s->hold_hi == 0 && s->ex_lo == 0 && s->ex_hi == 0 && s->crc && d->ne == 0 && data_neval(d) == 0);
     /* the streaming pass's block counts and class weights: inverse frequency over the training zone, the rarest at 255 */
     double cnt[T_N] = {}, mn = DBL_MAX;
     for (int z = 0; z < SZ; z++)
@@ -1095,25 +1079,32 @@ static int test_targets(void)
         win_free(&w), win_free(&k);
     }
     for (int k = T_VOID; k <= T_MAT; k++) if (nk[k] > 1000) CHECK(fabs(sw[k] / nk[k] - d->cw[k]) < 0.05 * d->cw[k] + 0.01);
-    /* evaluation tiles: the crops (here the window, 32 x 32 x 64) stepping over the held-out block in the labelled box, exactly those holding
-       band voxels; kinds only inside the held-out block, its ink / dep as in the sample */
+    /* evaluation tiles come from `test` samples only: the same sample a second time as a test sample. The crops (here the window, 32 x 32 x 64)
+       step over its whole labelled box, exactly those holding band voxels; kinds, ink and dep as in the sample; the training zone is unchanged */
+    char ex[1200];
+    snprintf(ex, sizeof ex, "sample %s test\n", SYN);
+    cfg *c2 = tcfg(SYN, ex);
+    data *d2 = data_open(c2, (int[3]){32, 32, 64});
+    CHECK(d2 && d2->ns == 2 && !d2->s[0].test && d2->s[1].test && d2->cum[d2->nb - 1] == d->cum[d->nb - 1]);
+    const sample *e2 = &d2->s[1];
+    CHECK(e2->hold_lo == 0 && e2->hold_hi == SX && e2->ex_lo == 0 && e2->ex_hi == SX);
     int want = 0;
-    CHECK(s->lab_lo[0] == 12 && s->lab_hi[0] == 50 && s->lab_lo[1] == 4 && s->lab_hi[1] == 60 && s->lab_lo[2] == 0 && s->lab_hi[2] == SX);
+    CHECK(e2->lab_lo[0] == 12 && e2->lab_hi[0] == 50 && e2->lab_lo[1] == 4 && e2->lab_hi[1] == 60 && e2->lab_lo[2] == 0 && e2->lab_hi[2] == SX);
     for (int64_t z = 12; z < 50; z += 32)   /* the labelled box: z 12..50 (faces 20..26, labels -8..24), y 4..60, x 0..448 */
         for (int64_t y = 4; y < 60; y += 32)
-            for (int64_t x = s->hold_lo; x < s->hold_hi; x += 64) {
+            for (int64_t x = e2->hold_lo; x < e2->hold_hi; x += 64) {
                 int any = 0;
                 for (int64_t zz = z; zz < z + 32 && zz < 50; zz++)
                     for (int64_t yy = y; yy < y + 32 && yy < 60; yy++)
-                        for (int64_t xx = x; xx < x + 64 && xx < s->hold_hi; xx++) any |= K[zz][yy][xx] == T_INK || K[zz][yy][xx] == T_PAP;
-                CHECK(!any || (want < d->ne && d->ev[want].o[0] == z && d->ev[want].o[1] == y && d->ev[want].o[2] == x));
+                        for (int64_t xx = x; xx < x + 64 && xx < e2->hold_hi; xx++) any |= K[zz][yy][xx] == T_INK || K[zz][yy][xx] == T_PAP;
+                CHECK(!any || (want < d2->ne && d2->ev[want].o[0] == z && d2->ev[want].o[1] == y && d2->ev[want].o[2] == x));
                 want += any;
             }
-    CHECK(want == d->ne && d->ne > 0);
-    for (int e = 0; e < data_neval(d); e++) {
+    CHECK(want == d2->ne && d2->ne > 0);
+    for (int e = 0; e < data_neval(d2); e++) {
         win w = {};
-        data_eval(d, e, &w);
-        const int64_t *o = d->ev[e].o;
+        data_eval(d2, e, &w);
+        const int64_t *o = d2->ev[e].o;
         CHECK(w.n[0] == 32 && w.n[1] == 32 && w.n[2] == 64);
         for (int z = 0; z < 32; z++)
             for (int y = 0; y < 32; y++)
@@ -1121,7 +1112,7 @@ static int test_targets(void)
                     const size_t ov = ((size_t)z * 32 + y) * 64 + x;
                     const int64_t gz = o[0] + z, gy = o[1] + y, gx = o[2] + x;
                     if (gz >= SZ || gy >= SY || gx >= SX) { CHECK(!w.ct[ov] && w.ink[ov] == LABEL_UNK); continue; }
-                    const int in = gx >= s->hold_lo && gx < s->hold_hi;
+                    const int in = gx >= e2->hold_lo && gx < e2->hold_hi;
                     CHECK(w.ct[ov] == sct((int)gz, (int)gy, (int)gx) && w.kind[ov] == (in ? K[gz][gy][gx] : T_OUT));
                     const int dd = (int)gz - sface((int)gx), lab = gy >= 4 && gy < 60 && dd >= -8 && dd < 24;
                     CHECK(w.ink[ov] == (in && lab ? (sink((int)gy, (int)gx) ? LABEL_INK : LABEL_NO) : LABEL_UNK));
@@ -1129,6 +1120,11 @@ static int test_targets(void)
                 }
         win_free(&w);
     }
+    char *m2 = data_manifest(d2);
+    CHECK(strstr(m2, "\ttrain (whole labelled extent)\t") && strstr(m2, "\ttest (whole sample)\t"));
+    free(m2);
+    data_close(d2);
+    cfg_free(c2);
     char *m = data_manifest(d);
     CHECK(strstr(m, "\tt_void 80\tr_void 2\tband 1 3\tair 20\tpapyrus 150\tnoise 3.2\tblur 0.5\n") && strstr(m, "class_weight ") &&
           strstr(m, "window 32 32 64\naugment radial_air -15.46 5.899 ") && strstr(m, " blur 0.578 1.332\n"));
@@ -1210,9 +1206,11 @@ static int test_cache(void)
     fprintf(o, "{\"source_url\":\"%s\",\"voxel_size_um\":9.362,\"void_below\":80,\"void_radius\":2,\"band\":[1,3],\"scan_air\":20,\"scan_papyrus\":150,"
             "\"scan_noise\":3.2,\"scan_blur\":0.5,\"box_level0\":[[0,64],[0,64],[0,448]]}", "PHerc0500P2/volumes/20250820143440-9.362um");
     fclose(o);
-    cfg *c2 = tcfg(SYN, "loaders 1\n");
+    char ex[1200];
+    snprintf(ex, sizeof ex, "sample %s test\nloaders 1\n", SYN);   /* evaluation tiles come from test samples: the sample once more, as one */
+    cfg *c2 = tcfg(SYN, ex);
     b = data_open(c2, (int[3]){512, 512, 512});
-    CHECK(b && b->s[0].ec[0] == 264 && b->s[0].en[2] == 288 && b->ne == 1);
+    CHECK(b && b->ns == 2 && b->s[1].test && b->s[1].ec[0] == 264 && b->s[1].en[2] == 288 && b->ne == 2 && b->ev[0].s == 1);   /* 448 voxels of x: two crops of 264 */
     win w = {};
     data_eval(b, 0, &w);
     CHECK(w.n[0] == 288 && w.n[1] == 288 && w.n[2] == 288);
