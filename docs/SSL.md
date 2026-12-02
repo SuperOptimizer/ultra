@@ -206,3 +206,20 @@ Surface, lasagna and hole-centre measures stay as secondary diagnostics for the 
 ## Pilot ladder change
 
 Rung 1 gets a third arm on a spare card or run afterwards: targets-only at equal wall time. Promotion now needs the self-distillation + ink arm to beat targets-only on yardstick 2 (transfer drop), not only to beat random-init on a frozen probe. In-scan ink fit alone does not promote anything.
+
+# Changes after the first measurements (2026-12-02)
+
+Measured by the loader package: a 224^3 pair from a 384^3 box yields about 1,100 scored masked tokens per source place
+(the spec assumed 16,384 per step), and 7 of 301 masked globals scored none. Therefore:
+
+1. **Dense Sinkhorn** runs over the current step's teacher tokens plus a FIFO queue of the last 16,384 teacher token
+   embeddings (256-d; the small-batch device of SwAV). The 8,192 dense prototypes stay. The queue is off until it is
+   full and until step 5,000.
+2. **Mask placement** is biased toward the scorable region (inside the view overlap, at least 32 voxels from both
+   views' edges) until at least half the masked volume is scorable; a masked global with no scored token has its masks
+   redrawn. Box size, mask probability and ratio stay upstream's.
+
+Settled where the spec was silent: crop offsets on the 8-voxel grid; the 512^3 long-range draw is two views of one box;
+the two block scales are drawn with equal probability; CT 0 stays 0 inside masked blocks; where no equalisation
+constants exist for a scan, the look jitter is centred on the scan's own look and the manifest line records that.
+The number of source places per optimiser step is a configuration value, to be set from the pilot's token counts.
