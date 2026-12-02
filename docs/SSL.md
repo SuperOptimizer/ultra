@@ -1,0 +1,166 @@
+# SSL: DINO-type self-supervised pretraining with target heads (build spec)
+
+Status: specification, 2026-12-02. Nothing below has been run. Decided by the user the same day: DINO-type
+self-distillation across the whole non-reserved corpus, upstream's recipe (villa `dinovol`, branch `dinovol-refactor`)
+as the starting point, the distillation of teacher targets folded into the same trainer, ink first; many windows per
+optimiser step and windows smaller than 512^3 are allowed for this stage; a global token is added as a head.
+Encoder, decoder and the fp4 rules of `NETSPEC.md` are unchanged; the NETSPEC sections named in section 2 change when
+the packages land. Everything trained here holds out the reserved top-z thirds of the 13 Grand Prize volumes.
+
+Marks: "U" = upstream's value, "D" = derived, "M" = to be measured. Line and day figures are estimates.
+## 1. Method: one trainer, three loss families on one backbone
+
+Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 masters, forward only (inference path, about 0.18 of a step per voxel, inferred from QUEUE.md timings).
+
+**Crops (all multiples of 32).**
+- Global: 224^3 (1.9-2.2 mm), two per source place, cut from a 384^3 source box (U: 2 globals from 384^3; U's 256 becomes 224 so two globals plus a 32 separator fit one 512^3 arena: 224+32+224 = 480).
+- Local: 96^3 (U), 8 per source place (U: 4; more because they are cheap when tiled), inside the same source box.
+- Long-range global: 512^3, alone in its arena, every 4th step to start; share M by the occlusion curve (loss change against distance of an occluded shell).
+- Each view gets its own cube symmetry, sub-voxel shift and scan-look degradation (ultra eq spread, blur, noise). Teacher sees globals only, unmasked.
+
+**Masking (student globals only; U: applied with probability 0.5, ratio 0.1-0.5).** Blocks on the 8-voxel grid. Two block scales: 16-32 voxels (texture) and 64-128 voxels, several sheet pitches (long range); 512^3 globals use 128-256. Masked voxels are FILLED with the window's median grey, not set to 0. Reason: 0 is ultra's skip value and zeroes the decoder there, so nothing could be predicted. Fill needs no device change; sparse skipping with a dense decoder is a later speed-up.
+
+**Global token.** Masked mean of the 192-channel bottleneck (after the 8 residual blocks) over non-skip cells, computed in fp32. Mean rather than attention pooling: no parameters, 343 cells at 224^3 average out fp4 noise; attention pooling is a later ablation.
+
+**Heads (fp32, not part of the backbone).**
+- Global head: 192 -> 2048 -> 2048 -> 256, unit length, weight-normed prototype layer (U: bottleneck 256).
+- Dense head: same shape, input = decoder level-3 features (1/8 resolution, 128 channels; one token = 8^3 voxels, matching U's patch 8).
+- Prototypes: U uses 32,768 (refactor config) or 131,072. D rule: prototypes <= half the teacher targets per step. Dense: sample 16,384 masked tokens per step -> 8,192 prototypes. Global: 4,096 with centring (below). Both M by usage entropy.
+
+**Losses.**
+- L_dino: cross-entropy, student global and local tokens against the teacher's two global tokens (other view only). Student temp 0.1 (U); teacher temp 0.04 -> 0.07 over 37,500 steps (U).
+- L_ibot: at masked tokens of a student global, against the teacher's token at the same physical place in the OTHER view (U: cross_view), cells mapped through the symmetry and shift.
+- Teacher targets: U uses Sinkhorn-Knopp, 3 iterations, for both. Global tokens: a step has 2-16 of them, Sinkhorn over so few is noise, so REPLACED by DINO-v1 centring (EMA of teacher logits, 0.9). Dense: Sinkhorn kept (16,384 samples). Because both act on the teacher side only, the student loss is separable per window: no gradient cache.
+- L_koleo (U: weight 0.1): on student global embeddings. Needs neighbours: the crops of this step plus a detached queue of the last 256 embeddings (replaces U's distributed batch).
+- Teacher EMA 0.994 constant (U). M: agreement curve.
+- L_mgm (safe base): 16 grey bins at masked voxels, rows of the full-resolution head, target = undegraded window. No teacher.
+- Target losses: section 3.
+
+## 2. Necessary changes
+
+| Change | What breaks without it |
+|---|---|
+| Median fill for masks | decoder is zero in skipped cells; no masked prediction |
+| Bottleneck and d_3 feature taps + gradient injection at both | no token, no dense loss |
+| fp32 heads, unit length, prototypes, centring / Sinkhorn | these ARE DINO's normalisation; raw logits collapse |
+| Gradient accumulation over arenas, then one apply | two views do not fit one 16 GB arena; batch too small |
+| Device EMA teacher (0.994) separate from the 0.999 inference EMA | no target |
+| Row groups in the head (NK 3 -> grouped softmax over the 32 rows: grey 16, ink 2, surface 2, fibre 3) | one softmax over all rows mixes tasks |
+| Regression head on d_1 (64 -> 4, L2, fp32) | lasagna grids are 19.2 / 38.4 um, not classes |
+
+**Backbone normalisation: confirmed, none.** Weight standardisation already fixes activation scale; everything DINO normalises lives after the taps. The fp4 risk is teacher noise in d_3 (16 levels a channel); the 128 -> 2048 fp32 projection and Sinkhorn absorb it, M by teacher-student agreement. If agreement stalls, the first remedy is fp32 for the two tapped tensors only, not norm layers.
+
+**Collapse modes upstream documents, and ours.**
+- Position leak through zero padding (cross-view iBOT learns place-in-crop): score only tokens >= 32 voxels from both views' edges; monitor = linear probe for distance-to-edge on scored tokens, must stay at chance.
+- Per-voxel fingerprints / content hash (student matches the teacher by low-level identity): targets only at masked tokens, independent look degradation and sub-voxel shift per view.
+- Scan-identity shortcut (prototypes = which scroll): equalised input plus look degradation; monitor = scroll-ID probe accuracy on global tokens.
+- Tile bleed: 32-voxel skip separators at pitch multiples of 32.
+
+**NETSPEC sections that change:** head (row groups, regression head), mask (fill versus skip), training step (accumulation, teacher), EMA, and a new section for taps and fp32 heads. Encoder, decoder, fp4 rules: unchanged.
+
+## 3. Targets in the same run
+
+**Upstream (read):** object, region and ink supervised-contrastive losses, each weight 0.1 against DINO 1 / iBOT 1 / KoLeo 0.1, switched on with their heads at step 160,001 of a run resumed at 640,000 with a re-warm-up (g256 checkpoint config; loss/object_losses.py :156-186, :206-337, :339-379; pretrain.py :1826-1838). Off in pretrain_8_9um_heads32768.json:421, which also uses 16x256x256 slabs.
+
+**What upstream consumes (dataset/object_labels.py :1-7, :412-429, :798-809; ssl_zarr_dataset.py :1210-1286):**
+- 39 volumes, all 13 prize volumes at full z minus 5 % trim: we clip at the reserved z.
+- SAM2 object masks.
+- Binary surface predictions (sheet objects).
+- Fibre presence + nx, ny (fibre objects).
+- Mesh segments with per-vertex ink state (+1 / -1 / 0) resolved from the bucket metadata.json.
+
+**Held locally:** Paris4 ink fullsup, Paris4 surfaces (m7, recto), fit-fields. Not local: other scrolls' surface / lasagna / fibre stores, mesh ink segments, AFV files.
+
+**Ours: per-voxel heads instead of contrastive pairs** (dense predictions exist and a conv decoder predicts them directly; U's contrastive form is the later ablation).
+- Ink: 2 rows, soft cross-entropy (soft's path).
+- Surface: 2 rows.
+- Fibre V/H: 3 rows, from the fibre stores or rasterised AFV.
+- Lasagna cos, grad_mag, nx, ny: L2 on d_1.
+
+**Weighting (D):** each loss's gradient is rescaled where it enters the backbone to a common RMS, tracked by EMA. Free in one backward pass, no constants. Uncertainty weighting rejected: it adds learned scalars that drift with soft targets. U's 1 / 1 / 0.1 / 0.1 is the ablation.
+
+**Batch composition:** sources drawn in proportion to non-mask voxels per scroll (unlabelled); every step, a quarter of the local slots are target windows (M), drawn equally per target kind and then per scroll, so Paris4 ink does not swamp the rest.
+
+**One flag for the user:** the surface, lasagna, fibre and AFV models' training regions are unstated; the AFV card lists 12 prize scrolls. Whether their predictions count as "teachers that saw reserved regions" needs a ruling before they are training targets rather than yardsticks.
+
+
+## 4. Work packages (disjoint functions)
+
+**(a) Device step: accumulation, teacher, taps.** Files: src/net_gpu.c/h, src/opt_k.h, gopt.
+- `gnet_grad_accum(net, begin|add|end)`: gradients summed over arenas, one `net_apply`.
+- `gnet_tap(net, level, buf)` and `gnet_tap_grad(net, level, buf)`: read bottleneck and d_3, inject fp32 gradients there.
+- `gteacher_update(student, 0.994)` and a teacher forward that reuses the inference layout.
+- Arena packer: crops with 32-voxel skip separators into one volume.
+- Tests: accumulated gradient of two arenas equals the sum of singles (tolerance); a tiled crop equals the same crop alone (tolerance); tap gradient against the CPU reference.
+- About 700 lines, 5 days.
+
+**(b) Unlabelled two-view loader.** Files: new src/ssl_data.c; data.c only through existing `data_guard` / `norm_z_limit`.
+- `ssl_draw(seed, i) -> source box, 2 global + n local crops, symmetry, shift, degradation, block masks, cell map between views`.
+- Reserved guard on every source box; manifest line per draw (volume, level, coordinates) for reproducibility.
+- Interface with soft: a window descriptor `{ct volume, level, box, optional target volume, level, kind}`. soft's pair loader fills the target fields; (b) leaves them empty. train.c takes a list of descriptors per step, so both merge at one struct.
+- Tests: cell map round-trips under all 48 symmetries; no draw crosses a reserved z; scored tokens >= 32 voxels from both edges.
+- About 600 lines, 4 days.
+
+**(c) Self-distillation heads and losses.** Files: new src/ssl_head.c (fp32, CPU reference) and src/ssl_head_k.h (device kernels).
+- Pooling, the two MLP heads, prototypes, centring, Sinkhorn (3 iterations), DINO / iBOT / KoLeo with queue, MGM row group, gradient-RMS balancer.
+- Tests: CPU reference against a float64 numerical gradient; device parity within tolerance; Sinkhorn column sums; balancer gives equal RMS.
+- About 900 lines, 6 days.
+
+**(c') Target losses = soft's volume-pair path, extended.** Files: soft's functions in data.c / train.c, plus row groups in the head loss.
+- Soft cross-entropy per row group (ink, surface, fibre); L2 head on d_1 for lasagna; fibre rasteriser for .afv (polyline -> V/H probability and direction at 9 um) as a separate tool.
+- Tests: soft's own, plus one per group.
+- About 400 lines beyond soft's, 3 days; rasteriser 300 lines, 2 days.
+
+**(d) Evaluation.** Files: new `ultra feat` (dump bottleneck, d_3, d_0 for a box) and tools/probe scripts.
+- Probes and low-label fine-tunes: Paris4 ink (fit outside level-0 z 28082..56314, test inside), the same voxels on the 137 keV and 1.129 um crop scans (transfer drop), surface, lasagna, hole-centre scores, occlusion curve.
+- Controls: random-init backbone, raw CT, targets-only run.
+- About 500 lines, 4 days.
+
+(a), (b), (c) and (d) can start now; (c') follows soft's merge. The loop in train.c is the one shared file: (a) owns the step, soft owns target reading, both go through the descriptor list.
+
+## 5. Config switches (one binary)
+
+- `w_sd` (DINO + iBOT + KoLeo), `w_mgm`, `w_tgt`; each 0 or 1 since the balancer sets scale.
+- `w_sd=0, w_mgm=0, w_tgt=1`: targets only. Baseline and deadline fallback.
+- `w_tgt=0`: labelless control.
+- `w_sd=0, w_mgm=1`: safe base and warm start.
+- All 1: the main run.
+- `tgt_kinds=ink,surface,lasagna,fibre` to include each target source separately.
+
+## 6. Pilot ladder
+
+**Rung 0 (desk, CPU + one 5060 Ti, hours):** parity tests; position-leak and scroll-ID probes on a random-init net as baselines.
+
+**Rung 1 (two 5060 Ti, about one day).**
+- Arena 256^3 (0.4 s a step): one 224^3 global per arena; step = 2 student arenas + 1 local arena (8 x 96^3 tiled) + 2 teacher forwards, about 1.5 s (inferred).
+- Paris4 excluded from pretraining.
+- Card 1: MGM warm start for 5,000 steps, then all self-distillation terms, 40,000 steps (about 17 h).
+- Card 2: MGM only, same steps.
+- Promote if (i) no collapse monitor trips and (ii) the frozen-feature Paris4 ink probe beats both MGM-only and random-init by more than the probe's standard error.
+- Falsifier: if (ii) fails with healthy monitors, the dense token level or mask scales are wrong before anything else; rerun with d_2 tokens once, then fall back to MGM + targets.
+
+**Rung 2 (one PRO 6000 pod, 2-3 days).**
+- Full recipe with 512^3 globals every 4th step and targets on.
+- Compared with targets-only at equal wall time.
+- Promote to the corpus run if the transfer drop to the crop scans is smaller and held-out ink is no worse.
+
+**Rung 3:** the whole non-reserved pool, about 5.5 days a pass at 2 s per 512^3-equivalent step; more with teacher forwards (M).
+
+**Monitors, logged every 100 steps:**
+- Per-dimension standard deviation of unit global embeddings (collapse if below 0.1 of 1/sqrt(256)).
+- Prototype usage entropy, global and dense (collapse if below half of log K).
+- Teacher-student argmax agreement on masked tokens (should rise, then plateau below 1; near 1 early = fingerprints).
+- KoLeo nearest-neighbour distance.
+- Each loss's gradient RMS.
+- Every 5,000 steps: distance-to-edge and scroll-ID probes.
+- On a trip: the run continues with `w_sd=0` from the last good checkpoint, which is the MGM + targets fallback.
+
+## 7. Ablations noted for later (upstream's choice where we differ)
+
+- Sinkhorn on global tokens.
+- 32,768 prototypes.
+- Supervised-contrastive object losses.
+- Fixed 1 / 1 / 0.1 / 0.1 weights.
+- Attention pooling.
+- Sparse-skip masking with a dense decoder.
+- Gram loss (off upstream too).
