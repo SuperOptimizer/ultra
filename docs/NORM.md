@@ -488,8 +488,255 @@ that size; it cannot separate codec from method. No lossless data was read (no n
 URL of a published zarr v2 volume (the same guard applies), which re-measures any scan losslessly; this has not been run. Exact zeros and 255s in particular
 may differ between the lossy and lossless stores.
 
+## Equalisation (`ultra eq`, `src/equal.c`, 2026-12-02)
+
+One transform per scan, applied once at ingest and, with the same five constants, to the crop at inference (`eq_apply`):
+
+```
+out = g * U(B(v)) + o        B: Gaussian blur, sigma sb        U(x) = x + c (x - Gaussian(su) x)
+```
+
+B and U have unit gain at zero frequency. `g`, `o` are the level map: the scan's wide-air and thick-papyrus plateaus onto the medians of the 13 evaluation
+scans. `sb`, `c`, `su` bring the scan's edge response (its modulation transfer function, MTF) onto that of **the bluntest evaluation scan, PHerc0268**: every
+other scan is blurred down to it and nothing is amplified anywhere. 0 stays 0 and a real voxel never becomes 0; unknown voxels (the mask, and everything
+outside the box handed in) are left out of each kernel and the kernel is renormalised. The transform reads `eq_radius` voxels of context (up to 12 for the
+constants below); a crop's outermost voxels are therefore computed from less context than at ingest (the only place where ingest and inference differ; with
+the 0.75-stride tent blending of inference those voxels carry the least weight). Nothing else is needed at inference: the crop and the scan's constants; no
+position inside the scan.
+
+The transform is ours only. Upstream teachers were trained on the published look and must be given it, and the transform rounds to 8 bit, so it is not
+invertible: **ingest keeps the raw store** (or stores both).
+
+```
+ultra eq --measure --in ZARR_GROUP --name SCAN [--level L] [--blocks 480] --out DIR/SCAN.eq.json
+ultra eq --table DIR [--fmax 0.5] [--target SCAN] --out eq.json     (--target: one scan's response as the target instead of the median)
+ultra eq --apply --in ARRAY --eq eq.json --scan SCAN --out ARRAY [--threads N]
+ultra eq --bench N
+```
+
+The constants below are `ultra eq --table DIR --fmax 0.2 --target PHerc0268`.
+
+### Why these two things and nothing else (measured, 2026-12-01 / 02, agent equal)
+
+- **Scans of one recipe differ in edge response, not only in level.** All 13 evaluation volumes record Paganin 1000 and unsharp 4 / 1.2 px, yet their
+  transfer at 0.15 / 0.20 cycles per voxel spans 0.58-0.98 / 0.29-0.65 (PHerc0268, 0800, 1218 and 1447, the 8.64 um ones, are the blunt ones). The halo
+  follows: air in a 6-voxel gap reads 53 in PHerc0268 and 36-40 in most 9.362 um scans. The labelled fragments are sharper than every evaluation scroll
+  (PHerc0343P 8.64 um: 1.16 / 0.82). The ink band lies in exactly this edge zone.
+- **A gain cannot match two scans; a filter can.** On the three registered fine / coarse pairs the phase-coherent transfer between the scans runs from
+  1.0 at the lowest frequency to 1.4-1.5 at 0.13 cycles per voxel; the best single gain leaves the voxel correlation where no gain at all leaves it (0.917 on
+  PHerc0343P), the pair-fitted member of the family above takes it to 0.953 (0.938 -> 0.966 on PHerc0009B, 0.905 -> 0.930 on PHerc0500P2). The value-to-value
+  relation is linear between air and papyrus: no look-up table is needed.
+- **Nothing is corrected within a scan.** 80-90 % of the variance of the regional papyrus level is seen identically by two independent scans of one
+  object: it is the object. The scan's own part is about 2 grey levels with a 1-2 mm correlation length. Position (radius, z) explains under 15 % of the
+  papyrus-level variance in 28 of 30 scans. Twenty flattening candidates (local mean at 24-520 voxels, local two-level at 96-288 voxels, air subtraction) leave
+  the ink excess over the shifted-label control unchanged on PHerc0343P (+0.021..+0.025 against +0.025 raw) and at best unchanged on PHerc0500P2 (windows of
+  24-40 voxels destroy it), and none brings the control to 0.5. Level estimators on a crop would also inject packing density (histogram quantiles move by
+  20-90 grey per unit of fill).
+- **The thickness law is the point-spread function.** Papyrus reads its plateau once a sheet is 6 voxels thick, and 103-108 / 117-136 / 130-154 at 2 / 3 / 4
+  voxels; a narrow air gap reads bright. Levels are therefore measured where the law is flat (below), and equalising the transfer equalises the law.
+
+### What is measured (`--measure`; non-reserved z only, through `norm_read`)
+
+480 blocks of 64^3 (z stratified over the allowed range, y and x uniform, centre inside the level-5 footprint, no mask in the block), read on 8 threads;
+the class threshold is Otsu's on their pooled histogram.
+
+- **Edge profile.** Along each axis, every crossing of the threshold between an air run and a papyrus run of at least 10 voxels each whose gradient lies
+  within 18 degrees of the axis (the profile is then at most 5.4 % wider than along the normal; distances are multiplied by the cosine). Each profile is aligned
+  at its own crossing and averaged in 0.25-voxel bins from -10 to 10 voxels (90-450 thousand edges per scan). The 10-voxel runs keep the next sheet's halo
+  out of the profile.
+- **MTF.** The profile normalised by its plateaus (6-8 voxels from the edge), differentiated, tapered to zero between 6 and 8.5 voxels, Fourier
+  transformed at 0.025 .. 0.5 cycles per voxel, divided by its value at 0 and by the known low-passes of the binning and the difference. On synthetic sheets
+  of known blur (sigma 0.8 and 1.3) it returns the Gaussian within 5 % wherever the transfer is above 0.1 (`test_eq_esf`). The same on each half of the blocks
+  gives the repeatability (half the log ratio of the halves).
+- **Level plateaus.** Mean of the ridge voxels (local maxima of the distance to the other class) of air at least 6 voxels from papyrus (`air_wide`) and of
+  papyrus 4-6 voxels from air (`papyrus_thick`): where the thickness law is flat, so the levels do not depend on sharpness or packing.
+
+Checked against ground truth on the registered pairs: the ratio of two scans' edge-profile MTFs follows their cross-spectral transfer within about 7 %
+between 0.05 and 0.2 cycles per voxel. It cannot see scales beyond the profile (below 0.05), where recipes with another unsharp radius differ. The blind
+measurement is therefore valid between scans of one recipe; between recipes (2.2-2.4 um scans pooled onto the evaluation grid) the constants must come from a
+registered pair (below).
+
+### How the constants follow (`--table`)
+
+Target levels: the medians of the two plateaus over the evaluation scans present. Target response: with `--target SCAN` that scan's MTF, otherwise the
+per-frequency median over the evaluation scans. Per scan, `sb`, `c`, `su` minimise the squared log error between the transform's response (of the sampled
+kernels as applied, not of the continuous Gaussians) and target / scan, weighted by the transferred power min(target, scan)^2 and restricted to frequencies
+up to `--fmax`. Of {nothing, blur, blur + unsharp} the simplest within the measurement's own repeatability of the best is taken, and no frequency is
+amplified by more than the largest ratio measured in the band. Then `g = (P_t - A_t) / (P - A)`, `o = A_t - g A`. There is no hand-set number in the fit; the
+grids (sb 0-2 by 0.05, c 0-4 by 0.1, su 0.6-3 by 0.2) only bound the search.
+
+`--fmax` is a property of the data measured, not of the method: 0.5 for lossless data. The local volcomp stores (q 8 at level 0) are faithful only up to
+0.2 cycles per voxel (below), and every number on this page was made with `--fmax 0.2` from those stores. **The constants are provisional until re-measured
+on lossless data at ingest.** Where lossless data exists (PHerc0343P against one block of PHerc0268, same blocks) the blur that takes the first to the second
+is 0.95 on lossless and 1.00 on the store: with this target the codec moves the constants by about 5 %.
+
+target (levels: median of 13 evaluation scans; response: PHerc0268): wide air 55.81, thick papyrus 139.56; MTF at 0.05 0.10 0.15 0.20 0.25 0.30: 1.014 0.889 0.581 0.287 0.097 0.040; used up to f = 0.200
+
+| scan | eval | um | wide air | thick papyrus | MTF 0.10 | 0.15 | 0.20 | repeatability | g | o | sb | c | su | log error before | after | largest gain |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| PHerc0009B__20250521125136-8.640um |  | 8.640 | 52.52 | 141.21 | 1.127 | 0.928 | 0.553 | 0.010 | 0.9443 | +6.21 | 1.00 | 0.0 | 0.0 | 0.248 | 0.032 | 0.99 |
+| PHerc0125__20250821151825-9.362um | yes | 9.362 | 55.75 | 139.22 | 1.097 | 0.923 | 0.556 | 0.013 | 1.0034 | -0.12 | 1.00 | 0.0 | 0.0 | 0.237 | 0.021 | 0.99 |
+| PHerc0139__20250728140407-9.362um |  | 9.362 | 52.88 | 141.06 | 1.091 | 0.965 | 0.610 | 0.007 | 0.9497 | +5.60 | 1.05 | 0.1 | 0.6 | 0.254 | 0.024 | 0.99 |
+| PHerc0175A__20250521115057-8.640um |  | 8.640 | 52.60 | 134.38 | 1.026 | 0.819 | 0.482 | 0.009 | 1.0240 | +1.95 | 0.85 | 0.0 | 0.0 | 0.174 | 0.012 | 0.99 |
+| PHerc0175B__20250521125822-8.640um |  | 8.640 | 54.87 | 138.63 | 0.961 | 0.701 | 0.375 | 0.004 | 0.9999 | +0.95 | 0.65 | 0.1 | 0.6 | 0.094 | 0.008 | 1.00 |
+| PHerc0191__20250821151635-9.362um | yes | 9.362 | 55.09 | 135.24 | 1.106 | 0.942 | 0.596 | 0.004 | 1.0448 | -1.74 | 1.05 | 0.2 | 0.6 | 0.250 | 0.017 | 0.99 |
+| PHerc0211__20250821151803-9.362um | yes | 9.362 | 58.15 | 140.96 | 1.119 | 0.977 | 0.630 | 0.013 | 1.0114 | -3.00 | 1.05 | 0.0 | 0.0 | 0.267 | 0.018 | 0.99 |
+| PHerc0257__20250821151750-9.362um | yes | 9.362 | 55.81 | 138.62 | 1.130 | 0.975 | 0.603 | 0.005 | 1.0114 | -0.63 | 1.05 | 0.0 | 0.0 | 0.267 | 0.024 | 0.99 |
+| PHerc0268__20251110183117-8.640um | yes | 8.640 | 57.60 | 142.62 | 0.889 | 0.581 | 0.287 | 0.004 | 0.9850 | -0.92 | 0.00 | 0.0 | 0.0 | 0.000 | 0.000 | 1.00 |
+| PHerc0306B__20250521133212-8.640um |  | 8.640 | 55.53 | 144.83 | 1.021 | 0.796 | 0.454 | 0.007 | 0.9378 | +3.73 | 0.80 | 0.0 | 0.0 | 0.161 | 0.015 | 0.99 |
+| PHerc0343P__20250521134555-8.640um |  | 8.640 | 54.91 | 136.76 | 1.225 | 1.156 | 0.816 | 0.011 | 1.0232 | -0.38 | 1.25 | 0.2 | 0.6 | 0.359 | 0.027 | 0.98 |
+| PHerc0343__20250521140437-8.640um |  | 8.640 | 54.33 | 139.49 | 0.984 | 0.755 | 0.434 | 0.005 | 0.9834 | +2.39 | 0.75 | 0.0 | 0.0 | 0.132 | 0.011 | 0.99 |
+| PHerc0358__20250821151737-9.362um | yes | 9.362 | 56.00 | 142.57 | 1.023 | 0.872 | 0.552 | 0.035 | 0.9673 | +1.65 | 0.90 | 0.0 | 0.0 | 0.202 | 0.027 | 0.99 |
+| PHerc0483A__20250521140913-8.640um |  | 8.640 | 53.63 | 134.84 | 1.016 | 0.767 | 0.414 | 0.002 | 1.0312 | +0.51 | 0.80 | 0.1 | 0.6 | 0.143 | 0.018 | 0.99 |
+| PHerc0483B__20251124083638-8.640um |  | 8.640 | 53.17 | 136.58 | 0.973 | 0.716 | 0.394 | 0.007 | 1.0041 | +2.43 | 0.70 | 0.1 | 0.6 | 0.107 | 0.006 | 0.99 |
+| PHerc0490A__20250521151210-8.640um |  | 8.640 | 55.30 | 139.00 | 0.976 | 0.720 | 0.384 | 0.005 | 1.0006 | +0.48 | 0.70 | 0.1 | 0.6 | 0.108 | 0.011 | 0.99 |
+| PHerc0490B__20250521151215-8.640um |  | 8.640 | 57.27 | 144.26 | 1.000 | 0.746 | 0.404 | 0.007 | 0.9628 | +0.68 | 0.75 | 0.0 | 0.0 | 0.129 | 0.015 | 0.99 |
+| PHerc0500P2__20250820143440-9.362um |  | 9.362 | 51.69 | 127.96 | 1.172 | 1.169 | 0.802 | 0.008 | 1.0981 | -0.95 | 1.20 | 0.0 | 0.0 | 0.347 | 0.038 | 0.98 |
+| PHerc0800__20250521135224-8.640um | yes | 8.640 | 54.00 | 133.67 | 0.969 | 0.719 | 0.392 | 0.003 | 1.0512 | -0.95 | 0.70 | 0.1 | 0.6 | 0.107 | 0.009 | 0.99 |
+| PHerc0813__20250821151723-9.362um | yes | 9.362 | 55.04 | 138.81 | 1.064 | 0.927 | 0.594 | 0.014 | 0.9998 | +0.79 | 1.00 | 0.0 | 0.0 | 0.234 | 0.023 | 0.99 |
+| PHerc0814__20250804134230-9.362um |  | 9.362 | 55.93 | 150.72 | 1.089 | 0.947 | 0.596 | 0.009 | 0.8835 | +6.40 | 1.00 | 0.0 | 0.0 | 0.247 | 0.020 | 0.99 |
+| PHerc0826__20250821151701-9.362um | yes | 9.362 | 53.51 | 142.63 | 1.103 | 0.980 | 0.636 | 0.007 | 0.9397 | +5.53 | 1.05 | 0.0 | 0.0 | 0.264 | 0.020 | 0.99 |
+| PHerc0841__20250821151531-9.366um |  | 9.366 | 53.48 | 134.17 | 1.086 | 0.945 | 0.605 | 0.012 | 1.0379 | +0.30 | 1.00 | 0.0 | 0.0 | 0.246 | 0.019 | 0.99 |
+| PHerc0846A__20250728152254-9.362um |  | 9.362 | 56.29 | 147.13 | 1.081 | 0.958 | 0.630 | 0.009 | 0.9219 | +3.93 | 1.10 | 0.1 | 1.6 | 0.252 | 0.020 | 0.99 |
+| PHerc0846B__20250804142305-9.362um |  | 9.362 | 56.62 | 145.45 | 1.062 | 0.908 | 0.587 | 0.005 | 0.9428 | +2.43 | 1.05 | 0.1 | 1.6 | 0.227 | 0.015 | 0.99 |
+| PHerc1203__20250820131727-9.362um | yes | 9.362 | 56.40 | 139.56 | 1.093 | 0.947 | 0.593 | 0.008 | 1.0070 | -0.98 | 1.00 | 0.0 | 0.0 | 0.247 | 0.020 | 0.99 |
+| PHerc1218__20250521120456-8.640um | yes | 8.640 | 56.41 | 140.28 | 1.008 | 0.805 | 0.480 | 0.006 | 0.9985 | -0.51 | 0.90 | 0.1 | 1.4 | 0.164 | 0.013 | 0.99 |
+| PHerc1447__20250521151220-8.640um | yes | 8.640 | 53.10 | 138.01 | 1.055 | 0.848 | 0.493 | 0.004 | 0.9863 | +3.44 | 0.90 | 0.0 | 0.0 | 0.194 | 0.016 | 0.99 |
+| PHerc1451__20250521151225-8.640um |  | 8.640 | 53.38 | 142.22 | 1.072 | 0.929 | 0.613 | 0.017 | 0.9427 | +5.50 | 1.00 | 0.0 | 0.0 | 0.239 | 0.017 | 0.99 |
+| PHerc1545__20250821151648-9.362um | yes | 9.362 | 56.87 | 142.65 | 1.093 | 0.974 | 0.651 | 0.009 | 0.9764 | +0.29 | 1.05 | 0.0 | 0.0 | 0.262 | 0.018 | 0.99 |
+
+Where c is not 0 it is 0.1-0.2: a small correction of the profile's shape with the largest gain still at or below 1.00 (last column).
+
+After each scan's own transform, re-measured on other blocks (150 seeds of 6 contiguous blocks; the comparison carries the sampling difference between the
+two block sets, about 4 %), over the 13 evaluation scans:
+
+| | raw | bluntest target (shipped) | median target (alternative) |
+|---|---|---|---|
+| MTF at 0.10, max / min | 1.21 | 1.11 | 1.11 |
+| MTF at 0.15, max / min (sd) | 1.59 (0.103) | 1.13 (0.023) | 1.19 (0.042) |
+| MTF at 0.20, max / min (sd) | 2.05 (0.092) | 1.22 (0.017) | 1.34 (0.040) |
+| air in a 6-voxel gap, sd | 5.3 | 2.7 | 2.4 |
+| papyrus 5 voxels thick, sd | 4.3 | 2.3 | 1.9 |
+| wide air, sd | 1.8 | 0.7 | 0.7 |
+| thick papyrus, sd | 2.4 | 1.3 | 1.4 |
+
+The labelled fragments land inside the evaluation range: PHerc0343P 0.58 / 0.24 at 0.15 / 0.20, PHerc0500P2 0.64 / 0.26, the 13 scans 0.59-0.67 / 0.24-0.30.
+
+Side effect: after a blur of about one voxel the papyrus plateau needs thicker sheets, and the 4-6 voxel ridge the level map was measured on reads 131-136
+instead of the 139.56 it aims at. The shift is common to all scans (sd 1.3), so it moves the corpus level, not the match between scans; `T_void` and the
+scan levels of `ultra norm` must be measured on the equalised stores, not carried over.
+
+### The alternative measured: the median of the 13 as the target
+
+Default of `--table` without `--target`. Target MTF at 0.10 / 0.15 / 0.20: 1.093 / 0.927 / 0.593. The four 8.64 um evaluation scans then need sharpening
+(blur + unsharp, c 1.4-3.1; largest gain PHerc0268 2.06, PHerc0800 1.51), the sharp scans a blur of 0.35-0.70. It was not taken because:
+
+- it amplifies: white-noise gain 1.61 (PHerc0268), 1.13 (0800); measured air noise 0.36 -> 0.58 and 0.42 -> 0.54 against a median of 0.44;
+- it matches less tightly (table above), PHerc0268 staying at 0.81 / 0.46 against the target's 0.93 / 0.59 because of the gain cap;
+- its sharpening constants carry the codec's bias: the q 8 store lowers the blunt scans' measured response more than the sharp ones' (below), so they
+  over-sharpen by up to about 1.2 at 0.20.
+
+Ink on the two labelled samples, column AUC excess over the shifted-label control (band +1..+3), does not separate the targets:
+
+| | raw | bluntest target | median target |
+|---|---|---|---|
+| PHerc0343P | +0.0251 | +0.0234 (depth +2: 0.032 -> 0.028, +3: 0.011 -> 0.017) | +0.0248 |
+| PHerc0500P2 | +0.0094 | +0.0102 | +0.0098 |
+
+What the bluntest target gives up is whatever a net could use above 0.2 cycles per voxel on the fragments; this column-mean metric cannot see that, and no
+training run has compared the two.
+
+### What the transform does not remove (ranges for the sampler's augmentation, replacing the ramps of DATA.md 6)
+
+- **Edge response inside a scan.** The inner part of a scan (r < 0.4) is sharper than the outer: MTF ratio at 0.15 / 0.20 median 1.04 / 1.10, sd of the
+  log 0.06 / 0.10 over 30 scans (range 0.90-1.43 at 0.20); lower against upper half in z: median 1.00, sd 0.06 / 0.10. One filter per scan leaves this; a
+  blur jitter whose response at 0.2 spans exp(+-0.2) covers two sd.
+- **Levels inside a scan** (plateau estimators on 64^3 blocks, median over the 13; these contain the estimator's own scatter, so they are upper bounds):
+  two blocks one window apart (330-700 voxels) differ by sd 3.7 (air) and 5.7 (papyrus), of which 3.2 and 4.0 exceed the scatter of adjacent blocks; a
+  block against its scan's level: sd 2.2-4.7 (air), 3.0-7.0 (papyrus). The ramps in use (air -26..+42, papyrus -19..+22 across one window) are 5-10 times
+  that.
+- **Noise.** Not equalised, and after a blur of 0.65-1.25 voxels it differs by scan (white-noise gain 0.11-0.31; PHerc0268 itself 1.0). It must be
+  measured on the equalised lossless data.
+
+### The codec (volcomp) and the local stores
+
+The labelled samples in use (PHerc0343P 8.64 um, PHerc0500P2 9.362 um) were cut from the q 8 stores. On the published lossless box of the PHerc0343P
+sample (z 650:3805, y 2130:2852, x 1560:3472), round-tripped through volcomp on the store's chunk grid (400 boxes of 64^3; the q 8 round trip reproduces the
+store's statistics to the third digit):
+
+| q | rms error (grey) | max | bytes / voxel | error power / signal power at 0.20 / 0.26 / 0.32 | noise air / papyrus | edge MTF ratio at 0.20 |
+|---|---|---|---|---|---|---|
+| 0 (lossless) | 0 | 0 | 0.348 | 0 | 0.88 / 1.22 | 1.000 |
+| 1 | 1.71 | 26 | 0.073 | 0.05 % / 0.4 % / 4 % | 0.58 / 0.97 | 0.996 |
+| 2 | 2.56 | 35 | 0.046 | 0.2 % / 2 % / 16 % | 0.53 / 0.88 | 0.985 |
+| 4 | 3.79 | 58 | 0.028 | 1 % / 8 % / 45 % | 0.48 / 0.76 | 0.964 |
+| 8 | 5.44 | 81 | 0.017 | 4.6 % / 28 % / 91 % | 0.40 / 0.63 | 0.907 |
+
+(Bytes include the box's masked and air chunks.) No lossy setting has an error below the scan noise (0.9-1.2 grey).
+
+- **The store does not cost ink signal** on the measure available: excess over the shifted-label control on identical voxels is +0.0241 lossless, +0.0243
+  q 2, +0.0251 q 8 (per depth +1 / +2 / +3: 0.023 / 0.032 / 0.010 lossless, 0.025 / 0.032 / 0.011 q 8). It is a train / inference mismatch above 0.2
+  cycles per voxel and in noise, not the reason ink is faint.
+- **The codec's transfer depends on content.** Edge MTF, store / lossless, at 0.15 / 0.20: PHerc0343P (sharp) 0.964 / 0.907; PHerc0268 (blunt, one 512^3
+  block) 0.925 / 0.777. The scans differ on lossless data too (factor 1.6 / 2.1 between these two), the store widens it (1.66 / 2.43).
+- **The same encode / decode on the inference crop** costs about 0.1 s per 2.5 mm crop on one thread (2.0 + 1.8 ms per 128^3 chunk at q 8), but the
+  store's chunk and block grid is fixed in scan coordinates and a crop does not know its offset: it reproduces the codec statistically, not voxel for voxel.
+- PHerc1545 9.362 um (ufsm2's cached lossless and q 8 copies of one box) gave the same picture earlier: 6.1 grey rms, error / signal power 4 % at 0.20,
+  24 % at 0.26.
+
+### Ruled out
+
+| candidate | why |
+|---|---|
+| two-point levels only | pair correlation unchanged (0.917 -> 0.917); the factor 1.6-2.0 in transfer stays |
+| within-scan flattening | ink excess unchanged or destroyed; 80-90 % of the field is the object |
+| level estimation on the crop | injects packing density (20-90 grey per unit of fill) |
+| a non-linear look-up table between scans | the relation is linear between air and papyrus |
+| filters from scan metadata instead of measurement | scans with identical metadata differ by a factor 2 at 0.20 |
+| inverting Paganin (PHerc0139 `pag0` against the recipe) | linear and coherent (coherence^2 0.92-0.97 up to 0.1) but multiplies noise by 1.7 at 0.07 and 3.8 at 0.2 |
+| matching DLS Frag1-6 | air clipped at the floor, edge overshoot 31 % of the contrast (8-13 % in the recipe), 99.7 % of papyrus ridges thinner than 5 voxels: not invertible; only its levels are anchored (SCANS.md) |
+| sharpening to the median of the 13 | amplifies noise and carries the codec bias (above) |
+
+### Other recipes
+
+2.2-2.4 um scans pooled to the evaluation grid, pair-fitted from the cross-spectral transfer up to 0.2 (not in the constants file, which holds blind fits
+only; they map a fine scan onto its coarse partner's look, to be composed with the partner's constants): PHerc0343P 2.215 um -> 8.64 um: g 0.986, sb 0.80,
+c 1.10, su 2.2; PHerc0500P2 2.215 um -> 9.362 um: g 1.068, sb 1.15, c 1.75, su 1.6; PHerc0009B 2.401 um (77 keV) -> 8.64 um: g 0.743, sb 1.10, c 2.70,
+su 1.0. The 2.215 um scans' air is not a level anchor (open air reads 31 where air in pockets reads 54-57; not clipping, cause not established). Other fine
+scans have no registered pair here.
+
+### Open
+
+1. Constants are from q 8 stores up to 0.2 cycles per voxel; re-measure on lossless data at ingest. Lossless comparisons exist for one PHerc0343P box, one
+   PHerc0268 block and one PHerc1545 box only.
+2. Whether equalising improves transfer from fragments to scrolls has not been tested by training; neither has bluntest against median target.
+3. The ingest codec setting (table above) and whether the inference crop is passed through it are undecided.
+4. One filter per scan leaves the within-scan variation of sharpness (factor 0.9-1.4 at 0.20).
+5. Fine scans without a registered pair have no constants; the PHerc0009B numbers are the only measurement for the 77-78 keV recipe.
+6. What input look the upstream teachers expect beyond "as published" was not found.
+7. `ultra eq --apply` has not been run on a whole volume; its tiling is covered by `test_eq_tile`.
+8. `norm_map`, the sampler and the ingest path do not call `eq_apply` yet.
+
+### Cost
+
+`ultra eq --bench 288` on one thread of the loaded desk: levels only 258 million voxels / s, blur 54, blur + unsharp 22: 1.1 / 5.2 / 12.4 thread-hours per
+10^12 voxels (a 288^3 crop: 0.09 / 0.45 / 1.1 s). Reading 10^12 voxels from the NAS at 100 MB/s takes 2.8 hours, so ingest is bound by reading. `--measure`:
+480 blocks, about 1 minute per scan from the NAS.
+
+### Tests (`ultra test eq_*`)
+
+| test | what it checks |
+|---|---|
+| `eq_resp` | a plane wave's amplitude after the transform is `eq_resp` at its frequency (4 constant sets, 3 frequencies, within 0.6 grey); the mean follows g, o; the sampled Gaussian's response differs from the continuous one for small sigma |
+| `eq_mask` | 0 stays 0, real voxels never become 0, a constant stays the constant up to the mask and the box faces, identity constants are the identity |
+| `eq_tile` | a tile with `eq_radius` voxels of context equals the same voxels of the whole box (within one rounding tie) |
+| `eq_esf` | MTF of synthetic tilted sheets of known blur within 5 %, plateaus within 0.5 |
+| `eq_fit` | blur recovered (0.894 +- 0.06), sharpening obeys the gain cap, a ratio within its repeatability gives no filter, no usable frequency gives none |
+| `eq_end` | two synthetic scans (blur 0.7 and 1.3) measured, fitted to a third (1.0), transformed and re-measured: within 6 % / 12 % of the target up to 0.2 cycles per voxel |
+
 ## Left open
 
+- `norm_map` and the sampler's augmentation do not use the equalisation above yet: the sampler should read equalised stores and take its ranges from "What the transform does not remove".
 - Target noise and blur come from the local lossy store. Re-measure the 13 scrolls on the published lossless v2 stores before relying on the noise
   target to better than about 0.1.
 - The estimators are as good as the table says: edge width within about +-15 % per orientation, noise assumed white; `norm_map`'s noise and blur
