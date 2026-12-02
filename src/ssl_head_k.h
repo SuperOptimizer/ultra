@@ -55,8 +55,9 @@ struct ssl {
     long bt[SSL_NL];
     /* monitors */
     double *hg, *hd;             /* prototype usage counts since the last ssl_monitor */
-    long ng, nd, agree_n, nn_n;
-    double agree_s, nn_s, loss[4];
+    long ng, nd, agree_n, nn_n, xagree_n;
+    double agree_s, nn_s, xagree_s, loss[6];
+    int slot_g, slot_d;          /* the balancer slots of the student calls (ssl_student_slots): SSL_GLOBAL, SSL_DENSE or the cross-scan pair */
     /* per-token read-out (ssl_tok_losses): the last student global call's DINO, KoLeo per token [max_tok][2], the last dense call's
        iBOT per token (CPU: tokd [max_row]; device: sslg's TL, downloaded on read); MGM sums per crop id (ssl_mgm_ids) */
     double *tokg, *tokd;

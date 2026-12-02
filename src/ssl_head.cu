@@ -706,7 +706,7 @@ ULTRA_C double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5
     bwd(d, 0, d->P, d->X, n16, nm, d->DZX);
     GPU_CK(cudaMemsetAsync(gtap5, 0, V * C * 4, 0));
     ssl_unpool_k<<<nblk((size_t)nt * C), 256>>>(d->DX, mk5, n5[1], n5[2], d->box, d->cnt, nt, n16, C, nm, gtap5);
-    balance(s, SSL_GLOBAL, gtap5, V * C);
+    balance(s, s->slot_g, gtap5, V * C);
     return out[0] + (double)s->c.w_koleo * out[1];
 }
 ULTRA_C double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const int32_t *cell, const int32_t *row, int n, float *gtap3)
@@ -725,10 +725,11 @@ ULTRA_C double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const in
     GPU_CK(cudaMemsetAsync(gtap3, 0, V3 * C * 4, 0));
     ssl_scatter_k<<<nblk((size_t)n * C), 256>>>(d->DX, d->idx, n, n16, C, nm, gtap3);
     gpu_down(acc, d->sc + 1, 16);
-    balance(s, SSL_DENSE, gtap3, V3 * C);
-    s->agree_s += acc[1]; s->agree_n += n;
+    balance(s, s->slot_d, gtap3, V3 * C);
+    if (s->slot_d == SSL_DENSE) s->agree_s += acc[1], s->agree_n += n;
+    else s->xagree_s += acc[1], s->xagree_n += n;
     const double loss = acc[0] / s->nrow;
-    s->loss[2] += loss;
+    s->loss[s->slot_d == SSL_DENSE ? 2 : 5] += loss;
     return loss;
 }
 ULTRA_C double sslg_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale)

@@ -349,3 +349,35 @@ must stay at chance:
   1.8; noise tokens give 1.9 and 0.93.
 - `srelcross`: 200 segments through planar sheets, all counts exact.
 - `gsrel`: device pools and spread against the reference (tokens identical, tap gradient 6e-8 of 0.55).
+
+# Cross-scan consistency (approved 2026-12-02; built, not switched on until the DINO collapse is fixed)
+
+**Goal.** Features of one physical place agree across different scans of it, which trains away the scan-specific look. The
+measure is ssl-d-2's 137 keV Paris4 transfer test. The 137 keV and 1.129 um Paris4 crops stay held out, so that test sees an
+unseen look shift.
+
+**Pairs** (ssl-b-2's loader, `ssld_opt.pair_every`): about 16 volcomp registration records whose two scans are both in the
+corpus at an 8-9 um level and not held out. Each pair is an `ssld_sample` with `pair = 1`: v[0] is scan A on its own grid, v[1]
+is scan B resampled onto A's grid. Each view has its own crop offset, symmetry, shift and look draw. `map` is the token cell map
+(8-voxel tokens = d_3 cells), `valid` marks the tokens of B that lie inside B's data, and `score` covers every valid token
+mapped at least 32 voxels from every face, with no masking. The guard runs on both scans and the held list applies to pairs.
+
+**Loss.** Prototype matching with the existing heads, prototypes and Sinkhorn: the teacher on one scan's view and the student on
+the other's, in both directions. Dense: every scored token of the overlap, through `ssl_student_dense`. Global: the token pooled
+over the overlap box, through `ssl_student_global`, with no KoLeo on pair tokens. Pair teacher rows join the step's Sinkhorn with
+the other rows. Direct feature regression was rejected: L2 between features is met by constant features, so it would need
+variance terms of its own, and fp4 feature noise sets a floor on it.
+
+**Slots and weight.** `ssl_student_slots(s, SSL_XGLOBAL, SSL_XDENSE)` around a pair's student calls (slots 7 and 6): each enters
+at RMS 1 like DINO and iBOT. The weight is then set only by how many pair places a step draws (`pair_every`, to be set by
+measurement). The monitors keep pairs apart: `loss[4]` (cross-scan DINO), `loss[5]` (cross-scan iBOT), `agree_x`.
+
+**Collapse.** Nothing new: the teacher-side centring and Sinkhorn, the EMA teacher and KoLeo as before, and the pair loss never
+runs without DINO and iBOT. ssl-d-2's scan-identity probe on global tokens should fall.
+
+**Test** (`sslxscan`, `gsslxscan`): two synthetic scans of the same places, the second with half of the content dims inverted (a
+contrast inversion), with a trainable linear backbone, 1,000 steps each. Plain two-view training (both views from one scan): the
+cross-scan margin (same place across scans minus other places) goes from -0.053 / -0.075 to 0.069 / -0.026 (global / dense).
+With pairs it goes to 0.998 / 0.948, the cross-scan dense loss falls from 1.80 to 1.20, and the same-scan margins hold (0.957 /
+0.925 against 0.968 / 0.983). No monitor trips in either run. The device (`gsslxscan`, RTX PRO 6000 MIG slice) gives the same: plain
+0.065 / -0.026, with pairs 0.998 / 0.948.

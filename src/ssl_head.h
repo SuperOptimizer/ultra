@@ -127,6 +127,12 @@ void   ssl_head_rows(ssl *, float *lg, int K, const uint8_t *set, const uint8_t 
    iBOT of token i of the last ssl_student_dense call (not divided by the step's rows). Host array; returns the token count
    (0 before any call). The step's losses are these sums over the step's calls divided as the call's own return value says */
 int    ssl_tok_losses(ssl *, int head, double *out);
+/* Cross-scan consistency (docs/SSL.md): the student calls that follow use balancer slots global / dense, ssl_student_slots(s,
+   SSL_XGLOBAL, SSL_XDENSE) around the calls of a two-scan pair (the teacher on one scan's view, the student on the other's, every
+   valid overlap token, the global token over the overlap box), ssl_student_slots(s, SSL_GLOBAL, SSL_DENSE) after. The heads,
+   prototypes and the step's Sinkhorn are the same; only the balancer and the monitors (loss[4], loss[5], agree_x) keep the pair
+   apart. ssl_begin restores the default */
+void   ssl_student_slots(ssl *, int global, int dense);
 /* the geometry rows' targets for the following ssl_head_rows calls (ssl_geom.h): q the loss state, tgt [8][V] and wt [4][V] of
    sgeo_targets for the arena (device pointers on a device ssl); tgt nullptr: none. The arrays must live until the call that reads them */
 struct sgeo;
@@ -155,7 +161,8 @@ typedef struct {
     double rms[SSL_NL];    /* each loss's last raw gradient RMS at its entry tensor (before the balancer) */
     double scale[SSL_NL];  /* the scale the balancer last applied to it (rms x scale: the RMS that reached the backbone; 0: the slot
                               has had no gradient yet; 1 with the balancer off) */
-    double loss[4];        /* the last step's DINO, KoLeo, iBOT, MGM */
+    double loss[6];        /* the last step's DINO, KoLeo, iBOT, MGM, cross-scan DINO (global over the overlap), cross-scan iBOT */
+    double agree_x;        /* student argmax = target argmax on the cross-scan dense tokens since the last read */
     int    trip;           /* bit 0: emb_std < 0.1; 1 / 2: ent_g / ent_d below half its maximum; 3: agreement above 0.95 (fingerprints) */
 } ssl_mon;
 void   ssl_monitor(ssl *, ssl_mon *);

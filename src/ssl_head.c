@@ -83,6 +83,7 @@ ssl *ssl_open(const ssl_cfg *c, int gpu, uint64_t seed)
     s->tokg = calloc(2 * (size_t)c->max_tok, 8); s->tokd = calloc((size_t)c->max_row, 8);
     s->dqz = calloc((size_t)c->dq * c->emb + 1, 4);
     s->tt = c->tt0;
+    s->slot_g = SSL_GLOBAL; s->slot_d = SSL_DENSE;
     if (gpu >= 0) s->d = sslg_open(s);
     else {
         const opt_seg seg = {0, 0, 0, 0, s->np};
@@ -215,7 +216,8 @@ void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, int
     free(T);
     out[0] = dino / (s->npair > 0 ? s->npair : 1);
     out[1] = kol / (s->nkoleo > 0 ? s->nkoleo : 1);
-    s->loss[0] += out[0]; s->loss[1] += out[1];
+    if (s->slot_g == SSL_GLOBAL) { s->loss[0] += out[0]; s->loss[1] += out[1]; }
+    else s->loss[4] += out[0] + (double)s->c.w_koleo * out[1];
 }
 void ssl_post(ssl *s)
 {
@@ -411,6 +413,7 @@ void ssl_begin(ssl *s, uint64_t step, int npair, int nkoleo)
     const double f = s->c.tt_steps > 0 && step < (uint64_t)s->c.tt_steps ? (double)step / s->c.tt_steps : 1;
     s->tt = (double)s->c.tt0 + ((double)s->c.tt1 - (double)s->c.tt0) * f;
     s->npair = npair; s->nkoleo = nkoleo;
+    s->slot_g = SSL_GLOBAL; s->slot_d = SSL_DENSE;
     s->nrow = 0; s->tdone = 0; s->npend = 0; s->ndpend = 0; s->cn = 0;
     memset(s->slot_ok, 0, s->c.max_slot);
     memset(s->csum, 0, (size_t)s->c.kg * 8);
@@ -505,7 +508,7 @@ double ssl_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const i
                     for (int c = 0; c < C; c++) gtap5[v * C + c] += (float)(dx[(size_t)i * C + c] / cnt[i]);
                 }
     }
-    bal(s, SSL_GLOBAL, gtap5, V * C);
+    bal(s, s->slot_g, gtap5, V * C);
     free(dl); free(dz); free(dx); free(cnt);
     hb_free(&b);
     return out[0] + (double)s->c.w_koleo * out[1];
@@ -538,18 +541,19 @@ double ssl_student_dense(ssl *s, const float *tap3, size_t V3, const int32_t *ce
             dl[(size_t)i * K + k] = (sq * exp(lp) - q[k]) * its;
         }
         loss += s->tokd[i];
-        s->agree_s += as == aq; s->agree_n++;
+        if (s->slot_d == SSL_DENSE) s->agree_s += as == aq, s->agree_n++;
+        else s->xagree_s += as == aq, s->xagree_n++;
     }
     s->ntokd = n;
     head_bwd(s, 1, s->p, &b, dl, nullptr, 1.0 / s->nrow, s->g, dx);
     memset(gtap3, 0, V3 * C * 4);
     for (int i = 0; i < n; i++)
         for (int c = 0; c < C; c++) gtap3[(size_t)cell[i] * C + c] += (float)dx[(size_t)i * C + c];
-    bal(s, SSL_DENSE, gtap3, V3 * C);
+    bal(s, s->slot_d, gtap3, V3 * C);
     free(dl); free(dx);
     hb_free(&b);
     loss /= s->nrow;
-    s->loss[2] += loss;
+    s->loss[s->slot_d == SSL_DENSE ? 2 : 5] += loss;
     return loss;
 }
 double ssl_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale)
@@ -582,6 +586,11 @@ double ssl_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *ma
     }
     s->loss[3] += loss;
     return loss;
+}
+void ssl_student_slots(ssl *s, int global, int dense)
+{
+    if (global < 0 || global >= SSL_NL || dense < 0 || dense >= SSL_NL) { fprintf(stderr, "ssl_student_slots: %d %d\n", global, dense); exit(2); }
+    s->slot_g = global; s->slot_d = dense;
 }
 int ssl_tok_losses(ssl *s, int head, double *out)
 {
@@ -736,6 +745,7 @@ void ssl_monitor(ssl *s, ssl_mon *m)
         m->ent_d_max = log((double)(s->nd < s->c.kd ? s->nd : s->c.kd));
         if (s->nd >= 16 && !fp_le(0.5 * m->ent_d_max, m->ent_d)) m->trip |= 4;
     }
+    if (s->xagree_n) m->agree_x = s->xagree_s / (double)s->xagree_n;
     if (s->agree_n) {
         m->agree = s->agree_s / (double)s->agree_n;
         if (!fp_le(m->agree, 0.95)) m->trip |= 8;
@@ -744,8 +754,8 @@ void ssl_monitor(ssl *s, ssl_mon *m)
     memcpy(m->rms, s->brms, sizeof m->rms);
     memcpy(m->scale, s->bsc, sizeof m->scale);
     memcpy(m->loss, s->loss, sizeof m->loss);
-    s->ng = s->nd = s->agree_n = s->nn_n = 0;
-    s->agree_s = s->nn_s = 0;
+    s->ng = s->nd = s->agree_n = s->nn_n = s->xagree_n = 0;
+    s->agree_s = s->nn_s = s->xagree_s = 0;
 }
 
 /* ---- checkpoint: ssl_p, ssl_t [np]; ssl_opt (opt_state bytes); ssl_state: doubles [kg, emb, queue, qn, qpos, the centre (kg),

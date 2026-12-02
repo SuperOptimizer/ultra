@@ -687,6 +687,121 @@ static int test_sslrun(void)
 }
 ULTRA_TEST(sslrun);
 
+/* ---- cross-scan consistency on two synthetic "scans" of the same places. Content u (RC dims) reaches the input through the scan's look:
+   dims 0 .. 3 the same in both scans, dims 4 .. 7 inverted in scan 1 (u -> -u: a contrast inversion of half the content); dims 8 .. 15
+   the view's nuisance. Plain two-view training (both views of a place from one scan, the scan drawn per place) is met by embeddings
+   that use all of u, so the same place seen by the two scans embeds apart. Pairs (the teacher on one scan's view, the student on the
+   other's, in the cross-scan slots) can only be met by dropping dims 4 .. 7: the cross-scan margin rises where the plain run's does not ---- */
+enum { XH = 4 };   /* the content dims whose look differs between the scans: RC - XH .. RC - 1 */
+static void place2(float *r5, float *r3, const int scan[2])
+{
+    float u[RC], w[NC][RC];
+    for (int k = 0; k < RC; k++) u[k] = (float)gr();
+    for (int j = 0; j < NC; j++) for (int k = 0; k < RC; k++) w[j][k] = (float)gr();
+    for (int v = 0; v < 2; v++) {
+        float nu[RD - RC];
+        const float sg = scan[v] ? -1.f : 1.f;
+        for (int k = 0; k < RD - RC; k++) nu[k] = (float)gr();
+        for (int k = 0; k < RD; k++) r5[v * RD + k] = k < RC ? (k >= RC - XH ? sg : 1.f) * u[k] : nu[k - RC];
+        for (int j = 0; j < NC; j++)
+            for (int k = 0; k < RD; k++) r3[(v * NC + j) * RD + k] = k < RC ? (k >= RC - XH ? sg : 1.f) * w[j][k] : nu[k - RC];
+    }
+}
+/* pairs 0: plain two-view only; 1: also PB pair places a step. res: cross-scan margin global / dense at the start and the end, the
+   same-scan margins at the end, the last read's cross-scan dense loss and agreement (pairs only) */
+static void xscan_run(int gpu, int pairs, int steps, double res[8])
+{
+    ssl_cfg c = ssl_defaults();
+    c.cg = 32; c.cd = 16; c.hid = 64; c.emb = 32; c.kg = 64; c.kd = 64;
+    c.max_slot = 4 * PB; c.max_tok = 8; c.max_row = 4 * PB * NC; c.queue = 64; c.tt_steps = steps / 2;
+    c.dq = 4 * c.max_row; c.dq_from = 100;
+    ssl *s = ssl_open(&c, gpu, 17);
+    lbb b;
+    lbb_new(&b, &c, 23);
+    static float ex5[EV * 2 * RD], ex3[EV * 2 * NC * RD], es5[EV * 2 * RD], es3[EV * 2 * NC * RD], r5[2 * PB * 2 * RD], r3[2 * PB * 2 * NC * RD];
+    float *t5 = malloc(c.cg * 4), *g5 = malloc(c.cg * 4), *t3 = malloc(NC * c.cd * 4), *g3 = malloc(NC * c.cd * 4);
+    float *d5 = t5, *dg5 = g5, *d3 = t3, *dg3 = g3;
+    if (gpu >= 0) { d5 = dnew(c.cg * 4); dg5 = dnew(c.cg * 4); d3 = dnew(NC * c.cd * 4); dg3 = dnew(NC * c.cd * 4); }
+    rs = 777;
+    const int x01[2] = {0, 1}, s00[2] = {0, 0};
+    for (int p = 0; p < EV; p++) { place2(ex5 + p * 2 * RD, ex3 + p * 2 * NC * RD, x01); place2(es5 + p * 2 * RD, es3 + p * 2 * NC * RD, s00); }
+    const int n5[3] = {1, 1, 1}, box[1][6] = {{0, 0, 0, 1, 1, 1}};
+    int32_t id[NC], row[NC];
+    for (int j = 0; j < NC; j++) id[j] = j;
+    double sa, so;
+    converge(s, &b, 0, ex5, ex3, &sa, &so); res[0] = sa - so;
+    converge(s, &b, 1, ex5, ex3, &sa, &so); res[1] = sa - so;
+    const int np = PB * (pairs ? 2 : 1);   /* places a step: PB plain, then PB pairs */
+    for (int t = 0; t < steps; t++) {
+        for (int p = 0; p < np; p++) {
+            int sc[2];
+            if (p < PB) sc[0] = sc[1] = (int)((ur() + 0.5) * 2) & 1;
+            else sc[0] = 0, sc[1] = 1;
+            place2(r5 + p * 2 * RD, r3 + p * 2 * NC * RD, sc);
+        }
+        ssl_begin(s, (uint64_t)t, 2 * np, 2 * PB);
+        for (int a = 0; a < 2 * np; a++) {
+            lbb_fwd(&b, 0, 1, r5 + a * RD, 1, t5);
+            if (gpu >= 0) gpu_up(d5, t5, c.cg * 4);
+            ssl_teacher_global(s, d5, nullptr, n5, box, 1, a);
+            lbb_fwd(&b, 1, 1, r3 + a * NC * RD, NC, t3);
+            if (gpu >= 0) gpu_up(d3, t3, NC * c.cd * 4);
+            ssl_teacher_dense(s, d3, id, NC, a * NC);
+        }
+        ssl_teacher_end(s);
+        for (int a = 0; a < 2 * np; a++) {
+            const int pr = a >= 2 * PB;
+            if (pr) ssl_student_slots(s, SSL_XGLOBAL, SSL_XDENSE);
+            const ssl_tok tok = {{0, 0, 0, 1, 1, 1}, {a ^ 1, -1}, a / 2, !pr};   /* KoLeo on the plain globals only */
+            lbb_fwd(&b, 0, 0, r5 + a * RD, 1, t5);
+            if (gpu >= 0) gpu_up(d5, t5, c.cg * 4);
+            ssl_student_global(s, d5, nullptr, n5, &tok, 1, dg5);
+            if (gpu >= 0) gpu_down(g5, dg5, c.cg * 4);
+            lbb_bwd(&b, 0, r5 + a * RD, 1, g5);
+            for (int j = 0; j < NC; j++) row[j] = (a ^ 1) * NC + j;
+            lbb_fwd(&b, 1, 0, r3 + a * NC * RD, NC, t3);
+            if (gpu >= 0) gpu_up(d3, t3, NC * c.cd * 4);
+            ssl_student_dense(s, d3, NC, id, row, NC, dg3);
+            if (gpu >= 0) gpu_down(g3, dg3, NC * c.cd * 4);
+            lbb_bwd(&b, 1, r3 + a * NC * RD, NC, g3);
+            if (pr) ssl_student_slots(s, SSL_GLOBAL, SSL_DENSE);
+        }
+        if (!ssl_apply(s)) { printf("  step %d: non-finite head gradient\n", t); break; }
+        lbb_step(&b, 1e-3f, c.ema);
+        if ((t + 1) % 200 == 0) {
+            ssl_mon m;
+            ssl_monitor(s, &m);
+            double sg, og, sd, od, ssg, osg, ssd, osd;
+            converge(s, &b, 0, ex5, ex3, &sg, &og); converge(s, &b, 1, ex5, ex3, &sd, &od);
+            converge(s, &b, 0, es5, es3, &ssg, &osg); converge(s, &b, 1, es5, es3, &ssd, &osd);
+            printf("    %s, step %4d: cross-scan margin global %.3f dense %.3f; same-scan margin global %.3f dense %.3f; cross-scan loss global %.3f dense %.3f, agreement %.2f; "
+                   "usage entropy dense %.2f of %.2f; scales global %.3g / %.3g, dense %.3g / %.3g; trip %d\n",
+                   pairs ? "with pairs" : "plain", t + 1, sg - og, sd - od, ssg - osg, ssd - osd, m.loss[4], m.loss[5], m.agree_x, m.ent_d, m.ent_d_max,
+                   m.scale[SSL_GLOBAL], m.scale[SSL_XGLOBAL], m.scale[SSL_DENSE], m.scale[SSL_XDENSE], m.trip);
+            res[2] = sg - og; res[3] = sd - od; res[4] = ssg - osg; res[5] = ssd - osd; res[6] = m.loss[5]; res[7] = m.trip;
+        }
+    }
+    if (gpu >= 0) { GPU_CK(cudaFree(d5)); GPU_CK(cudaFree(dg5)); GPU_CK(cudaFree(d3)); GPU_CK(cudaFree(dg3)); }
+    free(t5); free(g5); free(t3); free(g3);
+    lbb_free(&b);
+    ssl_close(s);
+}
+static int xscan_check(int gpu)
+{
+    int bad = 0;
+    double a[8], p[8];
+    xscan_run(gpu, 0, 1000, a);
+    xscan_run(gpu, 1, 1000, p);
+    printf("  cross-scan margin (same place across the two scans minus other places), global / dense: plain %.3f / %.3f -> %.3f / %.3f, with pairs %.3f / %.3f -> %.3f / %.3f; "
+           "same-scan margin at the end: plain %.3f / %.3f, with pairs %.3f / %.3f\n", a[0], a[1], a[2], a[3], p[0], p[1], p[2], p[3], a[4], a[5], p[4], p[5]);
+    CHECK(p[3] > a[3] + 0.2 && p[2] > a[2] + 0.1, "the pairs do not raise the cross-scan margin");
+    CHECK(p[4] > a[4] - 0.1 && p[5] > a[5] - 0.1, "the pairs cost the same-scan margin");
+    CHECK(!((int)p[7] & 7) && !((int)a[7] & 7), "a collapse monitor tripped (plain %d, pairs %d)", (int)a[7], (int)p[7]);
+    return bad;
+}
+static int test_sslxscan(void) { return xscan_check(-1); }
+ULTRA_TEST(sslxscan);
+
 /* ---- the device against the reference ---- */
 static double rel(const float *a, const float *b, size_t n)   /* |a - b| / |b| (L2) */
 {
@@ -860,6 +975,8 @@ static int test_gsslrun(void)
     return bad;
 }
 ULTRA_TEST(gsslrun);
+static int test_gsslxscan(void) { GPU_TEST_DEV(dev); return xscan_check(dev); }
+ULTRA_TEST(gsslxscan);
 
 /* ssl_rows_ce on the device: against the reference, and on the ink group {void, papyrus, ink} against setloss (elem.h), the
    baseline's kernel: the same loss, and its fp32 planes packed by ssl_gz_pack give setloss's MX4 bytes (same seed and key) */
