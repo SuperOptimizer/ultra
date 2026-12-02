@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 static int64_t read_file(const char *path, uint8_t **out)
@@ -73,7 +74,8 @@ int64_t http_get(const char *url, uint8_t **out)
         if (r == CURLE_OK && st == 200) {
             size_t i = 0;
             while (i < o.n && isspace(o.b[i])) i++;
-            if (i < o.n && o.b[i] == '<') {
+            /* an error page, not data: a raw u8 chunk may well begin with grey value 60 ('<'), so the tag itself is required */
+            if (i + 5 < o.n && o.b[i] == '<' && (!strncasecmp(o.b + i, "<!doct", 6) || !strncasecmp(o.b + i, "<html", 5) || !strncasecmp(o.b + i, "<?xml", 5))) {
                 fprintf(stderr, "http: %s: HTML body\n", url);
                 free(o.b);
                 return -1;
