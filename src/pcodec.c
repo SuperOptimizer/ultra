@@ -269,7 +269,9 @@ static uint32_t bits(bitr *b, int k)
     b->acc >>= k, b->na -= k;
     return v;
 }
-static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *p1, const uint16_t *p2, int H, int W, const int32_t *w, int qmax, int32_t *rr)
+/* ylim < H: stop after row ylim - 1 (the rest of the stream is not read and its end checks are skipped; the container's CRC covers it) */
+static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *p1, const uint16_t *p2, int H, int W, const int32_t *w, int qmax, int32_t *rr,
+                     int ylim)
 {
     uint16_t f[NCTX][NTOK], cum[NCTX][NTOK];
     if (len < sizeof f + 8) return -1;
@@ -291,7 +293,7 @@ static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *
     uint32_t x = get32(p);
     p += 4;
     memset(rr, 0, (size_t)W * 8);
-    for (int y = 0; y < H; y++) {
+    for (int y = 0; y < ylim; y++) {
         int32_t *rc = rr + (size_t)(y & 1) * W, *ru = rr + (size_t)(~y & 1) * W;
         uint16_t *cr = c + (size_t)y * W;
         const uint16_t *a1 = p1 ? p1 + (size_t)y * W : nullptr, *a2 = p2 ? p2 + (size_t)y * W : nullptr;
@@ -310,7 +312,7 @@ static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *
             cr[xx] = (uint16_t)v, rc[xx] = r;
         }
     }
-    return x == RL && p == pe ? 0 : -1;
+    return ylim < H || (x == RL && p == pe) ? 0 : -1;
 }
 
 /* frames 0 .. upto-1 into f32 / u16 (full frames), or with r1 > r0 only rows [r0, r1) of each frame into f32 (frame stride (r1 - r0) W) */
@@ -352,7 +354,9 @@ static int decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *
             continue;
         }
         uint16_t *c = ring + (size_t)(f % 3) * N, *p1 = f ? ring + (size_t)((f + 2) % 3) * N : nullptr, *p2 = f > 1 ? ring + (size_t)((f + 1) % 3) * N : nullptr;
-        rc = dec_frame(pay + a, b - a, c, p1, p2, H, W, w[f < 2 ? f : 2], qmax, rr);
+        /* a band: frame f's row y predicts from row y + 1 of frame f - 1, so frame f needs rows below r1 + (upto - 1 - f) only */
+        const int ylim = band && r1 + (upto - f) < H ? r1 + (upto - f) : H;
+        rc = dec_frame(pay + a, b - a, c, p1, p2, H, W, w[f < 2 ? f : 2], qmax, rr, ylim);
         for (size_t i = i0; !rc && i < i1; i++) {
             const float v = lossy ? cell[c[i]] : c[i];
             if (f32) f32[f * NO + i - i0] = v;
