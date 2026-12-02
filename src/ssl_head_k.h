@@ -1,0 +1,98 @@
+#pragma once
+/* What the CPU reference (ssl_head.c) and the device path (ssl_head.cu) of ssl_head.h share: the parameter layout, the state, and the
+   host-side pieces that are the same code on both paths (the global head's losses on a handful of tokens, centring, the KoLeo queue,
+   the balancer, the monitors). Plain C that is also C++. */
+#include "ssl_head.h"
+#include "opt.h"
+
+enum { SSL_W1, SSL_B1, SSL_W2, SSL_B2, SSL_W3, SSL_B3, SSL_V, SSL_NT };
+static inline int ssl_cin(const ssl_cfg *c, int h) { return h ? c->cd : c->cg; }
+static inline int ssl_k(const ssl_cfg *c, int h) { return h ? c->kd : c->kg; }
+static inline size_t ssl_hsize(const ssl_cfg *c, int h)
+{
+    const size_t ci = (size_t)ssl_cin(c, h), K = (size_t)ssl_k(c, h), hid = (size_t)c->hid, emb = (size_t)c->emb;
+    return hid * ci + hid + hid * hid + hid + emb * hid + emb + K * emb;
+}
+/* offsets of head h's tensors in the flat parameter array; o[SSL_NT]: its end */
+static inline void ssl_lay(const ssl_cfg *c, int h, size_t *o)
+{
+    const size_t ci = (size_t)ssl_cin(c, h), K = (size_t)ssl_k(c, h), hid = (size_t)c->hid, emb = (size_t)c->emb;
+    size_t at = h ? ssl_hsize(c, 0) : 0;
+    o[SSL_W1] = at; at += hid * ci;
+    o[SSL_B1] = at; at += hid;
+    o[SSL_W2] = at; at += hid * hid;
+    o[SSL_B2] = at; at += hid;
+    o[SSL_W3] = at; at += emb * hid;
+    o[SSL_B3] = at; at += emb;
+    o[SSL_V] = at; at += K * emb;
+    o[SSL_NT] = at;
+}
+
+struct sslg;
+struct ssl {
+    ssl_cfg c;
+    int gpu;
+    size_t np;
+    float *p, *t, *g, *ema;      /* host: masters, teacher, the step's gradient sum, the optimiser's 0.999 EMA (kept, unused) */
+    opt *o;                      /* the host optimiser (CPU reference) */
+    struct sslg *d;              /* the device side (gpu >= 0) */
+    int host_new;                /* gpu: the host copies p, t, g are older than the device's */
+    /* the step */
+    uint64_t step;
+    double tt;                   /* the teacher temperature of this step */
+    int npair, nkoleo, nrow, tdone;
+    double *lt, *tq;             /* teacher global logits and targets [max_slot][kg] */
+    uint8_t *slot_ok;
+    double *cen, *csum;          /* the centre [kg]; the step's sum of teacher global logits */
+    int cn;
+    float *queue, *pend;         /* KoLeo: [queue][emb] ring; this step's embeddings, pushed by ssl_apply */
+    int qn, qpos, npend;
+    float *dqz, *dpend;          /* dense Sinkhorn queue: [dq][emb] ring of teacher unit embeddings (the device keeps its own, this is
+                                    the host's copy: reference, checkpoint); this step's rows [max_row][emb] (reference only) */
+    int dqn, dqpos, ndpend;      /* filled rows, next slot, this step's rows (pushed by ssl_apply) */
+    double bv[SSL_NL], brms[SSL_NL];   /* balancer: EMA of each loss's mean square, its count; the last raw RMS */
+    long bt[SSL_NL];
+    /* monitors */
+    double *hg, *hd;             /* prototype usage counts since the last ssl_monitor */
+    long ng, nd, agree_n, nn_n;
+    double agree_s, nn_s, loss[4];
+    /* CPU reference only */
+    double *xt, *q;              /* the teacher's dense features [max_row][cd]; the dense targets [max_row][kd] */
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* host, both paths (ssl_head.c) */
+/* the global losses of n tokens from their logits L [n][kg] and unit embeddings Z [n][emb]: dl [n][kg] and dz [n][emb] are the
+   gradients of npair x (the returned loss) (so that the head's backward runs at per-token magnitude: the device's fp16 operands);
+   out: DINO, KoLeo (each already divided by npair / nkoleo, KoLeo not yet weighted) */
+void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, int n, double *dl, double *dz, double out[2]);
+void ssl_gtargets(ssl *s);       /* tq from lt (centring), the centre's sum, the global usage counts */
+void ssl_post(ssl *s);           /* after a taken step: centre, queues */
+int  ssl_dq_on(const ssl *s);    /* the dense queue joins this step's Sinkhorn */
+/* device (ssl_head.cu) */
+struct sslg *sslg_open(ssl *s);
+void   sslg_close(struct sslg *);
+size_t sslg_bytes(const ssl_cfg *);
+void   sslg_begin(ssl *s);
+void   sslg_teacher_global(ssl *s, const float *tap5, const uint8_t *mk5, const int n5[3], const int (*box)[6], int nb, int slot0);
+void   sslg_teacher_dense(ssl *s, const float *tap3, const int32_t *cell, int n, int row0);
+void   sslg_teacher_end(ssl *s);
+double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const int n5[3], const ssl_tok *tok, int nt, float *gtap5);
+double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const int32_t *cell, const int32_t *row, int n, float *gtap3);
+double sslg_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale);
+int    sslg_apply(ssl *s);
+void   sslg_down(ssl *s);        /* device masters, teacher, gradient -> s->p, s->t, s->g */
+void   sslg_up(ssl *s);
+int    sslg_targets(ssl *s, float *q);
+size_t sslg_state(ssl *s, void *buf);
+void   sslg_restore(ssl *s, const void *buf, size_t n);
+void   sslg_usage(ssl *s);
+void   sslg_dqcopy(ssl *s, int to, int from, int n);   /* device ring rows to .. to + n - 1 = this step's teacher rows from .. */
+void   sslg_dqdown(ssl *s);      /* device ring -> s->dqz */
+void   sslg_gz_pack(ssl *s, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz);
+void   sslg_embed(ssl *s, int head, int teacher, const float *x, int n, float *z);       /* the dense usage counts of the device added to s->hd, the device's cleared */
+#ifdef __cplusplus
+}
+#endif

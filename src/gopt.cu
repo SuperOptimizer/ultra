@@ -440,3 +440,6 @@ ULTRA_C void gopt_restore(gopt *o, const void *buf, size_t n)
     if (o->kind == 2) { gpu_up(o->x0, b, o->n * 4); b += o->n * 4; gpu_up(o->pr, b, 16 * o->np); }
 }
 
+/* the tensor-core product above for other device code (ssl_head.cu): C (M x N) = al L R + be D, L M x K, R K x N (tr: N x K, C = L R^T);
+   mm's conditions (M, N, K multiples of 16 up to 65535, 16-byte aligned arrays, fp16 operands with fp32 accumulation) */
+ULTRA_C void gopt_mm(const float *L, const float *R, const float *D, float *C, int M, int N, int K, int tr, float al, float be) { mm(L, R, D, C, M, N, K, tr, 0, al, be); }

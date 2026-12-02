@@ -1,0 +1,138 @@
+#pragma once
+/* Self-distillation heads and losses (docs/SSL.md 1, 2, 4c): everything of the DINO-type objective that lives after the backbone's
+   two feature taps, plus the masked grey-level (MGM) row group and the gradient balancer. The backbone is not touched: the heads read
+   fp32 taps and hand fp32 gradients back.
+
+   Taps (agreed with the device step, net_gpu): fp32, channels-last t[V_l][C], v = (z H + y) W + x on the level's grid, the DECODED
+   STORED tensor (pre-activation): level 5 = the bottleneck m (conv 27's output, C = cg = 192), level 3 = d_3 (conv 33's output,
+   C = cd = 128). A tap gradient has the tap's shape, is dL/d(stored value), is OVERWRITTEN whole by the call that takes it (zeros
+   where the loss has no gradient) and is already multiplied by the balancer's scale; the backbone adds it to its own gradient of
+   that tensor before the one stochastic rounding. With gpu >= 0 every tap, mask, logit and gradient pointer is a device pointer of
+   that GPU (the caller's current device); index lists, boxes and tokens are always host arrays.
+
+   Heads (fp32 masters, not part of the backbone), global and dense alike:
+     x -> W1 x + b1 -> gelu -> W2 . + b2 -> gelu -> W3 . + b3 = y -> z = y / |y| -> logits l_k = z . (V_k / |V_k|)
+   x: the global token (the mean of the bottleneck over the non-masked cells of a crop's box) or one d_3 cell; widths
+   c -> hid -> hid -> emb, K prototypes (V: weight-normed, gain fixed at 1). The teacher's heads are the EMA of the student's.
+   Flat parameters: the global head then the dense head, each W1[hid][c], b1[hid], W2[hid][hid], b2[hid], W3[emb][hid], b3[emb], V[K][emb].
+
+   One optimiser step (the student loss is separable per arena once the teacher's targets exist: no gradient cache):
+     ssl_begin(step, npair, nkoleo)
+     per teacher arena:   ssl_teacher_global(...), ssl_teacher_dense(...)
+     ssl_teacher_end()    global targets softmax((l - centre) / tt) (DINO centring); dense targets by Sinkhorn-Knopp over all rows
+                          of the step plus, once it is full and from step dq_from on, the queue of earlier steps' teacher rows
+     per student arena, between the backbone's forward and backward:  ssl_student_global(...), ssl_student_dense(...), ssl_mgm(...)
+     ssl_apply()          the heads' own optimiser step, the heads' teacher EMA, the centre, the KoLeo and dense queues
+   Losses:
+     DINO   sum over (student token, teacher slot) pairs of -sum_k q_k log softmax(l / ts)_k, divided by npair
+     KoLeo  -log(d + 1e-8), d the distance of a token's unit embedding z to its nearest neighbour among the queue (the last `queue`
+            embeddings of earlier steps, detached) and the call's tokens of other places; mean over nkoleo tokens, weight w_koleo.
+            It enters the backbone through the same tap as DINO, so the two share one balancer slot and keep upstream's 1 : 0.1
+     iBOT   -sum_k Q[row]_k log softmax(l / ts)_k per dense token, divided by the rows of the step
+     MGM    cross-entropy of 16 grey bins (target >> 4) at the SSL-masked voxels of a window, mean over those voxels
+   Balancer: each loss's gradient is rescaled where it enters the backbone to RMS 1 over that tensor's elements, its mean square
+   tracked by a bias-corrected EMA (0.99, Adam's beta2: no new constant). The heads' own parameter gradient is not rescaled.
+   Optimiser of the heads: their own instance of opt.h / gopt.h, every tensor an Adam segment (ssl_head.c says why). */
+#include <stddef.h>
+#include <stdint.h>
+#include "ckpt.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_NL = 8 };   /* balancer slots; 3 .. 7 are free for the target losses */
+enum { SSL_BINS = 16 };                                /* grey bins of the MGM row group */
+
+/* "U" upstream's value, "D" derived, "M" to be measured (docs/SSL.md): the M values are the spec's starting values */
+typedef struct {
+    int cg, cd;            /* tap widths: 192 (bottleneck), 128 (d_3) */
+    int hid, emb;          /* 2048, 256 (U) */
+    int kg, kd;            /* prototypes: 4096 global, 8192 dense (D, M by usage entropy) */
+    int max_slot;          /* capacity of a step: teacher global tokens (slots) */
+    int max_tok;           /*   student global tokens of one call */
+    int max_row;           /*   dense teacher rows of a step = dense student tokens (16,384: D) */
+    int queue;             /* KoLeo queue length: 256 */
+    int sk_iters;          /* Sinkhorn-Knopp iterations: 3 (U); 0: a plain softmax (ablation) */
+    int dq;                /* dense Sinkhorn queue: the teacher's unit embeddings of the last dq dense rows join Sinkhorn as further
+                              rows (scored against the current prototypes, targets taken for the current rows only): 16,384
+                              (docs/SSL.md, changes 1; SwAV's small-batch device); 0: none. Device: a multiple of 16 up to 65,535 */
+    int dq_from;           /* the queue is used from this step on, and only once full: 5,000 */
+    int tt_steps;          /* teacher temperature tt0 -> tt1 over this many steps: 37,500 (U) */
+    float ts, tt0, tt1;    /* student temperature 0.1; teacher 0.04 -> 0.07 (U) */
+    float centre;          /* EMA of the global teacher logits: 0.9 (DINO v1); < 0: no centring (ablation) */
+    float ema;             /* teacher EMA of the heads: 0.994 (U; M by the agreement curve) */
+    float w_koleo;         /* 0.1 (U), relative to DINO inside the global slot */
+    int opt;               /* the heads' optimiser kind (opt.h): 0 */
+    float lr;              /* its step size (kind 0) or first step (kind 2): 1e-3, opt.h's default */
+    int balance;           /* 1; 0: every scale is 1 (the gradient tests) */
+} ssl_cfg;
+ssl_cfg ssl_defaults(void);
+
+/* a student global-head token: the level-5 cells {z0, y0, x0, dz, dy, dx} of one crop in the arena; the teacher slots it is scored
+   against (-1: none; a global crop: the other view's slot, a local crop: both); its source place (KoLeo never pairs two tokens of
+   one place); koleo: 1 for a global crop (U applies KoLeo to global crops only) */
+typedef struct { int box[6], tgt[2], place, koleo; } ssl_tok;
+
+typedef struct ssl ssl;
+ssl   *ssl_open(const ssl_cfg *, int gpu, uint64_t seed);   /* gpu < 0: the CPU reference (double arithmetic on the fp32 masters) */
+void   ssl_close(ssl *);
+size_t ssl_bytes(const ssl_cfg *);                          /* device bytes of ssl_open(gpu >= 0) */
+
+void   ssl_begin(ssl *, uint64_t step, int npair, int nkoleo);
+/* nb crops of a teacher arena: their global tokens go to slots slot0 .. slot0 + nb - 1. mk5: the level-5 skip mask (a byte per cell,
+   non-zero = masked) or nullptr; n5: the level-5 grid */
+void   ssl_teacher_global(ssl *, const float *tap5, const uint8_t *mk5, const int n5[3], const int (*box)[6], int nb, int slot0);
+/* n d_3 cells (linear indices on the level-3 grid of this arena) of the teacher become dense rows row0 .. row0 + n - 1 */
+void   ssl_teacher_dense(ssl *, const float *tap3, const int32_t *cell, int n, int row0);
+void   ssl_teacher_end(ssl *);
+/* returns DINO + w_koleo KoLeo of this call's tokens (already divided by npair / nkoleo); gtap5 [V5][cg] is overwritten */
+double ssl_student_global(ssl *, const float *tap5, const uint8_t *mk5, const int n5[3], const ssl_tok *tok, int nt, float *gtap5);
+/* n masked d_3 cells of a student arena, cell[i] scored against the teacher's dense row row[i] (the same physical place in the other
+   view); returns iBOT of these tokens (divided by the rows of the step); gtap3 [V3][cd] is overwritten. Cells are distinct */
+double ssl_student_dense(ssl *, const float *tap3, size_t V3, const int32_t *cell, const int32_t *row, int n, float *gtap3);
+/* MGM: lg = the 16 grey rows of the full-resolution logits, planes [16][V]; target = the undegraded window (0 = no data: no loss);
+   mask non-zero = SSL-masked voxel. g [16][V] = dL/dlg (may be lg itself). scale nullptr: g is multiplied by the balancer's scale;
+   else g is left unscaled and *scale is that scale (for a caller that packs several row groups in one pass). Needs no head and no
+   teacher: it works with every other loss switched off */
+double ssl_mgm(ssl *, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale);
+/* fp32 gradient planes g [K][V] of the head's first K <= 32 rows, row k times scale[k] (the row groups' balancer scales), -> the MX4
+   logit gradient gz (32 channels, rows >= K zero; ref.h's layout), exact stochastic rounding with seed, key v 4 + word: what
+   elem.h's setloss writes for the class-set loss, for a head whose losses come as fp32 planes (MGM, the target row groups) */
+void   ssl_gz_pack(ssl *, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz);
+int    ssl_apply(ssl *);                                    /* 0: a non-finite head gradient, nothing changed */
+
+/* the balancer's scale of loss `slot` for a gradient of sum of squares sumsq over nelem elements (updates its EMA); also for the
+   target losses' slots */
+float  ssl_balance(ssl *, int slot, double sumsq, size_t nelem);
+
+/* Monitors (docs/SSL.md 6), read by the trainer every 100 steps; the usage and agreement counters restart at each read */
+typedef struct {
+    double emb_std;        /* mean per-dimension standard deviation of the queue's unit embeddings x sqrt(emb): 1 = isotropic */
+    double ent_g, ent_d;   /* entropy of the prototype usage (argmax of the raw teacher logits) since the last read, in nats */
+    double ent_g_max, ent_d_max;   /* log min(K, samples): what the entropy can reach */
+    long   n_g, n_d;
+    double agree;          /* student argmax = target argmax, share of the dense tokens since the last read */
+    double koleo_nn;       /* mean nearest-neighbour distance of the KoLeo tokens since the last read */
+    double rms[SSL_NL];    /* each loss's last raw gradient RMS at its entry tensor (before the balancer) */
+    double loss[4];        /* the last step's DINO, KoLeo, iBOT, MGM */
+    int    trip;           /* bit 0: emb_std < 0.1; 1 / 2: ent_g / ent_d below half its maximum; 3: agreement above 0.95 (fingerprints) */
+} ssl_mon;
+void   ssl_monitor(ssl *, ssl_mon *);
+
+void   ssl_save(ssl *, ckpt *);          /* tensors ssl_p, ssl_t, ssl_opt, ssl_state */
+void   ssl_load(ssl *, const ckpt *);
+/* the host's copies (downloaded from the device first): masters, teacher, the gradient sum since ssl_begin; np values each */
+size_t ssl_np(const ssl *);
+float *ssl_params(ssl *);
+float *ssl_teacher(ssl *);
+const float *ssl_grads(ssl *);
+void   ssl_sync(ssl *);                  /* host masters, teacher and dense queue -> device (after writing through ssl_params / ssl_teacher
+                                            or into the dense queue, ssl_head_k.h's dqz, dqn, dqpos) */
+/* the unit embeddings z [n][emb] of n head inputs x [n][c] (head 0: global tokens, c = cg; 1: d_3 cells, c = cd) under the
+   student's (teacher 0) or the teacher's weights; host arrays on both paths. For probes and the tests */
+void   ssl_embed(ssl *, int head, int teacher, const float *x, int n, float *z);
+/* the dense targets Q [rows][kd] of the step (after ssl_teacher_end), copied to the host: the tests' view of Sinkhorn */
+int    ssl_targets(ssl *, float *q);
+#ifdef __cplusplus
+}
+#endif

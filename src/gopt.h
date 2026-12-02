@@ -20,6 +20,9 @@ size_t gopt_state(const gopt *, void *buf);            /* opt_state's bytes (dow
 void   gopt_restore(gopt *, const void *buf, size_t n);
 /* kind 2 after the last step: DoG's eta / eta0, the online kappa, autocool's factor (else 1, 1, 1); returns the steps taken */
 long   gopt_ctl(const gopt *, double *eta, double *kappa, double *cool);
+/* gopt.cu's tensor-core product for other device code: C (M x N) = al L R + be D (D nullptr: none), L M x K row-major, R K x N, or
+   with tr N x K (C = L R^T). M, N, K multiples of 16 up to 65535, arrays 16-byte aligned; fp16 operands, fp32 accumulation */
+void   gopt_mm(const float *L, const float *R, const float *D, float *C, int M, int N, int K, int tr, float al, float be);
 #ifdef __cplusplus
 }
 #endif

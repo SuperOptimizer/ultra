@@ -1,0 +1,809 @@
+/* Tests of the self-distillation heads (ssl_head.h). CPU reference: sslgrad (every loss against a float64 numerical gradient),
+   sslsk (Sinkhorn's sums), sslq (the dense Sinkhorn queue), sslbal (the balancer), sslrun (a small synthetic run: two views converge, the monitors stay healthy; a
+   collapsed configuration is flagged), sslckpt. Device: gssl (parity with the reference), gsslfull (the spec's sizes: memory, time). */
+#include "ssl_head_k.h"
+#include "ultra.h"
+#include "fp.h"
+#include "ref.h"
+#include <cuda_runtime_api.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define CHECK(c, ...) do { if (!(c)) { printf("  FAIL: " __VA_ARGS__); printf("\n"); bad++; } } while (0)
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+static uint64_t rs;
+static double ur(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (double)(rs >> 11) * 0x1p-53 - 0.5; }
+static double gr(void) { double a = 0; for (int i = 0; i < 12; i++) a += ur(); return a; }   /* about N(0, 1) */
+
+static void *dnew(size_t bytes) { void *p; GPU_CK(cudaMalloc(&p, bytes)); return p; }
+static void *dput(const void *h, size_t bytes) { void *p = dnew(bytes); gpu_up(p, h, bytes); return p; }
+static ssl_cfg small(void)
+{
+    ssl_cfg c = ssl_defaults();
+    c.cg = 32; c.cd = 16; c.hid = 48; c.emb = 16; c.kg = 32; c.kd = 48;
+    c.max_slot = 8; c.max_tok = 8; c.max_row = 64; c.queue = 8; c.balance = 0; c.dq = 0;
+    return c;
+}
+/* one synthetic step's inputs: a level-5 grid 2 x 2 x 4 with two masked cells, a level-3 grid 8 x 8 x 16, student and teacher taps,
+   four student tokens (two global crops of place 0, a local crop scored against both, a global crop of another place with no
+   teacher target), NR dense tokens */
+enum { NR = 40, V5 = 16, V3 = 1024, NTOK = 4 };
+typedef struct {
+    int n5[3], C5, C3;
+    float *tap5, *tap3, *ttap5, *ttap3, *g5, *g3;
+    uint8_t mk5[V5];
+    int box[2][6];
+    ssl_tok tok[NTOK];
+    int32_t cell[NR], tcell[NR], row[NR];
+} scene;
+static scene scene_new(const ssl_cfg *c, uint64_t seed, double amp)
+{
+    scene q = {.n5 = {2, 2, 4}, .C5 = c->cg, .C3 = c->cd, .box = {{0, 0, 0, 2, 2, 2}, {0, 0, 2, 2, 2, 2}}};
+    rs = seed;
+    q.tap5 = malloc(V5 * q.C5 * 4); q.ttap5 = malloc(V5 * q.C5 * 4); q.g5 = malloc(V5 * q.C5 * 4);
+    q.tap3 = malloc(V3 * q.C3 * 4); q.ttap3 = malloc(V3 * q.C3 * 4); q.g3 = malloc(V3 * q.C3 * 4);
+    for (int i = 0; i < V5 * q.C5; i++) { q.tap5[i] = (float)(amp * gr()); q.ttap5[i] = (float)(amp * gr()); }
+    for (int i = 0; i < V3 * q.C3; i++) { q.tap3[i] = (float)(amp * gr()); q.ttap3[i] = (float)(amp * gr()); }
+    memset(q.mk5, 0, V5);
+    q.mk5[1] = q.mk5[14] = 1;
+    for (int v = 0; v < V5; v++) if (q.mk5[v]) for (int k = 0; k < q.C5; k++) q.tap5[v * q.C5 + k] = q.ttap5[v * q.C5 + k] = 0;
+    q.tok[0] = (ssl_tok){{0, 0, 0, 2, 2, 2}, {1, -1}, 0, 1};
+    q.tok[1] = (ssl_tok){{0, 0, 2, 2, 2, 2}, {0, -1}, 0, 1};
+    q.tok[2] = (ssl_tok){{1, 0, 0, 1, 1, 2}, {0, 1}, 0, 0};
+    q.tok[3] = (ssl_tok){{0, 1, 2, 1, 1, 1}, {-1, -1}, 1, 1};
+    for (int i = 0; i < NR; i++) {   /* distinct cells: a stride coprime with V3 */
+        q.cell[i] = (int32_t)((17 + 389 * i) % V3);
+        q.tcell[i] = (int32_t)((5 + 523 * i) % V3);
+        q.row[i] = (i * 7 + 3) % NR;
+    }
+    return q;
+}
+static void scene_free(scene *q) { free(q->tap5); free(q->tap3); free(q->ttap5); free(q->ttap3); free(q->g5); free(q->g3); }
+static void fill_queue(ssl *s, uint64_t seed, int n)
+{
+    rs = seed;
+    for (int i = 0; i < n; i++) {
+        double q = 0, v[1024];
+        for (int e = 0; e < s->c.emb; e++) { v[e] = gr(); q += v[e] * v[e]; }
+        for (int e = 0; e < s->c.emb; e++) s->queue[(size_t)i * s->c.emb + e] = (float)(v[e] / sqrt(q));
+    }
+    s->qn = n; s->qpos = n % s->c.queue;
+}
+/* the teacher phase and one student call on host arrays (the CPU reference): what 0 the global head, 1 the dense head */
+static double step_host(ssl *s, scene *q, int what, int npair, int nkoleo)
+{
+    ssl_begin(s, 1000, npair, nkoleo);
+    ssl_teacher_global(s, q->ttap5, q->mk5, q->n5, q->box, 2, 0);
+    ssl_teacher_dense(s, q->ttap3, q->tcell, NR, 0);
+    ssl_teacher_end(s);
+    return what ? ssl_student_dense(s, q->tap3, V3, q->cell, q->row, NR, q->g3) : ssl_student_global(s, q->tap5, q->mk5, q->n5, q->tok, NTOK, q->g5);
+}
+/* central differences of f over x[idx] against the analytic gradient ana(idx); returns the worst |num - ana| / max(|num|, |ana|, floor),
+   floor at least 1e-3 of the largest analytic entry of the batch (an entry far below its neighbours is judged on their scale: the
+   difference quotient's own error is relative to the function's curvature, not to that entry) */
+typedef struct { ssl *s; scene *q; int what, npair, nkoleo; } fctx;
+static double f_step(void *c) { fctx *f = c; return step_host(f->s, f->q, f->what, f->npair, f->nkoleo); }
+static double numgrad(double (*f)(void *), void *ctx, float *x, const float *ana, const size_t *idx, int n, double floor_, double *gmax)
+{
+    double worst = 0;
+    for (int j = 0; j < n; j++) floor_ = fmax(floor_, 1e-3 * fabs((double)ana[j]));
+    for (int j = 0; j < n; j++) {
+        const size_t i = idx[j];
+        const float x0 = x[i];
+        const double h = 2e-3 * fmax(fabs((double)x0), 0.05);
+        x[i] = (float)((double)x0 + h);
+        const double xp = (double)x[i], lp = f(ctx);
+        x[i] = (float)((double)x0 - h);
+        const double xm = (double)x[i], lm = f(ctx);
+        x[i] = x0;
+        const double num = (lp - lm) / (xp - xm), a = (double)ana[j], e = fabs(num - a) / fmax(fmax(fabs(num), fabs(a)), floor_);
+        if (e > worst) worst = e;
+        *gmax = fmax(*gmax, fabs(a));
+    }
+    return worst;
+}
+
+static int test_sslgrad(void)
+{
+    int bad = 0;
+    static const char *nm[3] = {"DINO", "KoLeo", "DINO + KoLeo"};
+    static const char *tn[SSL_NT] = {"W1", "b1", "W2", "b2", "W3", "b3", "V"};
+    enum { PER = 10, NT5 = 60, NT3 = 80 };
+    for (int var = 0; var < 4; var++) {   /* 0 DINO, 1 KoLeo, 2 both (global head); 3 iBOT (dense head) */
+        ssl_cfg c = small();
+        if (var == 0) c.w_koleo = 0;
+        ssl *s = ssl_open(&c, -1, 11 + var);
+        scene q = scene_new(&c, 77 + var, 1.0);
+        fill_queue(s, 5, 5);
+        for (size_t i = 0; i < s->np; i++) s->t[i] = s->p[i] + (float)(0.01 * ur());   /* a teacher that is not the student */
+        /* weights at init are 0.02: make every layer matter (and gelu curved) */
+        rs = 99;
+        for (size_t i = 0; i < s->np; i++) s->p[i] = (float)((double)s->p[i] * 8 + 0.02 * ur());
+        if (var == 1) for (int i = 0; i < NTOK; i++) q.tok[i].tgt[0] = q.tok[i].tgt[1] = -1;
+        const int what = var == 3, npair = var == 1 ? 0 : 4, nkoleo = var == 0 || var == 3 ? 0 : 3;
+        fctx f = {s, &q, what, npair, nkoleo};
+        const double loss = f_step(&f);
+        float *G = malloc(s->np * 4), *gt = malloc((what ? V3 * c.cd : V5 * c.cg) * 4);
+        memcpy(G, s->g, s->np * 4);
+        memcpy(gt, what ? q.g3 : q.g5, (what ? V3 * c.cd : V5 * c.cg) * 4);
+        size_t o[SSL_NT + 1], idx[128];
+        float ana[128];
+        double worst = 0, gmax = 0, wt[SSL_NT];
+        ssl_lay(&c, what, o);
+        rs = 1234 + var;
+        for (int t = 0; t < SSL_NT; t++) {
+            for (int j = 0; j < PER; j++) { idx[j] = o[t] + (size_t)((ur() + 0.5) * (double)(o[t + 1] - o[t])); ana[j] = G[idx[j]]; }
+            wt[t] = numgrad(f_step, &f, s->p, ana, idx, PER, 1e-7, &gmax);
+            worst = fmax(worst, wt[t]);
+        }
+        /* the other head's parameters get no gradient from this loss */
+        ssl_lay(&c, !what, o);
+        double other = 0;
+        for (size_t i = o[0]; i < o[SSL_NT]; i++) other = fmax(other, fabs((double)G[i]));
+        /* the tap: sampled cells (masked cells and cells outside every token must be exactly zero) */
+        const int nt = what ? NT3 : NT5, C = what ? c.cd : c.cg;
+        float *tap = what ? q.tap3 : q.tap5;
+        for (int j = 0; j < nt; j++) {
+            const size_t v = what ? (j < 60 ? (size_t)q.cell[j % NR] : (size_t)((ur() + 0.5) * V3)) : (size_t)(j % V5);
+            idx[j] = v * C + (size_t)((ur() + 0.5) * C);
+            ana[j] = gt[idx[j]];
+        }
+        double gm2 = 0;
+        const double wtap = numgrad(f_step, &f, tap, ana, idx, nt, 1e-7, &gm2);
+        double zero = 0;
+        if (!what) for (int v = 0; v < V5; v++) if (q.mk5[v]) for (int k = 0; k < C; k++) zero = fmax(zero, fabs((double)gt[v * C + k]));
+        printf("  %-12s loss %.6f: parameters %.1e (", what ? "iBOT" : nm[var], loss, worst);
+        for (int t = 0; t < SSL_NT; t++) printf("%s %.0e%s", tn[t], wt[t], t < SSL_NT - 1 ? ", " : "");
+        printf("; largest |g| %.1e), tap %.1e (largest |g| %.1e), other head %.1e, masked cells %.1e\n", gmax, wtap, gm2, other, zero);
+        CHECK(fp_lt(worst, 2e-4) && fp_lt(wtap, 2e-4), "%s: the analytic gradient is off the numerical one", what ? "iBOT" : nm[var]);
+        CHECK(gmax > 1e-6 && gm2 > 1e-6, "%s: the gradient is zero", what ? "iBOT" : nm[var]);
+        CHECK(other == 0 && zero == 0, "%s: gradient where there is none", what ? "iBOT" : nm[var]);
+        free(G); free(gt);
+        scene_free(&q);
+        ssl_close(s);
+    }
+    /* MGM: 16 planes of V voxels; the same gradient in place; plain descent on the logits fits the bins (it needs nothing else) */
+    {
+        enum { V = 96 };
+        ssl_cfg c = small();
+        ssl *s = ssl_open(&c, -1, 3);
+        static float lg[SSL_BINS * V], g[SSL_BINS * V], g2[SSL_BINS * V];
+        static uint8_t tg[V], mk[V];
+        rs = 31;
+        size_t nm_ = 0;
+        for (int v = 0; v < V; v++) { tg[v] = v % 11 ? (uint8_t)(1 + (int)((ur() + 0.5) * 254)) : 0; mk[v] = v % 3 != 0; nm_ += mk[v] && tg[v]; }
+        for (int i = 0; i < SSL_BINS * V; i++) lg[i] = (float)(2 * gr());
+        const double loss = ssl_mgm(s, lg, tg, mk, V, g, nullptr);
+        double worst = 0, gmax = 0, zero = 0;
+        for (int i = 0; i < SSL_BINS * V; i++) {
+            const int v = i % V;
+            if (!(mk[v] && tg[v])) { zero = fmax(zero, fabs((double)g[i])); continue; }
+            const float x0 = lg[i];
+            lg[i] = x0 + 1e-2f; const double xp = (double)lg[i], lp = ssl_mgm(s, lg, tg, mk, V, g2, nullptr);
+            lg[i] = x0 - 1e-2f; const double xm = (double)lg[i], lm = ssl_mgm(s, lg, tg, mk, V, g2, nullptr);
+            lg[i] = x0;
+            const double num = (lp - lm) / (xp - xm);
+            worst = fmax(worst, fabs(num - (double)g[i]) / fmax(fmax(fabs(num), fabs((double)g[i])), 1e-7));
+            gmax = fmax(gmax, fabs((double)g[i]));
+        }
+        memcpy(g2, lg, sizeof lg);
+        ssl_mgm(s, g2, tg, mk, V, g2, nullptr);
+        const int same = !memcmp(g, g2, sizeof g);
+        double l1 = loss;
+        for (int it = 0; it < 300; it++) {
+            l1 = ssl_mgm(s, lg, tg, mk, V, g, nullptr);
+            for (int i = 0; i < SSL_BINS * V; i++) lg[i] -= (float)(0.5 * (double)nm_) * g[i];
+        }
+        int wrong = 0;
+        for (int v = 0; v < V; v++) {
+            if (!(mk[v] && tg[v])) continue;
+            int am = 0;
+            for (int k = 0; k < SSL_BINS; k++) if (lg[k * V + v] > lg[am * V + v]) am = k;
+            wrong += am != tg[v] >> 4;
+        }
+        printf("  %-12s loss %.6f over %zu masked voxels of %d: logits %.1e (largest |g| %.1e), elsewhere %.1e, in place %s; alone, 300 descent steps on the logits: loss %.4f, %d wrong bins\n",
+               "MGM", loss, nm_, (int)V, worst, gmax, zero, same ? "identical" : "DIFFERS", l1, wrong);
+        CHECK(fp_lt(worst, 2e-4) && zero == 0 && same, "MGM: gradient off");
+        CHECK(fp_lt(l1, 0.02) && !wrong, "MGM alone does not fit its targets");
+        ssl_close(s);
+    }
+    return bad;
+}
+ULTRA_TEST(sslgrad);
+
+/* Sinkhorn-Knopp: every token's target sums to 1 after any number of iterations (the last half-step normalises the tokens); the
+   prototypes' masses move toward N / K with every iteration and reach it after many. The teacher here is a hard case (40 tokens,
+   peaked logits): upstream's 3 iterations leave the masses well short of equal, which is the algorithm, not an error */
+static void sksums(const float *Q, int N, int K, double *row, double *col)
+{
+    *row = *col = 0;
+    for (int i = 0; i < N; i++) { double a = 0; for (int k = 0; k < K; k++) a += (double)Q[(size_t)i * K + k]; *row = fmax(*row, fabs(a - 1)); }
+    for (int k = 0; k < K; k++) { double a = 0; for (int i = 0; i < N; i++) a += (double)Q[(size_t)i * K + k]; *col = fmax(*col, fabs(a * K / N - 1)); }
+}
+static int test_sslsk(void)
+{
+    int bad = 0;
+    const int its[4] = {0, 1, 3, 40};
+    double col[4], row[4];
+    for (int v = 0; v < 4; v++) {
+        ssl_cfg c = small();
+        c.kd = 16; c.sk_iters = its[v];
+        ssl *s = ssl_open(&c, -1, 21);
+        scene q = scene_new(&c, 9, 1.0);
+        rs = 3;
+        for (size_t i = 0; i < s->np; i++) s->t[i] = (float)((double)s->p[i] * 8);   /* a teacher with opinions */
+        step_host(s, &q, 1, 0, 0);
+        float *Q = malloc((size_t)NR * c.kd * 4);
+        const int n = ssl_targets(s, Q);
+        CHECK(n == NR, "ssl_targets returned %d rows", n);
+        sksums(Q, NR, c.kd, &row[v], &col[v]);
+        free(Q);
+        scene_free(&q);
+        ssl_close(s);
+    }
+    printf("  %d tokens, 16 prototypes: worst |token sum - 1| / worst |prototype mass x K / N - 1| after 0, 1, 3, 40 iterations: %.1e / %.2f, %.1e / %.3f, %.1e / %.4f, %.1e / %.1e\n",
+           (int)NR, row[0], col[0], row[1], col[1], row[2], col[2], row[3], col[3]);
+    for (int v = 0; v < 4; v++) CHECK(fp_lt(row[v], 1e-5), "a token's target does not sum to 1 (%d iterations: %.1e)", its[v], row[v]);
+    CHECK(col[0] > col[1] && col[1] > col[2] && col[2] > col[3] && fp_lt(col[3], 1e-3), "the prototype masses are not equalised (3 iterations: %.3f, 40: %.1e)", col[2], col[3]);
+    return bad;
+}
+ULTRA_TEST(sslsk);
+
+/* the dense Sinkhorn queue (docs/SSL.md, changes 1). (1) Off until full and until step dq_from: the targets are bit for bit those of
+   heads without a queue; on: they differ, and every token still sums to 1. (2) An exact case: a queue holding copies of the step's
+   own teacher embeddings leaves Sinkhorn's targets unchanged (with every row present m times, the scaling vectors are those of
+   one copy, v / m and u, and Q = m N u E v / m), whatever the iterations */
+static void tstep(ssl *s, scene *q, uint64_t t, float *Q)
+{
+    ssl_begin(s, t, 0, 0);
+    ssl_teacher_dense(s, q->ttap3, q->tcell, NR, 0);
+    ssl_teacher_end(s);
+    ssl_targets(s, Q);
+    ssl_student_dense(s, q->tap3, V3, q->cell, q->row, NR, q->g3);
+    ssl_apply(s);
+}
+static int test_sslq(void)
+{
+    int bad = 0;
+    ssl_cfg c = small(), c0;
+    c.kd = 16; c.dq = 80; c.dq_from = 3; c0 = c; c0.dq = 0;
+    ssl *a = ssl_open(&c, -1, 21), *b = ssl_open(&c0, -1, 21);
+    scene q = scene_new(&c, 9, 1.0);
+    float *Qa = malloc((size_t)NR * c.kd * 4), *Qb = malloc((size_t)NR * c.kd * 4);
+    int same[6], dqn[6];
+    double row = 0, col;
+    for (int t = 0; t < 6; t++) {
+        tstep(a, &q, (uint64_t)t, Qa); tstep(b, &q, (uint64_t)t, Qb);
+        same[t] = !memcmp(Qa, Qb, (size_t)NR * c.kd * 4);
+        dqn[t] = a->dqn;
+        if (t >= 3) { double r; sksums(Qa, NR, c.kd, &r, &col); row = fmax(row, r); }
+    }
+    printf("  queue of %d rows, %d rows a step, used from step 3: rows in the queue after steps 0..5: %d %d %d %d %d %d; targets equal to no queue's: %d %d %d %d %d %d; worst |token sum - 1| with the queue %.1e\n",
+           c.dq, (int)NR, dqn[0], dqn[1], dqn[2], dqn[3], dqn[4], dqn[5], same[0], same[1], same[2], same[3], same[4], same[5], row);
+    CHECK(same[0] && same[1] && same[2] && !same[3] && !same[4] && !same[5], "the queue is used before it is full and before dq_from, or not after");
+    CHECK(dqn[0] == NR && dqn[1] == 80 && a->dqpos == (6 * NR) % 80, "the ring's count or position is off");
+    CHECK(fp_lt(row, 1e-5), "a token's target does not sum to 1 with the queue (%.1e)", row);
+    ssl_close(a); ssl_close(b);
+    /* (2) duplicates */
+    double worst = 0;
+    for (int its = 1; its <= 40; its *= 40) {
+        c.dq_from = 0; c.sk_iters = its; c0 = c; c0.dq = 0;
+        a = ssl_open(&c, -1, 5); b = ssl_open(&c0, -1, 5);
+        for (size_t i = 0; i < a->np; i++) a->t[i] = b->t[i] = (float)((double)a->p[i] * 8);
+        float *x = malloc((size_t)NR * c.cd * 4), *z = malloc((size_t)NR * c.emb * 4);
+        for (int i = 0; i < NR; i++) memcpy(x + (size_t)i * c.cd, q.ttap3 + (size_t)q.tcell[i] * c.cd, (size_t)c.cd * 4);
+        ssl_embed(a, 1, 1, x, NR, z);
+        for (int m = 0; m < 2; m++) memcpy(a->dqz + (size_t)m * NR * c.emb, z, (size_t)NR * c.emb * 4);
+        a->dqn = 80; a->dqpos = 0;
+        ssl_begin(a, 1, 0, 0); ssl_teacher_dense(a, q.ttap3, q.tcell, NR, 0); ssl_teacher_end(a); ssl_targets(a, Qa);
+        ssl_begin(b, 1, 0, 0); ssl_teacher_dense(b, q.ttap3, q.tcell, NR, 0); ssl_teacher_end(b); ssl_targets(b, Qb);
+        for (size_t i = 0; i < (size_t)NR * c.kd; i++) worst = fmax(worst, fabs((double)Qa[i] - Qb[i]));
+        free(x); free(z);
+        ssl_close(a); ssl_close(b);
+    }
+    printf("  a queue of two copies of the step's own teacher embeddings, 1 and 40 iterations: worst |target - target without queue| %.1e\n", worst);
+    CHECK(fp_lt(worst, 1e-5), "the queue's Sinkhorn is not the plain one on duplicated rows (%.1e)", worst);
+    free(Qa); free(Qb);
+    scene_free(&q);
+    return bad;
+}
+ULTRA_TEST(sslq);
+
+static double rms(const float *g, size_t n) { double a = 0; for (size_t i = 0; i < n; i++) a += (double)g[i] * g[i]; return sqrt(a / (double)n); }
+/* the balancer: the three losses leave at RMS 1 over their entry tensors whatever their raw size (first step, and steady); a raw
+   gradient that drifts and jitters is followed */
+static int test_sslbal(void)
+{
+    int bad = 0;
+    enum { V = 96 };
+    ssl_cfg c = small();
+    c.balance = 1;
+    ssl *s = ssl_open(&c, -1, 4);
+    scene q = scene_new(&c, 13, 1.0);
+    fill_queue(s, 5, 5);
+    static float lg[SSL_BINS * V], g[SSL_BINS * V];
+    static uint8_t tg[V], mk[V];
+    rs = 8;
+    for (int v = 0; v < V; v++) { tg[v] = (uint8_t)(1 + (int)((ur() + 0.5) * 254)); mk[v] = v % 2; }
+    for (int i = 0; i < SSL_BINS * V; i++) lg[i] = (float)gr();
+    double r[3] = {0, 0, 0}, raw[3], worst = 0;
+    for (int it = 0; it < 4; it++) {
+        step_host(s, &q, 0, 4, 3);
+        r[0] = rms(q.g5, V5 * c.cg);
+        step_host(s, &q, 1, 4, 3);
+        r[1] = rms(q.g3, V3 * c.cd);
+        float sc;
+        ssl_mgm(s, lg, tg, mk, V, g, &sc);
+        r[2] = rms(g, SSL_BINS * V) * (double)sc;
+        for (int k = 0; k < 3; k++) worst = fmax(worst, fabs(r[k] - 1));
+        if (!it) for (int k = 0; k < 3; k++) raw[k] = s->brms[k];
+    }
+    printf("  raw gradient RMS at the entry tensors: global %.2e, dense %.2e, MGM %.2e; balanced: %.6f, %.6f, %.6f (worst |rms - 1| over 4 steps %.1e)\n",
+           raw[0], raw[1], raw[2], r[0], r[1], r[2], worst);
+    CHECK(fp_lt(worst, 1e-4), "the balanced gradients do not have equal RMS");
+    /* three losses whose raw mean squares differ by 10^7, jitter by +-20 % and drift by x 3 over 600 steps */
+    double lo = DBL_MAX, hi = 0;
+    const double base[3] = {1e-4, 3, 2e3};
+    for (int t = 0; t < 600; t++)
+        for (int k = 0; k < 3; k++) {
+            const double rr = base[k] * pow(3, t / 600.0) * (1 + 0.4 * ur());
+            const double out = rr * (double)ssl_balance(s, 3 + k, rr * rr * 1000, 1000);
+            if (t >= 100) { lo = fmin(lo, out); hi = fmax(hi, out); }
+        }
+    printf("  three synthetic losses, raw RMS 1e-4, 3, 2e3 (+-20 %% jitter, x 3 drift over 600 steps; the EMA's memory is 100): balanced RMS within %.3f .. %.3f\n", lo, hi);
+    CHECK(lo > 0.7 && hi < 1.6, "the balancer does not follow");
+    scene_free(&q);
+    ssl_close(s);
+    return bad;
+}
+ULTRA_TEST(sslbal);
+
+/* ---- a small synthetic run. The "backbone" is two linear maps (trained here by Adam on the tap gradients the heads return, its
+   teacher their EMA): a place has a content vector (its global token) and NC cell contents, a view adds its own nuisance vector
+   ("look") of the same power to every input. Two views of a place share content only, so the objective is met by embeddings that
+   drop the nuisance: the student's embedding of one view and the teacher's of the other converge, while different places stay
+   apart. ---- */
+enum { RD = 16, RC = 8, PB = 4, NC = 16, EV = 24 };
+typedef struct { ssl_cfg c; float *B[2], *T[2], *m[2], *v[2], *g[2]; int t; } lbb;
+static void lbb_new(lbb *b, const ssl_cfg *c, uint64_t seed)
+{
+    b->c = *c; b->t = 0;
+    rs = seed;
+    for (int h = 0; h < 2; h++) {
+        const size_t n = (size_t)ssl_cin(c, h) * RD;
+        b->B[h] = malloc(n * 4); b->T[h] = malloc(n * 4); b->m[h] = calloc(n, 4); b->v[h] = calloc(n, 4); b->g[h] = calloc(n, 4);
+        for (size_t i = 0; i < n; i++) b->T[h][i] = b->B[h][i] = (float)(0.25 * gr());
+    }
+}
+static void lbb_free(lbb *b) { for (int h = 0; h < 2; h++) { free(b->B[h]); free(b->T[h]); free(b->m[h]); free(b->v[h]); free(b->g[h]); } }
+static void lbb_fwd(const lbb *b, int h, int teacher, const float *r, int n, float *tap)
+{
+    const int C = ssl_cin(&b->c, h);
+    const float *B = teacher ? b->T[h] : b->B[h];
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < C; c++) {
+            double a = 0;
+            for (int k = 0; k < RD; k++) a += (double)B[c * RD + k] * r[i * RD + k];
+            tap[i * C + c] = (float)a;
+        }
+}
+static void lbb_bwd(lbb *b, int h, const float *r, int n, const float *gtap)
+{
+    const int C = ssl_cin(&b->c, h);
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < C; c++)
+            for (int k = 0; k < RD; k++) b->g[h][c * RD + k] += gtap[i * C + c] * r[i * RD + k];
+}
+static void lbb_step(lbb *b, float lr, float ema)
+{
+    b->t++;
+    const double c1 = 1 / (1 - pow(0.9, b->t)), c2 = 1 / (1 - pow(0.99, b->t));
+    for (int h = 0; h < 2; h++)
+        for (size_t i = 0; i < (size_t)ssl_cin(&b->c, h) * RD; i++) {
+            const float g = b->g[h][i];
+            b->m[h][i] = 0.9f * b->m[h][i] + 0.1f * g;
+            b->v[h][i] = 0.99f * b->v[h][i] + 0.01f * g * g;
+            b->B[h][i] -= lr * (float)((double)b->m[h][i] * c1 / (sqrt((double)b->v[h][i] * c2) + 1e-8));
+            b->T[h][i] = ema * b->T[h][i] + (1.f - ema) * b->B[h][i];
+            b->g[h][i] = 0;
+        }
+}
+/* a place's inputs: r5 [2 views][RD], r3 [2 views][NC][RD] (content | the view's nuisance) */
+static void place(float *r5, float *r3)
+{
+    float u[RC], w[NC][RC];
+    for (int k = 0; k < RC; k++) u[k] = (float)gr();
+    for (int j = 0; j < NC; j++) for (int k = 0; k < RC; k++) w[j][k] = (float)gr();
+    for (int v = 0; v < 2; v++) {
+        float nu[RD - RC];
+        for (int k = 0; k < RD - RC; k++) nu[k] = (float)gr();
+        for (int k = 0; k < RD; k++) r5[v * RD + k] = k < RC ? u[k] : nu[k - RC];
+        for (int j = 0; j < NC; j++) for (int k = 0; k < RD; k++) r3[(v * NC + j) * RD + k] = k < RC ? w[j][k] : nu[k - RC];
+    }
+}
+/* over EV fixed places: the mean cosine of the student's embedding of view 0 and the teacher's of view 1 of the same place, and of
+   different places; head 0 (global tokens) or 1 (dense cells: cell j of one view against cell j of the other / of another place) */
+static void converge(ssl *s, const lbb *b, int h, const float *e5, const float *e3, double *same, double *other)
+{
+    const int C = ssl_cin(&s->c, h), E = s->c.emb, per = h ? NC : 1, n = EV * per;
+    float *x = malloc((size_t)n * C * 4), *zs = malloc((size_t)n * E * 4), *zt = malloc((size_t)n * E * 4);
+    for (int view = 0; view < 2; view++) {
+        for (int p = 0; p < EV; p++) lbb_fwd(b, h, view, h ? e3 + ((size_t)p * 2 + view) * NC * RD : e5 + ((size_t)p * 2 + view) * RD, per, x + (size_t)p * per * C);
+        ssl_embed(s, h, view, x, n, view ? zt : zs);
+    }
+    double a = 0, o = 0;
+    long na = 0, no = 0;
+    for (int i = 0; i < n; i++)
+        for (int j = i % per; j < n; j += per) {   /* the same cell index of every place */
+            double d = 0;
+            for (int e = 0; e < E; e++) d += (double)zs[(size_t)i * E + e] * zt[(size_t)j * E + e];
+            if (i == j) { a += d; na++; } else { o += d; no++; }
+        }
+    *same = a / (double)na; *other = o / (double)no;
+    free(x); free(zs); free(zt);
+}
+/* gpu < 0: the CPU reference. healthy 0: no centring, no Sinkhorn, no KoLeo. Returns the monitors' trip bits of the last read */
+static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
+{
+    ssl_cfg c = ssl_defaults();
+    c.cg = 32; c.cd = 16; c.hid = 64; c.emb = 32; c.kg = 64; c.kd = 64;
+    c.max_slot = 2 * PB; c.max_tok = 8; c.max_row = 2 * PB * NC; c.queue = 64; c.tt_steps = steps / 2;
+    c.dq = 4 * c.max_row; c.dq_from = 100;   /* the dense Sinkhorn queue: four steps' rows, from step 100 */
+    if (!healthy) { c.centre = -1; c.sk_iters = 0; c.w_koleo = 0; c.dq = 0; }
+    ssl *s = ssl_open(&c, gpu, 17);
+    lbb b;
+    lbb_new(&b, &c, 23);
+    static float e5[EV * 2 * RD], e3[EV * 2 * NC * RD], r5[PB * 2 * RD], r3[PB * 2 * NC * RD];
+    float *t5 = malloc(c.cg * 4), *g5 = malloc(c.cg * 4), *t3 = malloc(NC * c.cd * 4), *g3 = malloc(NC * c.cd * 4);
+    float *d5 = t5, *dg5 = g5, *d3 = t3, *dg3 = g3;   /* what the heads are handed: on the device, device copies */
+    if (gpu >= 0) { d5 = dnew(c.cg * 4); dg5 = dnew(c.cg * 4); d3 = dnew(NC * c.cd * 4); dg3 = dnew(NC * c.cd * 4); }
+    rs = 4242;
+    for (int p = 0; p < EV; p++) place(e5 + p * 2 * RD, e3 + p * 2 * NC * RD);
+    const int n5[3] = {1, 1, 1}, box[1][6] = {{0, 0, 0, 1, 1, 1}};
+    int32_t id[NC], row[NC];
+    for (int j = 0; j < NC; j++) id[j] = j;
+    int trip = 0, anytrip = 0;
+    ssl_mon m = {};
+    double sa, so;
+    converge(s, &b, 0, e5, e3, &sa, &so);
+    res[0] = sa - so;
+    converge(s, &b, 1, e5, e3, &sa, &so);
+    res[1] = sa - so;
+    for (int t = 0; t < steps; t++) {
+        for (int p = 0; p < PB; p++) place(r5 + p * 2 * RD, r3 + p * 2 * NC * RD);
+        ssl_begin(s, (uint64_t)t, 2 * PB, 2 * PB);
+        for (int a = 0; a < 2 * PB; a++) {
+            lbb_fwd(&b, 0, 1, r5 + a * RD, 1, t5);
+            if (gpu >= 0) gpu_up(d5, t5, c.cg * 4);
+            ssl_teacher_global(s, d5, nullptr, n5, box, 1, a);
+            lbb_fwd(&b, 1, 1, r3 + a * NC * RD, NC, t3);
+            if (gpu >= 0) gpu_up(d3, t3, NC * c.cd * 4);
+            ssl_teacher_dense(s, d3, id, NC, a * NC);
+        }
+        ssl_teacher_end(s);
+        double lg = 0, ld = 0;
+        for (int a = 0; a < 2 * PB; a++) {
+            const ssl_tok tok = {{0, 0, 0, 1, 1, 1}, {a ^ 1, -1}, a / 2, 1};
+            lbb_fwd(&b, 0, 0, r5 + a * RD, 1, t5);
+            if (gpu >= 0) gpu_up(d5, t5, c.cg * 4);
+            lg += ssl_student_global(s, d5, nullptr, n5, &tok, 1, dg5);
+            if (gpu >= 0) gpu_down(g5, dg5, c.cg * 4);
+            lbb_bwd(&b, 0, r5 + a * RD, 1, g5);
+            for (int j = 0; j < NC; j++) row[j] = (a ^ 1) * NC + j;
+            lbb_fwd(&b, 1, 0, r3 + a * NC * RD, NC, t3);
+            if (gpu >= 0) gpu_up(d3, t3, NC * c.cd * 4);
+            ld += ssl_student_dense(s, d3, NC, id, row, NC, dg3);
+            if (gpu >= 0) gpu_down(g3, dg3, NC * c.cd * 4);
+            lbb_bwd(&b, 1, r3 + a * NC * RD, NC, g3);
+        }
+        if (!ssl_apply(s)) { printf("  step %d: non-finite head gradient\n", t); break; }
+        lbb_step(&b, 1e-3f, c.ema);
+        if ((t + 1) % 100 == 0) {
+            ssl_monitor(s, &m);
+            trip = m.trip;
+            anytrip |= m.trip;
+            double sg, og, sd, od;
+            converge(s, &b, 0, e5, e3, &sg, &og);
+            converge(s, &b, 1, e5, e3, &sd, &od);
+            if (!quiet)
+                printf("    step %4d: loss global %.3f dense %.3f; cos same / other place: global %.3f / %.3f, dense %.3f / %.3f; emb std %.3f, usage entropy global %.2f of %.2f, dense %.2f of %.2f, agreement %.2f, nn %.3f, trip %d\n",
+                       t + 1, lg, ld, sg, og, sd, od, m.emb_std, m.ent_g, m.ent_g_max, m.ent_d, m.ent_d_max, m.agree, m.koleo_nn, m.trip);
+            res[2] = sg - og; res[3] = sd - od; res[4] = sg; res[5] = sd;
+        }
+    }
+    (void)anytrip;
+    if (gpu >= 0) { GPU_CK(cudaFree(d5)); GPU_CK(cudaFree(dg5)); GPU_CK(cudaFree(d3)); GPU_CK(cudaFree(dg3)); }
+    free(t5); free(g5); free(t3); free(g3);
+    lbb_free(&b);
+    ssl_close(s);
+    return trip;
+}
+static int test_sslrun(void)
+{
+    int bad = 0;
+    double r[6], k[6];
+    printf("  healthy configuration (centring, Sinkhorn 3 with a queue of 4 steps' dense rows from step 100, KoLeo), 600 steps of %d places x 2 views x (1 global token + %d dense tokens):\n", (int)PB, (int)NC);
+    const int trip = synth_run(-1, 1, 600, 0, r);
+    printf("  margin (cos same place - cos other place, student view against teacher view): global %.3f -> %.3f, dense %.3f -> %.3f\n", r[0], r[2], r[1], r[3]);
+    CHECK(r[2] > r[0] + 0.1 && r[3] > r[1] + 0.1 && r[4] > 0.8 && r[5] > 0.8, "two views of one place do not converge");
+    CHECK(!(trip & 7), "a collapse monitor tripped on the healthy run (bits %d)", trip);
+    printf("  collapsed configuration (no centring, no Sinkhorn, no KoLeo):\n");
+    const int ktrip = synth_run(-1, 0, 600, 0, k);
+    printf("  margin global %.3f -> %.3f, dense %.3f -> %.3f; monitors' trip bits %d\n", k[0], k[2], k[1], k[3], ktrip);
+    CHECK(ktrip & 7, "the monitors did not flag the collapsed configuration");
+    return bad;
+}
+ULTRA_TEST(sslrun);
+
+/* ---- the device against the reference ---- */
+static double rel(const float *a, const float *b, size_t n)   /* |a - b| / |b| (L2) */
+{
+    double d = 0, q = 0;
+    for (size_t i = 0; i < n; i++) { const double x = (double)a[i] - b[i]; d += x * x; q += (double)b[i] * b[i]; }
+    return q > 0 ? sqrt(d / q) : sqrt(d);
+}
+static int test_gssl(void)
+{
+    GPU_TEST_DEV(dev);
+    int bad = 0;
+    GPU_CK(cudaSetDevice(dev));
+    ssl_cfg c = small();
+    c.cg = 64; c.cd = 32; c.hid = 128; c.emb = 64; c.kg = 256; c.kd = 96; c.queue = 16; c.balance = 1; c.dq = 80; c.dq_from = 0;
+    ssl *h = ssl_open(&c, -1, 5), *g = ssl_open(&c, dev, 5);
+    scene q = scene_new(&c, 41, 1.0);
+    const size_t n5 = V5 * c.cg, n3 = V3 * c.cd, np = ssl_np(h);
+    /* parameters away from the initialisation, a teacher that is not the student; the same on both sides */
+    rs = 61;
+    float *ph = ssl_params(h), *th = ssl_teacher(h);
+    for (size_t i = 0; i < np; i++) { ph[i] = (float)((double)ph[i] * 6 + 0.02 * ur()); th[i] = ph[i] + (float)(0.02 * ur()); }
+    memcpy(ssl_params(g), ph, np * 4); memcpy(ssl_teacher(g), th, np * 4);
+    for (int i = 0; i < c.dq; i++) {   /* a full dense queue of random unit embeddings: Sinkhorn runs over the step's rows and these */
+        double a = 0, v[64];
+        for (int e = 0; e < c.emb; e++) { v[e] = gr(); a += v[e] * v[e]; }
+        for (int e = 0; e < c.emb; e++) h->dqz[(size_t)i * c.emb + e] = g->dqz[(size_t)i * c.emb + e] = (float)(v[e] / sqrt(a));
+    }
+    h->dqn = g->dqn = c.dq;
+    ssl_sync(g);
+    fill_queue(h, 5, 9); fill_queue(g, 5, 9);
+    float *d5 = dput(q.tap5, n5 * 4), *d3 = dput(q.tap3, n3 * 4), *dt5 = dput(q.ttap5, n5 * 4), *dt3 = dput(q.ttap3, n3 * 4), *dg5 = dnew(n5 * 4), *dg3 = dnew(n3 * 4);
+    uint8_t *dmk = dput(q.mk5, V5);
+    float *g5 = malloc(n5 * 4), *g3 = malloc(n3 * 4), *Qh = malloc((size_t)NR * c.kd * 4), *Qg = malloc((size_t)NR * c.kd * 4), *Gh = malloc(np * 4);
+    enum { V = 4096 };
+    float *lg = malloc(SSL_BINS * V * 4), *mh = malloc(SSL_BINS * V * 4), *mg = malloc(SSL_BINS * V * 4);
+    uint8_t *tg = malloc(V), *mk = malloc(V);
+    rs = 15;
+    for (int v = 0; v < V; v++) { tg[v] = v % 13 ? (uint8_t)(1 + (int)((ur() + 0.5) * 254)) : 0; mk[v] = v % 3 != 1; }
+    for (int i = 0; i < SSL_BINS * V; i++) lg[i] = (float)(2 * gr());
+    float *dlg = dput(lg, SSL_BINS * V * 4), *dmg = dnew(SSL_BINS * V * 4);
+    uint8_t *dtg = dput(tg, V), *dmm = dput(mk, V);
+    double worst = 0, wl = 0;
+    for (int t = 0; t < 3; t++) {
+        /* host */
+        ssl_begin(h, 2000 + t, 4, 3);
+        ssl_teacher_global(h, q.ttap5, q.mk5, q.n5, q.box, 2, 0);
+        ssl_teacher_dense(h, q.ttap3, q.tcell, NR, 0);
+        ssl_teacher_end(h);
+        const double lgh = ssl_student_global(h, q.tap5, q.mk5, q.n5, q.tok, NTOK, q.g5);
+        const double ldh = ssl_student_dense(h, q.tap3, V3, q.cell, q.row, NR, q.g3);
+        const double lmh = ssl_mgm(h, lg, tg, mk, V, mh, nullptr);
+        ssl_targets(h, Qh);
+        memcpy(Gh, ssl_grads(h), np * 4);
+        /* device */
+        ssl_begin(g, 2000 + t, 4, 3);
+        ssl_teacher_global(g, dt5, dmk, q.n5, q.box, 2, 0);
+        ssl_teacher_dense(g, dt3, q.tcell, NR, 0);
+        ssl_teacher_end(g);
+        const double lgg = ssl_student_global(g, d5, dmk, q.n5, q.tok, NTOK, dg5);
+        const double ldg = ssl_student_dense(g, d3, V3, q.cell, q.row, NR, dg3);
+        const double lmg = ssl_mgm(g, dlg, dtg, dmm, V, dmg, nullptr);
+        ssl_targets(g, Qg);
+        gpu_down(g5, dg5, n5 * 4); gpu_down(g3, dg3, n3 * 4); gpu_down(mg, dmg, SSL_BINS * V * 4);
+        const float *Gg = ssl_grads(g);
+        size_t o0[SSL_NT + 1], o1[SSL_NT + 1];
+        ssl_lay(&c, 0, o0); ssl_lay(&c, 1, o1);
+        double eG = 0;
+        for (int k = 0; k < SSL_NT; k++) { eG = fmax(eG, rel(Gg + o0[k], Gh + o0[k], o0[k + 1] - o0[k])); eG = fmax(eG, rel(Gg + o1[k], Gh + o1[k], o1[k + 1] - o1[k])); }
+        const double e[5] = {rel(Qg, Qh, (size_t)NR * c.kd), rel(g5, q.g5, n5), rel(g3, q.g3, n3), rel(mg, mh, SSL_BINS * V), eG};
+        const double el = fmax(fmax(fabs(lgg - lgh) / fabs(lgh), fabs(ldg - ldh) / fabs(ldh)), fabs(lmg - lmh) / fabs(lmh));
+        double zero = 0;
+        for (int v = 0; v < V5; v++) if (q.mk5[v]) for (int k = 0; k < c.cg; k++) zero = fmax(zero, fabs((double)g5[v * c.cg + k]));
+        printf("  step %d: losses global %.5f (host %.5f), dense %.5f (%.5f), MGM %.5f (%.5f); |dev - host| / |host|: dense targets %.1e, tap5 gradient %.1e, tap3 gradient %.1e, MGM gradient %.1e, head gradients (worst tensor) %.1e\n",
+               t, lgg, lgh, ldg, ldh, lmg, lmh, e[0], e[1], e[2], e[3], e[4]);
+        for (int k = 0; k < 5; k++) worst = fmax(worst, e[k]);
+        wl = fmax(wl, el);
+        CHECK(zero == 0, "the device's tap5 gradient is not zero at masked cells");
+        const int ah = ssl_apply(h), ag = ssl_apply(g);
+        CHECK(ah && ag, "a step was refused (host %d, device %d)", ah, ag);
+    }
+    {   /* the fp32 planes of the MGM gradient (and two further rows) packed into the MX4 logit gradient: the reference's bytes */
+        const float sc[SSL_BINS + 2] = {3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0.5f, 7};
+        float *pl = malloc((SSL_BINS + 2) * V * 4);
+        memcpy(pl, mh, SSL_BINS * V * 4);
+        for (int i = 0; i < 2 * V; i++) pl[SSL_BINS * V + i] = (float)(1e-3 * gr());
+        float *dpl = dput(pl, (SSL_BINS + 2) * V * 4);
+        uint8_t *zh = malloc(V * 17), *zg = malloc(V * 17), *dz = dnew(V * 17);
+        ssl_gz_pack(h, pl, SSL_BINS + 2, sc, V, 0x1234567u, zh);
+        ssl_gz_pack(g, dpl, SSL_BINS + 2, sc, V, 0x1234567u, dz);
+        gpu_down(zg, dz, V * 17);
+        size_t nd = 0;
+        for (size_t i = 0; i < (size_t)V * 17; i++) nd += zh[i] != zg[i];
+        float *dec = malloc(V * 32 * 4);
+        ref_mxdec(zg, 32, V, dec);
+        double num = 0, den = 0, hi = 0;   /* SR is unbiased: the mean of the decoded gradient against the planes' */
+        for (int v = 0; v < V; v++) for (int k = 0; k < 32; k++) { const double x = k < SSL_BINS + 2 ? (double)pl[k * V + v] * sc[k] : 0; num += (double)dec[v * 32 + k] - x; den += fabs(x); if (k >= SSL_BINS + 2) hi = fmax(hi, fabs((double)dec[v * 32 + k])); }
+        printf("  ssl_gz_pack (18 rows, %d voxels, SR): %zu of %zu bytes differ from the reference's; decoded sum off by %.1e of the planes' |sum|; rows >= 18: %.1e\n", (int)V, nd, (size_t)V * 17, fabs(num) / den, hi);
+        CHECK(nd <= (size_t)V * 17 / 1000 && fabs(num) / den < 0.02 && hi == 0, "ssl_gz_pack off the reference");
+        GPU_CK(cudaFree(dpl)); GPU_CK(cudaFree(dz));
+        free(pl); free(zh); free(zg); free(dec);
+    }
+    /* after three steps: masters, teacher, embeddings, the monitors, the checkpoint both ways */
+    const double ep = rel(ssl_params(g), ssl_params(h), np), et = rel(ssl_teacher(g), ssl_teacher(h), np);
+    const double eq = rel(g->dqz, h->dqz, (size_t)c.dq * c.emb);   /* ssl_params brought the device's ring down */
+    printf("  dense queue (%d rows, used in all 3 steps) after 3 steps: position %d / %d, ring device / host %.1e\n", c.dq, g->dqpos, h->dqpos, eq);
+    CHECK(g->dqpos == h->dqpos && g->dqn == h->dqn && fp_lt(eq, 5e-3), "the device's dense queue is off the reference's");
+    float *zh = malloc((size_t)NR * c.emb * 4), *zg = malloc((size_t)NR * c.emb * 4);
+    ssl_embed(h, 1, 0, q.tap3, NR, zh); ssl_embed(g, 1, 0, q.tap3, NR, zg);
+    const double ez = rel(zg, zh, (size_t)NR * c.emb);
+    ssl_mon mh_, mg_;
+    ssl_monitor(h, &mh_); ssl_monitor(g, &mg_);
+    printf("  after 3 steps: masters %.1e, teacher %.1e, embeddings %.1e; monitors device / host: emb std %.4f / %.4f, usage entropy dense %.4f / %.4f, global %.4f / %.4f, agreement %.3f / %.3f, nn %.4f / %.4f\n",
+           ep, et, ez, mg_.emb_std, mh_.emb_std, mg_.ent_d, mh_.ent_d, mg_.ent_g, mh_.ent_g, mg_.agree, mh_.agree, mg_.koleo_nn, mh_.koleo_nn);
+    /* fp16 operands in the products: about 1e-3 of a gradient (as the device optimiser's Newton-Schulz, gopt.h) */
+    CHECK(fp_lt(worst, 1e-2) && fp_lt(wl, 1e-3), "the device is off the reference (worst tensor %.1e, worst loss %.1e)", worst, wl);
+    CHECK(fp_lt(ep, 2e-2) && fp_lt(et, 1e-3) && fp_lt(ez, 5e-3), "after three steps the device's heads are off the reference's (masters %.1e, teacher %.1e, embeddings %.1e)", ep, et, ez);
+    CHECK(fabs(mg_.emb_std - mh_.emb_std) < 1e-3 && fabs(mg_.ent_d - mh_.ent_d) < 0.05 && fabs(mg_.koleo_nn - mh_.koleo_nn) < 1e-3 && mg_.n_d == mh_.n_d, "the monitors differ");
+    ckpt *ck = ckpt_new();
+    ssl_save(g, ck);
+    ssl *h2 = ssl_open(&c, -1, 99);
+    ssl_load(h2, ck);
+    const int same = !memcmp(ssl_params(h2), ssl_params(g), np * 4) && !memcmp(ssl_teacher(h2), ssl_teacher(g), np * 4) && h2->qn == g->qn && !memcmp(h2->queue, g->queue, (size_t)c.queue * c.emb * 4) &&
+                     !memcmp(h2->cen, g->cen, (size_t)c.kg * 8) && h2->bt[0] == g->bt[0] && h2->dqn == g->dqn && h2->dqpos == g->dqpos &&
+                     !memcmp(h2->dqz, g->dqz, (size_t)c.dq * c.emb * 4);
+    CHECK(same, "a device checkpoint does not load into the reference");
+    ckpt_free(ck);
+    ssl_close(h2);
+    printf("  device bytes of this configuration: %zu; a device checkpoint loads into the CPU reference: %s\n", ssl_bytes(&c), same ? "yes" : "NO");
+    GPU_CK(cudaFree(d5)); GPU_CK(cudaFree(d3)); GPU_CK(cudaFree(dt5)); GPU_CK(cudaFree(dt3)); GPU_CK(cudaFree(dg5)); GPU_CK(cudaFree(dg3)); GPU_CK(cudaFree(dmk));
+    GPU_CK(cudaFree(dlg)); GPU_CK(cudaFree(dmg)); GPU_CK(cudaFree(dtg)); GPU_CK(cudaFree(dmm));
+    free(g5); free(g3); free(Qh); free(Qg); free(Gh); free(lg); free(mh); free(mg); free(tg); free(mk); free(zh); free(zg);
+    scene_free(&q);
+    ssl_close(h); ssl_close(g);
+    return bad;
+}
+ULTRA_TEST(gssl);
+
+/* the synthetic run on the device */
+static int test_gsslrun(void)
+{
+    GPU_TEST_DEV(dev);
+    int bad = 0;
+    double r[6];
+    GPU_CK(cudaSetDevice(dev));
+    const double t0 = now();
+    const int trip = synth_run(dev, 1, 400, 1, r);
+    printf("  device, healthy configuration, 400 steps (%.1f s): margin global %.3f -> %.3f, dense %.3f -> %.3f; cos same place %.3f / %.3f; trip bits %d\n",
+           now() - t0, r[0], r[2], r[1], r[3], r[4], r[5], trip);
+    CHECK(r[2] > r[0] + 0.1 && r[3] > r[1] + 0.1 && r[4] > 0.8 && r[5] > 0.8, "two views of one place do not converge on the device");
+    CHECK(!(trip & 7), "a collapse monitor tripped (bits %d)", trip);
+    return bad;
+}
+ULTRA_TEST(gsslrun);
+
+/* the spec's sizes on the device (192 / 128 -> 2048 -> 2048 -> 256, 4096 / 8192 prototypes, 16,384 dense tokens of one 256^3 arena's
+   d_3 grid, one 224^3 crop's global token, MGM over 256^3): device memory and time per call, the losses near log K at the
+   initialisation, Sinkhorn's sums at full size */
+static int test_gsslfull(void)
+{
+    GPU_TEST_DEV(dev);
+    int bad = 0;
+    GPU_CK(cudaSetDevice(dev));
+    size_t fr, tot;
+    GPU_CK(cudaMemGetInfo(&fr, &tot));
+    ssl_cfg c = ssl_defaults();
+    c.dq_from = 0;   /* the dense queue (16,384 rows) is full after the first step and joins Sinkhorn in every timed step */
+    enum { S5 = 8, S3 = 32, N = 16384 };
+    const size_t v5 = S5 * S5 * S5, v3 = S3 * S3 * S3, V = (size_t)256 * 256 * 256, need = ssl_bytes(&c) + (v5 * c.cg + v3 * c.cd) * 16 + V * (SSL_BINS * 4 + 2);
+    if (fr < need + ((size_t)256 << 20)) { printf("  skip: %zu MiB free on GPU %d, the test needs %zu\n", fr >> 20, dev, (need >> 20) + 256); return ULTRA_SKIP; }
+    ssl *s = ssl_open(&c, dev, 1);
+    rs = 3;
+    float *h5 = malloc(v5 * c.cg * 4), *h3 = malloc(v3 * c.cd * 4);
+    for (size_t i = 0; i < v5 * c.cg; i++) h5[i] = (float)gr();
+    for (size_t i = 0; i < v3 * c.cd; i++) h3[i] = (float)gr();
+    float *t5 = dput(h5, v5 * c.cg * 4), *t3 = dput(h3, v3 * c.cd * 4), *g5 = dnew(v5 * c.cg * 4), *g3 = dnew(v3 * c.cd * 4);
+    for (size_t i = 0; i < v5 * c.cg; i++) h5[i] = (float)gr();
+    for (size_t i = 0; i < v3 * c.cd; i++) h3[i] = (float)gr();
+    float *s5 = dput(h5, v5 * c.cg * 4), *s3 = dput(h3, v3 * c.cd * 4);
+    int32_t *cell = malloc(N * 4), *row = malloc(N * 4);
+    for (int i = 0; i < N; i++) { cell[i] = (int32_t)(((size_t)i * 2 + 1) % v3); row[i] = (int32_t)(((size_t)i * 7919 + 13) % N); }
+    const int n5[3] = {S5, S5, S5}, box[2][6] = {{0, 0, 0, 7, 7, 7}, {1, 1, 1, 7, 7, 7}};
+    const ssl_tok tok[2] = {{{0, 0, 0, 7, 7, 7}, {1, -1}, 0, 1}, {{1, 1, 1, 7, 7, 7}, {0, -1}, 0, 1}};
+    /* MGM's inputs: 16 planes of 256^3 */
+    float *lg = dnew(V * SSL_BINS * 4);
+    uint8_t *htg = malloc(V), *hmk = malloc(V);
+    for (size_t v = 0; v < V; v++) { htg[v] = (uint8_t)(1 + (v * 2654435761u >> 24) % 255); hmk[v] = (v >> 14 & 3) == 1; }
+    uint8_t *tg = dput(htg, V), *mk = dput(hmk, V);
+    GPU_CK(cudaMemset(lg, 0, V * SSL_BINS * 4));
+    double ms[6] = {0, 0, 0, 0, 0, 0}, lg_ = 0, ld_ = 0, lm_ = 0;
+    enum { REP = 4 };
+    float *Q = malloc((size_t)N * c.kd * 4);
+    double rowe = 0, cole = 0;
+    for (int t = 0; t < REP; t++) {   /* the first pass warms up; the others are timed */
+        gpu_sync();
+        double t0 = now();
+        ssl_begin(s, (uint64_t)t, 2, 2);
+        ssl_teacher_global(s, t5, nullptr, n5, box, 2, 0);
+        ssl_teacher_dense(s, t3, cell, N, 0);
+        ssl_teacher_end(s);
+        gpu_sync();
+        double t1 = now();
+        if (t) ms[0] += 1e3 * (t1 - t0);
+        lg_ = ssl_student_global(s, s5, nullptr, n5, tok, 2, g5);
+        gpu_sync();
+        t0 = now();
+        if (t) ms[1] += 1e3 * (t0 - t1);
+        ld_ = ssl_student_dense(s, s3, v3, cell, row, N, g3);
+        gpu_sync();
+        t1 = now();
+        if (t) ms[2] += 1e3 * (t1 - t0);
+        lm_ = ssl_mgm(s, lg, tg, mk, V, lg, nullptr);
+        gpu_sync();
+        t0 = now();
+        if (t) ms[3] += 1e3 * (t0 - t1);
+        if (t == 1) { ssl_targets(s, Q); sksums(Q, N, c.kd, &rowe, &cole); gpu_sync(); t0 = now(); }
+        const int ok = ssl_apply(s);
+        gpu_sync();
+        t1 = now();
+        if (t) ms[4] += 1e3 * (t1 - t0);
+        CHECK(ok, "step %d refused", t);
+        GPU_CK(cudaMemset(lg, 0, V * SSL_BINS * 4));
+    }
+    for (int k = 0; k < 5; k++) { ms[k] /= REP - 1; ms[5] += ms[k]; }
+    ssl_mon m;
+    ssl_monitor(s, &m);
+    ssl_cfg lo = c;   /* an MGM-only run still opens the heads: with the capacities at their minimum */
+    lo.max_row = 16; lo.max_tok = lo.max_slot = 1; lo.dq = 0;
+    printf("  heads %zu parameters; device memory %.2f GB (ssl_bytes; %d dense rows x %d prototypes); with max_row 16, max_tok 1, no dense queue (an MGM-only run) %.2f GB\n",
+           ssl_np(s), (double)ssl_bytes(&c) / 1073741824.0, (int)N, c.kd, (double)ssl_bytes(&lo) / 1073741824.0);
+    printf("  ms per call on GPU %d: teacher (2 global tokens + %d dense rows + Sinkhorn %d over them and %d queued rows) %.1f, student global (2 tokens) %.1f, student dense (%d tokens) %.1f, MGM 256^3 %.1f, apply %.1f; sum %.1f\n",
+           dev, (int)N, c.sk_iters, c.dq, ms[0], ms[1], (int)N, ms[2], ms[3], ms[4], ms[5]);
+    printf("  last step: loss global %.4f, dense %.4f (log K = %.4f), MGM %.4f (log 16 = %.4f); Sinkhorn at full size with the queue: worst |token sum - 1| %.1e, worst |the step's prototype mass x K / N - 1| %.1e; usage entropy dense %.2f of %.2f, agreement %.4f\n",
+           lg_, ld_, log((double)c.kd), lm_, log(16.0), rowe, cole, m.ent_d, m.ent_d_max, m.agree);
+    CHECK(fp_isfinite(lg_) && fp_isfinite(ld_) && fp_lt(fabs(lm_ - log(16.0)), 1e-3), "losses off");
+    CHECK(fp_lt(rowe, 1e-4), "a token's target does not sum to 1 at full size (%.1e)", rowe);
+    GPU_CK(cudaFree(t5)); GPU_CK(cudaFree(t3)); GPU_CK(cudaFree(g5)); GPU_CK(cudaFree(g3)); GPU_CK(cudaFree(s5)); GPU_CK(cudaFree(s3));
+    GPU_CK(cudaFree(lg)); GPU_CK(cudaFree(tg)); GPU_CK(cudaFree(mk));
+    free(h5); free(h3); free(cell); free(row); free(htg); free(hmk); free(Q);
+    ssl_close(s);
+    return bad;
+}
+ULTRA_TEST(gsslfull);
+
+/* the CPU reference: save after two steps, load into heads of another seed, one more step on both: the same masters, teacher, queue,
+   centre and balancer */
+static int test_sslckpt(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();
+    c.balance = 1; c.dq = 48; c.dq_from = 0;   /* the dense queue: full after two steps of 40 rows, used in the third */
+    ssl *a = ssl_open(&c, -1, 1), *b = ssl_open(&c, -1, 2);
+    scene q = scene_new(&c, 3, 1.0);
+    for (int t = 0; t < 2; t++) { step_host(a, &q, 0, 4, 3); ssl_student_dense(a, q.tap3, V3, q.cell, q.row, NR, q.g3); ssl_apply(a); }
+    ckpt *ck = ckpt_new();
+    ssl_save(a, ck);
+    ssl_load(b, ck);
+    ckpt_free(ck);
+    double la[2], lb[2];
+    la[0] = step_host(a, &q, 0, 4, 3); la[1] = ssl_student_dense(a, q.tap3, V3, q.cell, q.row, NR, q.g3); ssl_apply(a);
+    lb[0] = step_host(b, &q, 0, 4, 3); lb[1] = ssl_student_dense(b, q.tap3, V3, q.cell, q.row, NR, q.g3); ssl_apply(b);
+    const int same = !memcmp(a->p, b->p, a->np * 4) && !memcmp(a->t, b->t, a->np * 4) && a->qn == b->qn && a->qpos == b->qpos &&
+                     !memcmp(a->queue, b->queue, (size_t)c.queue * c.emb * 4) && !memcmp(a->cen, b->cen, (size_t)c.kg * 8) && !memcmp(a->bv, b->bv, sizeof a->bv) &&
+                     a->dqn == b->dqn && a->dqpos == b->dqpos && !memcmp(a->dqz, b->dqz, (size_t)c.dq * c.emb * 4);
+    printf("  step 3 after save / load: losses %.6f %.6f against %.6f %.6f; state %s\n", lb[0], lb[1], la[0], la[1], same ? "identical" : "DIFFERS");
+    CHECK(same && fp_lt(fabs(la[0] - lb[0]), 1e-12) && fp_lt(fabs(la[1] - lb[1]), 1e-12), "the heads do not continue from their checkpoint");
+    scene_free(&q);
+    ssl_close(a); ssl_close(b);
+    return bad;
+}
+ULTRA_TEST(sslckpt);
