@@ -433,10 +433,15 @@ static double group_um(const char *url)
     json *a = um ? zarr_attrs(p) : nullptr;
     const json *ds = json_path(a, "ome.multiscales.0.datasets");
     if (!ds) ds = json_path(a, "multiscales.0.datasets");
+    /* s0: the level-0 scale. A store need not list level 0 (the ufsm v2 mirrors start at path "1", with scales in um), so it is taken from
+       the first dataset with a numeric path k as its scale / 2^k (the pyramid halves per level), and from path "0" itself when listed */
     for (size_t i = 0; ds && i < ds->n; i++) {
-        double v = json_num(json_path(json_at(ds, i), "coordinateTransformations.0.scale.0"), 0);
-        if (!i) s0 = v;
-        if (!strcmp(json_str(json_get(json_at(ds, i), "path"), ""), s + 1)) sl = v;
+        const double v = json_num(json_path(json_at(ds, i), "coordinateTransformations.0.scale.0"), 0);
+        const char *path = json_str(json_get(json_at(ds, i), "path"), "");
+        char *e;
+        const long k = strtol(path, &e, 10);
+        if (e != path && !*e && k >= 0 && k < 31 && v > 0 && (!s0 || k == 0)) s0 = v / (double)(1L << k);
+        if (!strcmp(path, s + 1)) sl = v;
     }
     json_free(a);
     return s0 > 0 ? um * sl / s0 : 0;
@@ -1014,6 +1019,43 @@ int test_zarr_pyramid(void)
     return 0;
 }
 ULTRA_TEST(zarr_pyramid);
+
+/* A level's voxel size from the group's name and multiscales when the level array carries none: with level 0 listed (scales as factors), and
+   without it (the ufsm v2 mirrors: datasets from path "1", scales in um; ultra fetch printed 4.798 for level 2 of a 2.399 um scan, one level off) */
+int test_zarr_group_um(void)
+{
+    char d[96], g[200], p[260];
+    snprintf(d, sizeof d, "/tmp/ultra_zarr_gum_%d", (int)getpid());
+    mkdir(d, 0700);
+    static const char *ms[2] = {
+        "{\"multiscales\": [{\"datasets\": [{\"path\": \"0\", \"coordinateTransformations\": [{\"type\": \"scale\", \"scale\": [1, 1, 1]}]},"
+        " {\"path\": \"1\", \"coordinateTransformations\": [{\"type\": \"scale\", \"scale\": [2, 2, 2]}]},"
+        " {\"path\": \"2\", \"coordinateTransformations\": [{\"type\": \"scale\", \"scale\": [4, 4, 4]}]}]}]}",
+        "{\"ome\": {\"multiscales\": [{\"datasets\": [{\"path\": \"1\", \"coordinateTransformations\": [{\"type\": \"scale\", \"scale\": [4.798, 4.798, 4.798]}]},"
+        " {\"path\": \"2\", \"coordinateTransformations\": [{\"type\": \"scale\", \"scale\": [9.596, 9.596, 9.596]}]},"
+        " {\"path\": \"3\", \"coordinateTransformations\": [{\"type\": \"scale\", \"scale\": [19.192, 19.192, 19.192]}]}]}]}}"};
+    double got[2][3] = {};
+    for (int c = 0; c < 2; c++) {
+        snprintf(g, sizeof g, "%s/s%d/20251217075048-2.399um-0.2m-78keV-masked.zarr", d, c);
+        snprintf(p, sizeof p, "%s/s%d", d, c), mkdir(p, 0700);
+        CHECK(!zarr_group_create(g, 1, ms[c]));
+        for (int l = 1; l <= 2; l++) {
+            snprintf(p, sizeof p, "%s/%d", g, l);
+            zarr *z = zarr_create(p, 1, (const int64_t[3]){8, 8, 8}, (const int[3]){8, 8, 8}, 0, 0, nullptr);   /* no voxel_size_um of its own */
+            CHECK(z);
+            zarr_close(z);
+            z = zarr_open(p, nullptr, 0);
+            CHECK(z);
+            got[c][l] = zarr_voxel_um(z);
+            zarr_close(z);
+        }
+    }
+    printf("zarr_group_um: 2.399 um scan, levels 1 and 2: %g %g (level 0 listed, factors), %g %g (from path 1, um)\n", got[0][1], got[0][2], got[1][1], got[1][2]);
+    for (int c = 0; c < 2; c++) CHECK(fabs(got[c][1] - 4.798) < 1e-9 && fabs(got[c][2] - 9.596) < 1e-9);
+    rmtree(d);
+    return 0;
+}
+ULTRA_TEST(zarr_group_um);
 
 #define VC343 "PHerc0343P/volumes/20250521134555-8.640um-1.2m-116keV-masked.zarr"
 /* boxes read with the frozen ufsm binary (ufsm.3a9335f2 read, CPU and GPU decode agree): sum of v[i] * (i % 251 + 1) */
