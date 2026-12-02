@@ -20,7 +20,7 @@ static const char *codec_name[] = {"raw", "blosc", "zstd", "volcomp"};
 
 struct zarr {
     char *url, *cache;
-    int local, v3, sharded, codec, chunk[3], shard[3];
+    int local, v3, sharded, codec, chunk[3], shard[3], r2;   /* r2: a 2-D array (y, x), read as one plane z = 0 */
     char sep;
     uint8_t fill;
     float q;
@@ -269,7 +269,9 @@ static void okey(const zarr *z, const int64_t c[3], char *b, size_t n)   /* the 
 {
     char s = z->sep;
     long long a = c[0], b2 = c[1], c2 = c[2];
-    if (z->v3) snprintf(b, n, "%s/c%c%lld%c%lld%c%lld", z->url, s, a, s, b2, s, c2);
+    if (z->r2 && z->v3) snprintf(b, n, "%s/c%c%lld%c%lld", z->url, s, b2, s, c2);
+    else if (z->r2) snprintf(b, n, "%s/%lld%c%lld", z->url, b2, s, c2);
+    else if (z->v3) snprintf(b, n, "%s/c%c%lld%c%lld%c%lld", z->url, s, a, s, b2, s, c2);
     else snprintf(b, n, "%s/%lld%c%lld%c%lld", z->url, a, s, b2, s, c2);
 }
 
@@ -382,10 +384,11 @@ static json *get_json(const char *url)
     return j;
 }
 
-static int dims(const json *a, int64_t *o)
+static int dims(const json *a, int64_t *o)   /* 3 values, or 2 as (1, y, x) */
 {
-    for (int d = 0; d < 3; d++) o[d] = (int64_t)json_num(json_at(a, (size_t)d), 0);
-    return !a || a->n != 3 || o[0] < 1 || o[1] < 1 || o[2] < 1;
+    const int k = a && a->n == 2;
+    for (int d = 0; d < 3; d++) o[d] = d < k ? 1 : (int64_t)json_num(json_at(a, (size_t)(d - k)), 0);
+    return !a || (a->n != 3 && a->n != 2) || o[0] < 1 || o[1] < 1 || o[2] < 1;
 }
 
 static int chain(zarr *z, const json *cs)
@@ -468,6 +471,7 @@ zarr *zarr_open(const char *url, const char *cache_dir, int64_t cache_bytes)
             strcmp(json_str(json_path(j, "chunk_grid.name"), ""), "regular") || strcmp(json_str(json_get(ke, "name"), ""), "default") ||
             dims(json_get(j, "shape"), sh) || dims(json_path(j, "chunk_grid.configuration.chunk_shape"), ch))
             goto fail;
+        z->r2 = json_get(j, "shape")->n == 2;
         for (int d = 0; d < 3; d++) z->shape[d] = sh[d], z->shard[d] = z->chunk[d] = (int)ch[d];
         if (chain(z, json_get(j, "codecs"))) goto fail;
         z->um = json_num(json_path(j, "attributes.voxel_size_um"), 0);
@@ -481,6 +485,7 @@ zarr *zarr_open(const char *url, const char *cache_dir, int64_t cache_bytes)
         if ((strcmp(dt, "|u1") && strcmp(dt, "<u1") && strcmp(dt, "u1")) || strcmp(json_str(json_get(j, "order"), "C"), "C") ||
             (f && f->n) || dims(json_get(j, "shape"), sh) || dims(json_get(j, "chunks"), ch))
             goto fail;
+        z->r2 = json_get(j, "shape")->n == 2;
         for (int d = 0; d < 3; d++) z->shape[d] = sh[d], z->shard[d] = z->chunk[d] = (int)ch[d];
         const json *cp = json_get(j, "compressor");
         z->codec = !cp || cp->type == J_NULL ? RAW : !strcmp(id, "blosc") ? BLOSC : !strcmp(id, "zstd") ? ZSTD : -1;

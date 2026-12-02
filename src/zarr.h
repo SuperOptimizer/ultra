@@ -2,7 +2,7 @@
 #include "json.h"
 #include <stdint.h>
 
-/* 3-D u8 zarr arrays, v2 (.zarray) or v3 (zarr.json), local path or https URL.
+/* 3-D u8 zarr arrays, v2 (.zarray) or v3 (zarr.json), local path or https URL. A 2-D array (y, x) reads as shape (1, y, x).
    Read codecs: raw, blosc, zstd, volcomp (v3), sharding_indexed (v3). Write: local, unsharded, raw or blosc-zstd. */
 typedef struct zarr zarr;
 
