@@ -507,7 +507,8 @@ static void r_hold(const mrun *r, hcheck *c)
         if (!hd) continue;
         if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "no head held");
         double sh[64];
-        int nh = 0, first = -1, last = -1, ever = 0, failed = 0, probes = 0;
+        int nh = 0, first = -1, last = -1, ever = 0, failed = 0, probes = 0, fstep = -1, rec_from = -1, rec_at = -1;
+        char fmsg[200] = "";
         double sl = NAN, now = NAN, need = INFINITY, left = 0;
         const double every = hd->n >= 2 ? (double)(hd->step[hd->n - 1] - hd->step[0]) / (hd->n - 1) : 100;   /* the stream's own read cadence */
         for (int i = 0; i < hd->n; i++) {
@@ -525,7 +526,8 @@ static void r_hold(const mrun *r, hcheck *c)
                     for (int q = 0; q < pr->n; q++) if (i > 0 && pr->step[q] == hd->step[i - 1] && pr->st[q] == MS_VAL) opened = pr->v[q] > 0;
                 }
                 if (nh > 0 && opened && (j >= hd->n || hd->v[j] > 0)) { probes++; continue; }
-                nh = 0;
+                if (nh > 0 && failed) rec_from = fstep, rec_at = hd->step[i];   /* a stuck hold that released after all */
+                nh = 0, failed = 0;
                 continue;
             }
             ever++;
@@ -543,12 +545,19 @@ static void r_hold(const mrun *r, hcheck *c)
             if (fp_isfinite(sl) && fabs(sl) < 1e-12) sl = 0;   /* a constant share: the least-squares slope is 0 up to rounding */
             need = fp_isfinite(sl) && sl < 0 ? (now - thr) / -sl : INFINITY;
             if (nh >= SSL_UN_READS && fin && !(need <= left) && !failed) {
-                failed = 1;
-                set(c, H_FAIL, last, "the hold cannot release: the teacher's temperature / centring; resume with w_sd 0 or reinitialise that head",
-                    "%s head stuck in its hold: %d reads, targets %.4f of log K, %s", key[h][3], nh, now, !(sl < 0) ? "not falling" : "too slow to release before the run ends");
+                failed = 1, fstep = last;
+                snprintf(fmsg, sizeof fmsg, "%s head stuck in its hold: %d reads, targets %.4f of log K, %s", key[h][3], nh, now,
+                         !(sl < 0) ? "not falling" : "too slow to release before the run ends");
             }
         }
-        if (!nh) { if (ever) ev(c, "%s head held in %d earlier reads, released; ", key[h][3], ever); continue; }
+        /* the verdict on the head's state now: stuck and still held fails; held warns; a stuck hold that released warns (it cost those reads) */
+        if (!nh) {
+            if (ever) ev(c, "%s head held in %d earlier reads, released; ", key[h][3], ever);
+            if (rec_from >= 0) set(c, H_WARN, rec_from, "the teacher at the hold's start: the hold cost the head its steps until the release",
+                                   "%s head was stuck in a hold from step %d, released at step %d", key[h][3], rec_from, rec_at);
+            continue;
+        }
+        if (failed) set(c, H_FAIL, fstep, "the hold cannot release: the teacher's temperature / centring; resume with w_sd 0 or reinitialise that head", "%s", fmsg);
         if (probes) ev(c, "%s: %d release-probe reads inside the hold; ", key[h][3], probes);
         ev(c, "%s held %d reads since step %d, targets %.4f of log K, slope %.4f a read, release at %.3f in ~%.0f reads (%.0f left); ", key[h][3], nh, first, now, sl, thr, need, left);
         if (!failed) set(c, H_WARN, first, "the hold's trend: the targets' share must fall toward the release threshold", "%s head held for %d read%s (targets %.4f of log K, release at %.3f)", key[h][3], nh,
@@ -1189,6 +1198,34 @@ static int synth_eval(const char *root, const char *name, const synth *x, hcheck
 static int vof(const hcheck *c, const char *id) { for (int i = 0; i < health_nrules; i++) if (!strcmp(c[i].id, id)) return c[i].v; return -9; }
 static const hcheck *cof(const hcheck *c, const char *id) { for (int i = 0; i < health_nrules; i++) if (!strcmp(c[i].id, id)) return &c[i]; return nullptr; }
 
+/* sslhold's deadlock case (ultra test sslhold, second table, main 0692e11), the dense head: step, held_d, probe_d, targets / log K. SD terms
+   on at step 200, a collapsed teacher until step 800, a stuck hold from 600 with a release probe after every 3 held reads, released at 4100 */
+static const struct { int step, held, probe; double share; } hold_replay[] = {{100,0,0,1.0000},{200,0,0,1.0000},{300,0,0,0.9927},{400,0,0,1.0000},{500,0,0,1.0000},{600,100,0,1.0000},{700,100,0,1.0000},{800,100,1,1.0000},{900,0,0,1.0000},{1000,100,0,1.0000},{1100,100,0,0.9999},{1200,100,1,0.9998},{1300,0,0,0.9995},{1400,100,0,0.9990},{1500,100,0,0.9984},{1600,100,1,0.9976},{1700,0,0,0.9957},{1800,100,0,0.9937},{1900,100,0,0.9931},{2000,100,1,0.9924},{2100,0,0,0.9893},{2200,100,0,0.9857},{2300,100,0,0.9857},{2400,100,1,0.9860},{2500,0,0,0.9821},{2600,100,0,0.9776},{2700,100,0,0.9781},{2800,100,1,0.9791},{2900,0,0,0.9753},{3000,100,0,0.9714},{3100,100,0,0.9721},{3200,100,1,0.9735},{3300,0,0,0.9680},{3400,100,0,0.9614},{3500,100,0,0.9606},{3600,100,1,0.9612},{3700,0,0,0.9535},{3800,100,0,0.9455},{3900,100,0,0.9465},{4000,100,1,0.9476},{4100,0,0,0.9373},{4200,0,0,0.9153},{4300,0,0,0.8877},{4400,0,0,0.8543},{4500,0,0,0.8128},{4600,0,0,0.7686},{4700,0,0,0.7220},{4800,0,0,0.6730},{4900,0,0,0.6279},{5000,0,0,0.5827},{5100,0,0,0.5427},{5200,0,0,0.5051},{5300,0,0,0.4724},{5400,0,0,0.4422},{5500,0,0,0.4172},{5600,0,0,0.3929},{5700,0,0,0.3701},{5800,0,0,0.3516},{5900,0,0,0.3347},{6000,0,0,0.3207}};
+/* the replay up to step upto (a live run) or whole (finished): head_hold's verdict and first step */
+static const hcheck *replay_hold(const char *root, const char *name, int upto, hcheck *c)
+{
+    char d[512];
+    snprintf(d, sizeof d, "%s/%s", root, name);
+    mkdir(d, 0777);
+    cfg cf = {.text = (char *)"steps 6000\nlog_every 100\nw_sd 1\nw_mgm 1\nw_tgt 0\n", .intro_every = 0};
+    char *argv[] = {(char *)"ultra", nullptr};
+    mon *m = mon_open(d, &cf, 0, nullptr, 0, 1, argv);
+    mon_def_train(m, 1, 1, 0, 0);
+    mon_schema(m);
+    for (size_t i = 0; i < sizeof hold_replay / sizeof *hold_replay && hold_replay[i].step <= upto; i++) {
+        mon_put(m, "mon", "mon.held_d", hold_replay[i].held), mon_put(m, "mon", "mon.probe_d", hold_replay[i].probe);
+        mon_put(m, "mon", "mon.held_g", 0), mon_put(m, "mon", "mon.probe_g", 0);
+        mon_put(m, "mon", "mon.k_d", 8192), mon_put(m, "mon", "mon.tent_d", hold_replay[i].share * log(8192.0));
+        mon_row(m, "mon", hold_replay[i].step);
+    }
+    if (upto >= 6000) mon_end(m, 6000, 0, "finished");
+    mon_close(m);
+    mrun *r = mrun_load(d);
+    if (r) health_eval(r, c);
+    mrun_free(r);
+    return cof(c, "head_hold");
+}
+
 static int test_health(void)
 {
     char root[256];
@@ -1241,6 +1278,16 @@ static int test_health(void)
         const int one = h && strstr(h->msg, "held for 6 reads") && strstr(h->ev, "1 release-probe");
         printf("  release probe inside a hold: %s (%s; %s)\n", one ? "one hold of 6 held reads" : "SPLIT OR MISCOUNTED", h ? h->msg : "", h ? h->ev : "");
         bad |= !one;
+    }
+    /* the measured sequence: stuck from step 600, so a live run at step 2000 fails at the third held read (800); the finished run released
+       at 4100 and warns that it was stuck */
+    {
+        const hcheck *a = replay_hold(root, "replay2000", 2000, c);
+        const int av = a ? a->v : -9, af = a ? a->first : -9;
+        const hcheck *b = replay_hold(root, "replay6000", 6000, c);
+        printf("  sslhold's deadlock replay: live at 2000 %s at %d (%s); finished %s at %d (%s)\n", health_vname(av), af, a ? "" : "?", b ? health_vname(b->v) : "?",
+               b ? b->first : -9, b ? b->msg : "");
+        bad |= av != H_FAIL || af != 800 || !b || b->v != H_WARN || b->first != 800 || !strstr(b->msg, "released at step 4100");
     }
     printf("  %d of %d failure streams fired their rule with the expected verdict (and first step where fixed)\n", fired, NC);
     /* the fp4 rule at a first record: zero gradient there is the residual scales' start, not a fault, unless the record is past step 1 */
