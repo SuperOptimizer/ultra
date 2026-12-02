@@ -192,3 +192,7 @@ thread of encode + verify, 8 threads handle ~400 MB/s, above what the link measu
 - `proj_md5`: RFC 1321 vectors, multipart ETag.
 - `proj_sample` (skipped unless ULTRA_PROJ_SAMPLES names the directory with the sample files): the reader's frame offsets against libhdf5's; a sample file's ETag; container
   round trip lossless byte-exact and lossy within the cell (u16 rounding allowed); a corrupt container refused.
+
+## Predictions
+
+`ultra zrecomp` re-encodes published u8 prediction zarrs (zarr v2, blosc) with volcomp into local zarr v3 stores of 1024^3 shards, one output per quality from one download; resumable (valid shards are skipped), with ETag and read-back checks, `--max-out-gb` / `--min-free`, `--check 1` (re-reads the output against the source), `--sample N` (quality against error) and `--probe N --list` (value statistics and a size estimate for any u8 array). PHercParis4 ink-3d fullsup is kept at q1 for levels 2-5 (about 2.6x, rms 1.88 grey levels) and q2 for level 1. volcomp suits graded maps only: binary 0/255 masks (the published surface predictions) grow 5-8x and are better kept as published.

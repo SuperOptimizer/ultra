@@ -3,6 +3,8 @@
 #include "h5.h"
 #include "pcodec.h"
 #include "ultra.h"
+#include "json.h"
+#include "zarr.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <math.h>
@@ -1019,3 +1021,595 @@ static int cmd_pctomo(int argc, char **argv)
     return 0;
 }
 ULTRA_CMD(pctomo, cmd_pctomo, "synthetic tomography with the measured noise model: reconstruction from decoded vs source frames per step: pctomo [--angles 2000]");
+
+/* ---------------- ultra zrecomp: a published u8 zarr v2 (blosc, 256^3 chunks) re-encoded with volcomp into a local zarr v3 of
+   1024^3 shards of 128^3 volcomp chunks (the layout of the volcomp mirror, which zarr.c reads). Streams chunk by chunk: each source
+   chunk is fetched (size and ETag checked), decoded, cut into its 8 inner chunks, encoded, decoded again (the error is measured on
+   every voxel) and placed in its shard; a shard is written whole (tmp + rename), so an existing shard with a valid index is done.
+   All-zero inner chunks and absent source chunks are stored as absent (fill 0). ---------------- */
+#include "../third_party/volcomp.h"
+#include <blosc.h>
+enum { ZS = 1024, ZC = 256, ZI = 128, ZG = ZS / ZI };   /* shard, source chunk, inner chunk; inner chunks per shard side */
+static uint32_t crc32c_t[256];
+static void crc32c_init(void)
+{
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = c & 1 ? 0x82F63B78u ^ c >> 1 : c >> 1;
+        crc32c_t[i] = c;
+    }
+}
+static uint32_t crc32c(const uint8_t *b, size_t n)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, crc32c_init);
+    uint32_t c = UINT32_MAX;
+    while (n--) c = crc32c_t[(c ^ *b++) & 255] ^ c >> 8;
+    return ~c;
+}
+typedef struct {   /* error statistics over every voxel of every stored inner chunk */
+    double vox, se, src_bytes, out_bytes;
+    int64_t maxe, cross, ghost, nz, chunks, inner, empty;
+} zstat;
+static void zstat_add(zstat *a, const zstat *b)
+{
+    a->vox += b->vox, a->se += b->se, a->src_bytes += b->src_bytes, a->out_bytes += b->out_bytes, a->maxe = a->maxe > b->maxe ? a->maxe : b->maxe;
+    a->cross += b->cross, a->ghost += b->ghost, a->nz += b->nz, a->chunks += b->chunks, a->inner += b->inner, a->empty += b->empty;
+}
+static void zstat_print(const char *what, const zstat *s)
+{
+    printf("%s: %ld source chunks, %ld inner chunks stored, %ld all-zero; source %.3f GB (%.4f bits/voxel), q-coded %.3f GB (%.4f bits/voxel, "
+           "%.2fx); error over %.3g voxels: rms %.3f, max %ld u8; crossing 128: %ld (%.2e of the %ld voxels >= 1); 0 -> >= 64: %ld\n",
+           what, (long)s->chunks, (long)s->inner, (long)s->empty, s->src_bytes / 1e9, s->src_bytes * 8 / fmax(s->chunks * (double)ZC * ZC * ZC, 1),
+           s->out_bytes / 1e9, s->out_bytes * 8 / fmax(s->chunks * (double)ZC * ZC * ZC, 1), s->src_bytes / fmax(s->out_bytes, 1), s->vox,
+           sqrt(s->se / fmax(s->vox, 1)), (long)s->maxe, (long)s->cross, s->cross / fmax(s->nz, 1), (long)s->nz, (long)s->ghost);
+    fflush(stdout);
+}
+/* one decoded source chunk (n: its fetched bytes) -> its 8 inner chunks encoded at q into ib[8] (nullptr = absent), with the error statistics;
+   dec (optional, 256^3): the decoded chunk */
+static int zunblosc(const uint8_t *e, uint8_t *src)
+{
+    const size_t CV = (size_t)ZC * ZC * ZC;
+    return blosc_decompress_ctx(e, src, CV, 1) == (int)CV ? 0 : -1;
+}
+static int zchunk(size_t n, float q, const uint8_t *src, uint8_t *dec, uint8_t *ib[8], size_t il[8], zstat *st)
+{
+    uint8_t *in = malloc(VOLCOMP_CHUNK_VOXELS), *out = malloc(VOLCOMP_CHUNK_VOXELS), *eb = malloc(VOLCOMP_ENCODE_BOUND);
+    int rc = 0;
+    st->chunks++, st->src_bytes += (double)n;
+    for (int k = 0; k < 8 && !rc; k++) {
+        const int oz = (k >> 2) * ZI, oy = (k >> 1 & 1) * ZI, ox = (k & 1) * ZI;
+        int any = 0;
+        for (int z = 0; z < ZI; z++)
+            for (int y = 0; y < ZI; y++) {
+                const uint8_t *s = src + ((size_t)(oz + z) * ZC + oy + y) * ZC + ox;
+                memcpy(in + ((size_t)z * ZI + y) * ZI, s, ZI);
+                for (int x = 0; x < ZI && !any; x++) any = s[x] != 0;
+            }
+        ib[k] = nullptr, il[k] = 0;
+        if (!any) {
+            st->empty++;
+            if (dec) for (int z = 0; z < ZI; z++) for (int y = 0; y < ZI; y++) memset(dec + ((size_t)(oz + z) * ZC + oy + y) * ZC + ox, 0, ZI);
+            continue;
+        }
+        size_t on;
+        if (volcomp_encode(in, q, eb, VOLCOMP_ENCODE_BOUND, &on) != VOLCOMP_OK || volcomp_decode(eb, on, out, VOLCOMP_CHUNK_VOXELS) != VOLCOMP_OK) { rc = -1; break; }
+        ib[k] = malloc(on), memcpy(ib[k], eb, on), il[k] = on;
+        st->inner++, st->out_bytes += (double)on;
+        for (size_t i = 0; i < VOLCOMP_CHUNK_VOXELS; i++) {
+            const int a = in[i], b = out[i], d = a > b ? a - b : b - a;
+            st->se += (double)d * d, st->maxe = d > st->maxe ? d : st->maxe, st->cross += (a >= 128) != (b >= 128), st->nz += a > 0, st->ghost += a == 0 && b >= 64;
+        }
+        st->vox += VOLCOMP_CHUNK_VOXELS;
+        if (dec) for (int z = 0; z < ZI; z++) for (int y = 0; y < ZI; y++) memcpy(dec + ((size_t)(oz + z) * ZC + oy + y) * ZC + ox, out + ((size_t)z * ZI + y) * ZI, ZI);
+    }
+    free(in), free(out), free(eb);
+    return rc;
+}
+
+typedef struct {
+    const char *src, *out[4];   /* bucket key of the source zarr (no trailing slash), output zarr directories (one per q) */
+    int level, nq;
+    float q[4];
+    int64_t shape[3], grid[3], sgrid[3];   /* array shape, source chunk grid, shard grid */
+    int *at;                               /* source chunk (z, y, x) -> listing index, -1 absent */
+    obj *o;
+    int no, *shards, ns, check;
+    _Atomic int next, nfail, stop;
+    int fail[256];
+    zstat st[4];
+    int64_t done, skipped, max_out, had;
+    double min_free, t0;
+    pthread_mutex_t mu;
+} zjob;
+static void shard_path(const zjob *J, int o, int64_t s, char *p, size_t cap)
+{
+    const int64_t sz = s / (J->sgrid[1] * J->sgrid[2]), sy = s / J->sgrid[2] % J->sgrid[1], sx = s % J->sgrid[2];
+    snprintf(p, cap, "%s/%d/c/%lld/%lld/%lld", J->out[o], J->level, (long long)sz, (long long)sy, (long long)sx);
+}
+/* a shard file whose index CRC holds (and, check: every inner chunk decodes); 1 valid, 0 not */
+static int shard_ok(const char *p, int check, int64_t *bytes)
+{
+    size_t n;
+    const size_t il = (size_t)ZG * ZG * ZG * 16 + 4;
+    uint8_t *b = read_file(p, &n);
+    int ok = b && n >= il;
+    uint32_t want = 0;
+    if (ok) memcpy(&want, b + n - 4, 4), ok = crc32c(b + n - il, il - 4) == want;
+    uint8_t *d = check && ok ? malloc(VOLCOMP_CHUNK_VOXELS) : nullptr;
+    for (int i = 0; ok && i < ZG * ZG * ZG; i++) {
+        uint64_t off, len;
+        memcpy(&off, b + n - il + (size_t)i * 16, 8), memcpy(&len, b + n - il + (size_t)i * 16 + 8, 8);
+        if (off == UINT64_MAX && len == UINT64_MAX) continue;
+        ok = off <= n - il && len <= n - il - off && (!d || volcomp_decode(b + off, len, d, VOLCOMP_CHUNK_VOXELS) == VOLCOMP_OK);
+    }
+    if (bytes) *bytes = ok ? (int64_t)n : 0;
+    free(b), free(d);
+    return ok;
+}
+static int zshard(zjob *J, int64_t s)
+{
+    const int64_t sz = s / (J->sgrid[1] * J->sgrid[2]), sy = s / J->sgrid[2] % J->sgrid[1], sx = s % J->sgrid[2], r = ZS / ZC;
+    const size_t NI = (size_t)ZG * ZG * ZG;
+    uint64_t *ix[4];
+    wbuf w[4] = {};
+    zstat st[4] = {};
+    for (int o = 0; o < J->nq; o++) {
+        ix[o] = malloc(NI * 16 + 4);
+        for (size_t i = 0; i < NI * 2; i++) ix[o][i] = UINT64_MAX;
+    }
+    uint8_t *src = malloc((size_t)ZC * ZC * ZC);
+    int rc = 0;
+    double in = 0;
+    for (int64_t cz = sz * r; cz < (sz + 1) * r && cz < J->grid[0] && !rc; cz++)
+        for (int64_t cy = sy * r; cy < (sy + 1) * r && cy < J->grid[1] && !rc; cy++)
+            for (int64_t cx = sx * r; cx < (sx + 1) * r && cx < J->grid[2] && !rc; cx++) {
+                const int k = J->at[(cz * J->grid[1] + cy) * J->grid[2] + cx];
+                if (k < 0) continue;
+                const obj *ob = &J->o[k];
+                char url[8192], ek[4096];
+                urlenc(ob->key, ek, sizeof ek, 1);
+                snprintf(url, sizeof url, "%s/%s", BUCKET, ek);
+                uint8_t *e;
+                if (get(url, ob->size, &e) != ob->size) { fprintf(stderr, "zrecomp: %s: download failed\n", ob->key); rc = -1; break; }
+                if (!etag_ok(e, (size_t)ob->size, ob->etag)) { fprintf(stderr, "zrecomp: %s: ETag mismatch\n", ob->key); free(e); rc = -1; break; }
+                const int bad = zunblosc(e, src);
+                free(e);
+                if (bad) { fprintf(stderr, "zrecomp: %s: blosc decode failed\n", ob->key); rc = -1; break; }
+                in += (double)ob->size;
+                for (int o = 0; o < J->nq && !rc; o++) {
+                    uint8_t *ib[8];
+                    size_t il[8];
+                    if (zchunk((size_t)ob->size, J->q[o], src, nullptr, ib, il, &st[o])) { fprintf(stderr, "zrecomp: %s: volcomp failed at q %g\n", ob->key, J->q[o]); rc = -1; break; }
+                    for (int q = 0; q < 8; q++) {
+                        if (!ib[q]) continue;
+                        /* inner chunk coordinates within the shard; one beyond the array (an edge chunk's padding) is not stored */
+                        const int64_t gz = cz * 2 + (q >> 2), gy = cy * 2 + (q >> 1 & 1), gx = cx * 2 + (q & 1);
+                        if (gz * ZI < J->shape[0] && gy * ZI < J->shape[1] && gx * ZI < J->shape[2]) {
+                            const size_t i = (size_t)((gz % ZG * ZG + gy % ZG) * ZG + gx % ZG);
+                            ix[o][2 * i] = w[o].n, ix[o][2 * i + 1] = il[q];
+                            put(&w[o], ib[q], il[q]);
+                        }
+                        free(ib[q]);
+                    }
+                }
+            }
+    for (int o = 0; o < J->nq && !rc; o++) {
+        char p[4200];
+        shard_path(J, o, s, p, sizeof p);
+        uint8_t *b = (uint8_t *)ix[o];
+        const uint32_t c = crc32c(b, NI * 16);
+        memcpy(b + NI * 16, &c, 4);
+        put(&w[o], b, NI * 16 + 4);
+        if (write_file(p, w[o].b, w[o].n) || !shard_ok(p, 1, nullptr)) { fprintf(stderr, "zrecomp: %s: write or read-back failed\n", p); rc = -1; }
+    }
+    if (!rc) {
+        pthread_mutex_lock(&J->mu);
+        J->done++;
+        char ob[256] = "";
+        for (int o = 0; o < J->nq; o++) {
+            zstat_add(&J->st[o], &st[o]), J->had += (int64_t)w[o].n;
+            snprintf(ob + strlen(ob), sizeof ob - strlen(ob), " q%g %.2f MB (%.2f GB)", J->q[o], w[o].n / 1e6, J->st[o].out_bytes / 1e9);
+        }
+        const double el = now() - J->t0;
+        printf("level %d shard %lld/%lld/%lld: %ld chunks, %.1f MB ->%s | %ld of %ld shards, %.2f GB in, %.0f s, %.1f MB/s in\n", J->level, (long long)sz, (long long)sy,
+               (long long)sx, (long)st[0].chunks, in / 1e6, ob, (long)(J->done + J->skipped), (long)(J->ns + J->skipped), J->st[0].src_bytes / 1e9, el, J->st[0].src_bytes / 1e6 / el);
+        fflush(stdout);
+        pthread_mutex_unlock(&J->mu);
+    }
+    for (int o = 0; o < J->nq; o++) free(ix[o]), free(w[o].b);
+    free(src);
+    return rc;
+}
+static void *zworker(void *u)
+{
+    zjob *J = u;
+    for (int k; !J->stop && (k = atomic_fetch_add(&J->next, 1)) < J->ns;) {
+        struct statvfs v;
+        if (J->max_out && J->had > J->max_out) { if (!atomic_exchange(&J->stop, 1)) printf("STOP: output %.1f GB passes the budget %.1f GB\n", J->had / 1e9, J->max_out / 1e9); break; }
+        if (!statvfs(J->out[0], &v) && v.f_blocks && (double)v.f_bavail / v.f_blocks < J->min_free) { if (!atomic_exchange(&J->stop, 1)) printf("STOP: %s below %.0f %% free\n", J->out[0], 100 * J->min_free); break; }
+        if (!zshard(J, J->shards[k])) continue;
+        fprintf(stderr, "zrecomp: shard %d: retrying once\n", J->shards[k]);
+        if (!zshard(J, J->shards[k])) continue;
+        const int f = atomic_fetch_add(&J->nfail, 1);
+        if (f < 256) J->fail[f] = J->shards[k];
+        char p[4200];
+        shard_path(J, 0, J->shards[k], p, sizeof p);
+        printf("FAILED shard %s (twice)\n", p), fflush(stdout);
+    }
+    return nullptr;
+}
+/* the array's .zarray: shape, 256^3 chunks, blosc, u8, "/" separator */
+static int zarray(const char *src, int level, int64_t shape[3])
+{
+    char url[8192], ek[4096], k[4096];
+    snprintf(k, sizeof k, "%s/%d/.zarray", src, level);
+    urlenc(k, ek, sizeof ek, 1);
+    snprintf(url, sizeof url, "%s/%s", BUCKET, ek);
+    uint8_t *b;
+    const int64_t n = get(url, -1, &b);
+    if (n < 0) return -1;
+    b[n] = 0;
+    json *j = json_parse((const char *)b, (size_t)n);
+    free(b);
+    if (!j) return -1;
+    const json *sh = json_get(j, "shape"), *ch = json_get(j, "chunks"), *cp = json_get(j, "compressor");
+    int ok = sh && ch && sh->n == 3 && ch->n == 3 && !strcmp(json_str(json_get(j, "dtype"), ""), "|u1") && !strcmp(json_str(json_get(cp, "id"), ""), "blosc") &&
+             !strcmp(json_str(json_get(j, "dimension_separator"), "."), "/") && json_num(json_get(j, "fill_value"), -1) == 0;
+    for (int d = 0; ok && d < 3; d++) shape[d] = (int64_t)json_num(json_at(sh, d), 0), ok = json_num(json_at(ch, d), 0) == ZC && shape[d] > 0;
+    json_free(j);
+    return ok ? 0 : -1;
+}
+static int zlist(zjob *J)
+{
+    char pre[4096];
+    snprintf(pre, sizeof pre, "%s/%d/", J->src, J->level);
+    J->no = list(pre, &J->o);
+    if (J->no < 0) return -1;
+    for (int d = 0; d < 3; d++) J->grid[d] = (J->shape[d] + ZC - 1) / ZC, J->sgrid[d] = (J->shape[d] + ZS - 1) / ZS;
+    const int64_t nc = J->grid[0] * J->grid[1] * J->grid[2], nsh = J->sgrid[0] * J->sgrid[1] * J->sgrid[2];
+    J->at = malloc(sizeof(int) * nc);
+    for (int64_t i = 0; i < nc; i++) J->at[i] = -1;
+    uint8_t *has = calloc(nsh, 1);
+    for (int i = 0; i < J->no; i++) {
+        long long z, y, x;
+        char tail[8];
+        if (sscanf(J->o[i].key + strlen(pre), "%lld/%lld/%lld%1s", &z, &y, &x, tail) != 3) continue;   /* .zarray, .zattrs */
+        if (z < 0 || y < 0 || x < 0 || z >= J->grid[0] || y >= J->grid[1] || x >= J->grid[2]) { free(has); return fprintf(stderr, "zrecomp: %s outside the grid\n", J->o[i].key), -1; }
+        J->at[(z * J->grid[1] + y) * J->grid[2] + x] = i;
+        has[(z / (ZS / ZC) * J->sgrid[1] + y / (ZS / ZC)) * J->sgrid[2] + x / (ZS / ZC)] = 1;
+    }
+    J->shards = malloc(sizeof(int) * nsh), J->ns = 0;
+    for (int64_t s = 0; s < nsh; s++)
+        if (has[s]) J->shards[J->ns++] = (int)s;
+    free(has);
+    return 0;
+}
+static int zmeta(const zjob *J, int o, const char *src_url)
+{
+    char p[4200], t[8192];
+    snprintf(p, sizeof p, "%s/%d/zarr.json", J->out[o], J->level);
+    int n = snprintf(t, sizeof t,
+                     "{\n  \"zarr_format\": 3,\n  \"node_type\": \"array\",\n  \"shape\": [%lld, %lld, %lld],\n  \"data_type\": \"uint8\",\n"
+                     "  \"chunk_grid\": {\"name\": \"regular\", \"configuration\": {\"chunk_shape\": [%d, %d, %d]}},\n"
+                     "  \"chunk_key_encoding\": {\"name\": \"default\", \"configuration\": {\"separator\": \"/\"}},\n  \"fill_value\": 0,\n"
+                     "  \"codecs\": [{\"name\": \"sharding_indexed\", \"configuration\": {\"chunk_shape\": [%d, %d, %d], \"codecs\": [{\"name\": \"volcomp\", "
+                     "\"configuration\": {\"q\": %.1f}}], \"index_codecs\": [{\"name\": \"bytes\", \"configuration\": {\"endian\": \"little\"}}, {\"name\": \"crc32c\"}], "
+                     "\"index_location\": \"end\"}}],\n  \"attributes\": {\"source\": \"%s/%d\"},\n  \"dimension_names\": [\"z\", \"y\", \"x\"]\n}\n",
+                     (long long)J->shape[0], (long long)J->shape[1], (long long)J->shape[2], ZS, ZS, ZS, ZI, ZI, ZI, J->q[o], src_url, J->level);
+    return write_file(p, (const uint8_t *)t, (size_t)n);
+}
+static int zgroup(const char *out, const char *src_url, const int *lv, int nl)
+{
+    char p[4200], t[8192];
+    int n = snprintf(t, sizeof t, "{\n  \"zarr_format\": 3,\n  \"node_type\": \"group\",\n  \"attributes\": {\n    \"source\": \"%s\",\n    \"ome\": {\"version\": \"0.5\", "
+                     "\"multiscales\": [{\"version\": \"0.5\", \"axes\": [{\"name\": \"z\", \"type\": \"space\"}, {\"name\": \"y\", \"type\": \"space\"}, "
+                     "{\"name\": \"x\", \"type\": \"space\"}], \"datasets\": [", src_url);
+    for (int i = 0; i < nl; i++)
+        n += snprintf(t + n, sizeof t - n, "%s{\"path\": \"%d\", \"coordinateTransformations\": [{\"type\": \"scale\", \"scale\": [%d.0, %d.0, %d.0]}]}", i ? ", " : "", lv[i],
+                      1 << lv[i], 1 << lv[i], 1 << lv[i]);
+    n += snprintf(t + n, sizeof t - n, "]}]}\n  }\n}\n");
+    snprintf(p, sizeof p, "%s/zarr.json", out);
+    return write_file(p, (const uint8_t *)t, (size_t)n);
+}
+/* --sample N: N source chunks with the most content (the largest objects, spread over the top 10 %), statistics only, nothing written;
+   with --ct ZARR (the scan's own volume on the same grid) the CT's mean under ink and away from it; a profile through the strongest
+   voxel of the first chunk along the ink sheet's normal (the smallest axis of the value-weighted second moments around it) */
+static int cmp_size_desc(const void *a, const void *b) { const obj *x = *(const obj *const *)a, *y = *(const obj *const *)b; return (y->size > x->size) - (y->size < x->size); }
+static int zsample(zjob *J, int N, const char *ct)
+{
+    obj **v = malloc(sizeof *v * J->no);
+    int nv = 0;
+    for (int i = 0; i < J->no; i++)
+        if (!strstr(J->o[i].key, "/.z")) v[nv++] = &J->o[i];
+    qsort(v, nv, sizeof *v, cmp_size_desc);
+    const size_t CV = (size_t)ZC * ZC * ZC;
+    uint8_t *src = malloc(CV), *dec = malloc(CV), *cb = ct ? malloc(CV) : nullptr;
+    zarr *Z = ct ? zarr_open(ct, nullptr, 0) : nullptr;
+    if (ct && (!Z || zarr_shape(Z)[0] != J->shape[0] || zarr_shape(Z)[1] != J->shape[1] || zarr_shape(Z)[2] != J->shape[2]))
+        return fprintf(stderr, "zrecomp: %s: not openable or not the same shape\n", ct), 1;
+    if (Z) printf("CT %s: shape %lld x %lld x %lld = the prediction's\n", ct, (long long)J->shape[0], (long long)J->shape[1], (long long)J->shape[2]);
+    zstat tot = {};
+    const int top = nv / 10 > N ? nv / 10 : N;
+    for (int s = 0; s < N && s < nv; s++) {
+        const obj *o = v[(int64_t)s * top / N];
+        char url[8192], ek[4096];
+        urlenc(o->key, ek, sizeof ek, 1);
+        snprintf(url, sizeof url, "%s/%s", BUCKET, ek);
+        uint8_t *e, *ib[8];
+        size_t il[8];
+        zstat st = {};
+        if (get(url, o->size, &e) != o->size || !etag_ok(e, (size_t)o->size, o->etag) || zunblosc(e, src) || zchunk((size_t)o->size, J->q[0], src, dec, ib, il, &st))
+            return fprintf(stderr, "zrecomp: %s failed\n", o->key), 1;
+        free(e);
+        for (int q = 0; q < 8; q++) free(ib[q]);
+        zstat_add(&tot, &st);
+        long long cz, cy, cx;
+        sscanf(o->key + strlen(J->src) + 1, "%*d/%lld/%lld/%lld", &cz, &cy, &cx);
+        printf("chunk %lld/%lld/%lld (%.2f MB): %.3f -> %.3f bits/voxel, rms %.3f, max %ld, crossing 128 %ld of %ld voxels >= 128", cz, cy, cx, o->size / 1e6,
+               st.src_bytes * 8 / CV, st.out_bytes * 8 / CV, sqrt(st.se / fmax(st.vox, 1)), (long)st.maxe, (long)st.cross, (long)({ int64_t c = 0; for (size_t i = 0; i < CV; i++) c += src[i] >= 128; c; }));
+        if (Z) {
+            const int64_t lo[3] = {cz * ZC, cy * ZC, cx * ZC}, n[3] = {ZC, ZC, ZC};
+            int64_t nn[3];
+            for (int d = 0; d < 3; d++) nn[d] = lo[d] + n[d] > J->shape[d] ? J->shape[d] - lo[d] : n[d];
+            memset(cb, 0, CV);
+            uint8_t *t = malloc((size_t)(nn[0] * nn[1] * nn[2]));
+            if (!zarr_read(Z, lo, nn, t))
+                for (int64_t z = 0; z < nn[0]; z++) for (int64_t y = 0; y < nn[1]; y++) memcpy(cb + ((size_t)z * ZC + y) * ZC, t + ((size_t)z * nn[1] + y) * nn[2], (size_t)nn[2]);
+            free(t);
+            double a[3] = {}, c[3] = {};
+            for (size_t i = 0; i < CV; i++) { const int k = src[i] >= 128 ? 0 : src[i] == 0 ? 1 : 2; a[k] += cb[i], c[k]++; }
+            printf("; CT mean under ink (>= 128) %.1f, where 0 %.1f", a[0] / fmax(c[0], 1), a[1] / fmax(c[1], 1));
+        }
+        printf("\n");
+        if (s == 0) {   /* the profile */
+            size_t m = 0;
+            for (size_t i = 0; i < CV; i++) m = src[i] > src[m] ? i : m;
+            const int mz = (int)(m / ((size_t)ZC * ZC)), my = (int)(m / ZC % ZC), mx = (int)(m % ZC), R = 7;
+            double M[3][3] = {}, w = 0, mu[3] = {};
+            for (int z = mz - R; z <= mz + R; z++) for (int y = my - R; y <= my + R; y++) for (int x = mx - R; x <= mx + R; x++) {
+                if (z < 0 || y < 0 || x < 0 || z >= ZC || y >= ZC || x >= ZC) continue;
+                const double f = src[((size_t)z * ZC + y) * ZC + x];
+                w += f, mu[0] += f * z, mu[1] += f * y, mu[2] += f * x;
+            }
+            for (int i = 0; i < 3; i++) mu[i] /= fmax(w, 1);
+            for (int z = mz - R; z <= mz + R; z++) for (int y = my - R; y <= my + R; y++) for (int x = mx - R; x <= mx + R; x++) {
+                if (z < 0 || y < 0 || x < 0 || z >= ZC || y >= ZC || x >= ZC) continue;
+                const double f = src[((size_t)z * ZC + y) * ZC + x], d[3] = {z - mu[0], y - mu[1], x - mu[2]};
+                for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) M[i][j] += f * d[i] * d[j];
+            }
+            /* smallest eigenvector by inverse iteration on M + eps I */
+            double nv3[3] = {1, 0.7, 0.3};
+            for (int it = 0; it < 50; it++) {
+                double A[3][4];
+                for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) A[i][j] = M[i][j] + (i == j) * 1e-9 * (M[0][0] + M[1][1] + M[2][2]); A[i][3] = nv3[i]; }
+                for (int i = 0; i < 3; i++) {
+                    int p = i;
+                    for (int r = i + 1; r < 3; r++) if (fabs(A[r][i]) > fabs(A[p][i])) p = r;
+                    for (int j = 0; j < 4; j++) { const double t = A[i][j]; A[i][j] = A[p][j], A[p][j] = t; }
+                    for (int r = 0; r < 3; r++) if (r != i) { const double f = A[r][i] / A[i][i]; for (int j = 0; j < 4; j++) A[r][j] -= f * A[i][j]; }
+                }
+                double nn = 0;
+                for (int i = 0; i < 3; i++) nv3[i] = A[i][3] / A[i][i], nn += nv3[i] * nv3[i];
+                for (int i = 0; i < 3; i++) nv3[i] /= sqrt(nn);
+            }
+            printf("profile through the strongest voxel (%d,%d,%d) of that chunk along the ink sheet normal (%.2f, %.2f, %.2f) (z,y,x), 1 voxel steps:\n  source ", mz, my, mx,
+                   nv3[0], nv3[1], nv3[2]);
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass) printf("\n  q%-5g ", J->q[0]);
+                for (int t = -12; t <= 12; t++) {
+                    const int z = (int)lrint(mz + t * nv3[0]), y = (int)lrint(my + t * nv3[1]), x = (int)lrint(mx + t * nv3[2]);
+                    printf("%4d", z < 0 || y < 0 || x < 0 || z >= ZC || y >= ZC || x >= ZC ? -1 : (pass ? dec : src)[((size_t)z * ZC + y) * ZC + x]);
+                }
+            }
+            printf("\n");
+        }
+        fflush(stdout);
+    }
+    zstat_print("sample total", &tot);
+    free(v), free(src), free(dec), free(cb);
+    if (Z) zarr_close(Z);
+    return 0;
+}
+/* --probe N --list FILE (lines "key size" of one array's chunks): any u8 zarr array zarr.c reads (v2/v3, any chunking). N chunks drawn
+   with probability proportional to their stored bytes (so their mean ratio estimates the array's total); in each, the 128^3 box at
+   the chunk's centre (or the whole chunk when it is smaller, zero padded) is read, its values described and volcomp-coded at q.
+   Prints per chunk and the byte-weighted estimate of the array's size at q. */
+static int zprobe(const char *url, const char *listfile, int N, float q)
+{
+    FILE *f = fopen(listfile, "r");
+    if (!f) return fprintf(stderr, "zrecomp: %s unreadable\n", listfile), 1;
+    char k[4096];
+    long long sz;
+    int n = 0, cap = 0;
+    char **key = nullptr;
+    double *cum = nullptr, tot = 0;
+    while (fscanf(f, "%4095s %lld", k, &sz) == 2) {
+        const char *b = strrchr(k, '/');
+        if (!b || b[1] == '.' || strstr(k, "/.z")) continue;
+        if (n == cap) key = realloc(key, sizeof *key * (cap = cap ? 2 * cap : 4096)), cum = realloc(cum, sizeof *cum * cap);
+        key[n] = strdup(k), tot += (double)sz, cum[n++] = tot;
+    }
+    fclose(f);
+    zarr *Z = zarr_open(url, nullptr, 0);
+    if (!Z || !n) return fprintf(stderr, "zrecomp: %s: cannot open or no chunks listed\n", url), 1;
+    const int64_t *sh = zarr_shape(Z);
+    const int *ch = zarr_chunks(Z);
+    const int64_t nch = ((sh[0] + ch[0] - 1) / ch[0]) * ((sh[1] + ch[1] - 1) / ch[1]) * ((sh[2] + ch[2] - 1) / ch[2]);
+    printf("%s: shape %lld x %lld x %lld, chunks %d^3, %s; %d of %lld chunks stored (%.1f %%), %.3f GB, %.3f bits per stored voxel\n", url, (long long)sh[0],
+           (long long)sh[1], (long long)sh[2], ch[0], zarr_codec(Z), n, (long long)nch, 100.0 * n / nch, tot / 1e9, tot * 8 / ((double)n * ch[0] * ch[1] * ch[2]));
+    uint8_t *box = malloc(VOLCOMP_CHUNK_VOXELS), *dec = malloc(VOLCOMP_CHUNK_VOXELS), *eb = malloc(VOLCOMP_ENCODE_BOUND);
+    uint64_t r = 12345;
+    double rsum = 0, se = 0, vox = 0;
+    int64_t maxe = 0, used = 0, hist[256] = {};
+    for (int t = 0; t < N; t++) {
+        const double u = (double)(rng(&r) >> 11) * 0x1p-53 * tot;
+        int lo = 0, hi = n - 1;
+        while (lo < hi) { const int m = (lo + hi) / 2; if (cum[m] < u) lo = m + 1; else hi = m; }
+        const double csz = cum[lo] - (lo ? cum[lo - 1] : 0);
+        const char *tail = key[lo] + strlen(key[lo]);
+        int sl = 0;
+        while (tail > key[lo] && sl < 3) if (*--tail == '/') sl++;
+        long long cz, cy, cx;
+        if (sscanf(tail + 1, "%lld/%lld/%lld", &cz, &cy, &cx) != 3 && sscanf(tail + 1, "c/%lld/%lld/%lld", &cz, &cy, &cx) != 3) continue;
+        int64_t lo3[3], n3[3];
+        const long long c3[3] = {cz, cy, cx};
+        for (int d = 0; d < 3; d++) {
+            const int64_t w = ch[d] < ZI ? ch[d] : ZI, c0 = c3[d] * ch[d] + (ch[d] - w) / 2;
+            lo3[d] = c0, n3[d] = c0 + w > sh[d] ? sh[d] - c0 : w;
+        }
+        if (n3[0] <= 0 || n3[1] <= 0 || n3[2] <= 0) continue;
+        uint8_t *t3 = malloc((size_t)(n3[0] * n3[1] * n3[2]));
+        if (zarr_read(Z, lo3, n3, t3)) { free(t3); printf("  %s: read failed\n", key[lo]); continue; }
+        memset(box, 0, VOLCOMP_CHUNK_VOXELS);
+        for (int64_t z = 0; z < n3[0]; z++) for (int64_t y = 0; y < n3[1]; y++) memcpy(box + ((size_t)z * ZI + y) * ZI, t3 + ((size_t)z * n3[1] + y) * n3[2], (size_t)n3[2]);
+        free(t3);
+        const double nv = (double)(n3[0] * n3[1] * n3[2]);
+        int64_t h[256] = {};
+        for (int64_t z = 0; z < n3[0]; z++) for (int64_t y = 0; y < n3[1]; y++) for (int64_t x = 0; x < n3[2]; x++) h[box[((size_t)z * ZI + y) * ZI + x]]++;
+        int distinct = 0;
+        double nzs = 0;
+        for (int v = 0; v < 256; v++) distinct += h[v] > 0, nzs += v ? (double)h[v] * v : 0, hist[v] += h[v];
+        size_t on;
+        if (volcomp_encode(box, q, eb, VOLCOMP_ENCODE_BOUND, &on) != VOLCOMP_OK || volcomp_decode(eb, on, dec, VOLCOMP_CHUNK_VOXELS) != VOLCOMP_OK) { printf("  volcomp failed\n"); continue; }
+        int64_t me = 0;
+        double s2 = 0;
+        for (int64_t z = 0; z < n3[0]; z++) for (int64_t y = 0; y < n3[1]; y++) for (int64_t x = 0; x < n3[2]; x++) {
+            const size_t i = ((size_t)z * ZI + y) * ZI + x;
+            const int d = abs((int)box[i] - (int)dec[i]);
+            s2 += (double)d * d, me = d > me ? d : me;
+        }
+        /* the coded bytes of this box scaled to the chunk's voxels, against the chunk's stored bytes */
+        const double qb = (double)on * ((double)ch[0] * ch[1] * ch[2] / VOLCOMP_CHUNK_VOXELS), ratio = csz / qb;
+        rsum += 1 / ratio, used++, se += s2, vox += nv, maxe = me > maxe ? me : maxe;
+        printf("  chunk %lld/%lld/%lld %.2f MB: nonzero %.3f, 255 %.3f, values in 1..254 %.3f, %d distinct, mean of nonzero %.1f; q%g %.3f bits/voxel (source %.3f), "
+               "rms %.2f max %ld\n", cz, cy, cx, csz / 1e6, 1 - h[0] / nv, h[255] / nv, (nv - h[0] - h[255]) / nv, distinct, nzs / fmax(nv - h[0], 1), q,
+               on * 8.0 / VOLCOMP_CHUNK_VOXELS, csz * 8 / ((double)ch[0] * ch[1] * ch[2]), sqrt(s2 / nv), (long)me);
+    }
+    /* byte-weighted draws: E[coded / stored] = (sum of 1/ratio) / draws estimates total coded / total stored */
+    const double est = used ? tot * rsum / used : 0;
+    printf("  over %ld draws: rms %.2f, max %ld; values: zero %.3f, 255 %.3f, 1..254 %.3f; estimated size at q%g: %.3f GB (%.2fx the stored %.3f GB)\n", (long)used,
+           sqrt(se / fmax(vox, 1)), (long)maxe, hist[0] / fmax(vox, 1), hist[255] / fmax(vox, 1), 1 - (hist[0] + hist[255]) / fmax(vox, 1), q, est / 1e9, tot / fmax(est, 1),
+           tot / 1e9);
+    fflush(stdout);
+    zarr_close(Z);
+    free(box), free(dec), free(eb);
+    return 0;
+}
+/* a comma list of up to 4 items */
+static int split4(const char *l, char it[4][4096])
+{
+    int n = 0;
+    for (const char *p = l; p && *p && n < 4; n++) {
+        const char *c = strchr(p, ',');
+        snprintf(it[n], 4096, "%.*s", c ? (int)(c - p) : (int)strlen(p), p);
+        p = c ? c + 1 : nullptr;
+    }
+    return n;
+}
+static int cmd_zrecomp(int argc, char **argv)
+{
+    const char *src = nullptr, *outs = nullptr, *levels = "2", *qs = "32", *ct = nullptr;
+    int streams = 4, sample = 0, check = 0, probe = 0;
+    const char *listf = nullptr;
+    double maxgb = 0, min_free = 0.10;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--src")) src = argv[i + 1];
+        else if (!strcmp(argv[i], "--out")) outs = argv[i + 1];
+        else if (!strcmp(argv[i], "--levels")) levels = argv[i + 1];
+        else if (!strcmp(argv[i], "--q")) qs = argv[i + 1];
+        else if (!strcmp(argv[i], "--streams")) streams = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--sample")) sample = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--ct")) ct = argv[i + 1];
+        else if (!strcmp(argv[i], "--check")) check = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--max-out-gb")) maxgb = atof(argv[i + 1]);
+        else if (!strcmp(argv[i], "--min-free")) min_free = atof(argv[i + 1]);
+        else if (!strcmp(argv[i], "--probe")) probe = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--list")) listf = argv[i + 1];
+        else src = nullptr, i = argc;
+    }
+    if (src && probe > 0 && listf) {
+        char u[8192];
+        snprintf(u, sizeof u, "%s/%s", BUCKET, src);
+        return zprobe(u, listf, probe, (float)atof(qs));
+    }
+    static char ql[4][4096], ol[4][4096], ll[4][4096];
+    const int nq = split4(qs, ql), no = outs ? split4(outs, ol) : 0;
+    float q[4];
+    int bad = !src || (!outs && !sample) || (outs && no != nq) || argc % 2 == 0 || streams < 1 || streams > 64 || nq < 1;
+    for (int k = 0; k < nq; k++) q[k] = (float)atof(ql[k]), bad |= !(q[k] >= 1 && q[k] <= 255);
+    if (bad) {
+        fprintf(stderr, "usage: ultra zrecomp --src BUCKET_KEY_OF.zarr --out DIR.zarr[,DIR2.zarr..] [--levels 2,3,4,5] [--q 32[,4..]] [--streams 4] [--max-out-gb GB]\n"
+                        "                     [--min-free 0.1] [--check 1]      (one output per q, all from one download)\n"
+                        "       ultra zrecomp --src BUCKET_KEY_OF.zarr --sample N [--levels 2] [--q 32] [--ct LOCAL_CT_LEVEL.zarr]\n"
+                        "       ultra zrecomp --src BUCKET_KEY_OF_ONE_ARRAY --probe N --list KEYS_AND_SIZES.txt [--q 1]   (any u8 zarr array zarr.c reads)\n");
+        return 2;
+    }
+    char su[8192];
+    snprintf(su, sizeof su, "%s/%s", BUCKET, src);
+    int lv[16], nl = 0;
+    for (const char *p = levels; *p && nl < 16;) {
+        lv[nl++] = atoi(p);
+        p = strchr(p, ',');
+        if (!p) break;
+        p++;
+    }
+    (void)ll;
+    int rc = 0;
+    for (int o = 0; o < no && !sample && !check; o++)
+        if (zgroup(ol[o], su, lv, nl)) return fprintf(stderr, "zrecomp: cannot write %s/zarr.json\n", ol[o]), 1;
+    for (int l = 0; l < nl && !rc; l++) {
+        zjob *J = calloc(1, sizeof *J);
+        J->src = src, J->level = lv[l], J->nq = nq, J->min_free = min_free, J->max_out = (int64_t)(maxgb * 1e9), J->t0 = now();
+        for (int o = 0; o < nq; o++) J->q[o] = q[o], J->out[o] = no ? ol[o] : nullptr;
+        pthread_mutex_init(&J->mu, nullptr);
+        if (zarray(src, J->level, J->shape) || zlist(J)) { fprintf(stderr, "zrecomp: %s level %d: no u8 blosc zarr v2 with 256^3 chunks\n", src, J->level); rc = 1; break; }
+        printf("level %d: shape %lld x %lld x %lld, %d objects, %d shards with data; q %s, %d streams\n", J->level, (long long)J->shape[0], (long long)J->shape[1],
+               (long long)J->shape[2], J->no, J->ns, qs, streams);
+        fflush(stdout);
+        if (sample) { rc = zsample(J, sample, ct); continue; }
+        for (int o = 0; o < nq && !check; o++)
+            if (zmeta(J, o, su)) rc = 1;
+        if (rc) break;
+        /* resume: a shard is done when every output has it valid; their bytes count toward the budget */
+        int nd = 0, nb = 0;   /* nb: shards still to do (moved to the front), or for --check the missing / invalid ones */
+        for (int k = 0; k < J->ns; k++) {
+            int ok = 1;
+            int64_t sum = 0;
+            for (int o = 0; o < nq; o++) {
+                char p[4200];
+                int64_t b = 0;
+                shard_path(J, o, J->shards[k], p, sizeof p);
+                const int v = shard_ok(p, check, &b);
+                if (!v && check) printf("%s: %s\n", p, access(p, F_OK) ? "MISSING" : "BAD");
+                ok &= v, sum += b;
+            }
+            if (ok) J->had += sum, nd++;
+            else J->shards[nb++] = J->shards[k];
+        }
+        if (check) {
+            printf("level %d check: %d of %d shards valid in all %d outputs (index CRC, every inner chunk decodes), %d missing or bad, %.2f GB\n", J->level, nd, J->ns, nq, nb,
+                   J->had / 1e9);
+            rc |= nb != 0;
+            continue;
+        }
+        J->skipped = J->ns - nb, J->ns = nb;
+        printf("level %d: %ld shards done already (%.2f GB), %d to do\n", J->level, (long)J->skipped, J->had / 1e9, J->ns), fflush(stdout);
+        pthread_t th[64];
+        for (int t = 0; t < streams; t++) pthread_create(&th[t], nullptr, zworker, J);
+        for (int t = 0; t < streams; t++) pthread_join(th[t], nullptr);
+        for (int o = 0; o < nq; o++) {
+            char w[64];
+            snprintf(w, sizeof w, "level %d q%g %s", J->level, J->q[o], J->stop ? "stopped" : "done");
+            zstat_print(w, &J->st[o]);
+        }
+        for (int k = 0; k < J->nfail && k < 256; k++) {
+            char p[4200];
+            shard_path(J, 0, J->fail[k], p, sizeof p);
+            printf("FAILED %s\n", p);
+        }
+        rc |= J->nfail || J->stop;
+    }
+    return rc;
+}
+ULTRA_CMD(zrecomp, cmd_zrecomp, "a published u8 zarr v2 re-encoded with volcomp into local 1024^3 shards, one output per q: zrecomp --src BUCKET_KEY.zarr --out A.zarr[,B.zarr] [--levels 2,3,4,5] [--q 32[,4]] [--streams 4] [--check 1] | --sample N [--ct CT.zarr]");
