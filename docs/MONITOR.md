@@ -33,7 +33,7 @@ Reading it by hand: `grep '"kind":"step"' metrics.jsonl | tail -3`, or `ultra re
 | record | keys |
 |---|---|
 | step | `loss.tgt` `loss.dino` `loss.ibot` `loss.mgm`; `time.step_s` `thru.mvox_s`; `loader.wait_share` `loader.ssl_wait_share` `loader.bad_draws`; `ssl.places` `ssl.arenas`; `count.mgm_vox` `count.ibot_rows` `count.dino_pairs` `count.koleo_tok` (what each loss averaged over); `nonfinite.tgt` `skip.heads`; `dev.mem_free_gb` `dev.mem_total_gb`; `dev.ms.fwd` `dev.ms.bwd` `dev.ms.wgrad` `dev.ms.other` |
-| mon | `mon.emb_std` `mon.ent_g` `mon.ent_g_max` `mon.ent_d` `mon.ent_d_max` `mon.ent_g_t` `mon.ent_d_t` (targets' usage) `mon.ent_g_v` `mon.ent_d_v` `mon.n_g` `mon.n_d`; `mon.tent_g` `mon.tent_d` `mon.un_g` `mon.un_d` `mon.k_g` `mon.k_d` (do the targets teach); `mon.agree` `mon.koleo_nn`; `grad.raw.global` `grad.raw.dense` `grad.raw.mgm` (before the balancer); `mon.loss.dino` `mon.loss.koleo` `mon.loss.ibot` `mon.loss.mgm`; `mon.trip` |
+| mon | `mon.emb_std` `mon.ent_g` `mon.ent_g_max` `mon.ent_d` `mon.ent_d_max` `mon.ent_g_t` `mon.ent_d_t` (targets' usage) `mon.ent_g_v` `mon.ent_d_v` (raw usage) `mon.ent_g_tv` `mon.ent_d_tv` (targets' usage) `mon.n_g` `mon.n_d`; `mon.tent_g` `mon.tent_d` `mon.un_g` `mon.un_d` `mon.k_g` `mon.k_d` (do the targets teach); `mon.agree` `mon.koleo_nn`; `grad.raw.global` `grad.raw.dense` `grad.raw.mgm` (before the balancer); `mon.loss.dino` `mon.loss.koleo` `mon.loss.ibot` `mon.loss.mgm`; `mon.trip` |
 | eval | `eval.auc` `eval.ap` `eval.ink_vox` `eval.papyrus_vox` `eval.void_mass` `eval.void_mean` |
 | intro | `intro.w_norm` `intro.g_norm` `intro.upd_ratio`, and the per-conv arrays below |
 | q | ssl-d's keys (`q.*`): declared by their producer with `mon_def` |

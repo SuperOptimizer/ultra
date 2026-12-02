@@ -245,7 +245,7 @@ static int must_vary(const char *k)
 {
     static const char *const p[] = {"loss.", "mon.loss.", "grad.raw.", "count.", "thru.", "mon.emb_std", "mon.ent_g", "mon.ent_d", "mon.tent_", "mon.agree", "mon.koleo_nn", "eval.auc"};
     if (!strcmp(k, "mon.ent_g_max") || !strcmp(k, "mon.ent_d_max")) return 0;
-    if (!strcmp(k, "mon.ent_g_v") || !strcmp(k, "mon.ent_d_v")) return 0;   /* 0 throughout is legitimate: usage uniform over a subset */
+    if (!strncmp(k, "mon.ent_g_", 10) || !strncmp(k, "mon.ent_d_", 10)) return !strcmp(k + 10, "t");   /* variances may be 0 throughout (usage uniform over a subset); the maxima are fixed */
     for (size_t i = 0; i < sizeof p / sizeof *p; i++) if (!strncmp(k, p[i], strlen(p[i]))) return 1;
     return 0;
 }
@@ -923,7 +923,8 @@ typedef struct {
     int dino3;             /* mon.loss.dino 3x loss.dino */
     int diverge, flat, chance;   /* loss.mgm rises / never falls / stays at log 16 */
     int teach;             /* targets teach nothing: 1 collapsed teacher (counters and trip bit logged), 2 only the last two reads, 3 no counters;
-                              4 the learnable real-size case (targets 0.876, loss 1.002 of log K): must not fire */
+                              4 the learnable real-size case (targets 0.876, loss 1.002 of log K), 5 targets 0.90 (pins the 0.936 threshold of
+                              SSL_UN_T 0.064; it failed under the old 0.11): neither may fire */
     int emb, ent, agree, trip;   /* emb_std 1 falls to 0.05 / heads for 0.1 (2); ent_g: 1 share 0.4 from 20,000 samples, 2 the desk run's
                                     1.55 of 5.30 nats from 200 samples (no variance logged), 3 the same with the surprisal variance; agreement 0.97;
                                     a trip event */
@@ -968,7 +969,6 @@ static void synth_run(const char *dir, const synth *x)
     mon_def_train(m, x->w_sd, x->w_mgm, x->w_tgt, x->gpu);
     static const char *const q[] = {"scroll_id_acc", "scroll_id_chance", "scroll_id_se", "erank_global"};
     mon_defn(m, "q", "q.", q, 4, "1", "ssl-d's probes (test)", nullptr);
-    if (x->ent == 3) mon_def(m, "mon", "mon.ent_g_tv", "nats^2", "surprisal variance of the targets' global usage (test)", nullptr);
     mon_schema(m);
     uint64_t z = 42;
     const char *nm[4] = {"e0a", "e5a", "r1a", "head"};
@@ -1013,17 +1013,18 @@ static void synth_run(const char *dir, const synth *x)
             un = bad ? un + 1 : 0;
             const double kg = 4096, kd = 8192;
             mon_put(m, "mon", "mon.k_g", kg), mon_put(m, "mon", "mon.k_d", kd);
-            mon_put(m, "mon", "mon.tent_g", (bad ? 0.9975 : x->teach == 4 ? 0.876 : 0.75 + 0.01 * hn(&z)) * log(kg)), mon_put(m, "mon", "mon.tent_d", (0.7 + 0.01 * hn(&z)) * log(kd));
+            mon_put(m, "mon", "mon.tent_g", (bad ? 0.9975 : x->teach == 4 ? 0.876 : x->teach == 5 ? 0.90 : 0.75 + 0.01 * hn(&z)) * log(kg)), mon_put(m, "mon", "mon.tent_d", (0.7 + 0.01 * hn(&z)) * log(kd));
             if (x->teach != 3) mon_put(m, "mon", "mon.un_g", un), mon_put(m, "mon", "mon.un_d", 0);
             mon_put(m, "mon", "mon.agree", x->agree ? 0.97 : 0.2 + 0.3 * u + 0.01 * hn(&z)), mon_put(m, "mon", "mon.koleo_nn", 0.5 + 0.01 * hn(&z));
             mon_put(m, "mon", "grad.raw.global", 1e-3 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "grad.scale.global", 1e3), mon_put(m, "mon", "grad.scale.dense", 5e2), mon_put(m, "mon", "grad.scale.mgm", 2e3);
             if (!x->gap) mon_put(m, "mon", "grad.raw.dense", 2e-3 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "grad.raw.mgm", x->raw0 && s == 200 ? 0 : 5e-4 * (1 + 0.1 * hn(&z)));
-            mon_put(m, "mon", "mon.loss.dino", (x->teach && bad) || x->teach == 4 ? 1.002 * log(kg) : (x->dino3 ? 3 : 1) * dino), mon_put(m, "mon", "mon.loss.koleo", -1 + 0.01 * hn(&z)), mon_put(m, "mon", "mon.loss.ibot", ibot);
+            mon_put(m, "mon", "mon.loss.dino", (x->teach && bad) || x->teach >= 4 ? 1.002 * log(kg) : (x->dino3 ? 3 : 1) * dino), mon_put(m, "mon", "mon.loss.koleo", -1 + 0.01 * hn(&z)), mon_put(m, "mon", "mon.loss.ibot", ibot);
             mon_put(m, "mon", "mon.loss.mgm", x->mgm0 ? 0 : mgm), mon_put(m, "mon", "mon.trip", x->teach == 1 && un >= 3 ? 16 : 0), mon_put(m, "mon", "mon.trip_raw", x->teach == 1 && un >= 3 ? 16 : 0);
             if (x->ent != 2) mon_put(m, "mon", "mon.ent_g_v", x->ent == 3 ? 1.2 : 0.8);
-            if (x->ent == 3) mon_put(m, "mon", "mon.ent_g_tv", 1.2);   /* 'entfew': not logged (an older ssl_head): the bound */
+            if (x->ent != 2) mon_put(m, "mon", "mon.ent_g_tv", x->ent == 3 ? 1.2 : 0.8);   /* 'entfew': not logged (an older ssl_head): the bound */
+            mon_put(m, "mon", "mon.ent_d_tv", 1.0);
             mon_put(m, "mon", "mon.ent_d_v", 1.0);
             mon_row(m, "mon", s);
             if (x->trip && s == x->steps / 2) mon_event(m, s, "trip", "collapse monitor bits 0x1");
@@ -1127,7 +1128,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1136,9 +1137,9 @@ static int test_health(void)
     };
     enum { NC = sizeof cs / sizeof *cs };
     cs[0].x.end = 1, cs[1].x.end = 2, cs[2].x.end = 3, cs[3].x.nan_at = 500, cs[4].x.gap = 1, cs[5].x.mgm0 = 1, cs[6].x.mgm0 = 1, cs[7].x.dino3 = 1;
-    cs[8].x.diverge = 1, cs[9].x.flat = 1, cs[10].x.chance = 1, cs[11].x.emb = 1, cs[12].x.emb = 2, cs[13].x.ent = 1, cs[14].x.ent = 2, cs[15].x.ent = 3, cs[16].x.teach = 1, cs[17].x.teach = 2, cs[18].x.teach = 3, cs[19].x.teach = 4, cs[20].x.agree = 1, cs[21].x.trip = 1;
-    cs[22].x.raw0 = 1, cs[23].x.wait = 0.4, cs[24].x.wait = 0.7, cs[25].x.bad = 1, cs[26].x.slow = 2, cs[27].x.slow = 4, cs[28].x.mem = 0.4, cs[29].x.mem = 0.1;
-    cs[30].x.fp4 = 1, cs[31].x.fp4 = 2, cs[32].x.fp4 = 3, cs[33].x.fp4 = 4, cs[34].x.fp4 = 5, cs[35].x.eval = 1, cs[36].x.eval = 2, cs[37].x.sid_z = 4, cs[38].x.sid_z = 6, cs[39].x.erank = 1;
+    cs[8].x.diverge = 1, cs[9].x.flat = 1, cs[10].x.chance = 1, cs[11].x.emb = 1, cs[12].x.emb = 2, cs[13].x.ent = 1, cs[14].x.ent = 2, cs[15].x.ent = 3, cs[16].x.teach = 1, cs[17].x.teach = 2, cs[18].x.teach = 3, cs[19].x.teach = 4, cs[20].x.teach = 5, cs[21].x.agree = 1, cs[22].x.trip = 1;
+    cs[23].x.raw0 = 1, cs[24].x.wait = 0.4, cs[25].x.wait = 0.7, cs[26].x.bad = 1, cs[27].x.slow = 2, cs[28].x.slow = 4, cs[29].x.mem = 0.4, cs[30].x.mem = 0.1;
+    cs[31].x.fp4 = 1, cs[32].x.fp4 = 2, cs[33].x.fp4 = 3, cs[34].x.fp4 = 4, cs[35].x.fp4 = 5, cs[36].x.eval = 1, cs[37].x.eval = 2, cs[38].x.sid_z = 4, cs[39].x.sid_z = 6, cs[40].x.erank = 1;
     int fired = 0;
     for (int i = 0; i < NC; i++) {
         synth_eval(root, cs[i].name, &cs[i].x, c);
