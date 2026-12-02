@@ -100,6 +100,7 @@ static float tri_perp(v3 p, v3 a, v3 b, v3 c)
 }
 
 /* ---- measuring H and R ---- */
+static int patch_box(const patch *q, const int w[4], int pad, const int64_t *shape, int64_t o[3], int64_t n[3]);
 #define PROF 24   /* offsets -PROF .. PROF */
 typedef struct { double H, R; int n; } band_par;
 
@@ -111,28 +112,17 @@ static int measure(zarr *ct0, const patches *s, int want, band_par *out)
     int used = 0;
     for (int k = 0; k < s->n && used < want; k += step) {
         const patch *q = &s->a[k];
-        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
-        for (size_t i = 0; i < (size_t)q->rows * q->cols; i++) {
-            const float *v = q->p + i * 3;
-            if (!valid(v)) continue;
-            for (int d = 0; d < 3; d++) { lo[d] = fminf(lo[d], v[d]); hi[d] = fmaxf(hi[d], v[d]); }
-        }
-        const int64_t *sh = zarr_shape(ct0);
+        /* a window of 64 x 64 nodes about the middle (about 130 voxels a side): the whole patch's box costs more to decode than the profile is worth */
+        const int w0 = q->rows > 64 ? q->rows / 2 - 32 : 0, w1 = q->cols > 64 ? q->cols / 2 - 32 : 0;
+        const int win[4] = {w0, q->rows > 64 ? w0 + 64 : q->rows, w1, q->cols > 64 ? w1 + 64 : q->cols};
         int64_t o[3], n[3];                         /* z y x */
-        for (int d = 0; d < 3; d++) {
-            const int a = 2 - d;                    /* patch x y z -> array z y x */
-            int64_t l = (int64_t)floorf(lo[a]) - PROF - 2, h = (int64_t)ceilf(hi[a]) + PROF + 3;
-            if (l < 0) l = 0;
-            if (h > sh[d]) h = sh[d];
-            o[d] = l, n[d] = h - l;
-            if (n[d] < 8) goto skip;
-        }
+        if (!patch_box(q, win, PROF + 2, zarr_shape(ct0), o, n)) continue;
         if (n[0] * n[1] * n[2] > (int64_t)1 << 28) continue;
         uint8_t *buf = malloc((size_t)(n[0] * n[1] * n[2]));
         if (!buf) return -1;
         if (zarr_read(ct0, o, n, buf)) { free(buf); return -1; }
-        for (int r = 1; r < q->rows - 1; r += 3)
-            for (int c = 1; c < q->cols - 1; c += 3) {
+        for (int r = win[0] < 1 ? 1 : win[0]; r < win[1] && r < q->rows - 1; r += 3)
+            for (int c = win[2] < 1 ? 1 : win[2]; c < win[3] && c < q->cols - 1; c += 3) {
                 v3 nm;
                 if (!grid_normal(q, r, c, &nm)) continue;
                 const v3 p = node(q, r, c);
@@ -145,7 +135,6 @@ static int measure(zarr *ct0, const patches *s, int want, band_par *out)
             }
         free(buf);
         used++;
-    skip:;
     }
     if (used < 3) { fprintf(stderr, "band: measure: only %d usable patches\n", used); return -1; }
     double f[PROF + 1];                              /* folded profile at |offset| */
@@ -181,7 +170,7 @@ static int measure(zarr *ct0, const patches *s, int want, band_par *out)
 /* codes of one patch into the box [o, o + n) of level L (z y x order) in buf (u8, 0 = nothing), keeping the smaller distance code.
    A quad is taken as the parallelogram of its mean plane (nodes are 2 voxels apart on a smooth sheet): foot point inside the quad
    (small tolerance that closes cracks) and distance = |plane offset|. Slabs of z [za, zb) are independent, so threads split them. */
-typedef struct { const patch *q; int L; double R0; const int64_t *o, *n; uint8_t *buf; int64_t za, zb; } rjob;
+typedef struct { const patch *q; int L; double R0; const int64_t *o, *n; uint8_t *buf, *side; int sigma; int64_t za, zb; } rjob;
 static void *raster_slab(void *arg)
 {
     const rjob *j = arg;
@@ -231,12 +220,16 @@ static void *raster_slab(void *arg)
                         if (fabsf(u) > .5f + eps || fabsf(v) > .5f + eps) continue;
                         const int code = 1 + (int)lroundf(2 * fabsf(t));
                         uint8_t *tp = j->buf + (z * n[1] + y) * n[2] + x;
-                        if (!*tp || code < *tp) *tp = (uint8_t)code;
+                        if (!*tp || code < *tp) {
+                            *tp = (uint8_t)code;
+                            /* side: 1 = the recto (gap) side of the face, 2 = the body side; sigma = +1 / -1 the recto direction against the grid normal, 0 unknown */
+                            if (j->side) j->side[tp - j->buf] = !j->sigma ? 0 : (t * (float)j->sigma > 0 ? 1 : 2);
+                        }
                     }
         }
     return nullptr;
 }
-static void raster_patch(const patch *q, int L, double R0, const int64_t o[3], const int64_t n[3], uint8_t *buf)
+static void raster_patch(const patch *q, int L, double R0, const int64_t o[3], const int64_t n[3], uint8_t *buf, uint8_t *side, int sigma)
 {
     enum { T = 8 };
     int nt = ultra_threads();
@@ -246,20 +239,111 @@ static void raster_patch(const patch *q, int L, double R0, const int64_t o[3], c
     rjob jb[T];
     pthread_t th[T];
     for (int i = 0; i < nt; i++) {
-        jb[i] = (rjob){q, L, R0, o, n, buf, n[0] * i / nt, n[0] * (i + 1) / nt};
+        jb[i] = (rjob){q, L, R0, o, n, buf, side, sigma, n[0] * i / nt, n[0] * (i + 1) / nt};
         if (i) pthread_create(&th[i], nullptr, raster_slab, &jb[i]);
     }
     raster_slab(&jb[0]);
     for (int i = 1; i < nt; i++) pthread_join(th[i], nullptr);
 }
 
-/* all patches into the output array; reads back what is there and keeps the smaller code, so patches may overlap and files may follow each other */
-static int raster(const patches *s, zarr *out, int L, double R0)
+/* The side of a patch's labelled face: A = mean over nodes of (mean CT at +3..+5 along the grid normal) - (mean at -3..-5). The sheet's body is the
+   brighter side close to the face (a window farther out reaches the neighbouring sheets, pitch about 12 voxels), the gap the darker one, so the recto
+   normal (body to gap) is -sign(A) times the grid normal. crop: CT of box [o, o + n) (z y x). Returns the nodes used (0: none); A in grey levels. */
+static int patch_side(const patch *q, const int w[4], const uint8_t *crop, const int64_t o[3], const int64_t n[3], double *A)
+{
+    double sum = 0;
+    int used = 0;
+    for (int r = w[0] < 1 ? 1 : w[0]; r < w[1] && r < q->rows - 1; r += 3)
+        for (int c = w[2] < 1 ? 1 : w[2]; c < w[3] && c < q->cols - 1; c += 3) {
+            v3 nm;
+            if (!grid_normal(q, r, c, &nm)) continue;
+            const v3 p = node(q, r, c);
+            double v[2] = {};
+            int ok = 1;
+            for (int sd = 0; sd < 2 && ok; sd++)
+                for (int t = 3; t <= 5; t++) {
+                    const float tt = sd ? -(float)t : (float)t;
+                    const int64_t z = llroundf(p.z + nm.z * tt) - o[0], y = llroundf(p.y + nm.y * tt) - o[1], x = llroundf(p.x + nm.x * tt) - o[2];
+                    if (z < 0 || y < 0 || x < 0 || z >= n[0] || y >= n[1] || x >= n[2]) { ok = 0; break; }
+                    v[sd] += crop[(z * n[1] + y) * n[2] + x] / 3.;
+                }
+            if (!ok) continue;
+            sum += v[0] - v[1];
+            used++;
+        }
+    if (used) *A = sum / used;
+    return used;
+}
+
+/* the level-0 box around a patch plus pad (z y x), clipped to shape; 0 if empty */
+static int patch_box(const patch *q, const int w[4], int pad, const int64_t *shape, int64_t o[3], int64_t n[3])
+{
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (int r = w[0]; r < w[1]; r++)
+        for (int c = w[2]; c < w[3]; c++) {
+            const float *v = q->p + ((size_t)r * q->cols + c) * 3;
+            if (!valid(v)) continue;
+            for (int d = 0; d < 3; d++) { lo[d] = fminf(lo[d], v[d]); hi[d] = fmaxf(hi[d], v[d]); }
+        }
+    if (lo[0] > hi[0]) return 0;
+    for (int a = 0; a < 3; a++) {
+        int64_t l = (int64_t)floorf(lo[2 - a]) - pad, h = (int64_t)ceilf(hi[2 - a]) + pad + 1;
+        if (l < 0) l = 0;
+        if (h > shape[a]) h = shape[a];
+        o[a] = l, n[a] = h - l;
+        if (n[a] < 1) return 0;
+    }
+    return 1;
+}
+
+/* radial direction cosine of a unit vector against the umbilicus at the patch centre: umb rows (z y x), already in level-0 voxels */
+typedef struct { double *p; int n; } umb;
+static int umb_read(const char *path, double scale, umb *u)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    const long len = ftell(f);
+    rewind(f);
+    char *b = malloc((size_t)len + 1);
+    if (!b || fread(b, 1, (size_t)len, f) != (size_t)len) { free(b); fclose(f); return -1; }
+    fclose(f);
+    json *j = json_parse(b, (size_t)len);
+    free(b);
+    const json *cp = j ? json_get(j, "control_points") : nullptr;
+    if (!cp || cp->n < 2) { json_free(j); return -1; }
+    u->p = malloc(cp->n * 3 * sizeof(double));
+    u->n = (int)cp->n;
+    for (size_t i = 0; i < cp->n; i++) {
+        const json *c = json_at(cp, i);
+        u->p[i * 3] = json_num(json_get(c, "z"), 0) / scale, u->p[i * 3 + 1] = json_num(json_get(c, "y"), 0) / scale, u->p[i * 3 + 2] = json_num(json_get(c, "x"), 0) / scale;
+    }
+    json_free(j);
+    for (int i = 1; i < u->n; i++)                      /* sort by z (insertion) */
+        for (int k = i; k > 0 && u->p[k * 3] < u->p[(k - 1) * 3]; k--)
+            for (int d = 0; d < 3; d++) { const double t = u->p[k * 3 + d]; u->p[k * 3 + d] = u->p[(k - 1) * 3 + d]; u->p[(k - 1) * 3 + d] = t; }
+    return 0;
+}
+static void umb_at(const umb *u, double z, double *y, double *x)
+{
+    int i = 0;
+    while (i + 2 < u->n && u->p[(i + 1) * 3] < z) i++;
+    double t = (z - u->p[i * 3]) / (u->p[(i + 1) * 3] - u->p[i * 3] + 1e-12);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    *y = u->p[i * 3 + 1] + t * (u->p[(i + 1) * 3 + 1] - u->p[i * 3 + 1]);
+    *x = u->p[i * 3 + 2] + t * (u->p[(i + 1) * 3 + 2] - u->p[i * 3 + 2]);
+}
+
+/* all patches into the output arrays; reads back what is there and keeps the smaller distance code (and its side), so patches may overlap.
+   side may be nullptr (no CT: ct0 nullptr); tsv gets one line per patch: id, A, nodes, sigma, cos of the recto normal with the radial direction
+   (nan without an umbilicus), agree (1 recto faces the umbilicus, 0 not, -1 unknown / |cos| < 0.7) */
+static int raster(const patches *s, zarr *out, zarr *sideout, zarr *ct0, const umb *um, FILE *tsv, int L, double R0, double Amin)
 {
     const int64_t *sh = zarr_shape(out);
     const float sc = (float)(1 << L);
     for (int k = 0; k < s->n; k++) {
         const patch *q = &s->a[k];
+        int64_t o[3], n[3];
         float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
         for (size_t i = 0; i < (size_t)q->rows * q->cols; i++) {
             const float *v = q->p + i * 3;
@@ -267,7 +351,6 @@ static int raster(const patches *s, zarr *out, int L, double R0)
             for (int d = 0; d < 3; d++) { lo[d] = fminf(lo[d], v[d]); hi[d] = fmaxf(hi[d], v[d]); }
         }
         if (lo[0] > hi[0]) continue;
-        int64_t o[3], n[3];
         const int ext = (int)ceil(R0 / sc) + 2;
         for (int a = 0; a < 3; a++) {
             const int k3 = 2 - a;
@@ -277,26 +360,77 @@ static int raster(const patches *s, zarr *out, int L, double R0)
             o[a] = l, n[a] = h - l;
         }
         if (n[0] < 1 || n[1] < 1 || n[2] < 1) continue;
+        /* the side of the face from the CT near it */
+        int sigma = 0, nodes = 0;
+        double A = NAN, cosr = NAN;
+        int agree = -1;
+        if (ct0) {
+            int64_t co[3], cn[3];
+            /* the CT is read for a window of 64 x 64 nodes about the middle only (about 130 voxels a side): a decode of the whole box costs more than the raster */
+            const int w0 = q->rows > 64 ? q->rows / 2 - 32 : 0, w1 = q->cols > 64 ? q->cols / 2 - 32 : 0, win[4] = {w0, q->rows > 64 ? w0 + 64 : q->rows, w1, q->cols > 64 ? w1 + 64 : q->cols};
+            if (patch_box(q, win, 8, zarr_shape(ct0), co, cn) && cn[0] * cn[1] * cn[2] <= (int64_t)1 << 28) {
+                uint8_t *crop = malloc((size_t)(cn[0] * cn[1] * cn[2]));
+                if (!crop) return -1;
+                if (zarr_read(ct0, co, cn, crop)) { free(crop); return -1; }
+                nodes = patch_side(q, win, crop, co, cn, &A);
+                free(crop);
+                if (nodes >= 10 && fabs(A) > Amin) sigma = A > 0 ? -1 : 1;    /* recto = gap side = away from the brighter body */
+            }
+            if (um && sigma) {
+                /* mean grid normal and centre of the patch */
+                v3 nm = {}, cen = {};
+                int cnt = 0;
+                for (int r = 1; r < q->rows - 1; r += 3)
+                    for (int c = 1; c < q->cols - 1; c += 3) {
+                        v3 g;
+                        if (!grid_normal(q, r, c, &g)) continue;
+                        const v3 p = node(q, r, c);
+                        nm = (v3){nm.x + g.x, nm.y + g.y, nm.z + g.z}, cen = (v3){cen.x + p.x, cen.y + p.y, cen.z + p.z}, cnt++;
+                    }
+                if (cnt) {
+                    double uy, ux;
+                    umb_at(um, cen.z / cnt, &uy, &ux);
+                    double rx = cen.x / cnt - ux, ry = cen.y / cnt - uy;
+                    const double rl = sqrt(rx * rx + ry * ry) + 1e-9, nl = sqrt(dot(nm, nm)) + 1e-9;
+                    cosr = sigma * (nm.x * rx + nm.y * ry) / (rl * nl);
+                    agree = fabs(cosr) < 0.7 ? -1 : cosr < 0;             /* the recto normal points to the umbilicus when cos < 0 */
+                }
+            }
+        }
+        if (tsv) fprintf(tsv, "%s\t%.2f\t%d\t%d\t%.3f\t%d\n", q->id, A, nodes, sigma, cosr, agree);
         const size_t nv = (size_t)(n[0] * n[1] * n[2]);
-        uint8_t *buf = calloc(nv, 1), *old = malloc(nv);
-        if (!buf || !old) { free(buf); free(old); return -1; }
-        raster_patch(q, L, R0, o, n, buf);
-        if (zarr_read(out, o, n, old)) { free(buf); free(old); return -1; }
-        for (size_t i = 0; i < nv; i++) if (old[i] && (!buf[i] || old[i] < buf[i])) buf[i] = old[i];
-        const int rc = zarr_write(out, o, n, buf);
-        free(buf);
-        free(old);
+        uint8_t *buf = calloc(nv, 1), *old = malloc(nv), *sb = sideout ? calloc(nv, 1) : nullptr, *so = sideout ? malloc(nv) : nullptr;
+        if (!buf || !old || (sideout && (!sb || !so))) { free(buf); free(old); free(sb); free(so); return -1; }
+        raster_patch(q, L, R0, o, n, buf, sb, sigma);
+        int rc = zarr_read(out, o, n, old) || (sideout && zarr_read(sideout, o, n, so));
+        if (!rc) {
+            for (size_t i = 0; i < nv; i++)
+                if (old[i] && (!buf[i] || old[i] < buf[i])) { buf[i] = old[i]; if (sb) sb[i] = so[i]; }
+            rc = zarr_write(out, o, n, buf) || (sideout && zarr_write(sideout, o, n, sb));
+        }
+        free(buf); free(old); free(sb); free(so);
         if (rc) return -1;
         if ((k + 1) % 200 == 0) fprintf(stderr, "band: %d / %d patches\n", k + 1, s->n);
     }
     return 0;
 }
 
+/* the group's and arrays' attributes: source_url and box_level0 of the CT (the loader and the guard key on them), saw_reserved a boolean */
+static void band_attrs(char *at, size_t n, const char *url, const int64_t s0[3], double um, int L, int reserved, double H, double Hl, double R, int patches, const char *prov)
+{
+    snprintf(at, n,
+             "{\"kind\": \"surface-band\", \"source_url\": \"%s\", \"box_level0\": [[0, %ld], [0, %ld], [0, %ld]], \"voxel_size_um\": %g, \"level\": %d, "
+             "\"saw_reserved\": %s, \"half_l0\": %.3f, \"half\": %.3f, \"shell_l0\": %.3f, \"patches\": %d, \"provenance\": \"%s\", "
+             "\"surf_code\": \"0 unlabelled; 1 + k = distance k/2 level-0 voxels to the nearest patch\", "
+             "\"side_code\": \"0 unknown; 1 recto (gap) side of the face; 2 body side; set by the CT 3..5 voxels each side of the face\"}",
+             url, s0[0], s0[1], s0[2], um, L, reserved ? "true" : "false", H, Hl, R, patches, prov);
+}
+
 static int band_cmd(int argc, char **argv)
 {
-    const char *pf = nullptr, *ct = nullptr, *out = nullptr, *src = "";
-    int L = 0, want = 200;
-    double H = 0, R = 0;
+    const char *pf = nullptr, *ct = nullptr, *out = nullptr, *src = "", *url = nullptr, *umbf = nullptr;
+    int L = 0, want = 200, reserved = -1;
+    double H = 0, R = 0, umbscale = 4, Amin = 2;
     for (int i = 1; i + 1 < argc; i += 2) {
         const char *k = argv[i], *v = argv[i + 1];
         if (!strcmp(k, "--patches")) pf = v;
@@ -307,11 +441,19 @@ static int band_cmd(int argc, char **argv)
         else if (!strcmp(k, "--shell")) R = atof(v);
         else if (!strcmp(k, "--measure-n")) want = atoi(v);
         else if (!strcmp(k, "--source")) src = v;
+        else if (!strcmp(k, "--source-url")) url = v;
+        else if (!strcmp(k, "--saw-reserved")) reserved = atoi(v);
+        else if (!strcmp(k, "--umbilicus")) umbf = v;
+        else if (!strcmp(k, "--umbilicus-scale")) umbscale = atof(v);
+        else if (!strcmp(k, "--side-min")) Amin = atof(v);
         else { fprintf(stderr, "band: unknown option %s\n", k); return 2; }
     }
-    if (!pf || !ct || L < 0 || L > 6 || (argc % 2 == 0)) {
-        fprintf(stderr, "usage: ultra band --patches FILE.apt --ct GROUP [--level L] [--out ARRAY.zarr] [--half H --shell R] [--measure-n N] [--source TEXT]\n"
-                        "  without --out: measure H and R only (CT = the group, level 0 read)\n");
+    if (!pf || !ct || L < 0 || L > 6 || (argc % 2 == 0) || (out && reserved < 0)) {
+        fprintf(stderr, "usage: ultra band --patches FILE.apt --ct GROUP [--level L] [--out GROUP.zarr --saw-reserved 0|1] [--half H --shell R] [--measure-n N]\n"
+                        "         [--source TEXT] [--source-url URL] [--umbilicus FILE.json --umbilicus-scale S] [--side-min GREY]\n"
+                        "  without --out: measure H and R only (CT = the group, level 0 read)\n"
+                        "  --out: a group with arrays surf (distance codes) and side (0 unknown, 1 recto / gap side, 2 body side) and patches.tsv;\n"
+                        "  --saw-reserved says whether the patches include any that reach a reserved z (group attribute, a boolean)\n");
         return 2;
     }
     patches s = {};
@@ -326,43 +468,40 @@ static int band_cmd(int argc, char **argv)
         if (measure(c0, &s, want, &bp)) rc = 1;
         else { H = bp.H; R = bp.R; }
     }
-    zarr_close(c0);
     if (!rc && out) {
         snprintf(path, sizeof path, "%s/%d", ct, L);
-        zarr *cl = L ? zarr_open(path, nullptr, 0) : nullptr;
-        /* a level the store lacks: the grid of level 0 coarsened by 2^L (the pyramid's box mean, ceil at the edge) */
+        zarr *cl = L ? zarr_open(path, nullptr, 0) : nullptr;     /* a level the store lacks: level 0 coarsened by 2^L (the pyramid's box mean, ceil at the edge) */
+        const int64_t *s0 = zarr_shape(c0);
         int64_t shape[3];
-        double um = 0;
-        snprintf(path, sizeof path, "%s/0", ct);
-        zarr *z0 = zarr_open(path, nullptr, 0);
-        if (!z0) rc = 1;
-        else {
-            const int64_t *s0 = zarr_shape(z0);
-            for (int d = 0; d < 3; d++) shape[d] = cl ? zarr_shape(cl)[d] : (s0[d] + (1 << L) - 1) >> L;
-            um = cl ? zarr_voxel_um(cl) : zarr_voxel_um(z0) * (1 << L);
-            zarr_close(z0);
-        }
-        if (rc) ;
-        else {
-            const double Hl = fmax(H, 0.5 * (1 << L));
-            char at[2048];
-            snprintf(at, sizeof at,
-                     "{\"kind\": \"surface-band\", \"level\": %d, \"code\": \"0 unlabelled; 1 + k = distance k/2 level-0 voxels to the nearest patch\", "
-                     "\"half_l0\": %.3f, \"half\": %.3f, \"shell_l0\": %.3f, \"patches\": %d, \"source\": \"%s\"}", L, H, Hl, R, s.n, src);
-            zarr *o = zarr_create(out, 0, shape, (const int[3]){128, 128, 128}, 1, um, at);
-            if (!o) rc = 1;
-            else {
-                rc = raster(&s, o, L, R);
-                zarr_close(o);
-            }
-            if (cl) zarr_close(cl);
-        }
-        if (!rc) printf("wrote %s (level %d, half %.2f, shell %.1f, %d patches)\n", out, L, H, R, s.n);
+        for (int d = 0; d < 3; d++) shape[d] = cl ? zarr_shape(cl)[d] : (s0[d] + (1 << L) - 1) >> L;
+        const double um = cl ? zarr_voxel_um(cl) : zarr_voxel_um(c0) * (1 << L);
+        if (cl) zarr_close(cl);
+        const double Hl = fmax(H, 0.5 * (1 << L));
+        char at[4096], p2[4200];
+        band_attrs(at, sizeof at, url ? url : ct, s0, um, L, reserved, H, Hl, R, s.n, src);
+        int bad = zarr_group_create(out, 0, at);
+        snprintf(p2, sizeof p2, "%s/surf", out);
+        zarr *so = bad ? nullptr : zarr_create(p2, 0, shape, (const int[3]){128, 128, 128}, 1, um, at);
+        snprintf(p2, sizeof p2, "%s/side", out);
+        zarr *sd = bad ? nullptr : zarr_create(p2, 0, shape, (const int[3]){128, 128, 128}, 1, um, at);
+        umb u = {};
+        if (umbf && umb_read(umbf, umbscale, &u)) { fprintf(stderr, "band: cannot read umbilicus %s\n", umbf); bad = 1; }
+        snprintf(p2, sizeof p2, "%s/patches.tsv", out);
+        FILE *tsv = bad ? nullptr : fopen(p2, "w");
+        if (tsv) fprintf(tsv, "id\tA\tnodes\tsigma\tcos_recto_radial\tagree\n");
+        if (bad || !so || !sd || !tsv) rc = 1;
+        else rc = raster(&s, so, sd, c0, umbf ? &u : nullptr, tsv, L, R, Amin);
+        if (tsv) fclose(tsv);
+        free(u.p);
+        if (so) zarr_close(so);
+        if (sd) zarr_close(sd);
+        if (!rc) printf("wrote %s (level %d, half %.2f, shell %.1f, %d patches, saw_reserved %d)\n", out, L, H, R, s.n, reserved);
     } else if (!rc) printf("half %.3f shell %.1f\n", H, R);
+    zarr_close(c0);
     patches_free(&s);
     return rc;
 }
-ULTRA_CMD(band, band_cmd, "recto-surface band targets from traced patches: band --patches FILE.apt --ct GROUP [--level L --out ARRAY.zarr] (docs/ATLAS.txt)");
+ULTRA_CMD(band, band_cmd, "recto-surface band + side targets from traced patches: band --patches FILE.apt --ct GROUP [--level L --out GROUP.zarr --saw-reserved 0|1] (docs/ATLAS.txt)");
 
 /* ---- test: a plane mesh ---- */
 int test_band(void)
@@ -377,30 +516,62 @@ int test_band(void)
             v[0] = 10 + 2 * c, v[1] = 10 + 2 * r, v[2] = 32 + .25f * (v[0] - 30);
         }
     const int64_t n[3] = {64, 64, 64}, o[3] = {0, 0, 0};
-    uint8_t *buf = calloc(64 * 64 * 64, 1);
-    CHECK(buf);
-    raster_patch(&q, 0, 5, o, n, buf);
+    uint8_t *buf = calloc(64 * 64 * 64, 1), *side = calloc(64 * 64 * 64, 1), *ct = calloc(64 * 64 * 64, 1);
+    CHECK(buf && side && ct);
+    /* the grid normal here: cross(column step, row step) = (2, 0, .5) x (0, 2, 0) = (-1, 0, 4) / ..., it points to +z */
     const double cs = 1 / sqrt(1 + .25 * .25);   /* perpendicular distance per unit z offset */
-    int bad = 0, band = 0, shell = 0, out = 0;
+    /* a synthetic CT with the body on the -z side: a bright face (120) within 1.5 voxels, body 90 behind it, gap 60 in front */
     for (int z = 0; z < 64; z++)
         for (int y = 0; y < 64; y++)
             for (int x = 0; x < 64; x++) {
-                const uint8_t t = buf[((size_t)z * 64 + y) * 64 + x];
+                const double d = (z - (32 + .25 * (x - 30))) * cs;          /* signed along the +z grid normal */
+                ct[((size_t)z * 64 + y) * 64 + x] = (uint8_t)(fabs(d) <= 1.5 ? 120 : d < 0 ? 90 : 60);
+            }
+    double A = 0;
+    const int used = patch_side(&q, (const int[4]){0, 21, 0, 21}, ct, o, n, &A);
+    printf("  side: A = %.1f from %d nodes\n", A, used);
+    CHECK(used >= 10 && A < -25 && A > -35);                                  /* mean(+3..+5) 60 - mean(-3..-5) 90 = -30 */
+    const int sigma = A > 0 ? -1 : 1;                                          /* recto = gap = away from the body: +z */
+    CHECK(sigma == 1);
+    raster_patch(&q, 0, 5, o, n, buf, side, sigma);
+    int bad = 0, band = 0, shell = 0, out = 0, wrongside = 0;
+    for (int z = 0; z < 64; z++)
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++) {
+                const size_t i = ((size_t)z * 64 + y) * 64 + x;
+                const uint8_t t = buf[i];
                 if (x < 12 || x > 48 || y < 12 || y > 48) { if (x < 8 || x > 52 || y < 8 || y > 52) bad += t != 0; continue; }   /* near the patch edge the foot point may leave the mesh */
                 if (x < 14 || x > 46 || y < 14 || y > 46) continue;
-                const double d = fabs(z - (32 + .25 * (x - 30))) * cs;
+                const double sd = (z - (32 + .25 * (x - 30))) * cs, d = fabs(sd);
                 if (d > 5.6) { bad += t != 0; out++; }
                 else if (d < 4.4) {
                     if (t == 0) { bad++; continue; }
                     bad += fabs((t - 1) / 2. - d) > 0.3 + 1e-9;
                     if (d <= 2) band++; else shell++;
+                    if (d > 0.7) wrongside += side[i] != (sd > 0 ? 1 : 2);   /* +z is the recto (gap) side */
                 }
             }
-    printf("  plane: %d band voxels, %d shell voxels, %d outside, %d wrong\n", band, shell, out, bad);
-    CHECK(bad == 0 && band > 1000 && shell > 1500 && out > 1000);
+    printf("  plane: %d band voxels, %d shell voxels, %d outside, %d wrong, %d wrong side\n", band, shell, out, bad, wrongside);
+    CHECK(bad == 0 && band > 1000 && shell > 1500 && out > 1000 && wrongside == 0);
+    /* an unknown side (sigma 0) writes side 0 */
+    memset(buf, 0, 64 * 64 * 64), memset(side, 9, 64 * 64 * 64);
+    raster_patch(&q, 0, 5, o, n, buf, side, 0);
+    CHECK(side[((size_t)34 * 64 + 30) * 64 + 30] == 0);
     /* nothing beyond the patch edge: the sheet goes on there */
     CHECK(buf[((size_t)32 * 64 + 30) * 64 + 3] == 0 && buf[((size_t)32 * 64 + 3) * 64 + 30] == 0);
-    free(buf);
+    /* attributes: saw_reserved is a JSON boolean (true / false as asked), source_url and box_level0 are there and right */
+    for (int rsv = 0; rsv < 2; rsv++) {
+        char at[4096];
+        band_attrs(at, sizeof at, "/x/PHerc0000/20250101000000-9um.zarr", (const int64_t[3]){100, 200, 300}, 9.362, 0, rsv, 1.7, 1.7, 5, 3, "prov");
+        json *j = json_parse(at, strlen(at));
+        CHECK(j);
+        const json *r = json_get(j, "saw_reserved");
+        CHECK(r && r->type == J_BOOL && (r->num != 0) == rsv);
+        CHECK(!strcmp(json_str(json_get(j, "source_url"), ""), "/x/PHerc0000/20250101000000-9um.zarr"));
+        CHECK(json_num(json_path(j, "box_level0.0.1"), 0) == 100 && json_num(json_path(j, "box_level0.2.1"), 0) == 300);
+        json_free(j);
+    }
+    free(buf), free(side), free(ct);
     free(q.p);
     return 0;
 }

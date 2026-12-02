@@ -26,3 +26,16 @@ Test: `ultra test band` (tilted plane mesh: distances within 0.3 voxel, nothing 
 
 Row 30: the data give the recto face only. The shell next to it on the body side is not the verso face (a sheet is thicker than the
 shell), so no verso target follows from ATLAS; row 30 can use the band as its positive class and needs another source for verso.
+
+Group layout and side (2026-12-02, incremental): `--out` is a zarr group with arrays `surf` (the distance codes above) and `side`
+(u8, 0 unknown, 1 = the recto / gap side of the labelled face, 2 = the body side) and `patches.tsv`. Group attrs: source_url and
+box_level0 of the CT (the loader and the guard key on them), voxel_size_um, level, saw_reserved (a JSON boolean, set by --saw-reserved 0|1:
+whether the patches include any that reach a reserved z), half_l0, half, shell_l0, patches, provenance.
+Side rule, measured (docs: tests of 2026-12-02): along the grid normal the CT of the 3..5 voxels each side of the face, A = mean(+3..+5) - mean(-3..-5),
+over a window of 64 x 64 nodes about the patch middle. The sheet's body is the brighter side, so the recto normal is -sign(A) x grid normal;
+only patches with |A| > 2 grey (--side-min) get a side, the others side 0. The label is on the inward face of its sheet: sign(A) agrees with
+the direction away from the umbilicus in 99 / 94 / 99 / 86 % of patches (PHerc0139 / 0175A / 1447 / 0813). Wider windows (4..12) reach
+the neighbouring sheets (pitch about 12 voxels) and fall to 60-72 %.
+patches.tsv per scroll: id, A, nodes, sigma (+1: the recto normal is the grid normal, -1 opposite, 0 unknown), cos_recto_radial (with
+--umbilicus FILE --umbilicus-scale S: the cosine of the recto normal with the direction from the umbilicus, in xy), agree (1: the recto normal
+points toward the umbilicus, 0: away, -1: unknown or |cos| < 0.7). Filter by agree to drop patches whose side contradicts the umbilicus.
