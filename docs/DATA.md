@@ -364,3 +364,50 @@ Two consequences to know before training on it:
 What the transfer does not give: targets exist only where a fine scan of the same object overlaps the evaluation-recipe scan (three
 fragments today), so D9's other half applies too: most of its student's training was the fine scans themselves pooled to 9 um with their
 labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size; it does not carry labels).
+
+## 8. Unlabelled two-view loader (`src/ssl_data.c`, `ultra ssl`; docs/SSL.md 4b)
+
+`ssld_draw(src, i)` is a pure function of (seed, i) and the corpus index: one source place and the views cut from it.
+
+- **Corpus.** Every ESRF 2025-2026 volume under the roots (`<scroll>/volumes/<id>-<um>um-*.zarr` or `<scroll>/<id>-<um>um-*.zarr`; the first root that
+  holds a volume's levels wins) at the pyramid level whose voxel is 8-10 um (level 0 for 8.64 / 9.362 um, 1 for 4.317, 2 for 2.2-2.4, 3 for 1.129, 4 for
+  0.5 / 0.55 um). A scroll is drawn in proportion to its non-mask non-reserved voxels (the largest of its volumes), a volume of the scroll in proportion
+  to its own. Non-mask: per 32^3 cell of the level, the share of its level-5 voxels that are not 0, read once from the level-5 array and cached in the
+  `index` file; only cells wholly below the z limit count.
+- **Reserved guard.** A volume's limit is the lower of `norm_z_limit` and what `data_guard` accepts (the 2.403 um scan of PHerc1203 is known to
+  `data_guard` by its id only: `norm_z_limit` returns the 9.362 um scan's limit for it, which is too high at level 2, 3163 against 2523). Boxes are
+  placed below the limit, the context read around them is cut at it, and `ssld_load` checks both ranges again and reads through `norm_read`.
+- **Held-out list** (`ssld_held`; option `held` / `--held`, default `SSLD_HELD` = `PHercParis4/20260323153942,PHerc0841`; `""` holds nothing out):
+  the 137 keV Paris4 crop scan (the crop-scan transfer yardstick, docs/SSL.md "Ink target order" 2) and every scan of PHerc0841 (the
+  leave-one-scroll-out scroll, ibid. 3). Matched by scroll directory and volume id in the path, like the
+  reserved table: the corpus scan leaves them out, their z limit is 0, and `ssld_load` refuses a box in them whatever its z. Other loaders can call
+  `ssld_held` on a path.
+- **Source box and views.** A cell by its fill, the box (384^3) uniformly among the positions that hold it, moved inside the volume. 2 globals (224^3)
+  and 8 locals (96^3) at offsets on the 8-voxel grid, each with one of the 48 cube symmetries, a shift in [-0.5, 0.5) voxels per axis (Catmull-Rom) and
+  its own look. Every `long_every`-th draw is two 512^3 views of one 512^3 box.
+- **Look** (no number set here; sources in the file's first lines): the scan's equalisation constants when a constants file is given, with the two
+  levels moved by N(0, 3.7 / sqrt 2) and N(0, 5.7 / sqrt 2), the blur changed so that the response at 0.2 cycles / voxel is exp(N(0, 0.10)) times the
+  equalised one (a sharper draw removes blur and is capped at none), and white noise up to a total drawn from 0.351-1.021, allowing for what the
+  filter and the shift leave of the scan's own and for the rounding. Filter, shift and noise are in float; the view is rounded once.
+- **Masks** (student globals, probability 0.5, ratio 0.1-0.5): blocks on the token grid, a uniformly drawn share of the ratio in blocks of 64-128
+  voxels, the rest in blocks of 16-32 (512^3 views: 128-256 only). Masked voxels are set to the view's median non-mask grey; CT 0 stays 0.
+  Placement toward the scorable tokens (docs/SSL.md, "Changes after the first measurements" 2): they form a box (the two views' overlap less the
+  32-voxel edge band of each); while under half the masked tokens are scorable and a scorable token is still unmasked, a block is placed uniformly
+  among the positions inside that box (on an axis where the block is longer, among those where it covers it), otherwise uniformly. A masked global
+  with no scored token is redrawn (at most 16 times), and a pair with no scorable token has the second global's offsets redrawn (at most 64 times).
+  Measured (`ssld_edge`, 400 draws): 1,882 scored tokens per 224^3 pair (1,136 with uniform placement), 30 % of masked tokens scored where the overlap
+  allows at most 35 %, no masked global without one; 512^3 pairs 81,111.
+- **Out, per view:** `ct` (student input), and for globals `tch` (unmasked: teacher input), `ref` (no look, shift or noise: the masked grey model's
+  target), `mask`. **Cell map** `map[a][t]`: the token of the other global at the same physical place, exact because offsets are multiples of the
+  token; `score[a][t]`: masked, mapped, and 32 voxels from every face of both views.
+- **Descriptor** (`src/wdesc.h`): `{ct, level, box, tgt, tgt_level, kind}`; this loader fills ct, level, box, tgt_level = level, tgt = "" and
+  `kind` = `WK_NONE`. Manifest: a header line
+  `ssld_head seed S held LIST exclude LIST eq FILE long_every N` (the held-out list in force), then per draw
+  `ssl <i> <seed> <volume> <level> <z0 y0 x0> <side> <offset redraws> <mask redraws>`.
+
+Tests (`ultra test ssld_*`): `ssld_cellmap` (48 symmetries on either side, against voxel content), `ssld_reserved` (60,000 draws over the 14 reserved
+volumes at their published shapes; a draw moved past the limit is refused), `ssld_edge` (scored tokens against voxel distances; placement reaches at least 0.75 of what the overlap allows; no masked global with a scorable
+token scores none), `ssld_held` (names matched and not; a corpus holding the held-out volumes never draws them; loads moved into them refused),
+`ssld_degrade` (look
+draws, the float filter against `eq_apply`, measured noise and level of whole views), `ssld_draw` (a store on disk: repeated draws, loader on 1 and 3
+threads, cached index give the same bytes; the corpus scan leaves held-out volumes out).

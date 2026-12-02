@@ -1,0 +1,1654 @@
+#include "ssl_data.h"
+#include "data.h"
+#include "json.h"
+#include "norm.h"
+#include "ultra.h"
+#include "zarr.h"
+#include <dirent.h>
+#include <math.h>
+#include "fp.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <zstd.h>
+
+/* Every number below has a source; none is tuned here.
+   docs/NORM.md, "What the transform does not remove" (measured inside the 13 evaluation scans after one filter per scan): */
+static const double LEV_SD[2] = {3.7, 5.7};   /* air, papyrus level: two blocks one window apart differ by this sd; a view gets 1 / sqrt 2 of it, so two views differ by it */
+static const double RESP_SD = 0.10;           /* sd of the log edge response at RESP_F between parts of one scan */
+static const double RESP_F = 0.20;            /* cycles / voxel */
+/* docs/NORM.md, "Ranges for augmentation", all 39 scans: noise sigma min..max (what data.c's augmentation draws from), and the corpus medians used
+   for a scan that has no ultra norm measurement */
+static const double NOISE_R[2] = {0.351, 1.021};
+static const double MED_AIR = 54.91, MED_PAP = 138, MED_NOISE = 0.547;
+/* docs/SSL.md 1 "Masking" (upstream: applied with probability 0.5, ratio 0.1-0.5; blocks of 16-32 and 64-128 voxels, 128-256 in 512^3 globals) */
+static const double MASK_P = 0.5, MASK_R[2] = {0.1, 0.5};
+static const int MASK_B[3][2] = {{16 / SSLD_TOK, 32 / SSLD_TOK}, {64 / SSLD_TOK, 128 / SSLD_TOK}, {128 / SSLD_TOK, 256 / SSLD_TOK}};   /* tokens */
+static const double UM_LO = 7.99, UM_HI = 10;   /* "the 8-9 um level": 8.0 (0.5 um x 16) .. 9.6 (2.4 um x 4), as ultra norm measures the fine scans */
+
+const int ssld_perm[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+
+typedef struct {
+    char path[384], scroll[48], id[16];
+    int level;
+    double um;                 /* voxel size at the level */
+    int64_t S[3], zlim;        /* shape at the level; exclusive z limit (norm_z_limit and data_guard, whichever is lower) */
+    int64_t cn[3];             /* cells of SSLD_CELL voxels */
+    uint8_t *fill;             /* per cell: share of its level-5 voxels that are not mask, x 255 rounded up; 0 for cells not wholly below zlim */
+    double *zc, tot, p;        /* inclusive prefix of the fill over cell planes; non-mask voxels; draw probability */
+    double noise, lev[2];      /* the scan's white-equivalent noise sigma; air and papyrus levels after its equalisation */
+    eq_filter eq;
+    int has_norm, has_eq;
+    zarr *z;
+} svol;
+struct ssld_src {
+    ssld_opt o;
+    ssld_shape std, lng;
+    int nv;
+    svol *v;
+    double *cum;
+};
+
+static uint64_t rng(uint64_t *s)
+{
+    uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+static double unif(uint64_t *s) { return (double)(rng(s) >> 11) * 0x1p-53; }
+static double gaus(uint64_t *s)
+{
+    const double u1 = unif(s), u2 = unif(s);
+    return sqrt(-2 * log(1 - u1)) * cos(2 * M_PI * u2);
+}
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
+static int identity(const eq_filter *e) { return e->g == 1 && e->o == 0 && e->sb < 0.05 && e->c == 0; }
+
+/* ---- the held-out list: scans and scrolls that stay out of training whole, as yardsticks (docs/SSL.md, "Ink target order" 2 and "Yardsticks,
+   ranked" 2; the leave-one-scroll-out scroll, "Ink target order" 3). Matched like the reserved table, by scroll directory and volume id in the
+   path, so every scan of a held-out scroll is refused, wherever it is stored. ---- */
+int ssld_held(const char *list, const char *path, char *why, size_t n)
+{
+    if (!list) list = SSLD_HELD;
+    for (const char *p = list; path && *p;) {
+        const char *e = strchr(p, ',');
+        const size_t L = e ? (size_t)(e - p) : strlen(p);
+        char ent[96], d[80];
+        if (L && L < 64) {
+            memcpy(ent, p, L), ent[L] = 0;
+            char *id = strchr(ent, '/');
+            if (id) *id++ = 0;
+            const size_t ls = strlen(ent);
+            snprintf(d, sizeof d, "/%s/", ent);
+            const int sc = ls && (strstr(path, d) || (!strncmp(path, ent, ls) && path[ls] == '/'));
+            if (sc && (!id || !*id || strstr(path, id))) {
+                if (why) snprintf(why, n, "%s is held out (%s%s%s on the held-out list)", path, ent, id ? "/" : "", id ? id : "");
+                return 1;
+            }
+        }
+        p = e ? e + 1 : p + L;
+    }
+    return 0;
+}
+
+/* ---- the guard: the exclusive z limit of a volume at a level, and the check every read goes through ---- */
+static int64_t z_limit(const char *held, const char *path, int level, const int64_t S[3])
+{
+    if (ssld_held(held, path, nullptr, 0)) return 0;
+    int64_t lim = norm_z_limit(path, level, S);
+    if (lim > S[0]) lim = S[0];
+    if (lim < 0) lim = 0;
+    char why[200];
+    int64_t lo = 0, hi = lim;   /* the largest z1 <= lim whose box [0, z1) data_guard accepts (it knows the reserved volumes by id, norm_z_limit by scroll) */
+    while (lo < hi) {
+        const int64_t m = (lo + hi + 1) / 2;
+        const double box[6] = {0, (double)(m << level), 0, 1, 0, 1};
+        if (data_guard(path, box, why, sizeof why)) hi = m - 1; else lo = m;
+    }
+    return lo;
+}
+/* nonzero (and why) unless z0..z1 at the level lies wholly in the allowed range of the volume */
+static int guard(const char *held, const char *path, int level, const int64_t S[3], int64_t z0, int64_t z1, char *why, size_t n)
+{
+    const double box[6] = {(double)(z0 << level), (double)(z1 << level), 0, 1, 0, 1};
+    if (ssld_held(held, path, why, n) || data_guard(path, box, why, n)) return 1;
+    const int64_t lim = norm_z_limit(path, level, S);
+    if (z0 < 0 || z1 > lim) return snprintf(why, n, "z %ld..%ld at level %d is outside the allowed 0..%ld", (long)z0, (long)z1, level, (long)lim), 1;
+    return 0;
+}
+
+/* ---- corpus: volumes, their level, the non-mask cell tables ---- */
+static int listed(const char *list, const char *path)   /* a comma list of substrings: does one occur in path */
+{
+    for (const char *p = list; p && *p;) {
+        const char *e = strchr(p, ',');
+        const size_t n = e ? (size_t)(e - p) : strlen(p);
+        char t[256];
+        if (n && n < sizeof t) { memcpy(t, p, n), t[n] = 0; if (strstr(path, t)) return 1; }
+        p = e ? e + 1 : nullptr;
+    }
+    return 0;
+}
+static int is_dir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
+static int by_vol(const void *a, const void *b)
+{
+    const svol *x = a, *y = b;
+    const int c = strcmp(x->scroll, y->scroll);
+    return c ? c : strcmp(strrchr(x->path, '/'), strrchr(y->path, '/'));
+}
+/* "<14 digits>-<um>um-..." of an ESRF BM18 2025-2026 volume (docs/SCANS.md): its id, and the level whose voxel is 8-9 um; 0 if it is one */
+static int parse_vol(const char *name, char id[16], int *level, double *um)
+{
+    for (int i = 0; i < 14; i++) if (name[i] < '0' || name[i] > '9') return -1;
+    if (name[14] != '-' || (strncmp(name, "2025", 4) && strncmp(name, "2026", 4))) return -1;
+    char *e;
+    const double u = strtod(name + 15, &e);
+    if (e == name + 15 || strncmp(e, "um", 2) || !fp_lt(0, u)) return -1;
+    memcpy(id, name, 14), id[14] = 0;
+    for (int L = 0; L <= 5; L++)
+        if (u * (1 << L) >= UM_LO && u * (1 << L) < UM_HI) { *level = L, *um = u * (1 << L); return 0; }
+    return -1;
+}
+static void scan_root(const char *root, const char *exclude, const char *held, svol **v, int *nv)
+{
+    DIR *d = opendir(root);
+    if (!d) { fprintf(stderr, "ssl: cannot list %s\n", root); return; }
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.' || strlen(e->d_name) >= sizeof (*v)->scroll) continue;
+        for (int sub = 0; sub < 2; sub++) {
+            char dir[300];
+            snprintf(dir, sizeof dir, sub ? "%s/%s" : "%s/%s/volumes", root, e->d_name);
+            DIR *q = opendir(dir);
+            if (!q) continue;
+            for (struct dirent *f; (f = readdir(q));) {
+                svol s = {};
+                const size_t L = strlen(f->d_name);
+                if (L < 6 || strcmp(f->d_name + L - 5, ".zarr") || parse_vol(f->d_name, s.id, &s.level, &s.um)) continue;
+                if ((size_t)snprintf(s.path, sizeof s.path, "%s/%s", dir, f->d_name) >= sizeof s.path || listed(exclude, s.path)) continue;
+                char why[600];
+                if (ssld_held(held, s.path, why, sizeof why)) { fprintf(stderr, "ssl: %s, left out\n", why); continue; }
+                char a[420], b[420];
+                snprintf(a, sizeof a, "%s/%d", s.path, s.level), snprintf(b, sizeof b, "%s/5", s.path);
+                if (!is_dir(a) || !is_dir(b)) continue;
+                snprintf(s.scroll, sizeof s.scroll, "%s", e->d_name);
+                int dup = 0;
+                for (int k = 0; k < *nv; k++) dup |= !strcmp((*v)[k].scroll, s.scroll) && !strcmp(strrchr((*v)[k].path, '/') + 1, f->d_name);
+                if (dup) continue;   /* an earlier root has it */
+                *v = realloc(*v, (size_t)(*nv + 1) * sizeof **v);
+                (*v)[(*nv)++] = s;
+            }
+            closedir(q);
+        }
+    }
+    closedir(d);
+}
+
+static int vol_index(svol *v)
+{
+    char arr[420];
+    snprintf(arr, sizeof arr, "%s/5", v->path);
+    zarr *z5 = zarr_open(arr, nullptr, 0);
+    if (!z5) return fprintf(stderr, "ssl: cannot open %s\n", arr), -1;
+    const int64_t *S5 = zarr_shape(z5), k = (int64_t)1 << v->level, ncz = v->zlim / SSLD_CELL, cs = k >= 64 ? 1 : 64 / k;   /* k: level-5 voxels per cell side */
+    const int64_t C = v->cn[1] * v->cn[2];
+    uint32_t *cnt = malloc((size_t)C * sizeof *cnt);
+    uint8_t *slab = malloc((size_t)(cs * k) * (size_t)S5[1] * (size_t)S5[2]);
+    int rc = 0;
+    for (int64_t cz0 = 0; cz0 < ncz && !rc; cz0 += cs) {
+        const int64_t lo[3] = {cz0 * k, 0, 0};
+        int64_t n[3] = {(cz0 + cs > ncz ? ncz - cz0 : cs) * k, S5[1], S5[2]};
+        if (lo[0] >= S5[0]) break;
+        if (lo[0] + n[0] > S5[0]) n[0] = S5[0] - lo[0];
+        /* the guard here is the volume's own limit, in level-0 planes: norm_read would know a level-5 array only by its z size within 1, which at
+           this level matches unreserved scans too (PHerc0139, 0814, 0841) */
+        if (((lo[0] + n[0]) * 32) > (v->zlim << v->level) || zarr_read(z5, lo, n, slab)) { rc = -1; break; }
+        for (int64_t z = 0; z < n[0]; z++) {
+            if (z % k == 0) memset(cnt, 0, (size_t)C * sizeof *cnt);
+            for (int64_t y = 0; y < n[1]; y++) {
+                const uint8_t *row = slab + (size_t)((z * n[1] + y) * n[2]);
+                uint32_t *c = cnt + (y / k) * v->cn[2];
+                for (int64_t x = 0; x < n[2]; x++) c[x / k] += row[x] != 0;
+            }
+            if (z % k == k - 1 || z == n[0] - 1) {
+                uint8_t *f = v->fill + (size_t)((cz0 + z / k) * C);
+                for (int64_t q = 0; q < C; q++) f[q] = (uint8_t)((cnt[q] * 255 + k * k * k - 1) / (k * k * k));
+            }
+        }
+    }
+    free(cnt), free(slab);
+    zarr_close(z5);
+    return rc;
+}
+static void vol_sums(svol *v)
+{
+    const int64_t C = v->cn[1] * v->cn[2];
+    free(v->zc);
+    v->zc = malloc((size_t)v->cn[0] * sizeof *v->zc);
+    double t = 0;
+    for (int64_t z = 0; z < v->cn[0]; z++) {
+        int64_t s = 0;
+        for (int64_t q = 0; q < C; q++) s += v->fill[z * C + q];
+        v->zc[z] = t += (double)s;
+    }
+    v->tot = t / 255 * SSLD_CELL * SSLD_CELL * SSLD_CELL;
+}
+
+/* index cache: "ULSSLIX1", count, then per volume its key (path, level, shape, limit) and the zstd-compressed fill table */
+typedef struct { char path[384]; int32_t level, pad; int64_t S[3], zlim, n, zn; } ixrec;
+static void index_load(const char *file, svol *v, int nv, int *have)
+{
+    FILE *f = fopen(file, "rb");
+    char mg[8];
+    int32_t n = 0;
+    if (!f) return;
+    if (fread(mg, 1, 8, f) == 8 && !memcmp(mg, "ULSSLIX1", 8) && fread(&n, 4, 1, f) == 1)
+        for (int i = 0; i < n; i++) {
+            ixrec r;
+            if (fread(&r, sizeof r, 1, f) != 1 || r.zn <= 0 || r.zn > ((int64_t)1 << 32)) break;
+            int k = 0;
+            while (k < nv && (have[k] || strcmp(v[k].path, r.path) || v[k].level != r.level || memcmp(v[k].S, r.S, sizeof r.S) || v[k].zlim != r.zlim ||
+                              v[k].cn[0] * v[k].cn[1] * v[k].cn[2] != r.n)) k++;
+            if (k == nv) { fseek(f, (long)r.zn, SEEK_CUR); continue; }
+            void *zb = malloc((size_t)r.zn);
+            if (fread(zb, 1, (size_t)r.zn, f) == (size_t)r.zn && ZSTD_decompress(v[k].fill, (size_t)r.n, zb, (size_t)r.zn) == (size_t)r.n) have[k] = 1;
+            free(zb);
+        }
+    fclose(f);
+}
+static void index_save(const char *file, const svol *v, int nv)
+{
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.tmp%d", file, (int)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { fprintf(stderr, "ssl: cannot write %s (the index is not kept)\n", tmp); return; }
+    const int32_t n = nv;
+    fwrite("ULSSLIX1", 1, 8, f), fwrite(&n, 4, 1, f);
+    for (int k = 0; k < nv; k++) {
+        ixrec r = {.level = v[k].level, .zlim = v[k].zlim, .n = v[k].cn[0] * v[k].cn[1] * v[k].cn[2]};
+        snprintf(r.path, sizeof r.path, "%s", v[k].path), memcpy(r.S, v[k].S, sizeof r.S);
+        const size_t cap = ZSTD_compressBound((size_t)r.n);
+        void *zb = malloc(cap);
+        r.zn = (int64_t)ZSTD_compress(zb, cap, v[k].fill, (size_t)r.n, 3);
+        fwrite(&r, sizeof r, 1, f), fwrite(zb, 1, (size_t)r.zn, f);
+        free(zb);
+    }
+    if (fclose(f) || rename(tmp, file)) fprintf(stderr, "ssl: cannot write %s\n", file), remove(tmp);
+}
+typedef struct { svol *v; int nv, *have, fail; atomic_int next; } ixjob;
+static void *ix_thread(void *a)
+{
+    ixjob *j = a;
+    for (int k; (k = atomic_fetch_add(&j->next, 1)) < j->nv;)
+        if (!j->have[k] && vol_index(&j->v[k])) j->fail = 1;
+    return nullptr;
+}
+
+/* the scan's measurements: noise and levels from ultra norm (measured at this level), the equalisation constants and the levels they aim at */
+static void vol_look(svol *v, const ssld_opt *o, const double eqt[2])
+{
+    v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY;
+    char name[160], p[600];
+    const double um0 = v->um / (1 << v->level);
+    snprintf(name, sizeof name, "%s__%s-%.3fum", v->scroll, v->id, um0);
+    if (o->norm_dir) {
+        norm_scan s;
+        snprintf(p, sizeof p, "%s/%s.json", o->norm_dir, name);
+        if (!access(p, R_OK) && !norm_load(p, &s) && fabs(s.level_um / v->um - 1) < 0.01 && fp_isfinite(s.noise))
+            v->has_norm = 1, v->noise = s.noise, v->lev[0] = s.air, v->lev[1] = s.pap;
+    }
+    if (o->eq_json && !eq_load(o->eq_json, name, &v->eq)) v->has_eq = 1, v->lev[0] = eqt[0], v->lev[1] = eqt[1];
+}
+static int eq_target(const char *file, double t[2])
+{
+    FILE *f = fopen(file, "rb");
+    if (!f) return -1;
+    char *b = malloc(1 << 22);
+    const size_t n = fread(b, 1, 1 << 22, f);
+    fclose(f);
+    json *j = json_parse(b, n);
+    free(b);
+    t[0] = json_num(json_path(j, "target.air"), NAN), t[1] = json_num(json_path(j, "target.papyrus"), NAN);
+    json_free(j);
+    return fp_isfinite(t[0]) && fp_isfinite(t[1]) && fp_lt(t[0], t[1]) ? 0 : -1;
+}
+
+/* draw probabilities: a scroll in proportion to its non-mask voxels (the largest of its volumes: several scans of one scroll are one scroll), a
+   volume of the scroll in proportion to its own */
+static int src_finish(ssld_src *S)
+{
+    double W = 0;
+    for (int k = 0; k < S->nv; k++) vol_sums(&S->v[k]);
+    for (int k = 0; k < S->nv; k++) {
+        double mx = 0, sum = 0;
+        int first = 1;
+        for (int j = 0; j < S->nv; j++)
+            if (!strcmp(S->v[j].scroll, S->v[k].scroll)) {
+                if (j < k) first = 0;
+                sum += S->v[j].tot;
+                if (S->v[j].tot > mx) mx = S->v[j].tot;
+            }
+        S->v[k].p = sum > 0 ? mx * S->v[k].tot / sum : 0;
+        if (first) W += mx;
+    }
+    if (!fp_lt(0, W)) return fprintf(stderr, "ssl: no non-mask voxels in the %d volumes\n", S->nv), -1;
+    S->cum = malloc((size_t)S->nv * sizeof *S->cum);
+    double c = 0;
+    for (int k = 0; k < S->nv; k++) S->v[k].p /= W, S->cum[k] = c += S->v[k].p;
+    return 0;
+}
+static void shapes(ssld_src *S, const ssld_opt *o)
+{
+    S->o = *o;
+    S->std = o->std.box ? o->std : SSLD_SHAPE_STD, S->lng = o->lng.box ? o->lng : SSLD_SHAPE_LONG;
+}
+static int shape_ok(const ssld_shape *s)
+{
+    return s->box > 0 && s->box % 32 == 0 && s->global > 0 && s->global % 32 == 0 && s->global <= s->box && s->nglobal >= 2 && s->nlocal >= 0 &&
+           (!s->nlocal || (s->local > 0 && s->local % 32 == 0 && s->local <= s->box)) && s->nglobal + s->nlocal <= SSLD_MAXV;
+}
+
+ssld_src *ssld_open(const ssld_opt *o)
+{
+    ssld_src *S = calloc(1, sizeof *S);
+    shapes(S, o);
+    if (!shape_ok(&S->std) || !shape_ok(&S->lng)) { fprintf(stderr, "ssl: crop sides must be multiples of 32 inside the box, with two globals\n"); free(S); return nullptr; }
+    const int need = o->long_every > 0 && S->lng.box > S->std.box ? S->lng.box : S->std.box;
+    for (const char *p = o->roots; p && *p;) {
+        const char *e = strchr(p, ',');
+        char root[300];
+        snprintf(root, sizeof root, "%.*s", (int)(e ? e - p : (long)strlen(p)), p);
+        scan_root(root, o->exclude, o->held, &S->v, &S->nv);
+        p = e ? e + 1 : nullptr;
+    }
+    if (S->nv) qsort(S->v, (size_t)S->nv, sizeof *S->v, by_vol);
+    double eqt[2] = {MED_AIR, MED_PAP};
+    if (o->eq_json && eq_target(o->eq_json, eqt)) { fprintf(stderr, "ssl: %s has no target levels\n", o->eq_json); ssld_close(S); return nullptr; }
+    int n = 0;
+    for (int k = 0; k < S->nv; k++) {
+        svol *v = &S->v[k];
+        char arr[420];
+        snprintf(arr, sizeof arr, "%s/%d", v->path, v->level);
+        if (!(v->z = zarr_open(arr, nullptr, 0))) { fprintf(stderr, "ssl: cannot open %s, left out\n", arr); continue; }
+        memcpy(v->S, zarr_shape(v->z), sizeof v->S);
+        v->zlim = z_limit(o->held, v->path, v->level, v->S);
+        if (v->zlim < need || v->S[1] < need || v->S[2] < need) {
+            fprintf(stderr, "ssl: %s level %d (%ld x %ld x %ld, z < %ld allowed) is smaller than the %d box, left out\n", v->path, v->level, (long)v->S[0], (long)v->S[1],
+                    (long)v->S[2], (long)v->zlim, need);
+            zarr_close(v->z);
+            continue;
+        }
+        for (int a = 0; a < 3; a++) v->cn[a] = (v->S[a] + SSLD_CELL - 1) / SSLD_CELL;
+        v->fill = calloc((size_t)(v->cn[0] * v->cn[1] * v->cn[2]), 1);
+        vol_look(v, o, eqt);
+        S->v[n++] = *v;
+    }
+    S->nv = n;
+    if (!n) { fprintf(stderr, "ssl: no volume with an 8-9 um level under %s\n", o->roots ? o->roots : "(no roots)"); ssld_close(S); return nullptr; }
+    int *have = calloc((size_t)n, sizeof *have), miss = 0;
+    if (o->index) index_load(o->index, S->v, n, have);
+    for (int k = 0; k < n; k++) miss += !have[k];
+    if (miss) {
+        ixjob j = {S->v, n, have, 0, 0};
+        int T = o->threads > 0 ? o->threads : ultra_threads();
+        T = T > 8 ? 8 : T > miss ? miss : T;
+        pthread_t th[8];
+        const double t0 = now();
+        for (int i = 1; i < T; i++) pthread_create(&th[i], nullptr, ix_thread, &j);
+        ix_thread(&j);
+        for (int i = 1; i < T; i++) pthread_join(th[i], nullptr);
+        fprintf(stderr, "ssl: non-mask tables of %d volumes from their level-5 arrays in %.0f s\n", miss, now() - t0);
+        if (j.fail) { fprintf(stderr, "ssl: reading a level-5 array failed\n"); free(have); ssld_close(S); return nullptr; }
+        if (o->index) index_save(o->index, S->v, n);
+    }
+    free(have);
+    if (src_finish(S)) { ssld_close(S); return nullptr; }
+    return S;
+}
+void ssld_close(ssld_src *S)
+{
+    if (!S) return;
+    for (int k = 0; k < S->nv; k++) {
+        if (S->v[k].z) zarr_close(S->v[k].z);
+        free(S->v[k].fill), free(S->v[k].zc);
+    }
+    free(S->v), free(S->cum), free(S);
+}
+int ssld_nvol(const ssld_src *S) { return S->nv; }
+const char *ssld_vol(const ssld_src *S, int k, int *level, double *um, double *voxels, double *p, int64_t *zlim)
+{
+    const svol *v = &S->v[k];
+    if (level) *level = v->level;
+    if (um) *um = v->um;
+    if (voxels) *voxels = v->tot;
+    if (p) *p = v->p;
+    if (zlim) *zlim = v->zlim;
+    return v->path;
+}
+
+/* ---- a view's look ---- */
+/* Catmull-Rom weights for a sample d voxels from a voxel centre (|d| <= 0.5): taps at base - 1 .. base + 2 */
+static void cr_w(double d, int *base, double w[4])
+{
+    const double t = d >= 0 ? d : d + 1;
+    *base = d >= 0 ? 0 : -1;
+    w[0] = (-t * t * t + 2 * t * t - t) / 2, w[1] = (3 * t * t * t - 5 * t * t + 2) / 2, w[2] = (-3 * t * t * t + 4 * t * t + t) / 2, w[3] = (t * t * t - t * t) / 2;
+}
+/* What rounding to u8 adds to the variance of a value carrying Gaussian noise of sigma s, as a local difference sees it: the variance of
+   round(c + n) about its own mean, less s^2, averaged over the fraction c. 1/12 once s is about half a grey level, 0 for a noiseless value (whose
+   rounding error is a fixed pattern of the image, not noise). */
+static double round_var(double s)
+{
+    if (s < 1e-3) return 0;
+    double acc = 0;
+    for (int ic = 0; ic < 16; ic++) {
+        const double c = (ic + 0.5) / 16;
+        double m1 = 0, m2 = 0;
+        for (int k = -6; k <= 7; k++) {
+            const double p = 0.5 * (erf((k + 0.5 - c) / (s * M_SQRT2)) - erf((k - 0.5 - c) / (s * M_SQRT2)));
+            m1 += p * k, m2 += p * k * k;
+        }
+        acc += m2 - m1 * m1;
+    }
+    return fmax(acc / 16 - s * s, 0);
+}
+/* The white-equivalent sigma, as ultra norm measures it (mixed third difference), of what is left of a scan's white noise ns after the filter e
+   and the shift (both in float: one rounding, at the end): the mean over frequency of ns^2 |H|^2 |C|^2 weighted by the third difference's own
+   response. *plain: the same without that weight (the sigma itself). */
+static double noise_left(const eq_filter *e, const double sh[3], double ns, double *plain)
+{
+    enum { NQ = 12 };
+    double B[NQ], U[NQ], D[NQ], C[3][NQ];
+    for (int j = 0; j < NQ; j++) {
+        const double f = (j + 0.5) / (2.0 * NQ), s = sin(M_PI * f);
+        B[j] = eq_gauss_resp(e->sb, f), U[j] = e->c != 0 ? eq_gauss_resp(e->su, f) : 1, D[j] = s * s;
+        for (int a = 0; a < 3; a++) {
+            double w[4], re = 0, im = 0;
+            int base;
+            cr_w(sh[a], &base, w);
+            for (int k = 0; k < 4; k++) re += w[k] * cos(2 * M_PI * f * (base - 1 + k)), im += w[k] * sin(2 * M_PI * f * (base - 1 + k));
+            C[a][j] = fabs(sh[a]) < 1e-9 ? 1 : re * re + im * im;
+        }
+    }
+    double num = 0, den = 0, pn = 0;
+    for (int i = 0; i < NQ; i++)
+        for (int j = 0; j < NQ; j++)
+            for (int k = 0; k < NQ; k++) {
+                const double H = e->g * B[i] * B[j] * B[k] * (1 + e->c * (1 - U[i] * U[j] * U[k])), d = D[i] * D[j] * D[k];
+                const double x = ns * ns * H * H * C[0][i] * C[1][j] * C[2][k];
+                num += x * d, den += d, pn += x;
+            }
+    *plain = sqrt(pn / (NQ * NQ * NQ));
+    return sqrt(num / den);
+}
+/* the Gaussian sigma whose sampled response at RESP_F is R (eq_gauss_resp falls with sigma); 0 for R >= 1 */
+static double sigma_for(double R)
+{
+    if (R >= 1) return 0;
+    double lo = 0.05, hi = 8;
+    for (int i = 0; i < 40; i++) {
+        const double m = (lo + hi) / 2;
+        if (eq_gauss_resp(m, RESP_F) > R) lo = m; else hi = m;
+    }
+    return (lo + hi) / 2;
+}
+/* Level, edge response and noise of one view: the scan's equalisation (identity without constants) with
+   - the two levels moved by independent normal draws (LEV_SD / sqrt 2 each),
+   - the blur changed so that the response at RESP_F is exp(normal draw, RESP_SD) times the equalised one; a sharper draw takes blur away from the
+     scan's own equalisation and is capped at none (nothing is ever amplified beyond the constants' own unsharp term),
+   - white noise added up to a total drawn from the corpus range, allowing for what the filter, the rounding and the shift leave of the scan's own. */
+static void look_draw(const svol *v, uint64_t *r, ssld_view *w)
+{
+    const eq_filter e0 = v->eq;
+    const double A = v->lev[0], P = v->lev[1];
+    w->d_air = gaus(r) * LEV_SD[0] * M_SQRT1_2, w->d_pap = gaus(r) * LEV_SD[1] * M_SQRT1_2, w->d_resp = gaus(r) * RESP_SD;
+    const double k = fmax((P - A + w->d_pap - w->d_air) / (P - A), 0.1), off = A + w->d_air - k * A;
+    w->look = (eq_filter){k * e0.g, k * e0.o + off, sigma_for(eq_gauss_resp(e0.sb, RESP_F) * exp(w->d_resp)), e0.c, e0.su};
+    w->noise_total = NOISE_R[0] + (NOISE_R[1] - NOISE_R[0]) * unif(r);
+    double plain;
+    const double left = noise_left(&w->look, w->shift, v->noise, &plain);
+    double lo = 0, hi = 2;   /* the added sigma a for which left^2 + a^2 + the view's own rounding (which the measured sigmas include) is the total^2 */
+    for (int i = 0; i < 40; i++) {
+        const double a = (lo + hi) / 2;
+        if (left * left + a * a + round_var(sqrt(plain * plain + a * a)) < w->noise_total * w->noise_total) lo = a; else hi = a;
+    }
+    w->noise = lo < 1e-6 ? 0 : (lo + hi) / 2;
+}
+
+/* ---- masks and the cell map ---- */
+/* blocks on the token grid until `ratio` of the tokens are covered: a drawn share of it by long blocks first, the rest by texture blocks; a block
+   that would take the mask past the largest ratio is not placed. sc (nullptr: none) marks the scorable tokens (docs/SSL.md, "Changes after the
+   first measurements" 2). The scorable tokens form a box (the overlap of two views less the edge band of each); while less than half of the
+   masked tokens are scorable and some scorable token is unmasked, a block is placed uniformly among the positions that keep it inside that box,
+   or, on an axis where the block is the longer, among those where it covers the box; otherwise uniformly. *nsc: masked scorable tokens. */
+static int mask_draw(uint64_t *r, int T, int long_range, double ratio, const uint8_t *sc, uint8_t *m, int *nsc)
+{
+    int lo[3] = {T, T, T}, hi[3] = {-1, -1, -1};
+    int64_t nsl = 0;
+    for (int64_t t = 0; sc && t < (int64_t)T * T * T; t++)
+        if (sc[t]) {
+            const int c[3] = {(int)(t / ((int64_t)T * T)), (int)(t / T % T), (int)(t % T)};
+            for (int a = 0; a < 3; a++) lo[a] = c[a] < lo[a] ? c[a] : lo[a], hi[a] = c[a] > hi[a] ? c[a] : hi[a];
+            nsl++;
+        }
+    const int64_t V = (int64_t)T * T * T, target = llrint(ratio * (double)V), cap = (int64_t)(MASK_R[1] * (double)V);
+    const double share = long_range ? 1 : unif(r);
+    int64_t cnt = 0, cs = 0;
+    for (int pass = 0; pass < (long_range ? 1 : 2); pass++) {
+        const int *B = MASK_B[long_range ? 2 : 1 - pass];
+        const int64_t goal = pass || long_range ? target : llrint(share * (double)target);
+        for (int tries = 0; cnt < goal && tries < 4096; tries++) {
+            const int bias = cs < nsl && 2 * cs < cnt + (cnt == 0);
+            int b[3], o[3];
+            for (int a = 0; a < 3; a++) {
+                b[a] = B[0] + (int)(rng(r) % (uint64_t)(B[1] - B[0] + 1));
+                if (b[a] > T) b[a] = T;
+                if (bias) {
+                    const int w = hi[a] - lo[a] + 1, o0 = b[a] <= w ? lo[a] : hi[a] + 1 - b[a];
+                    o[a] = o0 + (int)(rng(r) % (uint64_t)((b[a] <= w ? w - b[a] : b[a] - w) + 1));
+                    if (o[a] < 0) o[a] = 0;
+                    if (o[a] > T - b[a]) o[a] = T - b[a];
+                } else o[a] = (int)(rng(r) % (uint64_t)(T - b[a] + 1));
+            }
+            int64_t add = 0, adds = 0;
+            for (int z = o[0]; z < o[0] + b[0]; z++)
+                for (int y = o[1]; y < o[1] + b[1]; y++)
+                    for (int x = o[2]; x < o[2] + b[2]; x++) {
+                        const int64_t t = ((int64_t)z * T + y) * T + x;
+                        add += !m[t], adds += !m[t] && sc && sc[t];
+                    }
+            if (cnt + add > cap) continue;
+            for (int z = o[0]; z < o[0] + b[0]; z++)
+                for (int y = o[1]; y < o[1] + b[1]; y++) memset(m + ((int64_t)z * T + y) * T + o[2], 1, (size_t)b[2]);
+            cnt += add, cs += adds;
+        }
+    }
+    *nsc = (int)cs;
+    return (int)cnt;
+}
+void ssld_cellmap(const ssld_view *a, const ssld_view *b, int32_t *map)
+{
+    const int Ta = a->n / SSLD_TOK, Tb = b->n / SSLD_TOK, *Pa = ssld_perm[a->perm], *Pb = ssld_perm[b->perm];
+    for (int t0 = 0; t0 < Ta; t0++)
+        for (int t1 = 0; t1 < Ta; t1++)
+            for (int t2 = 0; t2 < Ta; t2++) {
+                const int t[3] = {t0, t1, t2};
+                int64_t s[3];   /* the token's low corner in the volume */
+                for (int k = 0; k < 3; k++) s[Pa[k]] = a->o[Pa[k]] + SSLD_TOK * (a->flip >> k & 1 ? Ta - 1 - t[k] : t[k]);
+                int32_t u = 0;
+                for (int k = 0; k < 3 && u >= 0; k++) {
+                    const int64_t d = s[Pb[k]] - b->o[Pb[k]];
+                    if (d < 0 || d >= b->n || d % SSLD_TOK) { u = -1; break; }
+                    const int q = (int)(d / SSLD_TOK);
+                    u = u * Tb + (b->flip >> k & 1 ? Tb - 1 - q : q);
+                }
+                map[((int64_t)t0 * Ta + t1) * Ta + t2] = u;
+            }
+}
+static int tok_inner(int32_t t, int T)   /* SSLD_EDGE from every face */
+{
+    const int e = SSLD_EDGE / SSLD_TOK, c[3] = {t / (T * T), t / T % T, t % T};
+    return c[0] >= e && c[0] < T - e && c[1] >= e && c[1] < T - e && c[2] >= e && c[2] < T - e;
+}
+
+/* ---- the draw ---- */
+int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
+{
+    *s = (ssld_sample){.seed = S->o.seed, .i = i};
+    const ssld_shape *sh = S->o.long_every > 0 && i % (uint64_t)S->o.long_every == (uint64_t)S->o.long_every - 1 ? &S->lng : &S->std;
+    uint64_t r = S->o.seed * 0x9e3779b97f4a7c15ull ^ i * 0xd6e8feb86659fd93ull;
+    r = rng(&r) ^ i;
+    double u = unif(&r);
+    int k = 0;
+    while (k < S->nv - 1 && S->cum[k] <= u) k++;
+    while (k > 0 && S->v[k].p <= 0) k--;
+    const svol *v = &S->v[k];
+    s->vol = k;
+    /* a non-mask cell by its fill, the box placed uniformly among the positions that hold the cell, moved inside the volume and below its limit */
+    u = unif(&r) * v->zc[v->cn[0] - 1];
+    int64_t lo = 0, hi = v->cn[0] - 1, c[3];
+    while (lo < hi) { const int64_t m = (lo + hi) / 2; if (v->zc[m] > u) hi = m; else lo = m + 1; }
+    const int64_t C = v->cn[1] * v->cn[2];
+    const uint8_t *pl = v->fill + lo * C;
+    double left = u - (lo ? v->zc[lo - 1] : 0);
+    int64_t q = 0, last = 0;
+    for (; q < C; q++) {
+        if (!pl[q]) continue;
+        last = q;
+        if ((left -= pl[q]) < 0) break;
+    }
+    if (q == C) q = last;
+    c[0] = lo, c[1] = q / v->cn[2], c[2] = q % v->cn[2];
+    const int64_t lim[3] = {v->zlim, v->S[1], v->S[2]};
+    int64_t bo[3];
+    for (int a = 0; a < 3; a++) {
+        bo[a] = c[a] * SSLD_CELL + SSLD_CELL - sh->box + (int64_t)(rng(&r) % (uint64_t)(sh->box - SSLD_CELL + 1));
+        if (bo[a] > lim[a] - sh->box) bo[a] = lim[a] - sh->box;
+        if (bo[a] < 0) bo[a] = 0;
+    }
+    snprintf(s->src.ct, sizeof s->src.ct, "%s", v->path);
+    s->src.level = s->src.tgt_level = v->level, s->src.kind = WK_NONE;   /* tgt_level = level always (docs/SSL.md 4b) */
+    for (int a = 0; a < 3; a++) s->src.box[2 * a] = bo[a], s->src.box[2 * a + 1] = bo[a] + sh->box;
+    s->ng = sh->nglobal, s->nv = sh->nglobal + sh->nlocal;
+    for (int j = 0; j < s->nv; j++) {
+        ssld_view *w = &s->v[j];
+        w->global = j < s->ng, w->n = w->global ? sh->global : sh->local;
+        const uint64_t span = (uint64_t)((sh->box - w->n) / SSLD_TOK) + 1;   /* offsets on the token grid: the tokens of two views coincide */
+        for (int a = 0; a < 3; a++) w->o[a] = bo[a] + SSLD_TOK * (int64_t)(rng(&r) % span);
+        w->perm = (int)(rng(&r) % 6), w->flip = (int)(rng(&r) % 8);
+        for (int a = 0; a < 3; a++) w->shift[a] = unif(&r) - 0.5;
+        look_draw(v, &r, w);
+    }
+    /* the cell map between the first two globals, then the masks: the scorable tokens (mapped, SSLD_EDGE from every face of both) steer them */
+    /* a pair with no scorable token has the second global's offsets redrawn (docs/SSL.md, "Changes after the first measurements" 2) */
+    for (int k = 0, ns = 0; k < 64 && !ns; k++) {
+        if (k) {
+            s->redraw_off++;
+            ssld_view *w = &s->v[1];
+            const uint64_t span = (uint64_t)((sh->box - w->n) / SSLD_TOK) + 1;
+            for (int a = 0; a < 3; a++) w->o[a] = bo[a] + SSLD_TOK * (int64_t)(rng(&r) % span);
+        }
+        for (int a = 0; a < 2; a++) {
+            const ssld_view *x = &s->v[a], *y = &s->v[1 - a];
+            const int T = x->n / SSLD_TOK, Ty = y->n / SSLD_TOK;
+            const int64_t N = (int64_t)T * T * T;
+            if (!s->map[a]) s->map[a] = malloc((size_t)N * sizeof(int32_t)), s->score[a] = calloc((size_t)N, 1);
+            ssld_cellmap(x, y, s->map[a]);
+            for (int64_t t = 0; t < N; t++) ns += s->score[a][t] = s->map[a][t] >= 0 && tok_inner((int32_t)t, T) && tok_inner(s->map[a][t], Ty);
+        }
+    }
+    for (int j = 0; j < s->ng; j++) {
+        ssld_view *w = &s->v[j];
+        const int T = w->n / SSLD_TOK;
+        const int64_t N = (int64_t)T * T * T;
+        const uint8_t *sc = j < 2 ? s->score[j] : nullptr;
+        int nsl = 0;
+        for (int64_t t = 0; sc && t < N; t++) nsl += sc[t];
+        w->mask = calloc((size_t)N, 1);
+        w->masked = unif(&r) < MASK_P;
+        w->ratio = MASK_R[0] + (MASK_R[1] - MASK_R[0]) * unif(&r);
+        int nsc = 0;
+        /* a masked global with no scored token has its masks redrawn (docs/SSL.md, "Changes after the first measurements" 2); with a scorable
+           token the first block covers one, so this only repeats when the cap refused every block placed there */
+        for (int k = 0; w->masked && k < 16 && (k == 0 || (nsl > 0 && nsc == 0)); k++) {
+            s->redraw_mask += k > 0;
+            memset(w->mask, 0, (size_t)N);
+            w->nmask = mask_draw(&r, T, sh->long_range, w->ratio, sc, w->mask, &nsc);
+        }
+        if (j >= 2) continue;
+        for (int64_t t = 0; t < N; t++) s->score[j][t] &= w->mask[t];
+        s->nscore[j] = nsc;
+    }
+    return 0;
+}
+void ssld_free(ssld_sample *s)
+{
+    for (int j = 0; j < s->nv; j++) {
+        ssld_view *w = &s->v[j];
+        if (w->tch != w->ct) free(w->tch);
+        free(w->ct), free(w->ref), free(w->mask);
+    }
+    for (int a = 0; a < 2; a++) free(s->map[a]), free(s->score[a]);
+    *s = (ssld_sample){};
+}
+int ssld_manifest(const ssld_sample *s, char *line, size_t n)
+{
+    return snprintf(line, n, "ssl\t%llu\t%llu\t%s\t%d\t%ld %ld %ld\t%d\t%d %d", (unsigned long long)s->i, (unsigned long long)s->seed, s->src.ct, s->src.level, (long)s->src.box[0],
+                    (long)s->src.box[2], (long)s->src.box[4], (int)(s->src.box[1] - s->src.box[0]), s->redraw_off, s->redraw_mask);
+}
+int ssld_manifest_head(const ssld_src *S, char *line, size_t n)
+{
+    return snprintf(line, n, "ssld_head\tseed %llu\theld %s\texclude %s\teq %s\tlong_every %d", (unsigned long long)S->o.seed, S->o.held ? S->o.held : SSLD_HELD,
+                    S->o.exclude ? S->o.exclude : "", S->o.eq_json ? S->o.eq_json : "", S->o.long_every);
+}
+
+/* ---- voxels ---- */
+typedef struct { uint8_t *v; int64_t o[3], m[3]; } sbuf;   /* a read box: origin and size in the volume at the level; everything outside it is unknown (0) */
+
+/* The filter of eq_apply (docs/NORM.md: out = g U(B(v)) + o, unknown voxels left out of every kernel) kept in float: the view is rounded once, after
+   its shift and noise. Same sampled kernels as equal.c (eq_gauss_resp is their response). */
+static int gtaps(double sig, float *k)
+{
+    if (sig < 0.05) { k[0] = 1; return 0; }
+    int R = (int)ceil(4 * sig);
+    if (R > 64) R = 64;
+    double t = 0;
+    for (int q = -R; q <= R; q++) t += exp(-0.5 * q * q / (sig * sig));
+    for (int q = -R; q <= R; q++) k[q + R] = (float)(exp(-0.5 * q * q / (sig * sig)) / t);
+    return R;
+}
+static void conv_ax(const float *in, float *out, int m, int ax, const float *k, int R)
+{
+    const size_t W = (size_t)m, HW = W * W, N = HW * W;
+    memset(out, 0, N * sizeof(float));
+    if (ax == 2) {
+        for (size_t r = 0; r < HW; r++) {
+            const float *a = in + r * W;
+            float *o = out + r * W;
+            for (int q = -R; q <= R; q++) {
+                const float w = k[q + R];
+                const int x0 = q < 0 ? -q : 0, x1 = q > 0 ? m - q : m;
+                for (int x = x0; x < x1; x++) o[x] += w * a[x + q];
+            }
+        }
+        return;
+    }
+    const size_t step = ax == 1 ? W : HW, outer = N / (step * W);
+    for (size_t b = 0; b < outer; b++)
+        for (int i = 0; i < m; i++) {
+            float *o = out + b * step * W + (size_t)i * step;
+            for (int q = -R; q <= R; q++) {
+                if (i + q < 0 || i + q >= m) continue;
+                const float w = k[q + R], *a = in + b * step * W + (size_t)(i + q) * step;
+                for (size_t x = 0; x < step; x++) o[x] += w * a[x];
+            }
+        }
+}
+/* normalised Gaussian of v over the known voxels (in != 0), in place; t, d: scratch. d = nullptr: every voxel of the cube is known, and the result
+   is exact from the kernel radius inwards */
+static void nblur3(float *v, const uint8_t *in, int m, double sig, float *t, float *d)
+{
+    float k[129];
+    const int R = gtaps(sig, k);
+    const size_t N = (size_t)m * (size_t)m * (size_t)m;
+    if (!R) return;
+    conv_ax(v, t, m, 2, k, R), conv_ax(t, v, m, 1, k, R), conv_ax(v, t, m, 0, k, R);
+    if (!d) { memcpy(v, t, N * sizeof(float)); return; }
+    for (size_t i = 0; i < N; i++) v[i] = in[i] != 0;
+    conv_ax(v, d, m, 2, k, R), conv_ax(d, v, m, 1, k, R), conv_ax(v, d, m, 0, k, R);
+    for (size_t i = 0; i < N; i++) v[i] = in[i] ? t[i] / d[i] : 0;
+}
+/* v = g U(B(in)) + o over a cube of side m; t: scratch; nullptr (no memory): -1 */
+static int look_apply(const eq_filter *e, const uint8_t *in, int m, float *v, float *t)
+{
+    const size_t N = (size_t)m * (size_t)m * (size_t)m;
+    const int blur = e->sb >= 0.05 || e->c != 0;
+    float *d = blur && memchr(in, 0, N) ? malloc(N * sizeof(float)) : nullptr, *u = e->c != 0 ? malloc(N * sizeof(float)) : nullptr;
+    if ((blur && memchr(in, 0, N) && !d) || (e->c != 0 && !u)) { free(d), free(u); return -1; }
+    for (size_t i = 0; i < N; i++) v[i] = in[i];
+    nblur3(v, in, m, e->sb, t, d);
+    if (u) {
+        memcpy(u, v, N * sizeof(float));
+        nblur3(u, in, m, e->su, t, d);
+        const float c = (float)e->c;
+        for (size_t i = 0; i < N; i++) v[i] += c * (v[i] - u[i]);
+    }
+    const float g = (float)e->g, o = (float)e->o;
+    for (size_t i = 0; i < N; i++) v[i] = g * v[i] + o;
+    free(d), free(u);
+    return 0;
+}
+/* out(i) = in sampled d voxels further along the axis: Catmull-Rom over 4 taps where all four are known voxels (mk != 0), unchanged elsewhere */
+static void shift_axis(const float *in, float *out, const uint8_t *mk, int m, int ax, double d)
+{
+    double wd[4];
+    int base;
+    cr_w(d, &base, wd);
+    const float w0 = (float)wd[0], w1 = (float)wd[1], w2 = (float)wd[2], w3 = (float)wd[3];
+    const int64_t st = ax == 0 ? (int64_t)m * m : ax == 1 ? m : 1, o0 = (base - 1) * st;
+    const int x0 = ax == 2 ? 1 - base : 0, x1 = ax == 2 ? m - base - 2 : m;
+    for (int q0 = 0; q0 < m; q0++)
+        for (int q1 = 0; q1 < m; q1++) {
+            const int64_t p = ((int64_t)q0 * m + q1) * m;
+            const int l = ax == 0 ? q0 : q1;
+            memcpy(out + p, in + p, (size_t)m * sizeof(float));
+            if (ax != 2 && (l + base - 1 < 0 || l + base + 2 >= m)) continue;
+            for (int x = x0; x < x1; x++) {
+                const int64_t a = p + x + o0;
+                if (mk[a] && mk[a + st] && mk[a + 2 * st] && mk[a + 3 * st]) out[p + x] = w0 * in[a] + w1 * in[a + st] + w2 * in[a + 2 * st] + w3 * in[a + 3 * st];
+            }
+        }
+}
+/* the view's n^3 voxels out of a region of side m = n + 2 rad about it (u8 `z8`, or float `F` where given; z8 == 0 is the mask), under its symmetry,
+   with white noise of sigma sn (stream h) and one rounding; a real voxel never becomes 0 */
+static void gather(const ssld_view *w, int rad, const uint8_t *z8, const float *F, double sn, uint64_t h, uint8_t *out)
+{
+    const int n = w->n, m = n + 2 * rad, *P = ssld_perm[w->perm];
+    const int64_t st[3] = {(int64_t)m * m, m, 1};
+    int64_t step[3], start = 0;
+    for (int a = 0; a < 3; a++) {
+        const int rev = w->flip >> a & 1;
+        step[a] = (rev ? -1 : 1) * st[P[a]], start += (rad + (rev ? n - 1 : 0)) * st[P[a]];
+    }
+    const float s = (float)(sn * sqrt(3.0) / 65536);   /* the sum of four 16-bit uniforms has sd 65536 / sqrt 3 */
+    for (int i0 = 0; i0 < n; i0++) {
+        uint64_t q = h ^ (uint64_t)(i0 + 1) * 0xd6e8feb86659fd93ull;
+        for (int i1 = 0; i1 < n; i1++) {
+            const int64_t b = start + i0 * step[0] + i1 * step[1];
+            uint8_t *o = out + ((size_t)i0 * (size_t)n + (size_t)i1) * (size_t)n;
+            for (int i2 = 0; i2 < n; i2++) {
+                const int64_t p = b + i2 * step[2];
+                if (!z8[p]) { o[i2] = 0; continue; }
+                float x = F ? F[p] : (float)z8[p];
+                if (sn > 0) {
+                    const uint64_t g = rng(&q);
+                    x += s * (float)((int64_t)((g & 0xffff) + (g >> 16 & 0xffff) + (g >> 32 & 0xffff) + (g >> 48)) - 131070);
+                }
+                x = rintf(x);
+                o[i2] = (uint8_t)(x < 1 ? 1 : x > 255 ? 255 : x);
+            }
+        }
+    }
+}
+static int view_make(const sbuf *b, const eq_filter *base, ssld_view *w, uint64_t h)
+{
+    const int n = w->n, rb = eq_radius(base), rl = eq_radius(&w->look), rad = (rb > rl ? rb : rl) + 2, m = n + 2 * rad;
+    const size_t M = (size_t)m * (size_t)m * (size_t)m, V = (size_t)n * (size_t)n * (size_t)n;
+    uint8_t *rg = calloc(M, 1), *out = malloc(V);
+    float *F = malloc(M * sizeof(float)), *G = malloc(M * sizeof(float));
+    if (!rg || !out || !F || !G) { free(rg), free(out), free(F), free(G); return -1; }
+    const int64_t ro[3] = {w->o[0] - rad, w->o[1] - rad, w->o[2] - rad};
+    const int64_t xa = ro[2] > b->o[2] ? ro[2] : b->o[2], xb = ro[2] + m < b->o[2] + b->m[2] ? ro[2] + m : b->o[2] + b->m[2];
+    for (int z = 0; z < m && xa < xb; z++) {
+        const int64_t sz = ro[0] + z - b->o[0];
+        if (sz < 0 || sz >= b->m[0]) continue;
+        for (int y = 0; y < m; y++) {
+            const int64_t sy = ro[1] + y - b->o[1];
+            if (sy < 0 || sy >= b->m[1]) continue;
+            memcpy(rg + ((size_t)z * (size_t)m + (size_t)y) * (size_t)m + (size_t)(xa - ro[2]), b->v + (sz * b->m[1] + sy) * b->m[2] + (xa - b->o[2]), (size_t)(xb - xa));
+        }
+    }
+    int rc = look_apply(&w->look, rg, m, F, G);
+    for (int a = 0; a < 3 && !rc; a++) {
+        if (fabs(w->shift[a]) <= 1e-9) continue;
+        shift_axis(F, G, rg, m, a, w->shift[a]);
+        float *t = F; F = G, G = t;
+    }
+    if (!rc) gather(w, rad, rg, F, w->noise, h, out);
+    int64_t hist[256] = {}, tot = 0, acc = 0;
+    for (size_t i = 0; i < V && !rc; i++) hist[out[i]]++;
+    for (int g = 1; g < 256; g++) tot += hist[g];
+    w->fill = 1;
+    for (int g = 1; g < 256 && tot; g++)
+        if ((acc += hist[g]) * 2 >= tot) { w->fill = (uint8_t)g; break; }
+    if (!rc && w->global) {
+        w->ref = malloc(V);
+        if (!w->ref) rc = -1;
+        else if (identity(base)) gather(w, rad, rg, nullptr, 0, 0, w->ref);
+        else if (!(rc = look_apply(base, rg, m, F, G))) gather(w, rad, rg, F, 0, 0, w->ref);
+    }
+    free(rg), free(F), free(G);
+    if (rc) { free(out); return rc; }
+    w->ct = out;
+    if (!w->global) return 0;
+    w->tch = out;
+    if (w->masked && w->nmask) {
+        w->ct = malloc(V);
+        if (!w->ct) { w->ct = out; return -1; }
+        memcpy(w->ct, out, V);
+        const int T = n / SSLD_TOK;
+        for (int t0 = 0; t0 < T; t0++)
+            for (int t1 = 0; t1 < T; t1++)
+                for (int t2 = 0; t2 < T; t2++) {
+                    if (!w->mask[((size_t)t0 * (size_t)T + (size_t)t1) * (size_t)T + (size_t)t2]) continue;
+                    for (int z = 0; z < SSLD_TOK; z++)
+                        for (int y = 0; y < SSLD_TOK; y++) {
+                            uint8_t *p = w->ct + ((size_t)(t0 * SSLD_TOK + z) * (size_t)n + (size_t)(t1 * SSLD_TOK + y)) * (size_t)n + (size_t)(t2 * SSLD_TOK);
+                            for (int x = 0; x < SSLD_TOK; x++) if (p[x]) p[x] = w->fill;
+                        }
+                }
+    }
+    return 0;
+}
+static int views_make(const sbuf *b, const eq_filter *base, ssld_sample *s)
+{
+    for (int j = 0; j < s->nv; j++) {
+        uint64_t h = s->seed * 0xa0761d6478bd642full ^ s->i * 0xe7037ed1a0b428dbull ^ (uint64_t)(j + 1) * 0x8ebc6af09c88c6e3ull;
+        if (view_make(b, base, &s->v[j], rng(&h))) return -1;
+    }
+    return 0;
+}
+/* what ssld_load reads for a draw: the box and SSLD_PAD of context, cut to the volume and to its z limit */
+static void read_range(const svol *v, const ssld_sample *s, int64_t lo[3], int64_t n[3])
+{
+    const int64_t lim[3] = {v->zlim, v->S[1], v->S[2]};
+    for (int a = 0; a < 3; a++) {
+        lo[a] = s->src.box[2 * a] - SSLD_PAD;
+        int64_t hi = s->src.box[2 * a + 1] + SSLD_PAD;
+        if (lo[a] < 0) lo[a] = 0;
+        if (hi > lim[a]) hi = lim[a];
+        n[a] = hi - lo[a];
+    }
+}
+static int quiet_refusal;   /* tests that provoke a refusal */
+int ssld_load(const ssld_src *S, ssld_sample *s)
+{
+    const svol *v = &S->v[s->vol];
+    sbuf b = {};
+    char why[240];
+    read_range(v, s, b.o, b.m);
+    if (b.m[0] <= 0 || guard(S->o.held, s->src.ct, s->src.level, v->S, s->src.box[0], s->src.box[1], why, sizeof why) ||
+        guard(S->o.held, v->path, v->level, v->S, b.o[0], b.o[0] + b.m[0], why, sizeof why)) {
+        if (!quiet_refusal) fprintf(stderr, "ssl: draw %llu refused: %s\n", (unsigned long long)s->i, b.m[0] <= 0 ? "empty box" : why);
+        return -2;
+    }
+    b.v = malloc((size_t)b.m[0] * (size_t)b.m[1] * (size_t)b.m[2]);
+    if (!b.v || !v->z) { free(b.v); return -1; }
+    int rc = norm_read(v->z, v->path, v->level, b.o, b.m, b.v);
+    if (!rc) rc = views_make(&b, &v->eq, s);
+    free(b.v);
+    return rc;
+}
+int ssld_draw(const ssld_src *S, uint64_t i, ssld_sample *s)
+{
+    const int rc = ssld_plan(S, i, s);
+    return rc ? rc : ssld_load(S, s);
+}
+
+/* ---- loader: draws in order, made ahead by threads ---- */
+struct ssld_loader {
+    const ssld_src *S;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t *th;
+    int nth, cap, stop;
+    uint64_t head, next;
+    ssld_sample *slot;
+    int *rc;
+    char *ready;
+    double wait;
+};
+static void *lworker(void *a)
+{
+    ssld_loader *l = a;
+    for (;;) {
+        pthread_mutex_lock(&l->mu);
+        while (!l->stop && l->next >= l->head + (uint64_t)l->cap) pthread_cond_wait(&l->cv, &l->mu);
+        if (l->stop) { pthread_mutex_unlock(&l->mu); return nullptr; }
+        const uint64_t i = l->next++;
+        pthread_mutex_unlock(&l->mu);
+        ssld_sample s;
+        const int rc = ssld_draw(l->S, i, &s);
+        pthread_mutex_lock(&l->mu);
+        l->slot[i % (uint64_t)l->cap] = s, l->rc[i % (uint64_t)l->cap] = rc, l->ready[i % (uint64_t)l->cap] = 1;
+        pthread_cond_broadcast(&l->cv);
+        pthread_mutex_unlock(&l->mu);
+    }
+}
+ssld_loader *ssld_loader_open(const ssld_src *S, uint64_t first, int threads, int cap)
+{
+    ssld_loader *l = calloc(1, sizeof *l);
+    l->S = S, l->cap = cap < threads ? threads : cap, l->nth = threads, l->head = l->next = first;
+    pthread_mutex_init(&l->mu, nullptr);
+    pthread_cond_init(&l->cv, nullptr);
+    l->slot = calloc((size_t)l->cap, sizeof *l->slot), l->rc = calloc((size_t)l->cap, sizeof *l->rc), l->ready = calloc((size_t)l->cap, 1);
+    l->th = calloc((size_t)threads, sizeof *l->th);
+    for (int i = 0; i < threads; i++) pthread_create(&l->th[i], nullptr, lworker, l);
+    return l;
+}
+int ssld_loader_next(ssld_loader *l, ssld_sample *s)
+{
+    const double t0 = now();
+    pthread_mutex_lock(&l->mu);
+    const uint64_t k = l->head % (uint64_t)l->cap;
+    while (!l->ready[k]) pthread_cond_wait(&l->cv, &l->mu);
+    *s = l->slot[k];
+    const int rc = l->rc[k];
+    l->ready[k] = 0, l->head++;
+    pthread_cond_broadcast(&l->cv);
+    pthread_mutex_unlock(&l->mu);
+    l->wait += now() - t0;
+    return rc;
+}
+double ssld_loader_wait(const ssld_loader *l) { return l->wait; }
+void ssld_loader_close(ssld_loader *l)
+{
+    pthread_mutex_lock(&l->mu);
+    l->stop = 1;
+    pthread_cond_broadcast(&l->cv);
+    pthread_mutex_unlock(&l->mu);
+    for (int i = 0; i < l->nth; i++) pthread_join(l->th[i], nullptr);
+    for (int i = 0; i < l->cap; i++) if (l->ready[i]) ssld_free(&l->slot[i]);
+    free(l->th), free(l->slot), free(l->rc), free(l->ready), free(l);
+}
+
+/* ---- ultra ssl ---- */
+static int ssld_main(int argc, char **argv)
+{
+    ssld_opt o = {.roots = "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .norm_dir = "/vesuvius/ultra/norm", .seed = 1};
+    const char *manifest = nullptr;
+    int list = 0, bench = 0, threads = 4, plan = 0;
+    uint64_t first = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--list")) { list = 1; continue; }
+        if (i + 1 >= argc) { fprintf(stderr, "ssl: %s needs a value\n", argv[i]); return 1; }
+        if (!strcmp(argv[i], "--roots")) o.roots = argv[++i];
+        else if (!strcmp(argv[i], "--index")) o.index = argv[++i];
+        else if (!strcmp(argv[i], "--norm")) o.norm_dir = argv[++i];
+        else if (!strcmp(argv[i], "--eq")) o.eq_json = argv[++i];
+        else if (!strcmp(argv[i], "--exclude")) o.exclude = argv[++i];
+        else if (!strcmp(argv[i], "--held")) o.held = argv[++i];
+        else if (!strcmp(argv[i], "--seed")) o.seed = strtoull(argv[++i], nullptr, 10);
+        else if (!strcmp(argv[i], "--long-every")) o.long_every = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--bench")) bench = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--plan")) plan = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--first")) first = strtoull(argv[++i], nullptr, 10);
+        else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--manifest")) manifest = argv[++i];
+        else { fprintf(stderr, "ssl: unknown option %s\n", argv[i]); return 1; }
+    }
+    if (!list && bench <= 0 && plan <= 0) {
+        fprintf(stderr, "ssl [--roots DIR,DIR] [--index FILE] [--norm DIR] [--eq eq.json] [--exclude SUBSTR,SUBSTR] [--seed N] [--long-every K]\n"
+                        "    --list                      the volumes found, their level, non-mask non-reserved voxels and draw probability\n"
+                        "    --plan N                    N draws without reading voxels: volumes drawn, masked and scored tokens\n"
+                        "    --bench N [--threads T] [--first I] [--manifest FILE]   N draws through the loader: draws per second\n");
+        return 1;
+    }
+    if (threads < 1 || threads > 8) { fprintf(stderr, "ssl: --threads 1..8\n"); return 1; }
+    ssld_src *S = ssld_open(&o);
+    if (!S) return 1;
+    if (list) {
+        double tot = 0;
+        printf("| volume | level | um | z size | z limit | non-mask voxels | draw share | noise | eq |\n|---|---|---|---|---|---|---|---|---|\n");
+        for (int k = 0; k < S->nv; k++) {
+            const svol *v = &S->v[k];
+            const char *b = strrchr(v->path, '/');
+            printf("| %s/%.*s | %d | %.3f | %ld | %ld | %.4g | %.4f | %.3f%s | %s |\n", v->scroll, 15 + (int)strcspn(b + 16, "-"), b + 1, v->level, v->um, (long)v->S[0], (long)v->zlim, v->tot, v->p, v->noise,
+                   v->has_norm ? "" : " (median)", v->has_eq ? "yes" : "-");
+            tot += v->tot;
+        }
+        printf("%d volumes, %.4g non-mask non-reserved voxels\n", S->nv, tot);
+    }
+    if (plan > 0) {
+        double sc = 0, mk = 0, nm = 0;
+        int *cnt = calloc((size_t)S->nv, sizeof *cnt);
+        for (int i = 0; i < plan; i++) {
+            ssld_sample s;
+            ssld_plan(S, first + (uint64_t)i, &s);
+            cnt[s.vol]++;
+            for (int a = 0; a < 2; a++) sc += s.nscore[a], mk += s.v[a].nmask, nm += s.v[a].masked;
+            ssld_free(&s);
+        }
+        for (int k = 0; k < S->nv; k++) printf("%s\t%d\t%.4f\t%.4f\n", S->v[k].path, cnt[k], (double)cnt[k] / plan, S->v[k].p);
+        printf("%d draws: %.3f of the globals masked, %.0f masked tokens per masked global, %.1f scored tokens per draw\n", plan, nm / (2.0 * plan), nm > 0 ? mk / nm : 0, sc / plan);
+        free(cnt);
+    }
+    if (bench > 0) {
+        FILE *mf = manifest ? fopen(manifest, "w") : nullptr;
+        if (mf) { char head[1200]; ssld_manifest_head(S, head, sizeof head); fprintf(mf, "%s\n", head); }
+        ssld_loader *l = ssld_loader_open(S, first, threads, threads + 2);
+        const double t0 = now();
+        double vox = 0, first_t = 0;
+        int bad = 0, crops = 0;
+        for (int i = 0; i < bench; i++) {
+            ssld_sample s;
+            char line[700];
+            bad += ssld_loader_next(l, &s) != 0;
+            if (!i) first_t = now() - t0;
+            ssld_manifest(&s, line, sizeof line);
+            if (mf) fprintf(mf, "%s\n", line);
+            for (int j = 0; j < s.nv; j++) vox += (double)s.v[j].n * s.v[j].n * s.v[j].n, crops++;
+            ssld_free(&s);
+        }
+        const double dt = now() - t0;
+        printf("%d draws (%d crops, %.3g voxels) on %d threads in %.1f s: %.2f draws / s, %.2f s per draw, first after %.1f s; %d failed\n", bench, crops, vox, threads, dt,
+               bench / dt, dt / bench, first_t, bad);
+        ssld_loader_close(l);
+        if (mf) fclose(mf);
+    }
+    ssld_close(S);
+    return 0;
+}
+ULTRA_CMD(ssl, ssld_main, "unlabelled two-view loader (docs/SSL.md): ssl --list | --plan N | --bench N [--threads T] [--held LIST]");
+
+/* ---------------------------------------------------------------- tests ---------------------------------------------------------------- */
+
+/* a corpus without stores: every cell of every volume non-mask */
+typedef struct { const char *path; int level; int64_t S[3]; } fvol;
+static ssld_src *src_fake(const fvol *f, int n, const ssld_opt *o)
+{
+    ssld_src *S = calloc(1, sizeof *S);
+    shapes(S, o);
+    S->nv = n, S->v = calloc((size_t)n, sizeof *S->v);
+    for (int k = 0; k < n; k++) {
+        svol *v = &S->v[k];
+        snprintf(v->path, sizeof v->path, "%s", f[k].path), snprintf(v->scroll, sizeof v->scroll, "s%d", k), snprintf(v->id, sizeof v->id, "%d", k);
+        v->level = f[k].level, v->um = 9, memcpy(v->S, f[k].S, sizeof v->S);
+        v->zlim = z_limit(o->held, v->path, v->level, v->S);
+        v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY;
+        for (int a = 0; a < 3; a++) v->cn[a] = (v->S[a] + SSLD_CELL - 1) / SSLD_CELL;
+        v->fill = calloc((size_t)(v->cn[0] * v->cn[1] * v->cn[2]), 1);
+        memset(v->fill, 255, (size_t)(v->zlim / SSLD_CELL * v->cn[1] * v->cn[2]));
+    }
+    if (src_finish(S)) { ssld_close(S); return nullptr; }
+    return S;
+}
+static void view_coord(const ssld_view *w, const int i[3], int64_t c[3])   /* the volume voxel an output voxel shows */
+{
+    for (int a = 0; a < 3; a++) c[ssld_perm[w->perm][a]] = w->o[ssld_perm[w->perm][a]] + (w->flip >> a & 1 ? w->n - 1 - i[a] : i[a]);
+}
+
+/* The cell map against the voxels: a box whose every voxel carries a hash of its own position; view A in each of the 48 symmetries against a
+   randomly placed and turned view B, and the reverse. Mapped tokens must hold the same set of voxel values (their sums of value and of value
+   squared agree), map B -> A must invert map A -> B, and the mapped tokens must be exactly the tokens of A that lie inside B. */
+static uint8_t pos_val(int64_t z, int64_t y, int64_t x)
+{
+    uint64_t h = (uint64_t)z * 0x9e3779b97f4a7c15ull ^ (uint64_t)y * 0xd6e8feb86659fd93ull ^ (uint64_t)x * 0xa0761d6478bd642full;
+    return (uint8_t)(1 + rng(&h) % 255);
+}
+static void tok_sums(const ssld_view *w, int32_t t, int64_t *s1, int64_t *s2)
+{
+    const int T = w->n / SSLD_TOK, c[3] = {t / (T * T), t / T % T, t % T};
+    *s1 = *s2 = 0;
+    for (int z = 0; z < SSLD_TOK; z++)
+        for (int y = 0; y < SSLD_TOK; y++)
+            for (int x = 0; x < SSLD_TOK; x++) {
+                const int v = w->tch[((size_t)(c[0] * SSLD_TOK + z) * (size_t)w->n + (size_t)(c[1] * SSLD_TOK + y)) * (size_t)w->n + (size_t)(c[2] * SSLD_TOK + x)];
+                *s1 += v, *s2 += v * v;
+            }
+}
+int test_ssld_cellmap(void)
+{
+    enum { BX = 160, N = 96, T = N / SSLD_TOK };
+    sbuf b = {.o = {1000, 2000, 3000}, .m = {BX, BX, BX}};
+    b.v = malloc((size_t)BX * BX * BX);
+    for (int z = 0; z < BX; z++)
+        for (int y = 0; y < BX; y++)
+            for (int x = 0; x < BX; x++) b.v[((size_t)z * BX + y) * BX + x] = pos_val(b.o[0] + z, b.o[1] + y, b.o[2] + x);
+    uint64_t r = 7;
+    int bad = 0;
+    int64_t mapped = 0, whole = 0;
+    const eq_filter id = EQ_IDENTITY;
+    for (int k = 0; k < 96 && !bad; k++) {
+        ssld_sample s = {.nv = 2, .ng = 2};
+        for (int j = 0; j < 2; j++) {
+            ssld_view *w = &s.v[j];
+            *w = (ssld_view){.n = N, .global = 1, .look = id, .perm = (int)(rng(&r) % 6), .flip = (int)(rng(&r) % 8)};
+            for (int a = 0; a < 3; a++) w->o[a] = b.o[a] + SSLD_TOK * (int64_t)(rng(&r) % ((BX - N) / SSLD_TOK + 1));
+            w->mask = calloc(T * T * T, 1);
+        }
+        s.v[k / 48].perm = k % 48 / 8, s.v[k / 48].flip = k % 8;   /* all 48 for A, then all 48 for B */
+        if (views_make(&b, &id, &s)) return 1;
+        int32_t *ab = malloc(sizeof(int32_t) * T * T * T), *ba = malloc(sizeof(int32_t) * T * T * T);
+        ssld_cellmap(&s.v[0], &s.v[1], ab), ssld_cellmap(&s.v[1], &s.v[0], ba);
+        int64_t n = 1, got = 0;
+        for (int a = 0; a < 3; a++) {
+            const int64_t d = s.v[0].o[a] - s.v[1].o[a];
+            n *= (N - (d < 0 ? -d : d)) / SSLD_TOK;
+        }
+        for (int32_t t = 0; t < T * T * T; t++) {
+            if (ab[t] < 0) continue;
+            int64_t a1, a2, b1, b2;
+            tok_sums(&s.v[0], t, &a1, &a2), tok_sums(&s.v[1], ab[t], &b1, &b2);
+            got++;
+            if (ab[t] >= T * T * T || ba[ab[t]] != t || a1 != b1 || a2 != b2) bad++;
+        }
+        for (int32_t t = 0; t < T * T * T; t++) bad += ba[t] >= 0 && ab[ba[t]] != t;
+        if (got != n) bad++;
+        /* the views themselves: every voxel is the box voxel view_coord names */
+        for (int q = 0; q < 2000; q++) {
+            const int j = q & 1, i[3] = {(int)(rng(&r) % N), (int)(rng(&r) % N), (int)(rng(&r) % N)};
+            int64_t c[3];
+            view_coord(&s.v[j], i, c);
+            bad += s.v[j].tch[((size_t)i[0] * N + i[1]) * N + i[2]] != pos_val(c[0], c[1], c[2]) || s.v[j].ref[((size_t)i[0] * N + i[1]) * N + i[2]] != pos_val(c[0], c[1], c[2]);
+        }
+        mapped += got, whole += T * T * T;
+        if (bad) fprintf(stderr, "FAIL ssld_cellmap: pair %d (perm %d flip %d against perm %d flip %d): %d errors, %ld mapped of %ld expected\n", k, s.v[0].perm, s.v[0].flip, s.v[1].perm,
+                         s.v[1].flip, bad, (long)got, (long)n);
+        free(ab), free(ba);
+        ssld_free(&s);
+    }
+    free(b.v);
+    printf("ssld_cellmap: 96 pairs (each of the 48 symmetries on either side), %ld of %ld tokens mapped, round trip and voxel content agree\n", (long)mapped, (long)whole);
+    return bad != 0 || mapped == 0;
+}
+ULTRA_TEST(ssld_cellmap);
+
+/* the reserved table (docs/DATA.md 1), written out again here: scroll, volume id, level-0 shape, first reserved level-0 z */
+static const struct { const char *scroll, *id; int64_t S[3], res; double um; } RES[14] = {
+    {"PHerc0125", "20250821151825", {20840, 8387, 8387}, 13894, 9.362}, {"PHerc0191", "20250821151635", {18977, 8387, 8387}, 12652, 9.362},
+    {"PHerc0211", "20250821151803", {19416, 7948, 7948}, 12944, 9.362}, {"PHerc0257", "20250821151750", {18872, 8388, 8388}, 12582, 9.362},
+    {"PHerc0358", "20250821151737", {14744, 7783, 7783}, 9830, 9.362},  {"PHerc0813", "20250821151723", {16993, 7947, 7947}, 11329, 9.362},
+    {"PHerc0826", "20250821151701", {16920, 8169, 8169}, 11280, 9.362}, {"PHerc1203", "20250820131727", {18977, 6844, 6844}, 12652, 9.362},
+    {"PHerc1545", "20250821151648", {20961, 7506, 7506}, 13974, 9.362}, {"PHerc0268", "20251110183117", {14833, 12145, 12145}, 9889, 8.64},
+    {"PHerc0800", "20250521135224", {24298, 9867, 9867}, 16199, 8.64},  {"PHerc1218", "20250521120456", {23247, 7593, 7593}, 15498, 8.64},
+    {"PHerc1447", "20250521151220", {24297, 8343, 8343}, 16198, 8.64},  {"PHerc1203", "20260319130212", {15137, 26493, 26493}, 10092, 2.403},
+};
+/* No draw reaches a reserved z: 14 store-less volumes with the published shapes (the 2.403 um scan of PHerc1203 at level 2), standard and 512^3
+   draws. Checked per draw against the table above, in level-0 planes: the source box, every view, and the range ssld_load would read (box + context).
+   A draw moved into the reserved range is refused by ssld_load before anything is opened. */
+int test_ssld_reserved(void)
+{
+    char path[14][384];
+    fvol f[14];
+    for (int k = 0; k < 14; k++) {
+        const int L = RES[k].um < 5 ? 2 : 0;
+        snprintf(path[k], sizeof path[k], "/nowhere/%s/volumes/%s-%.3fum-masked.zarr", RES[k].scroll, RES[k].id, RES[k].um);
+        f[k] = (fvol){path[k], L, {RES[k].S[0] >> L, RES[k].S[1] >> L, RES[k].S[2] >> L}};
+    }
+    ssld_opt o = {.seed = 3, .long_every = 4};
+    ssld_src *S = src_fake(f, 14, &o);
+    if (!S) return 1;
+    int bad = 0, near[14] = {}, cnt[14] = {};
+    int64_t top[14] = {};
+    for (int k = 0; k < 14; k++)
+        if (S->v[k].zlim << S->v[k].level > RES[k].res || (S->v[k].zlim + 1) << S->v[k].level <= RES[k].res) bad++, fprintf(stderr, "FAIL ssld_reserved: %s limit %ld at level %d, reserved from %ld\n", path[k], (long)S->v[k].zlim, S->v[k].level, (long)RES[k].res);
+    enum { ND = 60000 };
+    for (uint64_t i = 0; i < ND && !bad; i++) {
+        ssld_sample s;
+        ssld_plan(S, i, &s);
+        const int k = s.vol, L = S->v[k].level;
+        int64_t lo[3], n[3], hi = s.src.box[1];
+        read_range(&S->v[k], &s, lo, n);
+        if (lo[0] + n[0] > hi) hi = lo[0] + n[0];
+        for (int j = 0; j < s.nv; j++) {
+            if (s.v[j].o[0] + s.v[j].n > hi) hi = s.v[j].o[0] + s.v[j].n;
+            for (int a = 0; a < 3; a++) bad += s.v[j].o[a] < s.src.box[2 * a] || s.v[j].o[a] + s.v[j].n > s.src.box[2 * a + 1];
+        }
+        char why[200];
+        const double box[6] = {(double)(s.src.box[0] << L), (double)(s.src.box[1] << L), (double)(s.src.box[2] << L), (double)(s.src.box[3] << L), (double)(s.src.box[4] << L), (double)(s.src.box[5] << L)};
+        if (hi << L > RES[k].res || strcmp(s.src.ct, path[k]) || s.src.level != L || s.src.tgt[0] || s.src.tgt_level != L || s.src.kind != WK_NONE || data_guard(s.src.ct, box, why, sizeof why) || s.src.box[0] < 0) {
+            bad++;
+            fprintf(stderr, "FAIL ssld_reserved: draw %lu of %s reaches level-0 z %ld, reserved from %ld\n", (unsigned long)i, path[k], (long)(hi << L), (long)RES[k].res);
+        }
+        cnt[k]++, near[k] += RES[k].res - (hi << L) < (64 << L);
+        if (hi << L > top[k]) top[k] = hi << L;
+        if (i < 14) {   /* the same draw pushed past the limit: refused */
+            const int64_t d = (RES[k].res >> L) + 1 - s.src.box[1];
+            s.src.box[0] += d, s.src.box[1] += d;
+            quiet_refusal = 1;
+            const int rc = ssld_load(S, &s);
+            quiet_refusal = 0;
+            if (rc != -2) bad++, fprintf(stderr, "FAIL ssld_reserved: a box ending at z %ld of %s was not refused (%d)\n", (long)s.src.box[1], path[k], rc);
+        }
+        ssld_free(&s);
+    }
+    int nnear = 0, minc = ND;
+    for (int k = 0; k < 14; k++) nnear += near[k], minc = cnt[k] < minc ? cnt[k] : minc;
+    printf("ssld_reserved: %d draws over 14 reserved volumes (at least %d each), %d end within 64 voxels of the limit, none past it:", ND, minc, nnear);
+    for (int k = 0; k < 14; k++) printf(" %ld/%ld", (long)top[k], (long)RES[k].res);
+    printf("\n");
+    for (int k = 0; k < 14; k++) bad += !near[k];   /* the limit is reached from below in every volume, so the test has teeth */
+    ssld_close(S);
+    return bad != 0;
+}
+ULTRA_TEST(ssld_reserved);
+
+/* The held-out list: the names it must and must not match; a corpus holding the held-out volumes never draws them, and a draw moved into one is
+   refused by ssld_load. (test_ssl_draw checks that the corpus scan leaves them out.) */
+int test_ssld_held(void)
+{
+    static const char *yes[] = {
+        "/vesuvius/nas/volcomp/PHercParis4/volumes/20260323153942-2.400um-masked.zarr", "/x/PHercParis4/20260323153942-2.400um-masked.zarr",
+        "PHercParis4/volumes/20260323153942-2.400um-masked.zarr/2", "/vesuvius/nas/volcomp/PHerc0841/volumes/20250821151531-9.366um-masked.zarr",
+        "/x/PHerc0841/20260319124803-2.403um-masked.zarr", "https://example.org/data/PHerc0841/volumes/any.zarr", "PHerc0841/a.zarr",
+    };
+    static const char *no[] = {
+        "/vesuvius/nas/volcomp/PHercParis4/volumes/20260411134726-2.400um-masked.zarr", "/vesuvius/nas/volcomp/PHercParis4/volumes/20260608103018-1.129um-masked.zarr",
+        "/x/PHerc08410/volumes/20250821151531-9.366um-masked.zarr", "/x/PHerc0814/volumes/20250804134230-9.362um-masked.zarr", "/x/XPHerc0841/a.zarr",
+        "/x/PHercParis3/volumes/20260323153942-2.400um-masked.zarr",
+    };
+    int bad = 0;
+    char why[600];
+    for (size_t k = 0; k < sizeof yes / sizeof *yes; k++) if (!ssld_held(nullptr, yes[k], why, sizeof why)) bad++, fprintf(stderr, "FAIL ssld_held: %s not held out\n", yes[k]);
+    for (size_t k = 0; k < sizeof no / sizeof *no; k++) if (ssld_held(nullptr, no[k], why, sizeof why)) bad++, fprintf(stderr, "FAIL ssld_held: %s held out: %s\n", no[k], why);
+    /* a configured list replaces the default; "" holds nothing out */
+    bad += !ssld_held("PHerc0139/20250728140407,PHerc1667", "/x/PHerc0139/volumes/20250728140407-9.362um-masked.zarr", nullptr, 0) ||
+           ssld_held("PHerc0139/20250728140407,PHerc1667", "/x/PHerc0139/volumes/20251107132835-9.362um-masked.zarr", nullptr, 0) ||
+           !ssld_held("PHerc0139/20250728140407,PHerc1667", "/x/PHerc1667/volumes/20251217075048-2.399um-masked.zarr", nullptr, 0) ||
+           ssld_held("PHerc0139/20250728140407,PHerc1667", yes[3], nullptr, 0) || ssld_held("", yes[3], nullptr, 0);
+    fvol f[3] = {{"/nowhere/PHercParis4/volumes/20260323153942-2.400um-masked.zarr", 2, {1657, 4000, 4000}},
+                 {"/nowhere/PHerc0841/volumes/20250821151531-9.366um-masked.zarr", 0, {19400, 7703, 7703}},
+                 {"/nowhere/PHerc0814/volumes/20250804134230-9.362um-masked.zarr", 0, {19390, 7703, 7703}}};
+    ssld_opt o = {.seed = 5, .long_every = 4};
+    ssld_src *S = src_fake(f, 3, &o);
+    if (!S) return 1;
+    bad += S->v[0].zlim != 0 || S->v[1].zlim != 0 || S->v[2].zlim != 19390 || S->v[0].p != 0 || S->v[1].p != 0;
+    enum { ND = 20000 };
+    int drawn[3] = {}, refused = 0;
+    for (uint64_t i = 0; i < ND; i++) {
+        ssld_sample s;
+        ssld_plan(S, i, &s);
+        drawn[s.vol]++;
+        bad += ssld_held(nullptr, s.src.ct, nullptr, 0);
+        if (i < 8) {   /* the same draw pointed at a held-out volume, below any reserved z: refused before anything is opened */
+            const int k = (int)(i & 1);
+            s.vol = k, snprintf(s.src.ct, sizeof s.src.ct, "%s", f[k].path);
+            for (int a = 0; a < 3; a++) s.src.box[2 * a + 1] -= s.src.box[2 * a], s.src.box[2 * a] = 0;
+            quiet_refusal = 1;
+            refused += ssld_load(S, &s) == -2;
+            quiet_refusal = 0;
+        }
+        ssld_free(&s);
+    }
+    bad += drawn[0] || drawn[1] || drawn[2] != ND || refused != 8;
+    ssld_held(nullptr, f[1].path, why, sizeof why);
+    printf("ssld_held: %zu names held out and %zu not, as listed; %d draws from a corpus of the two held-out volumes and one other: %d, %d, %d; %d of 8 loads "
+           "moved into them refused (%s)\n", sizeof yes / sizeof *yes, sizeof no / sizeof *no, ND, drawn[0], drawn[1], drawn[2], refused, why);
+    ssld_close(S);
+    return bad != 0;
+}
+ULTRA_TEST(ssld_held);
+
+/* Scored tokens: masked, and at least SSLD_EDGE voxels from every face of both views. The distance is taken from the voxels: the token's own
+   position in its view, and the volume coordinates of its two opposite corner voxels against the other view's box. */
+int test_ssld_edge(void)
+{
+    fvol f[2] = {{"/nowhere/PHerc0343P/volumes/20250521134555-8.640um-masked.zarr", 0, {5398, 5057, 5057}},
+                 {"/nowhere/PHerc0814/volumes/20250804134230-9.362um-masked.zarr", 0, {19390, 7703, 7703}}};
+    ssld_opt o = {.seed = 11, .long_every = 4};
+    ssld_src *S = src_fake(f, 2, &o);
+    if (!S) return 1;
+    int bad = 0;
+    double sc[2] = {}, nd[2] = {}, zero = 0, mk = 0, nm = 0, sm = 0, half = 0, noreg = 0, bound = 0, roff = 0, rmask = 0;
+    for (uint64_t i = 0; i < 400; i++) {
+        ssld_sample s;
+        ssld_plan(S, i, &s);
+        const int lng = s.v[0].n == 512;
+        for (int a = 0; a < 2; a++) {
+            const ssld_view *x = &s.v[a], *y = &s.v[1 - a];
+            const int T = x->n / SSLD_TOK;
+            int n = 0, nmask = 0, reg = 0;
+            for (int32_t t = 0; t < T * T * T; t++) {
+                nmask += x->mask[t];
+                const int c[3] = {t / (T * T), t / T % T, t % T};
+                int64_t dmin = 1 << 30;
+                for (int e = 0; e < 3; e++) {
+                    const int64_t d0 = (int64_t)c[e] * SSLD_TOK, d1 = x->n - (int64_t)(c[e] + 1) * SSLD_TOK;
+                    dmin = d0 < dmin ? d0 : dmin, dmin = d1 < dmin ? d1 : dmin;
+                }
+                const int i0[3] = {c[0] * SSLD_TOK, c[1] * SSLD_TOK, c[2] * SSLD_TOK}, i1[3] = {i0[0] + SSLD_TOK - 1, i0[1] + SSLD_TOK - 1, i0[2] + SSLD_TOK - 1};
+                int64_t p[3], q[3];
+                view_coord(x, i0, p), view_coord(x, i1, q);
+                for (int e = 0; e < 3; e++) {
+                    const int64_t lo = p[e] < q[e] ? p[e] : q[e], hi = (p[e] < q[e] ? q[e] : p[e]) + 1, d0 = lo - y->o[e], d1 = y->o[e] + y->n - hi;
+                    dmin = d0 < dmin ? d0 : dmin, dmin = d1 < dmin ? d1 : dmin;
+                }
+                reg += dmin >= SSLD_EDGE;
+                const int want = x->mask[t] && dmin >= SSLD_EDGE;
+                if (want != s.score[a][t] || (want && s.map[a][t] < 0)) bad++;
+                n += s.score[a][t];
+            }
+            if (n != s.nscore[a] || nmask != x->nmask || (!x->masked && nmask) || (double)nmask > MASK_R[1] * T * T * T) bad++;
+            sc[lng] += n, mk += lng ? 0 : nmask, nm += lng ? 0 : x->masked, sm += lng ? 0 : n;
+            bound += !lng && x->masked ? (reg < nmask ? reg : nmask) : 0;
+            zero += !lng && x->masked && !n, noreg += !lng && x->masked && !reg, half += !lng && x->masked && 2 * n >= nmask;
+            bad += !reg;   /* the offsets were redrawn until the pair has a scorable token */
+            if (x->masked && reg && !n) bad++, fprintf(stderr, "FAIL ssld_edge: draw %lu global %d masked with %d scorable tokens, none scored\n", (unsigned long)i, a, reg);
+        }
+        nd[lng]++, roff += s.redraw_off, rmask += s.redraw_mask;
+        ssld_free(&s);
+    }
+    printf("ssld_edge: 400 draws, scored tokens checked against voxel distances; per draw %.0f scored (224^3 pairs; %.0f masked tokens per masked global, %.0f%% of "
+           "them scored where at most %.0f%% can be, %.0f of %.0f masked globals at least half scored, %.0f score none, %.0f of them with no scorable token; redraws: %.0f of offsets, %.0f of masks), %.0f (512^3 pairs)\n",
+           sc[0] / nd[0], nm > 0 ? mk / nm : 0, mk > 0 ? 100 * sm / mk : 0, mk > 0 ? 100 * bound / mk : 0, half, nm, zero, noreg, roff, rmask, sc[1] / nd[1]);
+    ssld_close(S);
+    return bad != 0 || sc[0] == 0 || sc[1] == 0 || sm < 0.75 * bound;   /* the placement takes most of what the overlap allows */
+}
+ULTRA_TEST(ssld_edge);
+
+/* The look draws and what they do to voxels.
+   (1) 4000 views: level draws have sd LEV_SD / sqrt 2, the log response draw sd RESP_SD, and the blur chosen gives that response; every noise total lies in
+       NOISE_R.
+   (2) A flat field with white noise of the corpus median sigma, through whole views (filter, shift, noise, symmetry): the noise sigma measured on the
+       view as ultra norm measures it (mixed third difference) is the total aimed at, so inside NOISE_R whenever the scan's own is; the level is the look's. */
+int test_ssld_degrade(void)
+{
+    svol v = {.noise = MED_NOISE, .lev = {MED_AIR, MED_PAP}, .eq = {1.02, -0.6, 0.9, 0.1, 0.6}};   /* an equalisation like the table's */
+    uint64_t r = 5;
+    double s2[3] = {}, mx = 0, nlo = 9, nhi = 0;
+    int bad = 0, capped = 0;
+    enum { NV = 4000 };
+    for (int i = 0; i < NV; i++) {
+        ssld_view w = {.shift = {unif(&r) - 0.5, unif(&r) - 0.5, unif(&r) - 0.5}};
+        look_draw(&v, &r, &w);
+        s2[0] += w.d_air * w.d_air, s2[1] += w.d_pap * w.d_pap, s2[2] += w.d_resp * w.d_resp;
+        const double R0 = eq_gauss_resp(v.eq.sb, RESP_F), R = eq_gauss_resp(w.look.sb, RESP_F), e = fabs(log(R / R0) - w.d_resp);
+        if (R0 * exp(w.d_resp) >= 1) capped++; else mx = e > mx ? e : mx;
+        nlo = w.noise_total < nlo ? w.noise_total : nlo, nhi = w.noise_total > nhi ? w.noise_total : nhi;
+        /* the level map: the equalised air and papyrus levels land d_air and d_pap away */
+        const double a = (MED_AIR - v.eq.o) / v.eq.g, p = (MED_PAP - v.eq.o) / v.eq.g;
+        bad += fabs(w.look.g * a + w.look.o - MED_AIR - w.d_air) > 1e-6 || fabs(w.look.g * p + w.look.o - MED_PAP - w.d_pap) > 1e-6;
+    }
+    const double sd[3] = {sqrt(s2[0] / NV), sqrt(s2[1] / NV), sqrt(s2[2] / NV)};
+    bad += fabs(sd[0] / (LEV_SD[0] * M_SQRT1_2) - 1) > 0.05 || fabs(sd[1] / (LEV_SD[1] * M_SQRT1_2) - 1) > 0.05 || fabs(sd[2] / RESP_SD - 1) > 0.05 || mx > 1e-3 ||
+           nlo < NOISE_R[0] || nhi > NOISE_R[1] || capped > NV / 100;
+    printf("ssld_degrade: %d looks: level sd %.2f / %.2f (%.2f / %.2f), log response sd %.3f (%.2f, largest error of the blur chosen %.1e, %d capped), noise totals %.3f..%.3f (%.3f..%.3f)\n",
+           NV, sd[0], sd[1], LEV_SD[0] * M_SQRT1_2, LEV_SD[1] * M_SQRT1_2, sd[2], RESP_SD, mx, capped, nlo, nhi, NOISE_R[0], NOISE_R[1]);
+    {   /* the view's float filter is eq_apply before its rounding: sheets with a mask corner, three constant sets */
+        enum { M = 48 };
+        uint8_t *in = malloc(M * M * M), *ref = malloc(M * M * M);
+        float *F = malloc(sizeof(float) * M * M * M), *G = malloc(sizeof(float) * M * M * M);
+        for (int i = 0; i < M * M * M; i++) {
+            const int z = i / (M * M), y = i / M % M, x = i % M;
+            in[i] = z + y + x < 30 ? 0 : (uint8_t)lrint(((z + 2 * y + 3 * x) % 17 < 6 ? 140 : 56) + 3 * gaus(&r));
+        }
+        const eq_filter E[3] = {{1.03, -1.5, 0.9, 0, 0}, {0.95, 4, 1.1, 0.2, 0.6}, {1.07, -6.3, 0, 0, 0}};
+        int64_t off = 0, far = 0;
+        for (int k = 0; k < 3; k++) {
+            if (eq_apply(&E[k], in, (const int[3]){M, M, M}, ref) || look_apply(&E[k], in, M, F, G)) return 1;
+            for (int i = 0; i < M * M * M; i++) {
+                const float x = rintf(F[i]);
+                const int q = in[i] ? (int)(x < 1 ? 1 : x > 255 ? 255 : x) : 0, e = abs(q - ref[i]);
+                off += e != 0, far += e > 1;
+            }
+        }
+        printf("ssld_degrade: the float filter against eq_apply: %ld of %d voxels differ, %ld by more than 1\n", (long)off, 3 * M * M * M, (long)far);
+        bad += far != 0 || off > 3 * M * M * M / 1000;
+        free(in), free(ref), free(F), free(G);
+    }
+    enum { BX = 112, N = 64 };
+    sbuf b = {.m = {BX, BX, BX}};
+    b.v = malloc((size_t)BX * BX * BX);
+    const double s0 = sqrt(MED_NOISE * MED_NOISE - 1 / 12.0);   /* the measured sigma includes the u8 rounding */
+    double worst = 0, own = 0, wlev[2] = {}, lo = 9, hi = 0;
+    int in = 0, nw = 0;
+    /* two fields, both a linear ramp (the third difference sees none of it) plus the noise: a gentle one for the noise, where rounding a filtered
+       value adds what round_var says (the fixed pattern of rounding a smooth ramp is not noise), and a steep one for the levels, where the roundings see every grey level */
+    for (int fi = 0; fi < 2; fi++) {
+        const double ramp = fi ? 0.3 : 0.02;
+        for (size_t i = 0; i < (size_t)BX * BX * BX; i++) b.v[i] = (uint8_t)lrint(100 + ramp * (double)(i / (BX * BX) + i / BX % BX + i % BX) + s0 * gaus(&r));
+        for (int k = 0; k < 24; k++) {
+            const eq_filter base = k < 12 ? v.eq : EQ_IDENTITY;
+            svol u = v;
+            u.eq = base;
+            ssld_view w = {.n = N, .o = {24, 24, 24}, .perm = k % 6, .flip = k % 8, .shift = {unif(&r) - 0.5, unif(&r) - 0.5, unif(&r) - 0.5}};
+            look_draw(&u, &r, &w);
+            if (view_make(&b, &base, &w, rng(&r))) return 1;
+            double m = 0, d2 = 0, plain;
+            int64_t nd = 0;
+            for (int z = 0; z < N; z++)
+                for (int y = 0; y < N; y++)
+                    for (int x = 0; x < N; x++) {
+                        const uint8_t *p = w.ct + ((size_t)z * N + y) * N + x;
+                        m += *p;
+                        if (z == N - 1 || y == N - 1 || x == N - 1) continue;
+                        const double d = (p[N * N + N + 1] - p[N * N + N]) - (p[N * N + 1] - p[N * N]) - (p[N + 1] - p[N]) + (p[1] - p[0]);
+                        d2 += d * d, nd++;
+                    }
+            m /= (double)N * N * N;
+            const double got = sqrt(d2 / (double)nd / 8), left = noise_left(&w.look, w.shift, u.noise, &plain),
+                         want = sqrt(left * left + w.noise * w.noise + round_var(sqrt(plain * plain + w.noise * w.noise))),
+                         lev = w.look.g * (100 + ramp * (3 * (24 + (N - 1) / 2.0) + w.shift[0] + w.shift[1] + w.shift[2])) + w.look.o, el = fabs(m - lev), en = fabs(got / want - 1);
+            const int lut = w.look.sb < 0.05 && w.look.c == 0;   /* levels only: a look-up table on u8, exact to half a grey level per level */
+            bad += w.noise > 0 && fabs(want / w.noise_total - 1) > 1e-3;   /* where noise is added, the model's total is the draw */
+            if (fi) wlev[lut] = el > wlev[lut] ? el : wlev[lut];
+            else if (w.noise <= 0) own = en > own ? en : own, lo = got < lo ? got : lo, hi = got > hi ? got : hi, in += got >= NOISE_R[0] * 0.95 && got <= NOISE_R[1] * 1.05, nw++;
+            else worst = en > worst ? en : worst, lo = got < lo ? got : lo, hi = got > hi ? got : hi, in += got >= NOISE_R[0] * 0.95 && got <= NOISE_R[1] * 1.05, nw++;
+            free(w.ct);
+        }
+    }
+    free(b.v);
+    printf("ssld_degrade: 24 views of a noisy ramp (the corpus median noise %.3f): measured noise %.3f..%.3f, %d of %d inside the measured spread %.3f..%.3f, largest error against the "
+           "total aimed at %.1f %% (%.1f %% against the model where the scan's own noise is already above the draw and none is added); level error %.2f filtered, %.2f levels only\n",
+           MED_NOISE, lo, hi, in, nw, NOISE_R[0], NOISE_R[1], 100 * worst, 100 * own, wlev[0], wlev[1]);
+    bad += worst > 0.03 || own > 0.1 || wlev[0] > 0.15 || wlev[1] > 0.5 || in != nw;
+    return bad != 0;
+}
+ULTRA_TEST(ssld_degrade);
+
+/* End to end on a small store on disk (sheets, a mask rim, an empty half): the corpus is found by its name and level, the non-mask table steers the
+   draws into material, a draw is the same bytes whether made twice directly, through the loader on one thread or on three, and with the index
+   read back from its cache; different draws differ; the two views of a draw differ voxel by voxel but agree as images of one place. */
+static void rm_tree(const char *p)   /* the test's own directory (nftw with a removing callback left parts of this 9-deep tree behind) */
+{
+    struct stat st;
+    if (lstat(p, &st)) return;
+    if (S_ISDIR(st.st_mode)) {
+        for (int again = 1, k = 0; again && k < 1000000; k++) {   /* a directory stream is not trusted across removals: reopened until it is empty */
+            DIR *d = opendir(p);
+            again = 0;
+            if (!d) break;
+            for (struct dirent *e; (e = readdir(d));) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char q[1024];
+                if ((size_t)snprintf(q, sizeof q, "%s/%s", p, e->d_name) < sizeof q) rm_tree(q), again = 1;
+                break;
+            }
+            closedir(d);
+        }
+        rmdir(p);
+    } else unlink(p);
+}
+static void mix(uint64_t *h, const void *p, size_t n)
+{
+    for (size_t q = 0; q < n; q++) *h = (*h ^ ((const uint8_t *)p)[q]) * 1099511628211ull;
+}
+static uint64_t sample_sum(const ssld_sample *s)
+{
+    uint64_t h = 1469598103934665603ull;
+    mix(&h, &s->src, sizeof s->src);
+    for (int j = 0; j < s->nv; j++) {
+        const ssld_view *w = &s->v[j];
+        const size_t V = (size_t)w->n * (size_t)w->n * (size_t)w->n, T = V / (SSLD_TOK * SSLD_TOK * SSLD_TOK);
+        mix(&h, w->ct, V), mix(&h, w->o, sizeof w->o), mix(&h, w->shift, sizeof w->shift), mix(&h, &w->look, sizeof w->look), mix(&h, &w->fill, 1);
+        if (w->global) mix(&h, w->tch, V), mix(&h, w->ref, V), mix(&h, w->mask, T);
+    }
+    for (int a = 0; a < 2; a++) {
+        const size_t T = (size_t)(s->v[a].n / SSLD_TOK);
+        mix(&h, s->map[a], T * T * T * sizeof(int32_t)), mix(&h, s->score[a], T * T * T);
+    }
+    return h;
+}
+int test_ssld_draw(void)
+{
+    enum { SZ = 256, SY = 320, ND = 10 };
+    char d[96], g[300], p[320], ix[160], roots[120];
+    snprintf(d, sizeof d, "/tmp/ultra_ssld_%d", (int)getpid());
+    snprintf(roots, sizeof roots, "%s/a", d);
+    snprintf(g, sizeof g, "%s/a/PHercTEST1/volumes/20250101000000-9.000um-masked.zarr", d);
+    snprintf(p, sizeof p, "%s/0", g), snprintf(ix, sizeof ix, "%s/ssl.index", d);
+    char t[300];
+    snprintf(t, sizeof t, "%s/a/PHercTEST1/volumes", d);
+    mkdir(d, 0700);
+    { char q[300]; snprintf(q, sizeof q, "%s/a", d), mkdir(q, 0700); snprintf(q, sizeof q, "%s/a/PHercTEST1", d), mkdir(q, 0700); mkdir(t, 0700); }
+    /* held-out volumes with their level directories, which the corpus scan must leave out (test_ssl_held) */
+    static const char *hv[][3] = {{"PHerc0841", "20250821151531-9.366um-masked.zarr", "0"}, {"PHercParis4", "20260323153942-2.400um-masked.zarr", "2"}};
+    for (int k = 0; k < 2; k++) {
+        char q[400];
+        snprintf(q, sizeof q, "%s/a/%s", d, hv[k][0]), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/a/%s/volumes", d, hv[k][0]), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/a/%s/volumes/%s", d, hv[k][0], hv[k][1]), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/a/%s/volumes/%s/%s", d, hv[k][0], hv[k][1], hv[k][2]), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/a/%s/volumes/%s/5", d, hv[k][0], hv[k][1]), mkdir(q, 0700);
+    }
+    zarr_group_create(g, 0, nullptr);
+    const int64_t sh[3] = {SZ, SY, SY};
+    zarr *z = zarr_create(p, 0, sh, (const int[3]){64, 64, 64}, 0, 9, nullptr);
+    uint8_t *vol = malloc((size_t)SZ * SY * SY);
+    uint64_t r = 21;
+    for (int zz = 0; zz < SZ; zz++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SY; x++) {
+                const double rad = hypot(y - SY / 2., x - SY / 2.) / (SY / 2.), m = fmod(0.8 * zz + 0.5 * y + 0.33 * x, 24);
+                vol[((size_t)zz * SY + y) * SY + x] = rad > 0.95 || x < SY / 2 - 96 ? 0 : (uint8_t)lrint((m > 8 && m < 16 ? 140 : 56) + 2 * gaus(&r));   /* the low-x part is mask */
+            }
+    int rc = !z || zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
+    if (z) zarr_close(z);
+    rc = rc || zarr_pyramid(g, 6);
+    int nscan = 0;
+    {
+        svol *sv = nullptr;
+        scan_root(roots, nullptr, nullptr, &sv, &nscan);
+        free(sv);
+    }
+    ssld_opt o = {.roots = roots, .index = ix, .seed = 9, .std = {96, 64, 2, 32, 3, 0}, .lng = {128, 128, 2, 0, 0, 1}, .long_every = 5, .threads = 2};
+    ssld_src *S = rc ? nullptr : ssld_open(&o);
+    int bad = !S;
+    uint64_t sum[ND] = {};
+    double mask = 0, vox = 0, diff = 0, same = 0, corr = 0, store_mask = 0;
+    int npair = 0;
+    if (S) {
+        {
+            char head[1200];
+            ssld_manifest_head(S, head, sizeof head);
+            bad += !strstr(head, "\theld " SSLD_HELD "\t");
+        }
+        bad += nscan != 1 || S->nv != 1 || S->v[0].level != 0 || S->v[0].zlim != SZ || fabs(S->v[0].um - 9) > 1e-9;
+        int64_t nz = 0;
+        for (size_t i = 0; i < (size_t)SZ * SY * SY; i++) nz += vol[i] != 0;
+        store_mask = 1 - (double)nz / ((double)SZ * SY * SY);
+        bad += S->v[0].tot < (double)nz || S->v[0].tot > 1.3 * (double)nz;   /* the table counts whole level-5 voxels (32^3): this small store's rim is a fifth of it */
+        printf("ssld_draw: store %d x %d x %d, %ld non-mask voxels, table %.0f\n", SZ, SY, SY, (long)nz, S->v[0].tot);
+        for (int i = 0; i < ND && !bad; i++) {
+            ssld_sample s, s2;
+            if (ssld_draw(S, (uint64_t)i, &s) || ssld_draw(S, (uint64_t)i, &s2)) { bad++; break; }
+            sum[i] = sample_sum(&s);
+            bad += sum[i] != sample_sum(&s2) || s.v[0].n != (i % 5 == 4 ? 128 : 64) || s.nv != (i % 5 == 4 ? 2 : 5);
+            for (int j = 0; j < i; j++) bad += sum[j] == sum[i];
+            char line[700], want[700];
+            ssld_manifest(&s, line, sizeof line);
+            snprintf(want, sizeof want, "ssl\t%d\t9\t%s\t0\t%ld %ld %ld\t%d\t%d %d", i, g, (long)s.src.box[0], (long)s.src.box[2], (long)s.src.box[4], i % 5 == 4 ? 128 : 96,
+                     s.redraw_off, s.redraw_mask);
+            bad += strcmp(line, want) != 0;
+            /* the two globals: unmasked teacher views of one place. Through the cell map their token means agree (same material), voxel by voxel
+               the views are not copies of each other (own look, shift, noise) */
+            const ssld_view *A = &s.v[0], *B = &s.v[1];
+            const int T = A->n / SSLD_TOK;
+            double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+            int64_t n = 0;
+            for (int32_t tk = 0; tk < T * T * T; tk++) {
+                if (s.map[0][tk] < 0) continue;
+                int64_t a1, a2, b1, b2;
+                tok_sums(A, tk, &a1, &a2), tok_sums(B, s.map[0][tk], &b1, &b2);
+                sa += (double)a1, sb += (double)b1, saa += (double)a1 * (double)a1, sbb += (double)b1 * (double)b1, sab += (double)a1 * (double)b1, n++;
+                if (a1 || b1) diff += a1 != b1 || a2 != b2, same++;   /* not the tokens that are mask in both */
+            }
+            if (n > 8) corr += (sab - sa * sb / (double)n) / sqrt((saa - sa * sa / (double)n) * (sbb - sb * sb / (double)n) + 1e-9), npair++;
+            for (int j = 0; j < s.nv; j++) {
+                const ssld_view *w = &s.v[j];
+                const size_t V = (size_t)w->n * (size_t)w->n * (size_t)w->n;
+                for (size_t q = 0; q < V; q++) mask += w->ct[q] == 0;
+                vox += (double)V;
+                if (!w->global) continue;
+                /* masked tokens hold the fill (or the CT mask) in the student input and nothing else differs from the teacher's */
+                const int Tw = w->n / SSLD_TOK;
+                for (size_t q = 0; q < V; q++) {
+                    const size_t zq = q / ((size_t)w->n * (size_t)w->n), yq = q / (size_t)w->n % (size_t)w->n, xq = q % (size_t)w->n;
+                    const int mk = w->mask[(zq / SSLD_TOK * (size_t)Tw + yq / SSLD_TOK) * (size_t)Tw + xq / SSLD_TOK];
+                    bad += mk ? w->ct[q] != (w->tch[q] ? w->fill : 0) : w->ct[q] != w->tch[q];
+                    bad += (w->tch[q] == 0) != (w->ref[q] == 0);
+                }
+            }
+            ssld_free(&s), ssld_free(&s2);
+        }
+        for (int th = 1; th <= 3 && !bad; th += 2) {
+            ssld_loader *l = ssld_loader_open(S, 0, th, 4);
+            for (int i = 0; i < ND; i++) {
+                ssld_sample s;
+                bad += ssld_loader_next(l, &s) != 0 || sample_sum(&s) != sum[i];
+                ssld_free(&s);
+            }
+            ssld_loader_close(l);
+        }
+        ssld_close(S);
+        o.index = ix, o.roots = roots;
+        S = ssld_open(&o);   /* now from the index cache */
+        ssld_sample s;
+        bad += !S || access(ix, R_OK) || ssld_draw(S, 3, &s) || sample_sum(&s) != sum[3];
+        if (S) ssld_free(&s), ssld_close(S);
+    }
+    free(vol);
+    rm_tree(d);
+    if (rc) return fprintf(stderr, "FAIL ssld_draw: cannot make the store\n"), 1;
+    printf("ssld_draw: %d draws identical when repeated, through the loader on 1 and 3 threads and from the cached index; mask share of the crops %.3f (store %.3f); "
+           "mapped tokens of the two globals: %.3f differ, correlation of their means %.3f\n", ND, mask / vox, store_mask, diff / (same + 1e-9), npair ? corr / npair : 0);
+    bad += mask / vox > 0.35 || diff / (same + 1e-9) < 0.99 || !npair || corr / npair < 0.9;
+    return bad != 0;
+}
+ULTRA_TEST(ssld_draw);
