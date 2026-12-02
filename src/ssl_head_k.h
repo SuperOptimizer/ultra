@@ -56,6 +56,12 @@ struct ssl {
     double *hg, *hd;             /* prototype usage counts since the last ssl_monitor */
     long ng, nd, agree_n, nn_n;
     double agree_s, nn_s, loss[4];
+    /* per-token read-out (ssl_tok_losses): the last student global call's DINO, KoLeo per token [max_tok][2], the last dense call's
+       iBOT per token (CPU: tokd [max_row]; device: sslg's TL, downloaded on read); MGM sums per crop id (ssl_mgm_ids) */
+    double *tokg, *tokd;
+    int ntokg, ntokd;
+    const uint8_t *mid;
+    double msum[2 * SSL_MAXID];
     /* CPU reference only */
     double *xt, *q;              /* the teacher's dense features [max_row][cd]; the dense targets [max_row][kd] */
 };
@@ -93,6 +99,8 @@ void   sslg_usage(ssl *s);
 void   sslg_dqcopy(ssl *s, int to, int from, int n);   /* device ring rows to .. to + n - 1 = this step's teacher rows from .. */
 void   sslg_dqdown(ssl *s);      /* device ring -> s->dqz */
 void   sslg_gz_pack(ssl *s, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz);
+int    sslg_tokd(ssl *s, double *out);          /* the last dense call's per-token iBOT, downloaded */
+void   sslg_mids(ssl *s);                       /* MGM's per-id sums into s->msum */
 void   sslg_rows_clear(float *g, int K, size_t V, const uint8_t *skip, unsigned live);   /* ssl_head_rows: rows not in live zeroed, live rows at skipped voxels */
 void   sslg_embed(ssl *s, int head, int teacher, const float *x, int n, float *z);       /* the dense usage counts of the device added to s->hd, the device's cleared */
 #ifdef __cplusplus

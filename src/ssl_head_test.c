@@ -696,6 +696,10 @@ static int test_gssl(void)
     for (int i = 0; i < SSL_BINS * V; i++) lg[i] = (float)(2 * gr());
     float *dlg = dput(lg, SSL_BINS * V * 4), *dmg = dnew(SSL_BINS * V * 4);
     uint8_t *dtg = dput(tg, V), *dmm = dput(mk, V);
+    uint8_t *ids = malloc(V);   /* MGM by crop: five ids */
+    for (int v = 0; v < V; v++) ids[v] = (uint8_t)(v * 7 % 5 + 3);
+    uint8_t *dids = dput(ids, V);
+    ssl_mgm_ids(h, ids); ssl_mgm_ids(g, dids);
     double worst = 0, wl = 0;
     for (int t = 0; t < 3; t++) {
         /* host */
@@ -732,6 +736,21 @@ static int test_gssl(void)
         for (int k = 0; k < 5; k++) worst = fmax(worst, e[k]);
         wl = fmax(wl, el);
         CHECK(zero == 0, "the device's tap5 gradient is not zero at masked cells");
+        if (!t) {   /* per-token read-out: the tokens' losses give the calls' returns; device against host per token within 3e-3, the fp16 operands' bound (one token, not a sum) */
+            double th[2 * NTOK], tgd[2 * NTOK], dh[NR], dd[NR], sh[SSL_MAXID], ch[SSL_MAXID], sg[SSL_MAXID], cg[SSL_MAXID];
+            const int nh = ssl_tok_losses(h, 0, th), ng = ssl_tok_losses(g, 0, tgd), mh2 = ssl_tok_losses(h, 1, dh), mg2 = ssl_tok_losses(g, 1, dd);
+            ssl_mgm_id_sums(h, sh, ch); ssl_mgm_id_sums(g, sg, cg);
+            double sd = 0, sk = 0, sdd = 0, ms = 0, mc = 0, et = 0, ed = 0, em = 0;
+            for (int i = 0; i < nh; i++) { sd += th[2 * i]; sk += th[2 * i + 1]; et = fmax(et, fabs(tgd[2 * i] - th[2 * i]) / fmax(fabs(th[2 * i]), 1e-3)); et = fmax(et, fabs(tgd[2 * i + 1] - th[2 * i + 1]) / fmax(fabs(th[2 * i + 1]), 1e-3)); }
+            for (int i = 0; i < mh2; i++) { sdd += dh[i]; ed = fmax(ed, fabs(dd[i] - dh[i]) / fabs(dh[i])); }
+            int nid = 0;
+            for (int i = 0; i < SSL_MAXID; i++) { ms += sh[i]; mc += ch[i]; nid += ch[i] > 0; if (ch[i] > 0) em = fmax(em, fabs(sg[i] - sh[i]) / sh[i] + fabs(cg[i] - ch[i])); }
+            const double rg = sd / 4 + (double)c.w_koleo * sk / 3, rd = sdd / h->nrow, rm = ms / mc;
+            printf("  per token: %d global tokens (DINO + KoLeo over npair / nkoleo %.9f, the call %.9f), %d dense (iBOT / rows %.9f, the call %.9f); MGM over %d ids %.9f (the call %.9f); "
+                   "device against host per token: global %.1e, dense %.1e, MGM per id %.1e\n", nh, rg, lgh, mh2, rd, ldh, nid, rm, lmh, et, ed, em);
+            CHECK(nh == NTOK && ng == NTOK && mh2 == NR && mg2 == NR && nid == 5 && fp_lt(fabs(rg - lgh), 1e-12 * fabs(lgh)) && fp_lt(fabs(rd - ldh), 1e-12 * ldh) &&
+                  fp_lt(fabs(rm - lmh), 1e-12 * lmh) && fp_lt(et, 3e-3) && fp_lt(ed, 3e-3) && fp_lt(em, 1e-4), "the per-token / per-id losses are off");
+        }
         const int ah = ssl_apply(h), ag = ssl_apply(g);
         CHECK(ah && ag, "a step was refused (host %d, device %d)", ah, ag);
     }
@@ -784,7 +803,8 @@ static int test_gssl(void)
     ssl_close(h2);
     printf("  device bytes of this configuration: %zu; a device checkpoint loads into the CPU reference: %s\n", ssl_bytes(&c), same ? "yes" : "NO");
     GPU_CK(cudaFree(d5)); GPU_CK(cudaFree(d3)); GPU_CK(cudaFree(dt5)); GPU_CK(cudaFree(dt3)); GPU_CK(cudaFree(dg5)); GPU_CK(cudaFree(dg3)); GPU_CK(cudaFree(dmk));
-    GPU_CK(cudaFree(dlg)); GPU_CK(cudaFree(dmg)); GPU_CK(cudaFree(dtg)); GPU_CK(cudaFree(dmm));
+    GPU_CK(cudaFree(dlg)); GPU_CK(cudaFree(dmg)); GPU_CK(cudaFree(dtg)); GPU_CK(cudaFree(dmm)); GPU_CK(cudaFree(dids));
+    free(ids);
     free(g5); free(g3); free(Qh); free(Qg); free(Gh); free(lg); free(mh); free(mg); free(tg); free(mk); free(zh); free(zg);
     scene_free(&q);
     ssl_close(h); ssl_close(g);

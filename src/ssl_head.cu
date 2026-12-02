@@ -284,7 +284,7 @@ __global__ void ssl_fill_k(float *__restrict__ x, size_t n, float a)
 /* block per student token i: p = softmax(L[i] / ts), q = Q[row[i]]: loss -sum q log p, dL/dl = (sum(q) p - q) / ts into the
    transposed LT [K][n16]; acc[0] += the loss, acc[1] += (argmax p == argmax q). Padded rows (i >= n): zero gradient */
 __global__ void __launch_bounds__(256) ssl_dloss_k(const float *__restrict__ L, const float *__restrict__ Q, const int *__restrict__ row, int n, int n16, int K,
-                                               float its, float *__restrict__ LT, double *__restrict__ acc)
+                                               float its, float *__restrict__ LT, double *__restrict__ acc, float *__restrict__ tl)
 {
     __shared__ float sh[8];
     __shared__ int si[8];
@@ -316,6 +316,7 @@ __global__ void __launch_bounds__(256) ssl_dloss_k(const float *__restrict__ L, 
     }
     loss = blk_sum(loss, sh);
     if (!threadIdx.x) {
+        tl[i] = loss;
         atomicAdd(acc, (double)loss);
         if (am == aq) atomicAdd(acc + 1, 1.0);
     }
@@ -327,10 +328,16 @@ __global__ void __launch_bounds__(256) ssl_mgmcnt_k(const uint8_t *__restrict__ 
     const size_t v = TID;
     bsum(v < V && mk[v] && tg[v] ? 1.0 : 0.0, out);
 }
-/* acc[0]: the count (from ssl_mgmcnt_k); acc[1] += the loss sum, acc[2] += the gradient's sum of squares */
+/* acc[0]: the count (from ssl_mgmcnt_k); acc[1] += the loss sum, acc[2] += the gradient's sum of squares; id (or nullptr): per crop id
+   the loss sum and count into mid [2 SSL_MAXID], through a block histogram in shared memory */
 __global__ void __launch_bounds__(256) ssl_mgm_k(const float *lg, const uint8_t *__restrict__ tg, const uint8_t *__restrict__ mk, size_t V,
-                                             float *g, double *acc)
+                                             float *g, double *acc, const uint8_t *__restrict__ id, double *mid)
 {
+    __shared__ float hs[2 * SSL_MAXID];
+    if (id) {
+        for (int j = threadIdx.x; j < 2 * SSL_MAXID; j += 256) hs[j] = 0.f;
+        __syncthreads();
+    }
     const size_t v = TID;
     float loss = 0.f, ss = 0.f;
     if (v < V) {
@@ -352,6 +359,7 @@ __global__ void __launch_bounds__(256) ssl_mgm_k(const float *lg, const uint8_t 
                 ss += d * d;
             }
             loss = -logf(pb);
+            if (id) { atomicAdd(hs + 2 * id[v], loss); atomicAdd(hs + 2 * id[v] + 1, 1.f); }
         } else {
 #pragma unroll
             for (int k = 0; k < SSL_BINS; k++) g[k * V + v] = 0.f;
@@ -359,6 +367,11 @@ __global__ void __launch_bounds__(256) ssl_mgm_k(const float *lg, const uint8_t 
     }
     bsum(loss, acc + 1);
     bsum(ss, acc + 2);
+    if (id) {
+        __syncthreads();
+        for (int j = threadIdx.x; j < SSL_MAXID; j += 256)
+            if (hs[2 * j + 1] > 0.f) { atomicAdd(mid + 2 * j, (double)hs[2 * j]); atomicAdd(mid + 2 * j + 1, (double)hs[2 * j + 1]); }
+    }
 }
 
 /* thread per (voxel, half of the 32 channels): planes g [K][V] times sc[k] -> one MX4 block per voxel (elem.cu's add_k: the two
@@ -445,6 +458,8 @@ struct sslg {
     float *P, *T, *G, *EM;
     float *X, *A1, *H1, *A2, *H2, *Y, *Z, *R, *Wn, *vn, *L, *LT, *D1, *D2, *DY, *DZ, *DZX, *DX, *WT, *SC, *Q, *XT, *U, *VV;
     float *DQ, *DQP;                 /* the dense queue's ring [dq][emb]; this step's teacher rows [NQ][emb] (pushed by ssl_apply) */
+    float *TL;                       /* the last dense call's per-token iBOT [NR] (ssl_tok_losses) */
+    double *MID;                     /* MGM's per-id loss sums and counts [2 SSL_MAXID] (ssl_mgm_ids) */
     double *cs, *sc;
     int *hist, *idx, *box, *cnt;
     float *hf;                       /* host scratch (floats): the global head's logits / gradients, the embeddings */
@@ -481,6 +496,7 @@ static size_t plan(sslg *d, char *base)
     TAKE(d->U, float, NR + c->dq); TAKE(d->VV, float, KM);
     TAKE(d->DQ, float, (size_t)c->dq * E); TAKE(d->DQP, float, c->dq ? (size_t)d->NQ * E : 0);
     TAKE(d->cs, double, KM); TAKE(d->sc, double, NSC);
+    TAKE(d->TL, float, NR); TAKE(d->MID, double, 2 * SSL_MAXID);
     TAKE(d->hist, int, c->kd); TAKE(d->idx, int, 2 * NR); TAKE(d->box, int, 6 * (size_t)nrg); TAKE(d->cnt, int, nrg);
 #undef TAKE
     return at;
@@ -703,7 +719,7 @@ ULTRA_C double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const in
     ssl_gather_k<<<nblk((size_t)n16 * C), 256>>>(tap3, d->idx, n, n16, C, d->X);
     fwd(d, 1, d->P, d->X, n16, d->L);
     GPU_CK(cudaMemsetAsync(d->sc, 0, NSC * 8, 0));
-    ssl_dloss_k<<<n16, 256>>>(d->L, d->Q, d->idx + d->NR, n, n16, K, 1.f / s->c.ts, d->LT, d->sc + 1);
+    ssl_dloss_k<<<n16, 256>>>(d->L, d->Q, d->idx + d->NR, n, n16, K, 1.f / s->c.ts, d->LT, d->sc + 1, d->TL);
     const float nm = 1.f / (float)s->nrow;
     bwd(d, 1, d->P, d->X, n16, nm, nullptr);
     GPU_CK(cudaMemsetAsync(gtap3, 0, V3 * C * 4, 0));
@@ -721,7 +737,8 @@ ULTRA_C double sslg_mgm(ssl *s, const float *lg, const uint8_t *target, const ui
     double acc[3];
     GPU_CK(cudaMemsetAsync(d->sc, 0, NSC * 8, 0));
     ssl_mgmcnt_k<<<nblk(V), 256>>>(target, mask, V, d->sc);
-    ssl_mgm_k<<<nblk(V), 256>>>(lg, target, mask, V, g, d->sc);
+    if (s->mid) GPU_CK(cudaMemsetAsync(d->MID, 0, 2 * SSL_MAXID * 8, 0));
+    ssl_mgm_k<<<nblk(V), 256>>>(lg, target, mask, V, g, d->sc, s->mid, d->MID);
     gpu_down(acc, d->sc, 24);
     const float f = ssl_balance(s, SSL_MGM, acc[2], SSL_BINS * V);
     if (scale) *scale = f;
@@ -767,6 +784,15 @@ ULTRA_C void sslg_embed(ssl *s, int head, int teacher, const float *x, int n, fl
         gpu_down(z + (size_t)i0 * E, d->Z, (size_t)m * E * 4);
     }
 }
+ULTRA_C int sslg_tokd(ssl *s, double *out)
+{
+    const int n = s->ntokd;
+    float *h = s->d->hf;
+    gpu_down(h, s->d->TL, (size_t)n * 4);
+    for (int i = 0; i < n; i++) out[i] = h[i];
+    return n;
+}
+ULTRA_C void sslg_mids(ssl *s) { gpu_down(s->msum, s->d->MID, 2 * SSL_MAXID * 8); }
 ULTRA_C void sslg_rows_clear(float *g, int K, size_t V, const uint8_t *skip, unsigned live)
 {
     if (skip || live != (K < 32 ? (1u << K) - 1 : ~0u)) ssl_rclear_k<<<nblk(V), 256>>>(g, K, V, skip, live);

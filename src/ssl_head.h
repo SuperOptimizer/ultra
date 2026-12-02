@@ -42,6 +42,7 @@ extern "C" {
 
 enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_INK, SSL_NL = 8 };   /* balancer slots; 4 .. 7 are free for the further target losses */
 enum { SSL_BINS = 16 };                                /* grey bins of the MGM row group */
+enum { SSL_MAXID = 256 };                              /* crop ids of ssl_mgm_ids: a u8 plane */
 
 /* "U" upstream's value, "D" derived, "M" to be measured (docs/SSL.md): the M values are the spec's starting values */
 typedef struct {
@@ -115,6 +116,17 @@ void   ssl_gz_pack(ssl *, const float *g, int K, const float *scale, size_t V, u
    (nullptr: no MGM). loss[0] ink, loss[1] MGM (0 when off). With K = 3, ink only and the balancer off, gz is setloss's */
 void   ssl_head_rows(ssl *, float *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
                      const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2]);
+/* Per-token losses of the last student call, for the per-source breakdown (docs/SSL.md monitors; scan-identity shortcut). head 0:
+   out[2 i] = DINO of token i of the last ssl_student_global call (summed over its teacher slots, not divided by npair; 0 for a token
+   with no slot), out[2 i + 1] = its KoLeo -log(d + 1e-8) (not weighted, not divided by nkoleo; 0 when it has none). head 1: out[i] =
+   iBOT of token i of the last ssl_student_dense call (not divided by the step's rows). Host array; returns the token count
+   (0 before any call). The step's losses are these sums over the step's calls divided as the call's own return value says */
+int    ssl_tok_losses(ssl *, int head, double *out);
+/* MGM by crop: id (a u8 plane [V] like ssl_mgm's mask, on the device for a device ssl; nullptr: off) is read by the following
+   ssl_mgm calls, which then keep per id the sum of their voxels' -log p and their count (zeroed at each call). ssl_mgm_id_sums
+   gives those of the last call: sum[SSL_MAXID], cnt[SSL_MAXID] (host). The id plane must live until the call that reads it */
+void   ssl_mgm_ids(ssl *, const uint8_t *id);
+void   ssl_mgm_id_sums(ssl *, double *sum, double *cnt);
 int    ssl_apply(ssl *);                                    /* 0: a non-finite head gradient, nothing changed */
 
 /* the balancer's scale of loss `slot` for a gradient of sum of squares sumsq over nelem elements (updates its EMA); also for the
