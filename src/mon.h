@@ -25,6 +25,9 @@ mon *mon_open(const char *dir, const cfg *, int step0, const char *resume, int g
 void mon_close(mon *);   /* writes the "end" event if mon_end was not called */
 /* the run's end: status 0 finished, else the exit code, with a reason */
 void mon_end(mon *, int step, int status, const char *why);
+/* run.json's "saw_reserved" (0 at mon_open) set to saw (data.h reserved_saw()); call after each checkpoint. The first 1 also writes a "reserved"
+   event. 0, or -1 if run.json cannot be rewritten */
+int mon_reserved(mon *, int saw);
 
 /* Declare a metric. kind: the record kind it appears in; unit: "nats", "s", "1" (a ratio), "count", ...; what: one line; na: nullptr
    when the metric must be filled in every record of its kind, else the reason it is empty in this run (the metric is then never

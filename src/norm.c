@@ -1,4 +1,5 @@
 #include "norm.h"
+#include "data.h"
 #include "http.h"
 #include "ultra.h"
 #include <dirent.h>
@@ -15,13 +16,31 @@
 #define NBLK 48
 #define NT 8
 
-static const struct { const char *name; int64_t Z, res; } EVAL[13] = {
-    {"PHerc0125", 20840, 13894}, {"PHerc0191", 18977, 12652}, {"PHerc0211", 19416, 12944}, {"PHerc0257", 18872, 12582}, {"PHerc0358", 14744, 9830},
-    {"PHerc0813", 16993, 11329}, {"PHerc0826", 16920, 11280}, {"PHerc1203", 18977, 12652}, {"PHerc1545", 20961, 13974}, {"PHerc0268", 14833, 9889},
-    {"PHerc0800", 24298, 16199}, {"PHerc1218", 23247, 15498}, {"PHerc1447", 24297, 16198}};
-
-static int eval_index(const char *url, int level, const int64_t shape[3])
+/* vol: the volume the z values belong to (data.c's reserved[] has the same ids) */
+static const struct { const char *name; int64_t Z, res; const char *vol; } EVAL[13] = {
+    {"PHerc0125", 20840, 13894, "20250821151825"}, {"PHerc0191", 18977, 12652, "20250821151635"}, {"PHerc0211", 19416, 12944, "20250821151803"},
+    {"PHerc0257", 18872, 12582, "20250821151750"}, {"PHerc0358", 14744, 9830, "20250821151737"}, {"PHerc0813", 16993, 11329, "20250821151723"},
+    {"PHerc0826", 16920, 11280, "20250821151701"}, {"PHerc1203", 18977, 12652, "20250820131727"}, {"PHerc1545", 20961, 13974, "20250821151648"},
+    {"PHerc0268", 14833, 9889, "20251110183117"}, {"PHerc0800", 24298, 16199, "20250521135224"}, {"PHerc1218", 23247, 15498, "20250521120456"},
+    {"PHerc1447", 24297, 16198, "20250521151220"}};
+/* PHerc1203's 2.403 um scan, the one other scan of a prize scroll with a limit of its own (data.c's reserved[]: registered, wholly below the
+   reserved range of 20250820131727; 10092 is on its own grid and stricter than needed) */
+static const char FINE1203[] = "20260319130212";
+enum { FINE1203_RES = 10092 };
+/* a volume id in the url: "/20YYMMDDhhmmss" (14 digits after a slash), or nullptr */
+static const char *vol_id(const char *url)
 {
+    for (const char *p = url; (p = strstr(p, "/20")); p++) {
+        int k = 1;
+        while (k < 15 && p[k] >= '0' && p[k] <= '9') k++;
+        if (k == 15 && (p[15] < '0' || p[15] > '9')) return p + 1;
+    }
+    return nullptr;
+}
+
+static int eval_index_by(const char *url, int level, const int64_t shape[3], int *by_name)
+{
+    *by_name = 1;
     for (int i = 0; i < 13; i++) {
         const char *p = url;
         while ((p = strstr(p, EVAL[i].name))) {
@@ -30,25 +49,52 @@ static int eval_index(const char *url, int level, const int64_t shape[3])
             p++;
         }
     }
+    *by_name = 0;
     for (int i = 0; i < 13; i++) {
         int64_t z = (EVAL[i].Z + (1 << level) - 1) >> level;
         if (shape[0] >= z - 1 && shape[0] <= z + 1) return i;
     }
     return -1;
 }
+static int eval_index(const char *url, int level, const int64_t shape[3])
+{
+    int by;
+    return eval_index_by(url, level, shape, &by);
+}
 
+int64_t norm_z_reserved(const char *url, int level, const int64_t shape[3])
+{
+    int by_name;
+    const int i = eval_index_by(url, level, shape, &by_name);
+    if (i < 0) return shape[0];
+    /* the table's z is the listed volume's. A url that names the scroll with another volume id is another scan, on another grid, where that z
+       means nothing: nothing of it may be read (limit 0) until it is registered and given a limit of its own, as PHerc1203's fine scan has.
+       A url without a volume id (a renamed copy, a crop) is taken as the listed volume, as before. A url matched by its z size only, with a
+       volume id that is none of the listed ones, is another scroll's scan of the same height (PHerc0139's pag0 / pag50 have PHerc1545's
+       20961): not reserved */
+    const char *id = vol_id(url);
+    if (!by_name && id) {
+        int listed = !strncmp(id, FINE1203, 14);
+        for (int k = 0; k < 13; k++) listed |= !strncmp(id, EVAL[k].vol, 14);
+        if (!listed) return shape[0];
+    }
+    if (id && !strncmp(id, FINE1203, 14)) return FINE1203_RES >> level;
+    if (id && strncmp(id, EVAL[i].vol, 14)) return 0;
+    return EVAL[i].res >> level;
+}
 int64_t norm_z_limit(const char *url, int level, const int64_t shape[3])
 {
-    int i = eval_index(url, level, shape);
-    return i < 0 ? shape[0] : EVAL[i].res >> level;
+    return data_reserved_allow() ? shape[0] : norm_z_reserved(url, level, shape);
 }
 
 int norm_read(zarr *z, const char *url, int level, const int64_t lo[3], const int64_t n[3], uint8_t *dst)
 {
-    int64_t lim = norm_z_limit(url, level, zarr_shape(z));
+    int64_t lim = norm_z_reserved(url, level, zarr_shape(z));
     if (lo[0] + n[0] > lim) {
-        fprintf(stderr, "norm: refused: z %ld..%ld of %s at level %d reaches the reserved range (z < %ld allowed)\n", lo[0], lo[0] + n[0], url, level, lim);
-        return -2;
+        char why[600];
+        snprintf(why, sizeof why, "z %ld..%ld of %s at level %d reaches the reserved range (z < %ld allowed)", (long)lo[0], (long)(lo[0] + n[0]), url, level, (long)lim);
+        if (!data_reserved_allow()) { fprintf(stderr, "norm: refused: %s\n", why); return -2; }
+        data_saw_mark(why);
     }
     return zarr_read(z, lo, n, dst);
 }
@@ -1195,6 +1241,14 @@ int test_norm_guard(void)
     bad |= norm_z_limit("/x/PHerc01250/y", 0, sh) != 300 || norm_z_limit("/x/PHerc0343P/y", 0, sh) != 300;
     int64_t shz[3] = {18977, 9, 9};
     bad |= norm_z_limit("/renamed/copy", 0, shz) != 12652 || norm_z_limit("/renamed/copy", 3, (int64_t[3]){2373, 9, 9}) != 12652 >> 3;
+    /* by volume id: the listed volume keeps its limit; another scan of a prize scroll may not be read at all; PHerc1203's fine scan has its own */
+    bad |= norm_z_limit("/x/PHerc0125/volumes/20250821151825-9.362um.zarr/0", 0, sh) != 13894 || norm_z_limit("/x/PHerc0125/volumes/20260101120000-2.400um.zarr/2", 2, sh) != 0;
+    bad |= norm_z_limit("/x/PHerc1203/20260319130212-2.403um.zarr/0", 0, sh) != 10092 || norm_z_limit("/x/PHerc1203/20260319130212-2.403um.zarr/1", 1, sh) != 5046 ||
+           norm_z_limit("/x/PHerc1203/20250820131727-9.362um.zarr/0", 0, sh) != 12652 || norm_z_limit("/x/PHercParis4/20260411134726-2.400um.zarr/2", 2, sh) != 300;
+    /* matched by z size only (PHerc1545's 20961) with a volume id of its own: another scroll's scan (PHerc0139 pag0), not reserved; the same
+       size without an id is still taken as the listed volume */
+    const int64_t s1545[3] = {20961, 9, 9};
+    bad |= norm_z_limit("/x/PHerc0139/volumes/20251107132835-9.362um-pag0.zarr/0", 0, s1545) != 20961 || norm_z_limit("/renamed/copy", 0, s1545) != 13974;
     char cmd[200];
     snprintf(cmd, sizeof cmd, "%s/PHerc0125", d);
     zarr_group_create(d, 0, nullptr), zarr_group_create(cmd, 0, nullptr);

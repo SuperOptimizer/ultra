@@ -52,7 +52,11 @@ void norm_target(const norm_scan *eval, int n, double um, norm_recipe *t, norm_j
 void norm_map(const norm_scan *src, const norm_recipe *t, uint8_t lut[256], double *extra_blur, double *extra_noise);
 
 /* Reserved-range guard. For the 13 evaluation scrolls (found by name or by level-0 Z) no voxel with level-0 z >= ceil(2Z/3) may be read.
-   Returns the exclusive z limit at `level` for a store (shape = that level's shape); the shape's own z for any other scan. */
+   norm_z_reserved: the exclusive z limit at `level` for a store (shape = that level's shape); the shape's own z for any other scan. A url that
+   names one of the 13 scrolls with the volume id of another scan gets 0 (its grid is not the listed volume's: nothing may be read), except
+   PHerc1203's registered 2.403 um scan 20260319130212, which has its own limit. norm_z_limit: the same under the reserved switch's REFUSE, the
+   shape's own z under ALLOW (data.h). */
+int64_t norm_z_reserved(const char *url, int level, const int64_t shape[3]);
 int64_t norm_z_limit(const char *url, int level, const int64_t shape[3]);
-/* zarr_read that refuses (returns -2, message on stderr) a box reaching past norm_z_limit */
+/* zarr_read of a box reaching past norm_z_reserved: under REFUSE refused (returns -2, message on stderr); under ALLOW read, and the run marked */
 int norm_read(zarr *, const char *url, int level, const int64_t lo[3], const int64_t n[3], uint8_t *dst);

@@ -119,7 +119,7 @@ static void manifest(FILE *f, const mon *m, const cfg *c, const char *resume, in
     jstr(f, ckpt_mcc());
     fprintf(f, ",\"gpu\":%d,\"step0\":%d,\"resume\":", gpu, m->step0);
     jstr(f, resume ? resume : "");
-    fprintf(f, ",\"intro_every\":%d", m->intro_every);
+    fprintf(f, ",\"intro_every\":%d,\"reserved\":\"%s\"", m->intro_every, c->reserved ? "allow" : "refuse");
     /* the configuration: verbatim (the checkpoint's copy) and the data sources it names */
     fprintf(f, ",\"cfg\":");
     jstr(f, c->text);
@@ -160,11 +160,31 @@ mon *mon_open(const char *dir, const cfg *c, int step0, const char *resume, int 
     if (r) {
         fputc('{', r);
         manifest(r, m, c, resume, gpu, argc, argv);
-        fprintf(r, ",\"stream\":\"metrics.jsonl\"}\n");
+        fprintf(r, ",\"saw_reserved\":0,\"stream\":\"metrics.jsonl\"}\n");   /* one digit, rewritten in place by mon_reserved */
         fclose(r);
     }
     free(p);
     return m;
+}
+
+int mon_reserved(mon *m, int saw)
+{
+    if (!m) return -1;
+    char p[1100], b[1 << 16];
+    snprintf(p, sizeof p, "%s/run.json", m->dir);
+    FILE *f = fopen(p, "r+");
+    if (!f) return -1;
+    const size_t n = fread(b, 1, sizeof b - 1, f);
+    b[n] = 0;
+    const char *k = strstr(b, ",\"saw_reserved\":");
+    int rc = -1;
+    if (k) {
+        const long at = (long)(k - b) + 16;
+        const int was = b[at] == '1';
+        rc = fseek(f, at, SEEK_SET) || fputc(saw ? '1' : '0', f) == EOF ? -1 : 0;
+        if (!rc && saw && !was) mon_event(m, -1, "reserved", "saw_reserved 1: this run has trained on data from a reserved region");
+    }
+    return fclose(f) || rc ? -1 : 0;
 }
 
 void mon_end(mon *m, int step, int status, const char *why)
@@ -413,3 +433,47 @@ void mon_def_train(mon *m, int w_sd, int w_mgm, int w_tgt, int gpu)
         mon_def(m, t->kind, t->key, t->unit, t->what, mon_na_reason(t->need, w_sd, w_mgm, w_tgt, gpu));
     }
 }
+
+/* run.json's saw_reserved: 0 at the start with the switch's mode named, 1 after mon_reserved(m, 1) (rewritten in place: the file stays JSON of
+   the same length), and the first 1 writes a "reserved" event into metrics.jsonl */
+#include "ultra.h"
+#include "json.h"
+#include <sys/stat.h>
+static char *slurp_all(const char *p)
+{
+    FILE *f = fopen(p, "r");
+    if (!f) return nullptr;
+    char *b = calloc(1, 1 << 20);
+    const size_t n = fread(b, 1, (1 << 20) - 1, f);
+    fclose(f);
+    b[n] = 0;
+    return b;
+}
+int test_mon_reserved(void)
+{
+    char d[96], p[160];
+    snprintf(d, sizeof d, "/tmp/ultra_test_monres.%d", (int)getpid());
+    mkdir(d, 0700);
+    cfg *c = cfg_parse("reserved allow\n");
+    char *argv[] = {(char *)"ultra", (char *)"test"};
+    mon *m = c ? mon_open(d, c, 0, nullptr, -1, 2, argv) : nullptr;
+    snprintf(p, sizeof p, "%s/run.json", d);
+    char *a = slurp_all(p);
+    json *j0 = a ? json_parse(a, strlen(a)) : nullptr;
+    const int ok0 = j0 && !strcmp(json_str(json_get(j0, "reserved"), ""), "allow") && json_num(json_get(j0, "saw_reserved"), -1) == 0;
+    const int r1 = mon_reserved(m, 1), r2 = mon_reserved(m, 1);
+    char *b = slurp_all(p);
+    json *j1 = b ? json_parse(b, strlen(b)) : nullptr;
+    const int ok1 = !r1 && !r2 && j1 && json_num(json_get(j1, "saw_reserved"), -1) == 1 && a && strlen(a) == strlen(b);
+    mon_close(m);
+    snprintf(p, sizeof p, "%s/metrics.jsonl", d);
+    char *s = slurp_all(p), *e = s ? strstr(s, "saw_reserved 1") : nullptr;
+    const int ok2 = e && !strstr(e + 1, "saw_reserved 1");   /* one event for two calls */
+    printf("mon_reserved: run.json at start reserved allow, saw 0: %d; after mon_reserved 1, saw 1, same length: %d; one event: %d\n", ok0, ok1, ok2);
+    json_free(j0), json_free(j1), free(a), free(b), free(s), cfg_free(c);
+    snprintf(p, sizeof p, "%s/run.json", d), remove(p);
+    snprintf(p, sizeof p, "%s/metrics.jsonl", d), remove(p);
+    rmdir(d);
+    return !(ok0 && ok1 && ok2);
+}
+ULTRA_TEST(mon_reserved);

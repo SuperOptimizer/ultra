@@ -34,6 +34,10 @@ enum { NET_FEATS = 3 };
 extern const int net_feat_cv[NET_FEATS], net_feat_ch[NET_FEATS], net_feat_lev[NET_FEATS];
 void   net_feat(net *, const uint8_t *ct, const int n[3], float *const f[NET_FEATS]);
 
+/* a CT array and a target volume on its grid as a sample group of links (pair.c; docs/DATA.md 9); 0 / 1 and a message */
+ULTRA_C int pair_make(const char *ct, const char *soft, const char *ct_tab, const char *soft_tab, const char *out, const char *source, const char *teacher, double um,
+                      int level);
+
 /* Registries: entries are collected by the linker into sections, no central table.
    ULTRA_TEST(name) after "int test_name(void)" (0 = pass); ULTRA_CMD(name, fn, "help") with "int fn(int argc, char **argv)":
    argv[0] is the subcommand, the rest are "--key value" pairs the command parses itself and rejects when unknown.

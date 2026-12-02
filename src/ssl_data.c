@@ -4,6 +4,7 @@
 #include "norm.h"
 #include "ultra.h"
 #include "zarr.h"
+#include "xreg.h"
 #include <dirent.h>
 #include <math.h>
 #include "fp.h"
@@ -39,7 +40,9 @@ typedef struct {
                                   index, manifest) */
     int level;
     double um;                 /* voxel size at the level */
-    int64_t S[3], zlim;        /* shape at the level; exclusive z limit (norm_z_limit and data_guard, whichever is lower) */
+    int64_t S[3], zlim;        /* shape at the level; exclusive z limit the draws keep to (z_use: rlim, or the volume's z under ALLOW) */
+    int64_t rlim;              /* the REFUSE limit: norm_z_reserved and the reserved table, whichever is lower, and a GP partner's (gp_limits);
+                                  under ALLOW a draw or read past it marks the run (data_saw_mark) */
     int64_t czlim;             /* read from a local copy: the z limit it was copied to (its shards end at or above it); 0: not a copy */
     int64_t cn[3];             /* cells of SSLD_CELL voxels */
     uint8_t *fill;             /* per cell: share of its level-5 voxels that are not mask, x 255 rounded up; 0 for cells not wholly below zlim */
@@ -49,12 +52,16 @@ typedef struct {
     int has_norm, has_eq;
     zarr *z;
 } svol;
+typedef struct { int mov, fix; char dir[400]; xreg r; double w, p; } spair;   /* a registration record between two corpus volumes; w: min of their non-mask voxels */
 struct ssld_src {
     ssld_opt o;
     ssld_shape std, lng;
     int nv;
     svol *v;
     double *cum;
+    int npr;
+    spair *pr;
+    double *pcum;
 };
 
 static uint64_t rng(uint64_t *s)
@@ -101,20 +108,25 @@ int ssld_held(const char *list, const char *path, char *why, size_t n)
 }
 
 /* ---- the guard: the exclusive z limit of a volume at a level, and the check every read goes through ---- */
-static int64_t z_limit(const char *held, const char *path, int level, const int64_t S[3])
+static int64_t z_limit(const char *held, const char *path, int level, const int64_t S[3])   /* the REFUSE limit, whatever the mode (svol rlim) */
 {
     if (ssld_held(held, path, nullptr, 0)) return 0;
-    int64_t lim = norm_z_limit(path, level, S);
+    int64_t lim = norm_z_reserved(path, level, S);
     if (lim > S[0]) lim = S[0];
     if (lim < 0) lim = 0;
     char why[200];
-    int64_t lo = 0, hi = lim;   /* the largest z1 <= lim whose box [0, z1) data_guard accepts (it knows the reserved volumes by id, norm_z_limit by scroll) */
+    int64_t lo = 0, hi = lim;   /* the largest z1 <= lim whose box [0, z1) the reserved table accepts (it knows the reserved volumes by id, norm by scroll) */
     while (lo < hi) {
         const int64_t m = (lo + hi + 1) / 2;
         const double box[6] = {0, (double)(m << level), 0, 1, 0, 1};
-        if (data_guard(path, box, why, sizeof why)) hi = m - 1; else lo = m;
+        if (data_reserved_hit(path, box, why, sizeof why)) hi = m - 1; else lo = m;
     }
     return lo;
+}
+/* the limit draws keep to: the REFUSE limit under REFUSE; under ALLOW the volume's own z (a held-out volume stays at 0: held out is not reserved) */
+static int64_t z_use(const char *held, const char *path, int64_t rlim, const int64_t S[3])
+{
+    return data_reserved_allow() && !ssld_held(held, path, nullptr, 0) ? S[0] : rlim;
 }
 /* nonzero (and why) unless z0..z1 at the level lies wholly in the allowed range of the volume */
 static int guard(const char *held, const char *path, int level, const int64_t S[3], int64_t z0, int64_t z1, char *why, size_t n)
@@ -375,6 +387,155 @@ static int shape_ok(const ssld_shape *s)
            (!s->nlocal || (s->local > 0 && s->local % 32 == 0 && s->local <= s->box)) && s->nglobal + s->nlocal <= SSLD_MAXV;
 }
 
+/* ---- registered pairs: every record <xforms>/<scroll>/transforms/<moving id>_to_<fixed id> whose two scans are both in the corpus (so neither is
+   held out, excluded or without an 8-9 um level). Drawn like volumes: a scroll in proportion to its largest pair weight, a pair of the scroll in
+   proportion to its own; the weight is the smaller of the two scans' non-mask voxels (the overlap is at most that). The records of a scroll with
+   a Grand Prize volume are read even without pairs: they set its partner scans' limits (gp_limits). ---- */
+static int by_dir(const void *a, const void *b) { return strcmp(((const spair *)a)->dir, ((const spair *)b)->dir); }
+static int find_vol(const ssld_src *S, const char *scroll, const char *id)
+{
+    for (int k = 0; k < S->nv; k++) if (!strcmp(S->v[k].scroll, scroll) && !strcmp(S->v[k].id, id)) return k;
+    return -1;
+}
+/* a Grand Prize volume as the reserved table knows it: its 8-9 um scan at level 0, limited (the table's extra 2.403 um PHerc1203 row is not one) */
+static int gp_scan(const svol *v) { return v->level == 0 && v->rlim < v->S[0]; }
+static void records_open(ssld_src *S)
+{
+    const char *root = S->o.xforms ? S->o.xforms : SSLD_XFORMS;
+    for (int k = 0; k < S->nv; k++) {
+        int first = 1, gp = 0;
+        for (int j = 0; j < S->nv; j++) {
+            if (strcmp(S->v[j].scroll, S->v[k].scroll)) continue;
+            if (j < k) first = 0;
+            gp |= gp_scan(&S->v[j]);
+        }
+        if (!first || (S->o.pair_every <= 0 && !gp)) continue;
+        char dir[300];
+        snprintf(dir, sizeof dir, "%s/%s/transforms", root, S->v[k].scroll);
+        DIR *d = opendir(dir);
+        if (!d) continue;
+        for (struct dirent *e; (e = readdir(d));) {
+            char a[16] = {}, b[16] = {};
+            if (strlen(e->d_name) != 32 || strncmp(e->d_name + 14, "_to_", 4)) continue;
+            memcpy(a, e->d_name, 14), memcpy(b, e->d_name + 18, 14);
+            const int mi = find_vol(S, S->v[k].scroll, a), fi = find_vol(S, S->v[k].scroll, b);
+            if (mi < 0 || fi < 0) continue;
+            spair p = {.mov = mi, .fix = fi};
+            snprintf(p.dir, sizeof p.dir, "%s/%s", dir, e->d_name);
+            if (xreg_load(&p.r, p.dir)) { fprintf(stderr, "ssl: cannot read the record %s, left out\n", p.dir); free(p.r.D); continue; }
+            S->pr = realloc(S->pr, (size_t)(S->npr + 1) * sizeof *S->pr);
+            S->pr[S->npr++] = p;
+        }
+        closedir(d);
+    }
+    if (S->npr) qsort(S->pr, (size_t)S->npr, sizeof *S->pr, by_dir);
+}
+static int pairs_weigh(ssld_src *S)
+{
+    if (!S->npr)
+        return fprintf(stderr, "ssl: no registration record under %s/<scroll>/transforms joins two volumes of the corpus\n", S->o.xforms ? S->o.xforms : SSLD_XFORMS), -1;
+    double W = 0;
+    for (int k = 0; k < S->npr; k++) S->pr[k].w = fmin(S->v[S->pr[k].mov].tot, S->v[S->pr[k].fix].tot);
+    for (int k = 0; k < S->npr; k++) {
+        const char *sc = S->v[S->pr[k].mov].scroll;
+        double mx = 0, sum = 0;
+        int first = 1;
+        for (int j = 0; j < S->npr; j++)
+            if (!strcmp(S->v[S->pr[j].mov].scroll, sc)) {
+                if (j < k) first = 0;
+                sum += S->pr[j].w;
+                if (S->pr[j].w > mx) mx = S->pr[j].w;
+            }
+        S->pr[k].p = sum > 0 ? mx * S->pr[k].w / sum : 0;
+        if (first) W += mx;
+    }
+    if (!fp_lt(0, W)) return fprintf(stderr, "ssl: the %d registered pairs have no non-mask voxels\n", S->npr), -1;
+    free(S->pcum);
+    S->pcum = malloc((size_t)S->npr * sizeof *S->pcum);
+    double c = 0;
+    for (int k = 0; k < S->npr; k++) S->pr[k].p /= W, S->pcum[k] = c += S->pr[k].p;
+    return 0;
+}
+/* a point of one volume of pair p at its level (z, y, x) -> the same physical point in the other volume at its level; from_fix: the point is on
+   the fixed scan */
+static void pair_pt(const ssld_src *S, const spair *p, int from_fix, const double a[3], double b[3])
+{
+    const svol *va = &S->v[from_fix ? p->fix : p->mov], *vb = &S->v[from_fix ? p->mov : p->fix];
+    const double sa = (double)(1 << va->level), sb = (double)(1 << vb->level);
+    const double x[3] = {(a[2] + 0.5) * sa - 0.5, (a[1] + 0.5) * sa - 0.5, (a[0] + 0.5) * sa - 0.5};
+    double y[3];
+    if (from_fix) xreg_map(&p->r, x, y);
+    else xreg_inv(&p->r, x, y);
+    b[0] = (y[2] + 0.5) / sb - 0.5, b[1] = (y[1] + 0.5) / sb - 0.5, b[2] = (y[0] + 0.5) / sb - 0.5;
+}
+/* the level-5 fill (x 255) of a volume about a point at its level (z, y, x): 0 outside it, or in a cell not wholly below its z limit */
+static int fill_at(const svol *v, const double c[3])
+{
+    int64_t q[3];
+    for (int a = 0; a < 3; a++) {
+        if (!(c[a] >= 0)) return 0;
+        q[a] = (int64_t)(c[a] / SSLD_CELL);
+        if (q[a] >= v->cn[a]) return 0;
+    }
+    return v->fill[(q[0] * v->cn[1] + q[1]) * v->cn[2] + q[2]];
+}
+
+/* The prize rule reserves the top-z third of each Grand Prize volume "plus any other scan covering the same physical region". The reserved table
+   gives a limit for the GP scans (and a z third of its own for PHerc1203's 2.403 um scan); for any other scan joined to a GP scan by a record, the
+   physical region is carried through the record: the partner's limit becomes the largest z (at its level) below which every point maps into the
+   GP scan below the GP limit, over a 17 x 17 grid of (y, x) columns spanning the partner (edges included), less one cell (SSLD_CELL voxels: the
+   plane's tilt between columns and the field, at most a few voxels). A partner whose z runs against the GP scan's z (its reserved part would lie
+   at its low z) is refused whole (limit 0). Applied to the volume itself, so its standard draws keep it too. Returns the new limit. */
+static int64_t gp_partner_limit(const ssld_src *S, const spair *p, int part_fix)
+{
+    const svol *P = &S->v[part_fix ? p->fix : p->mov], *R = &S->v[part_fix ? p->mov : p->fix];
+    const double rl = (double)R->rlim - 0.5;   /* R voxel z rounds to rlim or more from here */
+    int64_t lim = P->S[0];
+    for (int a = 0; a <= 16; a++)
+        for (int b = 0; b <= 16; b++) {
+            const double y = (double)(P->S[1] - 1) * a / 16, x = (double)(P->S[2] - 1) * b / 16;
+            double q0[3], q1[3];
+            pair_pt(S, p, part_fix, (const double[3]){0, y, x}, q0);
+            pair_pt(S, p, part_fix, (const double[3]){(double)(P->S[0] - 1), y, x}, q1);
+            if (!(q1[0] > q0[0])) return 0;
+            if (q1[0] < rl) continue;   /* the whole column lies below the GP limit */
+            int64_t lo = 0, hi = P->S[0] - 1;   /* the first z of the column at or past the GP limit */
+            while (lo < hi) {
+                const int64_t m = (lo + hi) / 2;
+                double q[3];
+                pair_pt(S, p, part_fix, (const double[3]){(double)m, y, x}, q);
+                if (q[0] >= rl) hi = m; else lo = m + 1;
+            }
+            if (lo < lim) lim = lo;
+        }
+    if (lim < P->S[0]) lim = lim > SSLD_CELL ? lim - SSLD_CELL : 0;
+    return lim;
+}
+static void vol_cut(svol *v, int64_t lim)   /* lower v's limit to lim: cells not wholly below it leave the non-mask table */
+{
+    if (lim >= v->zlim) return;
+    v->zlim = lim;
+    const int64_t C = v->cn[1] * v->cn[2], z0 = lim / SSLD_CELL;
+    if (z0 < v->cn[0]) memset(v->fill + z0 * C, 0, (size_t)((v->cn[0] - z0) * C));
+}
+static void gp_limits(ssld_src *S)
+{
+    for (int k = 0; k < S->npr; k++) {
+        const spair *p = &S->pr[k];
+        for (int side = 0; side < 2; side++) {   /* side 0: the moving scan is the partner of a GP fixed scan; 1: the reverse */
+            svol *P = &S->v[side ? p->fix : p->mov], *R = &S->v[side ? p->mov : p->fix];
+            if (!gp_scan(R) || gp_scan(P)) continue;
+            const int64_t lim = gp_partner_limit(S, p, side);
+            if (lim < P->rlim) {
+                fprintf(stderr, "ssl: %s limited to z < %ld at level %d (was %ld): the reserved third of %s carried through %s%s\n", P->path, (long)lim, P->level,
+                        (long)P->rlim, R->path, p->dir, data_reserved_allow() ? " (reserved allow: draws past it mark the run)" : "");
+                P->rlim = lim;
+            }
+            if (!data_reserved_allow()) vol_cut(P, lim);
+        }
+    }
+}
+
 ssld_src *ssld_open(const ssld_opt *o)
 {
     ssld_src *S = calloc(1, sizeof *S);
@@ -398,8 +559,14 @@ ssld_src *ssld_open(const ssld_opt *o)
         snprintf(arr, sizeof arr, "%s/%d", v->rd[0] ? v->rd : v->path, v->level);
         if (!(v->z = zarr_open(arr, nullptr, 0))) { fprintf(stderr, "ssl: cannot open %s, left out\n", arr); continue; }
         memcpy(v->S, zarr_shape(v->z), sizeof v->S);
-        v->zlim = z_limit(o->held, v->path, v->level, v->S);
-        if (v->czlim && v->zlim > v->czlim) v->zlim = v->czlim;   /* never past what was copied (missing shards would read as 0) */
+        v->rlim = z_limit(o->held, v->path, v->level, v->S), v->zlim = z_use(o->held, v->path, v->rlim, v->S);
+        if (v->czlim && v->zlim > v->czlim) {   /* never past what was copied (missing shards would read as 0) */
+            if (data_reserved_allow()) {   /* reserved allow: the copy stops short (at the refuse limit), the root has the rest */
+                zarr_close(v->z), v->rd[0] = 0, v->czlim = 0;
+                snprintf(arr, sizeof arr, "%s/%d", v->path, v->level);
+                if (!(v->z = zarr_open(arr, nullptr, 0))) { fprintf(stderr, "ssl: cannot open %s, left out\n", arr); continue; }
+            } else v->zlim = v->czlim;
+        }
         if (v->zlim < need || v->S[1] < need || v->S[2] < need) {
             fprintf(stderr, "ssl: %s level %d (%ld x %ld x %ld, z < %ld allowed) is smaller than the %d box, left out\n", v->path, v->level, (long)v->S[0], (long)v->S[1],
                     (long)v->S[2], (long)v->zlim, need);
@@ -430,7 +597,13 @@ ssld_src *ssld_open(const ssld_opt *o)
         if (o->index) index_save(o->index, S->v, n);
     }
     free(have);
-    if (src_finish(S)) { ssld_close(S); return nullptr; }
+    records_open(S);
+    gp_limits(S);
+    if (src_finish(S) || (o->pair_every > 0 && pairs_weigh(S))) { ssld_close(S); return nullptr; }
+    if (o->pair_every <= 0) {   /* the records were read for the GP partner limits only */
+        for (int k = 0; k < S->npr; k++) free(S->pr[k].r.D);
+        free(S->pr), S->pr = nullptr, S->npr = 0;
+    }
     return S;
 }
 void ssld_close(ssld_src *S)
@@ -440,9 +613,19 @@ void ssld_close(ssld_src *S)
         if (S->v[k].z) zarr_close(S->v[k].z);
         free(S->v[k].fill), free(S->v[k].zc);
     }
-    free(S->v), free(S->cum), free(S);
+    for (int k = 0; k < S->npr; k++) free(S->pr[k].r.D);
+    free(S->v), free(S->cum), free(S->pr), free(S->pcum), free(S);
 }
 int ssld_nvol(const ssld_src *S) { return S->nv; }
+int ssld_npair(const ssld_src *S) { return S->npr; }
+const char *ssld_pair(const ssld_src *S, int k, int *mov, int *fix, double *p)
+{
+    const spair *q = &S->pr[k];
+    if (mov) *mov = q->mov;
+    if (fix) *fix = q->fix;
+    if (p) *p = q->p;
+    return q->dir;
+}
 const char *ssld_vol(const ssld_src *S, int k, int *level, double *um, double *voxels, double *p, int64_t *zlim)
 {
     const svol *v = &S->v[k];
@@ -619,22 +802,17 @@ static int tok_inner(int32_t t, int T)   /* SSLD_EDGE from every face */
     return c[0] >= e && c[0] < T - e && c[1] >= e && c[1] < T - e && c[2] >= e && c[2] < T - e;
 }
 
-/* ---- the draw ---- */
-int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
+/* the low corner of token t of view w in the volume (z, y, x at the level) */
+static void tok_corner(const ssld_view *w, int64_t t, int64_t s[3])
 {
-    *s = (ssld_sample){.seed = S->o.seed, .i = i};
-    const ssld_shape *sh = S->o.long_every > 0 && i % (uint64_t)S->o.long_every == (uint64_t)S->o.long_every - 1 ? &S->lng : &S->std;
-    uint64_t r = S->o.seed * 0x9e3779b97f4a7c15ull ^ i * 0xd6e8feb86659fd93ull;
-    r = rng(&r) ^ i;
-    double u = unif(&r);
-    int k = 0;
-    while (k < S->nv - 1 && S->cum[k] <= u) k++;
-    while (k > 0 && S->v[k].p <= 0) k--;
-    const svol *v = &S->v[k];
-    s->vol = k;
-    /* a non-mask cell by its fill, the box placed uniformly among the positions that hold the cell, moved inside the volume and below its limit */
-    u = unif(&r) * v->zc[v->cn[0] - 1];
-    int64_t lo = 0, hi = v->cn[0] - 1, c[3];
+    const int T = w->n / SSLD_TOK, *P = ssld_perm[w->perm], c[3] = {(int)(t / ((int64_t)T * T)), (int)(t / T % T), (int)(t % T)};
+    for (int k = 0; k < 3; k++) s[P[k]] = w->o[P[k]] + SSLD_TOK * (w->flip >> k & 1 ? T - 1 - c[k] : c[k]);
+}
+/* a non-mask cell of v by its fill (z, y, x cell indices) */
+static void cell_pick(const svol *v, uint64_t *r, int64_t c[3])
+{
+    const double u = unif(r) * v->zc[v->cn[0] - 1];
+    int64_t lo = 0, hi = v->cn[0] - 1;
     while (lo < hi) { const int64_t m = (lo + hi) / 2; if (v->zc[m] > u) hi = m; else lo = m + 1; }
     const int64_t C = v->cn[1] * v->cn[2];
     const uint8_t *pl = v->fill + lo * C;
@@ -647,44 +825,130 @@ int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
     }
     if (q == C) q = last;
     c[0] = lo, c[1] = q / v->cn[2], c[2] = q % v->cn[2];
+}
+/* the box placed uniformly among the positions that hold the cell-sized cube at cs (low corner, voxels), moved inside v and below its limit */
+static void box_place(const svol *v, const ssld_shape *sh, const int64_t cs[3], uint64_t *r, int64_t bo[3])
+{
     const int64_t lim[3] = {v->zlim, v->S[1], v->S[2]};
-    int64_t bo[3];
     for (int a = 0; a < 3; a++) {
-        bo[a] = c[a] * SSLD_CELL + SSLD_CELL - sh->box + (int64_t)(rng(&r) % (uint64_t)(sh->box - SSLD_CELL + 1));
+        bo[a] = cs[a] + SSLD_CELL - sh->box + (int64_t)(rng(r) % (uint64_t)(sh->box - SSLD_CELL + 1));
         if (bo[a] > lim[a] - sh->box) bo[a] = lim[a] - sh->box;
         if (bo[a] < 0) bo[a] = 0;
     }
-    snprintf(s->src.ct, sizeof s->src.ct, "%s", v->path);
-    s->src.level = s->src.tgt_level = v->level, s->src.kind = WK_NONE;   /* tgt_level = level always (docs/SSL.md 4b) */
-    for (int a = 0; a < 3; a++) s->src.box[2 * a] = bo[a], s->src.box[2 * a + 1] = bo[a] + sh->box;
-    s->ng = sh->nglobal, s->nv = sh->nglobal + sh->nlocal;
-    for (int j = 0; j < s->nv; j++) {
-        ssld_view *w = &s->v[j];
-        w->global = j < s->ng, w->n = w->global ? sh->global : sh->local;
-        const uint64_t span = (uint64_t)((sh->box - w->n) / SSLD_TOK) + 1;   /* offsets on the token grid: the tokens of two views coincide */
-        for (int a = 0; a < 3; a++) w->o[a] = bo[a] + SSLD_TOK * (int64_t)(rng(&r) % span);
-        w->perm = (int)(rng(&r) % 6), w->flip = (int)(rng(&r) % 8);
-        for (int a = 0; a < 3; a++) w->shift[a] = unif(&r) - 0.5;
-        look_draw(v, &r, w);
+}
+static void view_offsets(ssld_view *w, const ssld_shape *sh, const int64_t bo[3], uint64_t *r)
+{
+    const uint64_t span = (uint64_t)((sh->box - w->n) / SSLD_TOK) + 1;   /* offsets on the token grid: the tokens of two views coincide */
+    for (int a = 0; a < 3; a++) w->o[a] = bo[a] + SSLD_TOK * (int64_t)(rng(r) % span);
+}
+/* pairs: valid[t] for the tokens of global 1 (resampled from the other scan): each of its 8 corners maps into the other scan at least one voxel
+   inside it and below its z limit (the trilinear neighbours exist), in a level-5 cell at least half non-mask. The corners are the token lattice
+   o + k SSLD_TOK, k = 0 .. T, in the volume's axes, shared by neighbouring tokens (the far corner one voxel past the token: conservative) */
+static void pair_valid(const ssld_src *S, const ssld_sample *s, uint8_t *valid)
+{
+    const ssld_view *w = &s->v[1];
+    const spair *p = &S->pr[s->rec];
+    const svol *o = &S->v[s->ovol];
+    const int T = w->n / SSLD_TOK, K = T + 1;
+    const double lim[3] = {(double)o->zlim - 2, (double)o->S[1] - 2, (double)o->S[2] - 2};
+    uint8_t *ok = malloc((size_t)K * K * K);
+    for (int a = 0; a < K; a++)
+        for (int b = 0; b < K; b++)
+            for (int c = 0; c < K; c++) {
+                const double g[3] = {(double)(w->o[0] + a * SSLD_TOK), (double)(w->o[1] + b * SSLD_TOK), (double)(w->o[2] + c * SSLD_TOK)};
+                double q[3];
+                pair_pt(S, p, s->gside == 0, g, q);
+                ok[((size_t)a * K + b) * K + c] = q[0] >= 0 && q[1] >= 0 && q[2] >= 0 && q[0] <= lim[0] && q[1] <= lim[1] && q[2] <= lim[2] && fill_at(o, q) >= 128;
+            }
+    for (int64_t t = 0; t < (int64_t)T * T * T; t++) {
+        int64_t c[3];
+        tok_corner(w, t, c);
+        const int k0 = (int)((c[0] - w->o[0]) / SSLD_TOK), k1 = (int)((c[1] - w->o[1]) / SSLD_TOK), k2 = (int)((c[2] - w->o[2]) / SSLD_TOK);
+        int v = 1;
+        for (int e = 0; e < 8 && v; e++) v = ok[((size_t)(k0 + (e >> 2)) * K + (size_t)(k1 + (e >> 1 & 1))) * K + (size_t)(k2 + (e & 1))];
+        valid[t] = (uint8_t)v;
     }
-    /* the cell map between the first two globals, then the masks: the scorable tokens (mapped, SSLD_EDGE from every face of both) steer them */
-    /* a pair with no scorable token has the second global's offsets redrawn (docs/SSL.md, "Changes after the first measurements" 2) */
-    for (int k = 0, ns = 0; k < 64 && !ns; k++) {
-        if (k) {
-            s->redraw_off++;
-            ssld_view *w = &s->v[1];
-            const uint64_t span = (uint64_t)((sh->box - w->n) / SSLD_TOK) + 1;
-            for (int a = 0; a < 3; a++) w->o[a] = bo[a] + SSLD_TOK * (int64_t)(rng(&r) % span);
+    free(ok);
+}
+
+/* ---- the draw ---- */
+int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
+{
+    *s = (ssld_sample){.seed = S->o.seed, .i = i};
+    const int lng = S->o.long_every > 0 && i % (uint64_t)S->o.long_every == (uint64_t)S->o.long_every - 1;
+    const int pair = !lng && S->npr > 0 && S->o.pair_every > 0 && i % (uint64_t)S->o.pair_every == (uint64_t)S->o.pair_every - 1;
+    const ssld_shape *sh = lng ? &S->lng : &S->std;
+    uint64_t r = S->o.seed * 0x9e3779b97f4a7c15ull ^ i * 0xd6e8feb86659fd93ull;
+    r = rng(&r) ^ i;
+    const spair *pp = nullptr;
+    int an = -1;   /* pairs: the volume the cell is drawn from (the smaller scan, whose data the other mostly covers) */
+    if (pair) {
+        const double u = unif(&r);
+        int k = 0;
+        while (k < S->npr - 1 && S->pcum[k] <= u) k++;
+        while (k > 0 && S->pr[k].p <= 0) k--;
+        pp = &S->pr[k];
+        s->pair = 1, s->rec = k, s->gside = (int)(rng(&r) & 1);
+        s->vol = s->gside ? pp->mov : pp->fix, s->ovol = s->gside ? pp->fix : pp->mov;
+        an = S->v[pp->mov].tot <= S->v[pp->fix].tot ? pp->mov : pp->fix;
+    } else {
+        const double u = unif(&r);
+        int k = 0;
+        while (k < S->nv - 1 && S->cum[k] <= u) k++;
+        while (k > 0 && S->v[k].p <= 0) k--;
+        s->vol = k;
+    }
+    const svol *v = &S->v[s->vol];
+    s->ng = sh->nglobal, s->nv = sh->nglobal + (pair ? 0 : sh->nlocal);   /* a pair has globals only (the cross-scan loss reads globals) */
+    int ns = 0;
+    /* a pair whose second global holds no scorable token after the offset redraws is placed again (a cell of the other scan can map near the
+       edge of this one) */
+    for (int place = 0; place < (pair ? 16 : 1) && !ns; place++) {
+        int64_t c[3], cs[3], bo[3];
+        cell_pick(pair ? &S->v[an] : v, &r, c);
+        if (!pair || an == s->vol) for (int a = 0; a < 3; a++) cs[a] = c[a] * SSLD_CELL;
+        else {   /* the cell's centre on the grid of the box's volume */
+            const double m[3] = {(c[0] + 0.5) * SSLD_CELL - 0.5, (c[1] + 0.5) * SSLD_CELL - 0.5, (c[2] + 0.5) * SSLD_CELL - 0.5};
+            double g[3];
+            pair_pt(S, pp, an == pp->fix, m, g);
+            for (int a = 0; a < 3; a++) cs[a] = (int64_t)floor(g[a] + 0.5) - SSLD_CELL / 2;
         }
-        for (int a = 0; a < 2; a++) {
-            const ssld_view *x = &s->v[a], *y = &s->v[1 - a];
-            const int T = x->n / SSLD_TOK, Ty = y->n / SSLD_TOK;
-            const int64_t N = (int64_t)T * T * T;
-            if (!s->map[a]) s->map[a] = malloc((size_t)N * sizeof(int32_t)), s->score[a] = calloc((size_t)N, 1);
-            ssld_cellmap(x, y, s->map[a]);
-            for (int64_t t = 0; t < N; t++) ns += s->score[a][t] = s->map[a][t] >= 0 && tok_inner((int32_t)t, T) && tok_inner(s->map[a][t], Ty);
+        box_place(v, sh, cs, &r, bo);
+        snprintf(s->src.ct, sizeof s->src.ct, "%s", v->path);
+        s->src.level = s->src.tgt_level = v->level, s->src.kind = WK_NONE;   /* tgt_level = level always (docs/SSL.md 4b) */
+        for (int a = 0; a < 3; a++) s->src.box[2 * a] = bo[a], s->src.box[2 * a + 1] = bo[a] + sh->box;
+        for (int j = 0; j < s->nv; j++) {
+            ssld_view *w = &s->v[j];
+            w->global = j < s->ng, w->n = w->global ? sh->global : sh->local;
+            view_offsets(w, sh, bo, &r);
+            w->perm = (int)(rng(&r) % 6), w->flip = (int)(rng(&r) % 8);
+            for (int a = 0; a < 3; a++) w->shift[a] = unif(&r) - 0.5;
+            look_draw(pair && j == 1 ? &S->v[s->ovol] : v, &r, w);   /* a pair's second global has the other scan's look */
+        }
+        /* the cell map between the first two globals, then the masks: the scorable tokens (mapped, SSLD_EDGE from every face of both, and for a
+           pair inside the other scan's data) steer them; a pair with no scorable token has the second global's offsets redrawn (docs/SSL.md,
+           "Changes after the first measurements" 2) */
+        for (int k = 0; k < 64 && !ns; k++) {
+            if (k) s->redraw_off++, view_offsets(&s->v[1], sh, bo, &r);
+            if (pair) {
+                const int T1 = s->v[1].n / SSLD_TOK;
+                if (!s->valid) s->valid = malloc((size_t)T1 * T1 * T1);
+                pair_valid(S, s, s->valid);
+            }
+            for (int a = 0; a < 2; a++) {
+                const ssld_view *x = &s->v[a], *y = &s->v[1 - a];
+                const int T = x->n / SSLD_TOK, Ty = y->n / SSLD_TOK;
+                const int64_t N = (int64_t)T * T * T;
+                if (!s->map[a]) s->map[a] = malloc((size_t)N * sizeof(int32_t)), s->score[a] = calloc((size_t)N, 1);
+                ssld_cellmap(x, y, s->map[a]);
+                for (int64_t t = 0; t < N; t++) {
+                    const int32_t u = s->map[a][t];
+                    ns += s->score[a][t] = u >= 0 && tok_inner((int32_t)t, T) && tok_inner(u, Ty) && (!pair || s->valid[a ? t : u]);
+                }
+            }
         }
     }
+    if (pair && !ns) return -1;
     for (int j = 0; j < s->ng; j++) {
         ssld_view *w = &s->v[j];
         const int T = w->n / SSLD_TOK;
@@ -693,7 +957,7 @@ int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
         int nsl = 0;
         for (int64_t t = 0; sc && t < N; t++) nsl += sc[t];
         w->mask = calloc((size_t)N, 1);
-        w->masked = unif(&r) < MASK_P;
+        w->masked = unif(&r) < MASK_P && (!pair || S->o.pair_mask);
         w->ratio = MASK_R[0] + (MASK_R[1] - MASK_R[0]) * unif(&r);
         int nsc = 0;
         /* a masked global with no scored token has its masks redrawn (docs/SSL.md, "Changes after the first measurements" 2); with a scorable
@@ -704,6 +968,7 @@ int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
             w->nmask = mask_draw(&r, T, sh->long_range, w->ratio, sc, w->mask, &nsc);
         }
         if (j >= 2) continue;
+        if (pair && !w->masked) { s->nscore[j] = nsl; continue; }   /* an unmasked pair view: every scorable token is scored */
         for (int64_t t = 0; t < N; t++) s->score[j][t] &= w->mask[t];
         s->nscore[j] = nsc;
     }
@@ -717,17 +982,34 @@ void ssld_free(ssld_sample *s)
         free(w->ct), free(w->ref), free(w->mask);
     }
     for (int a = 0; a < 2; a++) free(s->map[a]), free(s->score[a]);
+    free(s->valid);
     *s = (ssld_sample){};
 }
 int ssld_manifest(const ssld_sample *s, char *line, size_t n)
 {
-    return snprintf(line, n, "ssl\t%llu\t%llu\t%s\t%d\t%ld %ld %ld\t%d\t%d %d", (unsigned long long)s->i, (unsigned long long)s->seed, s->src.ct, s->src.level, (long)s->src.box[0],
-                    (long)s->src.box[2], (long)s->src.box[4], (int)(s->src.box[1] - s->src.box[0]), s->redraw_off, s->redraw_mask);
+    int k = snprintf(line, n, "ssl\t%llu\t%llu\t%s\t%d\t%ld %ld %ld\t%d\t%d %d", (unsigned long long)s->i, (unsigned long long)s->seed, s->src.ct, s->src.level,
+                     (long)s->src.box[0], (long)s->src.box[2], (long)s->src.box[4], (int)(s->src.box[1] - s->src.box[0]), s->redraw_off, s->redraw_mask);
+    if (!s->pair || k < 0 || (size_t)k >= n) return k;
+    /* the record's name from the two volumes' ids: <moving id>_to_<fixed id> under <xforms>/<scroll>/transforms (the head names xforms) */
+    const char *g = strrchr(s->src.ct, '/'), *o = strrchr(s->src2.ct, '/');
+    g = g ? g + 1 : s->src.ct, o = o ? o + 1 : s->src2.ct;
+    const char *mv = s->gside ? g : o, *fx = s->gside ? o : g;
+    const int64_t *b = s->src2.box;
+    return k + snprintf(line + k, n - (size_t)k, "\tpair\t%s\t%d\t%.14s_to_%.14s\t%d\t%ld %ld %ld %ld %ld %ld", s->src2.ct, s->src2.level, mv, fx, s->gside,
+                        (long)b[0], (long)b[1], (long)b[2], (long)b[3], (long)b[4], (long)b[5]);
 }
 int ssld_manifest_head(const ssld_src *S, char *line, size_t n)
 {
-    return snprintf(line, n, "ssld_head\tseed %llu\theld %s\texclude %s\teq %s\tlong_every %d\tcorpus_root %s", (unsigned long long)S->o.seed, S->o.held ? S->o.held : SSLD_HELD,
-                    S->o.exclude ? S->o.exclude : "", S->o.eq_json ? S->o.eq_json : "", S->o.long_every, S->o.corpus_root ? S->o.corpus_root : "");
+    return snprintf(line, n, "ssld_head\tseed %llu\theld %s\texclude %s\teq %s\tlong_every %d\tcorpus_root %s\tpair_every %d\txforms %s\tpair_mask %d",
+                    (unsigned long long)S->o.seed, S->o.held ? S->o.held : SSLD_HELD, S->o.exclude ? S->o.exclude : "", S->o.eq_json ? S->o.eq_json : "",
+                    S->o.long_every, S->o.corpus_root ? S->o.corpus_root : "", S->o.pair_every, S->o.xforms ? S->o.xforms : SSLD_XFORMS, S->o.pair_mask);
+}
+int ssld_manifest_pair(const ssld_src *S, int k, char *line, size_t n)
+{
+    const spair *p = &S->pr[k];
+    const svol *m = &S->v[p->mov], *f = &S->v[p->fix];
+    return snprintf(line, n, "ssld_pair\t%s\t%s\t%s\t%d\t%ld\t%s\t%s\t%d\t%ld\t%.6g\t%.6f", p->dir, m->id, m->path, m->level, (long)m->zlim, f->id, f->path, f->level,
+                    (long)f->zlim, p->w, p->p);
 }
 
 /* ---- voxels ---- */
@@ -858,13 +1140,27 @@ static void gather(const ssld_view *w, int rad, const uint8_t *z8, const float *
         }
     }
 }
+/* per-thread scratch reused across draws (a draw's float regions are ~70 MB a global: allocating them fresh cost about a fifth of a draw in page
+   faults and zeroing, measured with perf). Slots: 0 region u8, 1-2 float planes, 3 the box read, 4-5 a pair's read and resampled region. Kept for
+   the thread's life: about 0.25 GB per loader thread at the standard shapes */
+enum { SCR_RG, SCR_F, SCR_G, SCR_BOX, SCR_PREAD, SCR_PRES, SCR_N };
+static _Thread_local struct { void *p[SCR_N]; size_t n[SCR_N]; } scr;
+static void *scratch(int k, size_t n)
+{
+    if (scr.n[k] < n) {
+        free(scr.p[k]);
+        scr.p[k] = malloc(n), scr.n[k] = scr.p[k] ? n : 0;
+    }
+    return scr.p[k];
+}
 static int view_make(const sbuf *b, const eq_filter *base, ssld_view *w, uint64_t h)
 {
     const int n = w->n, rb = eq_radius(base), rl = eq_radius(&w->look), rad = (rb > rl ? rb : rl) + 2, m = n + 2 * rad;
     const size_t M = (size_t)m * (size_t)m * (size_t)m, V = (size_t)n * (size_t)n * (size_t)n;
-    uint8_t *rg = calloc(M, 1), *out = malloc(V);
-    float *F = malloc(M * sizeof(float)), *G = malloc(M * sizeof(float));
-    if (!rg || !out || !F || !G) { free(rg), free(out), free(F), free(G); return -1; }
+    uint8_t *rg = scratch(SCR_RG, M), *out = malloc(V);
+    float *F = scratch(SCR_F, M * sizeof(float)), *G = scratch(SCR_G, M * sizeof(float));
+    if (!rg || !out || !F || !G) { free(out); return -1; }
+    memset(rg, 0, M);
     const int64_t ro[3] = {w->o[0] - rad, w->o[1] - rad, w->o[2] - rad};
     const int64_t xa = ro[2] > b->o[2] ? ro[2] : b->o[2], xb = ro[2] + m < b->o[2] + b->m[2] ? ro[2] + m : b->o[2] + b->m[2];
     for (int z = 0; z < m && xa < xb; z++) {
@@ -895,7 +1191,6 @@ static int view_make(const sbuf *b, const eq_filter *base, ssld_view *w, uint64_
         else if (identity(base)) gather(w, rad, rg, nullptr, 0, 0, w->ref);
         else if (!(rc = look_apply(base, rg, m, F, G))) gather(w, rad, rg, F, 0, 0, w->ref);
     }
-    free(rg), free(F), free(G);
     if (rc) { free(out); return rc; }
     w->ct = out;
     if (!w->global) return 0;
@@ -918,43 +1213,140 @@ static int view_make(const sbuf *b, const eq_filter *base, ssld_view *w, uint64_
     }
     return 0;
 }
-static int views_make(const sbuf *b, const eq_filter *base, ssld_sample *s)
+/* a pair's second global: the other scan resampled (trilinear) onto the grid of the box's volume over the view and SSLD_PAD about it, then made
+   like any view (its look, shift, noise and symmetry; the other scan's equalisation as the base). The map from the grid to the other scan is
+   evaluated exactly on a lattice of PAIR_Q voxels and interpolated in between (the record is an affine plus a displacement field on nodes
+   187 level-0 voxels apart, so the lattice adds no visible error). A voxel is 0 (unknown) where any of its 8 neighbours in the other scan is 0
+   or outside what was read; the read stops below the other scan's z limit and passes the guard. src2 gets the other scan and the box read. */
+enum { PAIR_Q = 8 };
+static int quiet_refusal;   /* tests that provoke a refusal */
+static int pair_view(const ssld_src *S, ssld_sample *s, uint64_t h)
+{
+    const spair *p = &S->pr[s->rec];
+    const svol *o = &S->v[s->ovol];
+    ssld_view *w = &s->v[1];
+    const int M = w->n + 2 * SSLD_PAD, NL = (M - 1) / PAIR_Q + 2;
+    const int64_t ro[3] = {w->o[0] - SSLD_PAD, w->o[1] - SSLD_PAD, w->o[2] - SSLD_PAD};
+    double *L = malloc((size_t)NL * NL * NL * 3 * sizeof *L), mn[3] = {1e300, 1e300, 1e300}, mx[3] = {-1e300, -1e300, -1e300};
+    if (!L) return -1;
+    for (int a = 0; a < NL; a++)
+        for (int b = 0; b < NL; b++)
+            for (int c = 0; c < NL; c++) {
+                const double g[3] = {(double)(ro[0] + a * PAIR_Q), (double)(ro[1] + b * PAIR_Q), (double)(ro[2] + c * PAIR_Q)};
+                double *q = L + (((size_t)a * NL + b) * NL + c) * 3;
+                pair_pt(S, p, s->gside == 0, g, q);
+                for (int k = 0; k < 3; k++) mn[k] = fmin(mn[k], q[k]), mx[k] = fmax(mx[k], q[k]);
+            }
+    sbuf ob = {};
+    const int64_t lim[3] = {o->zlim, o->S[1], o->S[2]};
+    for (int k = 0; k < 3; k++) {
+        ob.o[k] = (int64_t)floor(mn[k]) - 1;
+        int64_t hi = (int64_t)ceil(mx[k]) + 2;
+        if (ob.o[k] < 0) ob.o[k] = 0;
+        if (hi > lim[k]) hi = lim[k];
+        ob.m[k] = hi - ob.o[k];
+    }
+    snprintf(s->src2.ct, sizeof s->src2.ct, "%s", o->path);
+    s->src2.level = s->src2.tgt_level = o->level, s->src2.kind = WK_NONE;
+    for (int k = 0; k < 3; k++) s->src2.box[2 * k] = ob.o[k], s->src2.box[2 * k + 1] = ob.o[k] + ob.m[k];
+    char why[240];
+    if (ob.m[0] <= 0 || ob.m[1] <= 0 || ob.m[2] <= 0 || guard(S->o.held, o->path, o->level, o->S, ob.o[0], ob.o[0] + ob.m[0], why, sizeof why)) {
+        if (!quiet_refusal) fprintf(stderr, "ssl: pair draw %llu refused: %s\n", (unsigned long long)s->i, ob.m[0] <= 0 || ob.m[1] <= 0 || ob.m[2] <= 0 ? "nothing of the other scan" : why);
+        free(L);
+        return -2;
+    }
+    const size_t RN = (size_t)ob.m[0] * (size_t)ob.m[1] * (size_t)ob.m[2], MM = (size_t)M * M * M;
+    ob.v = scratch(SCR_PREAD, RN);
+    uint8_t *rs = scratch(SCR_PRES, MM);
+    if (rs) memset(rs, 0, MM);
+    double *row = malloc((size_t)NL * 3 * sizeof *row);
+    if (ob.o[0] + ob.m[0] > o->rlim) {   /* only under ALLOW: the other scan's read passes what REFUSE keeps out */
+        snprintf(why, sizeof why, "pair draw %llu reads z %ld..%ld of %s at level %d, past the reserved limit %ld", (unsigned long long)s->i, (long)ob.o[0],
+                 (long)(ob.o[0] + ob.m[0]), o->path, o->level, (long)o->rlim);
+        data_saw_mark(why);
+    }
+    int rc = !ob.v || !rs || !row || !o->z ? -1 : norm_read(o->z, o->path, o->level, ob.o, ob.m, ob.v);
+    const int64_t sy = ob.m[2], sz = ob.m[1] * ob.m[2];
+    for (int z = 0; z < M && !rc; z++) {
+        const int az = z / PAIR_Q;
+        const double fz = (double)(z % PAIR_Q) / PAIR_Q;
+        for (int y = 0; y < M; y++) {
+            const int ay = y / PAIR_Q;
+            const double fy = (double)(y % PAIR_Q) / PAIR_Q;
+            for (int c = 0; c < NL; c++)   /* the lattice row at (z, y), bilinear in z and y */
+                for (int k = 0; k < 3; k++) {
+                    const double *q = L + (((size_t)az * NL + ay) * NL + c) * 3 + k;
+                    const size_t dy = (size_t)NL * 3, dz = (size_t)NL * NL * 3;
+                    row[c * 3 + k] = (1 - fz) * ((1 - fy) * q[0] + fy * q[dy]) + fz * ((1 - fy) * q[dz] + fy * q[dz + dy]);
+                }
+            uint8_t *out = rs + ((size_t)z * M + y) * M;
+            for (int x = 0; x < M; x++) {
+                const int ax = x / PAIR_Q;
+                const double fx = (double)(x % PAIR_Q) / PAIR_Q;
+                double t[3];
+                for (int k = 0; k < 3; k++) t[k] = (1 - fx) * row[ax * 3 + k] + fx * row[(ax + 1) * 3 + k] - (double)ob.o[k];
+                const int64_t i0 = (int64_t)floor(t[0]), i1 = (int64_t)floor(t[1]), i2 = (int64_t)floor(t[2]);
+                if (i0 < 0 || i1 < 0 || i2 < 0 || i0 + 1 >= ob.m[0] || i1 + 1 >= ob.m[1] || i2 + 1 >= ob.m[2]) continue;
+                const uint8_t *q = ob.v + i0 * sz + i1 * sy + i2;
+                if (!q[0] || !q[1] || !q[sy] || !q[sy + 1] || !q[sz] || !q[sz + 1] || !q[sz + sy] || !q[sz + sy + 1]) continue;
+                const double g0 = t[0] - (double)i0, g1 = t[1] - (double)i1, g2 = t[2] - (double)i2;
+                const double v = (1 - g0) * ((1 - g1) * ((1 - g2) * q[0] + g2 * q[1]) + g1 * ((1 - g2) * q[sy] + g2 * q[sy + 1])) +
+                                 g0 * ((1 - g1) * ((1 - g2) * q[sz] + g2 * q[sz + 1]) + g1 * ((1 - g2) * q[sz + sy] + g2 * q[sz + sy + 1]));
+                const long r = lrint(v);
+                out[x] = (uint8_t)(r < 1 ? 1 : r > 255 ? 255 : r);
+            }
+        }
+    }
+    free(L), free(row);
+    if (!rc) {
+        const sbuf rb = {rs, {ro[0], ro[1], ro[2]}, {M, M, M}};
+        rc = view_make(&rb, &o->eq, w, h);
+    }
+    return rc;
+}
+static int views_make(const ssld_src *S, const sbuf *b, const eq_filter *base, ssld_sample *s)
 {
     for (int j = 0; j < s->nv; j++) {
         uint64_t h = s->seed * 0xa0761d6478bd642full ^ s->i * 0xe7037ed1a0b428dbull ^ (uint64_t)(j + 1) * 0x8ebc6af09c88c6e3ull;
-        if (view_make(b, base, &s->v[j], rng(&h))) return -1;
+        const int rc = s->pair && j == 1 ? pair_view(S, s, rng(&h)) : view_make(b, base, &s->v[j], rng(&h));
+        if (rc) return rc;
     }
     return 0;
 }
-/* what ssld_load reads for a draw: the box and SSLD_PAD of context, cut to the volume and to its z limit */
+/* what ssld_load reads for a draw: the box and SSLD_PAD of context, cut to the volume and to its z limit. A pair cuts only global 0 from the
+   box's volume (global 1 is the other scan's, and a pair has no locals), so it reads that view and its context, not the whole box */
 static void read_range(const svol *v, const ssld_sample *s, int64_t lo[3], int64_t n[3])
 {
     const int64_t lim[3] = {v->zlim, v->S[1], v->S[2]};
     for (int a = 0; a < 3; a++) {
-        lo[a] = s->src.box[2 * a] - SSLD_PAD;
-        int64_t hi = s->src.box[2 * a + 1] + SSLD_PAD;
+        lo[a] = (s->pair ? s->v[0].o[a] : s->src.box[2 * a]) - SSLD_PAD;
+        int64_t hi = (s->pair ? s->v[0].o[a] + s->v[0].n : s->src.box[2 * a + 1]) + SSLD_PAD;
         if (lo[a] < 0) lo[a] = 0;
         if (hi > lim[a]) hi = lim[a];
         n[a] = hi - lo[a];
     }
 }
-static int quiet_refusal;   /* tests that provoke a refusal */
 int ssld_load(const ssld_src *S, ssld_sample *s)
 {
     const svol *v = &S->v[s->vol];
     sbuf b = {};
     char why[240];
     read_range(v, s, b.o, b.m);
-    if (b.m[0] <= 0 || guard(S->o.held, s->src.ct, s->src.level, v->S, s->src.box[0], s->src.box[1], why, sizeof why) ||
+    if (s->src.box[1] > v->zlim) snprintf(why, sizeof why, "z %ld..%ld at level %d passes the volume's limit %ld", (long)s->src.box[0], (long)s->src.box[1], v->level, (long)v->zlim);
+    if (b.m[0] <= 0 || s->src.box[1] > v->zlim || guard(S->o.held, s->src.ct, s->src.level, v->S, s->src.box[0], s->src.box[1], why, sizeof why) ||
         guard(S->o.held, v->path, v->level, v->S, b.o[0], b.o[0] + b.m[0], why, sizeof why)) {
         if (!quiet_refusal) fprintf(stderr, "ssl: draw %llu refused: %s\n", (unsigned long long)s->i, b.m[0] <= 0 ? "empty box" : why);
         return -2;
     }
-    b.v = malloc((size_t)b.m[0] * (size_t)b.m[1] * (size_t)b.m[2]);
-    if (!b.v || !v->z) { free(b.v); return -1; }
+    b.v = scratch(SCR_BOX, (size_t)b.m[0] * (size_t)b.m[1] * (size_t)b.m[2]);
+    if (!b.v || !v->z) return -1;
+    if (b.o[0] + b.m[0] > v->rlim) {   /* only under ALLOW (zlim > rlim): the draw saw what REFUSE keeps out */
+        snprintf(why, sizeof why, "draw %llu reads z %ld..%ld of %s at level %d, past the reserved limit %ld", (unsigned long long)s->i, (long)b.o[0],
+                 (long)(b.o[0] + b.m[0]), v->path, v->level, (long)v->rlim);
+        data_saw_mark(why);
+    }
     int rc = norm_read(v->z, v->path, v->level, b.o, b.m, b.v);
-    if (!rc) rc = views_make(&b, &v->eq, s);
-    free(b.v);
+    if (!rc) rc = views_make(S, &b, &v->eq, s);
     return rc;
 }
 int ssld_draw(const ssld_src *S, uint64_t i, ssld_sample *s)
@@ -1049,6 +1441,9 @@ static int ssld_main(int argc, char **argv)
         else if (!strcmp(argv[i], "--held")) o.held = argv[++i];
         else if (!strcmp(argv[i], "--seed")) o.seed = strtoull(argv[++i], nullptr, 10);
         else if (!strcmp(argv[i], "--long-every")) o.long_every = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--pair-every")) o.pair_every = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--xforms")) o.xforms = argv[++i];
+        else if (!strcmp(argv[i], "--pair-mask")) o.pair_mask = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench")) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--plan")) plan = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first")) first = strtoull(argv[++i], nullptr, 10);
@@ -1060,7 +1455,8 @@ static int ssld_main(int argc, char **argv)
     }
     if (!list && bench <= 0 && plan <= 0 && verify <= 0) {
         fprintf(stderr, "ssl [--roots DIR,DIR] [--index FILE] [--norm DIR] [--eq eq.json] [--exclude SUBSTR,SUBSTR] [--corpus-root DIR] [--seed N] [--long-every K]\n"
-                        "    --list                      the volumes found, their level, non-mask non-reserved voxels and draw probability\n"
+                        "    [--pair-every K [--xforms DIR] [--pair-mask 0|1]]   every K-th draw a registered pair (two scans of one place)\n"
+                        "    --list                      the volumes found, their level, non-mask non-reserved voxels and draw probability (and the pairs)\n"
                         "    --plan N                    N draws without reading voxels: volumes drawn, masked and scored tokens\n"
                         "    --bench N [--threads T] [--cap C] [--first I] [--manifest FILE]   N draws through the loader: draws per second\n"
                         "    --verify K                  each local copy against its root: K random 128^3 boxes of the level and level 5, byte for byte\n");
@@ -1080,20 +1476,30 @@ static int ssld_main(int argc, char **argv)
             tot += v->tot;
         }
         printf("%d volumes, %.4g non-mask non-reserved voxels\n", S->nv, tot);
+        if (S->npr) printf("\n| pair record | moving | fixed | weight (voxels) | draw share |\n|---|---|---|---|---|\n");
+        for (int k = 0; k < S->npr; k++) {
+            const spair *p = &S->pr[k];
+            printf("| %s/%s | %s %d | %s %d | %.4g | %.4f |\n", S->v[p->mov].scroll, strrchr(p->dir, '/') + 1, S->v[p->mov].id, S->v[p->mov].level, S->v[p->fix].id,
+                   S->v[p->fix].level, p->w, p->p);
+        }
+        if (S->npr) printf("%d registered pairs\n", S->npr);
     }
     if (plan > 0) {
-        double sc = 0, mk = 0, nm = 0;
-        int *cnt = calloc((size_t)S->nv, sizeof *cnt);
+        double sc = 0, mk = 0, nm = 0, psc = 0;
+        int *cnt = calloc((size_t)S->nv, sizeof *cnt), *pcnt = calloc((size_t)S->npr + 1, sizeof *pcnt), np = 0, nfail = 0;
         for (int i = 0; i < plan; i++) {
             ssld_sample s;
-            ssld_plan(S, first + (uint64_t)i, &s);
+            if (ssld_plan(S, first + (uint64_t)i, &s)) { nfail++, ssld_free(&s); continue; }
             cnt[s.vol]++;
+            if (s.pair) np++, pcnt[s.rec]++, psc += s.nscore[0] + s.nscore[1];
             for (int a = 0; a < 2; a++) sc += s.nscore[a], mk += s.v[a].nmask, nm += s.v[a].masked;
             ssld_free(&s);
         }
         for (int k = 0; k < S->nv; k++) printf("%s\t%d\t%.4f\t%.4f\n", S->v[k].path, cnt[k], (double)cnt[k] / plan, S->v[k].p);
-        printf("%d draws: %.3f of the globals masked, %.0f masked tokens per masked global, %.1f scored tokens per draw\n", plan, nm / (2.0 * plan), nm > 0 ? mk / nm : 0, sc / plan);
-        free(cnt);
+        for (int k = 0; k < S->npr; k++) printf("pair %s\t%d\t%.4f\t%.4f\n", S->pr[k].dir, pcnt[k], np ? (double)pcnt[k] / np : 0, S->pr[k].p);
+        printf("%d draws: %.3f of the globals masked, %.0f masked tokens per masked global, %.1f scored tokens per draw; %d pairs, %.1f scored tokens per pair; "
+               "%d plans failed\n", plan, nm / (2.0 * plan), nm > 0 ? mk / nm : 0, sc / plan, np, np ? psc / np : 0, nfail);
+        free(cnt), free(pcnt);
     }
     if (verify > 0) {   /* each local copy against its root: `verify` random 128^3 boxes of the level below the z limit, and the whole level 5 below it */
         int nbad = 0, nloc = 0;
@@ -1138,7 +1544,11 @@ static int ssld_main(int argc, char **argv)
     }
     if (bench > 0) {
         FILE *mf = manifest ? fopen(manifest, "w") : nullptr;
-        if (mf) { char head[1200]; ssld_manifest_head(S, head, sizeof head); fprintf(mf, "%s\n", head); }
+        if (mf) {
+            char head[1200];
+            ssld_manifest_head(S, head, sizeof head), fprintf(mf, "%s\n", head);
+            for (int k = 0; k < S->npr; k++) ssld_manifest_pair(S, k, head, sizeof head), fprintf(mf, "%s\n", head);
+        }
         ssld_loader *l = ssld_loader_open(S, first, threads, cap > 0 ? cap : threads + 2);
         const double t0 = now();
         double vox = 0, first_t = 0;
@@ -1177,7 +1587,7 @@ static ssld_src *src_fake(const fvol *f, int n, const ssld_opt *o)
         svol *v = &S->v[k];
         snprintf(v->path, sizeof v->path, "%s", f[k].path), snprintf(v->scroll, sizeof v->scroll, "s%d", k), snprintf(v->id, sizeof v->id, "%d", k);
         v->level = f[k].level, v->um = 9, memcpy(v->S, f[k].S, sizeof v->S);
-        v->zlim = z_limit(o->held, v->path, v->level, v->S);
+        v->rlim = z_limit(o->held, v->path, v->level, v->S), v->zlim = z_use(o->held, v->path, v->rlim, v->S);
         v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY;
         for (int a = 0; a < 3; a++) v->cn[a] = (v->S[a] + SSLD_CELL - 1) / SSLD_CELL;
         v->fill = calloc((size_t)(v->cn[0] * v->cn[1] * v->cn[2]), 1);
@@ -1231,7 +1641,7 @@ int test_ssld_cellmap(void)
             w->mask = calloc(T * T * T, 1);
         }
         s.v[k / 48].perm = k % 48 / 8, s.v[k / 48].flip = k % 8;   /* all 48 for A, then all 48 for B */
-        if (views_make(&b, &id, &s)) return 1;
+        if (views_make(nullptr, &b, &id, &s)) return 1;
         int32_t *ab = malloc(sizeof(int32_t) * T * T * T), *ba = malloc(sizeof(int32_t) * T * T * T);
         ssld_cellmap(&s.v[0], &s.v[1], ab), ssld_cellmap(&s.v[1], &s.v[0], ba);
         int64_t n = 1, got = 0;
@@ -1345,9 +1755,10 @@ int test_ssld_held(void)
         "/vesuvius/nas/volcomp/PHercParis4/volumes/20260323153942-2.400um-masked.zarr", "/x/PHercParis4/20260323153942-2.400um-masked.zarr",
         "PHercParis4/volumes/20260323153942-2.400um-masked.zarr/2", "/vesuvius/nas/volcomp/PHerc0841/volumes/20250821151531-9.366um-masked.zarr",
         "/x/PHerc0841/20260319124803-2.403um-masked.zarr", "https://example.org/data/PHerc0841/volumes/any.zarr", "PHerc0841/a.zarr",
+        "/vesuvius/nas/volcomp/PHercParis4/volumes/20260608103018-1.129um-masked.zarr",
     };
     static const char *no[] = {
-        "/vesuvius/nas/volcomp/PHercParis4/volumes/20260411134726-2.400um-masked.zarr", "/vesuvius/nas/volcomp/PHercParis4/volumes/20260608103018-1.129um-masked.zarr",
+        "/vesuvius/nas/volcomp/PHercParis4/volumes/20260411134726-2.400um-masked.zarr", "/x/PHercParis3/volumes/20260608103018-1.129um-masked.zarr",
         "/x/PHerc08410/volumes/20250821151531-9.366um-masked.zarr", "/x/PHerc0814/volumes/20250804134230-9.362um-masked.zarr", "/x/XPHerc0841/a.zarr",
         "/x/PHercParis3/volumes/20260323153942-2.400um-masked.zarr",
     };
@@ -1797,11 +2208,217 @@ int test_ssld_corpus(void)
         ssld_close(S);
     }
     for (int i = 0; i < ND; i++) if (ref[i].nv) ssld_free(&ref[i]);
-    bad += local[0] || local[1] || !local[2] || !local[3] || !local[4] || zl[0] != SZ || zl[2] != SZ || zl[3] != 128 || eq != ND || ne != ND;
+    /* reserved allow: a copy that stops short of the volume's z (z < 128 here) is passed over for the root, whose z is all usable */
+    int allow_root = 0;
+    if (!bad) {
+        FILE *f = fopen(mk, "w");
+        if (f) fprintf(f, "%s 0 128 1\n", g), fclose(f);
+        o.corpus_root = corpus;
+        data_reserved_set(1);
+        ssld_src *S = ssld_open(&o);
+        allow_root = S && !S->v[0].rd[0] && S->v[0].zlim == SZ;
+        ssld_close(S);
+        data_reserved_set(0), data_saw_reset();
+    }
+    bad += local[0] || local[1] || !local[2] || !local[3] || !local[4] || zl[0] != SZ || zl[2] != SZ || zl[3] != 128 || eq != ND || ne != ND || !allow_root;
     printf("ssld_corpus: local copy used %d %d %d %d %d (no marker, other level, whole, z < 128, differing copy), z limits %ld %ld %ld %ld; %d of %d draws "
-           "from the copy equal those from the root, %d of %d from the differing copy differ\n", local[0], local[1], local[2], local[3], local[4], (long)zl[0],
-           (long)zl[1], (long)zl[2], (long)zl[3], eq, ND, ne, ND);
+           "from the copy equal those from the root, %d of %d from the differing copy differ; under reserved allow the short copy gives way to the root: %d\n",
+           local[0], local[1], local[2], local[3], local[4], (long)zl[0], (long)zl[1], (long)zl[2], (long)zl[3], eq, ND, ne, ND, allow_root);
     rm_tree(d);
     return bad != 0;
 }
 ULTRA_TEST(ssld_corpus);
+
+/* Registered pairs on a synthetic scroll with a known record: a fixed scan (9 um at level 0, 256^3) and a moving scan (4.5 um, 384^3, so 9 um at
+   level 1) of one physical field f, related by fixed = 0.5 moving + t - D (affine t and a constant displacement field D, through transform.json and
+   field.json / field.f32 as ufsm writes them). For every scored token of a pair, global 0's token and its cell-map partner in global 1 cover the
+   same physical place: their mean grey levels (the views' ref, no look or noise) agree, and a neighbouring token does not. Both grid sides occur.
+   With a local copy marker that cuts the moving scan's z limit (150 of 192 at level 1), no pair reads it at or past the limit. A held-out moving
+   scan leaves no pair. */
+static double pair_f(double x, double y, double z)   /* fixed level-0 voxels; 8..248 */
+{
+    return 128 + 45 * sin(2 * M_PI * x / 41 + 0.3) + 35 * sin(2 * M_PI * y / 47 + 1.1) + 30 * sin(2 * M_PI * z / 53 + 2) + 10 * sin(2 * M_PI * (x + y + z) / 31);
+}
+static const double PAIR_T[3] = {37.3, 21.6, 30.4}, PAIR_D[3] = {1.25, -0.75, 0.5};   /* x y z */
+static int pair_store(const char *g, int S, int moving)
+{
+    char p[400];
+    snprintf(p, sizeof p, "%s/0", g);
+    if (zarr_group_create(g, 0, nullptr)) return 1;
+    const int64_t sh[3] = {S, S, S};
+    zarr *z = zarr_create(p, 0, sh, (const int[3]){64, 64, 64}, 0, moving ? 4.5 : 9, nullptr);
+    uint8_t *vol = malloc((size_t)S * S * S);
+    if (!z || !vol) { if (z) zarr_close(z); free(vol); return 1; }
+    for (int k = 0; k < S; k++)
+        for (int j = 0; j < S; j++)
+            for (int i = 0; i < S; i++) {
+                /* the moving voxel m holds f at the fixed point p = T(m) - D, T(m) = 0.5 m + t */
+                const double x = moving ? 0.5 * i + PAIR_T[0] - PAIR_D[0] : i, y = moving ? 0.5 * j + PAIR_T[1] - PAIR_D[1] : j, zz = moving ? 0.5 * k + PAIR_T[2] - PAIR_D[2] : k;
+                vol[((size_t)k * S + j) * S + i] = (uint8_t)lrint(pair_f(x, y, zz));
+            }
+    const int rc = zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
+    zarr_close(z);
+    free(vol);
+    return rc || zarr_pyramid(g, 6);
+}
+static double tok_mean(const ssld_view *w, int64_t t)
+{
+    const int T = w->n / SSLD_TOK, c[3] = {(int)(t / ((int64_t)T * T)), (int)(t / T % T), (int)(t % T)};
+    double s = 0;
+    for (int z = 0; z < SSLD_TOK; z++)
+        for (int y = 0; y < SSLD_TOK; y++)
+            for (int x = 0; x < SSLD_TOK; x++)
+                s += w->ref[((size_t)(c[0] * SSLD_TOK + z) * (size_t)w->n + (size_t)(c[1] * SSLD_TOK + y)) * (size_t)w->n + (size_t)(c[2] * SSLD_TOK + x)];
+    return s / (SSLD_TOK * SSLD_TOK * SSLD_TOK);
+}
+int test_ssld_pair(void)
+{
+    enum { SF = 256, SM = 384, ND = 24, ZL = 150 };
+    static const char *FN = "20250101000000-9.000um-masked.zarr", *MN = "20250202000000-4.500um-masked.zarr";
+    char d[96], q[700], gf[400], gm[400], roots[200], xf[200], corpus[200];
+    snprintf(d, sizeof d, "/tmp/ultra_ssld_pair_%d", (int)getpid());
+    snprintf(roots, sizeof roots, "%s/a", d), snprintf(xf, sizeof xf, "%s/x", d), snprintf(corpus, sizeof corpus, "%s/c", d);
+    mkdir(d, 0700), mkdir(roots, 0700), mkdir(xf, 0700), mkdir(corpus, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST3", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST3/volumes", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST3", xf), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST3/transforms", xf), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST3/transforms/20250202000000_to_20250101000000", xf), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST3", corpus), mkdir(q, 0700);
+    snprintf(gf, sizeof gf, "%s/PHercTEST3/volumes/%s", roots, FN), snprintf(gm, sizeof gm, "%s/PHercTEST3/volumes/%s", roots, MN);
+    int bad = pair_store(gf, SF, 0) || pair_store(gm, SM, 1);
+    /* the record: transform.json (moving -> fixed), a constant field D on 2^3 nodes */
+    char rd[600];
+    snprintf(rd, sizeof rd, "%s/PHercTEST3/transforms/20250202000000_to_20250101000000", xf);
+    snprintf(q, sizeof q, "%s/transform.json", rd);
+    FILE *f = fopen(q, "w");
+    if (f) fprintf(f, "{\"transformation_matrix\": [[0.5, 0, 0, %g], [0, 0.5, 0, %g], [0, 0, 0.5, %g]]}\n", PAIR_T[0], PAIR_T[1], PAIR_T[2]), fclose(f); else bad++;
+    snprintf(q, sizeof q, "%s/field.json", rd);
+    if ((f = fopen(q, "w"))) fprintf(f, "{\"shape\": [2, 2, 2, 3], \"origin_xyz\": [0, 0, 0], \"spacing\": 1000}\n"), fclose(f); else bad++;
+    snprintf(q, sizeof q, "%s/field.f32", rd);
+    if ((f = fopen(q, "wb"))) { for (int k = 0; k < 8; k++) for (int a = 0; a < 3; a++) { const float v = (float)PAIR_D[a]; fwrite(&v, 4, 1, f); } fclose(f); } else bad++;
+    ssld_opt o = {.roots = roots, .xforms = xf, .held = "", .seed = 6, .std = {128, 96, 2, 32, 2, 0}, .pair_every = 1, .threads = 2};
+    int side[2] = {}, ntok = 0, nctl = 0, nlim = 0, fails = 0;
+    double err = 0, emax = 0, ctl = 0;
+    for (int c = 0; c < 2 && !bad; c++) {   /* c = 1: the moving scan read from a local copy whose marker cuts its limit to ZL */
+        if (c == 1) {
+            char lk[700], mk[800];
+            snprintf(lk, sizeof lk, "%s/PHercTEST3/%s", corpus, MN);
+            if (symlink(gm, lk)) { bad++; break; }
+            snprintf(mk, sizeof mk, "%s/.copied", lk);
+            if (!(f = fopen(mk, "w"))) { bad++; break; }
+            fprintf(f, "%s 1 %d 1\n", gm, ZL), fclose(f);
+            o.corpus_root = corpus;
+        }
+        ssld_src *S = ssld_open(&o);
+        if (!S || S->npr != 1) { bad++; ssld_close(S); break; }
+        const int mi = S->pr[0].mov;
+        if (c == 1 && S->v[mi].zlim != ZL) bad++;
+        for (int i = 0; i < ND; i++) {
+            ssld_sample s;
+            const int rc = ssld_draw(S, (uint64_t)(i + 100 * c), &s);
+            if (rc || !s.pair) { fails++, ssld_free(&s); continue; }
+            side[s.gside]++;
+            /* nothing of the moving scan at or past its limit: the box when it is the grid, the read of the other scan when it is not */
+            if (c == 1) nlim += s.vol == mi ? s.src.box[1] > ZL : s.src2.box[1] > ZL;
+            for (int64_t t = 0; t < (int64_t)(s.v[0].n / SSLD_TOK) * (s.v[0].n / SSLD_TOK) * (s.v[0].n / SSLD_TOK); t++) {
+                if (!s.score[0][t]) continue;
+                const int32_t u = s.map[0][t];
+                const double e = fabs(tok_mean(&s.v[0], t) - tok_mean(&s.v[1], u));
+                err += e, emax = fmax(emax, e), ntok++;
+                const int T1 = s.v[1].n / SSLD_TOK;
+                if (u % T1 + 1 < T1) ctl += fabs(tok_mean(&s.v[0], t) - tok_mean(&s.v[1], u + 1)), nctl++;
+            }
+            ssld_free(&s);
+        }
+        ssld_close(S);
+    }
+    /* a held-out moving scan: no pair */
+    o.held = "PHercTEST3/20250202000000", o.corpus_root = nullptr;
+    quiet_refusal = 1;
+    ssld_src *H = bad ? nullptr : ssld_open(&o);
+    quiet_refusal = 0;
+    const int held_ok = !bad && !H;
+    ssld_close(H);
+    err = ntok ? err / ntok : 1e9, ctl = nctl ? ctl / nctl : 0;
+    bad += fails || !side[0] || !side[1] || ntok < ND || err > 1.0 || emax > 4 || ctl < 10 * err || ctl < 5 || nlim || !held_ok;
+    printf("ssld_pair: %d pair draws (%d on the fixed grid, %d on the moving), %d failed; %d scored tokens: mean |token mean difference| %.3f (largest %.3f), "
+           "%.2f against the neighbouring token; %d reads past the cut limit; held-out moving scan leaves no pair: %s\n", side[0] + side[1], side[0], side[1],
+           fails, ntok, err, emax, ctl, nlim, held_ok ? "yes" : "no");
+    rm_tree(d);
+    return bad != 0;
+}
+ULTRA_TEST(ssld_pair);
+
+/* The reserved third through a record (prize rule: the top-z third of a GP volume "plus any other scan covering the same physical region"):
+   PHerc1203's GP scan (9.362 um, level 0, reserved from z 12652) and its 2.403 um scan (level 2, the table's own limit 2523) at their published
+   shapes, store-less, joined by a record like the real one but moved up in z (fixed z = 0.2566 moving z + 10500, level 0), so that the 2.403 um
+   scan's own limit lies above the GP scan's reserved plane (moving level-0 z 8387, level 2 z 2096). gp_limits must cut the 2.403 um scan to below
+   2096; then no draw, standard or pair, on either grid, has a view (with the context read about it) or a box whose any corner lies at or past the
+   GP plane in the GP scan's level-0 z. Without gp_limits the same draws do cross it (the test bites). */
+static void gp_fake_pair(ssld_src *S)
+{
+    spair p = {.mov = 1, .fix = 0};
+    snprintf(p.dir, sizeof p.dir, "/nowhere/PHerc1203/transforms/20260319130212_to_20250820131727");
+    const double s = 0.2566, t[3] = {-21.6, 24.3, 10500};
+    for (int a = 0; a < 3; a++) {
+        p.r.T[a][a] = s, p.r.T[a][3] = t[a];
+        p.r.Ti[a][a] = 1 / s, p.r.Ti[a][3] = -t[a] / s;
+    }
+    S->pr = calloc(1, sizeof *S->pr), S->pr[0] = p, S->npr = 1;
+}
+static int gp_cross(const ssld_src *S, const ssld_sample *s, double plane)   /* views (with SSLD_PAD) or box reaching the GP plane */
+{
+    const spair *p = &S->pr[0];
+    int bad = 0;
+    for (int j = 0; j <= s->nv; j++) {
+        int64_t lo[3], hi[3];
+        for (int a = 0; a < 3; a++) {
+            if (j < s->nv) lo[a] = s->v[j].o[a] - SSLD_PAD, hi[a] = s->v[j].o[a] + s->v[j].n + SSLD_PAD - 1;
+            else lo[a] = s->src.box[2 * a], hi[a] = s->src.box[2 * a + 1] - 1;   /* the box itself */
+        }
+        if (hi[0] > S->v[s->vol].zlim - 1) hi[0] = S->v[s->vol].zlim - 1;   /* the context read stops below the grid volume's limit (read_range) */
+        for (int c = 0; c < 8; c++) {
+            const double g[3] = {(double)(c & 4 ? hi[0] : lo[0]), (double)(c & 2 ? hi[1] : lo[1]), (double)(c & 1 ? hi[2] : lo[2])};
+            double q[3];
+            if (s->vol == p->fix) memcpy(q, g, sizeof q);
+            else pair_pt(S, p, 0, g, q);
+            bad += q[0] >= plane - 0.5;
+        }
+    }
+    return bad;
+}
+int test_ssld_pair_gp(void)
+{
+    enum { N = 4000 };
+    const fvol f[2] = {{"/nowhere/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr", 0, {18977, 6844, 6844}},
+                       {"/nowhere/PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr", 2, {3785, 6624, 6624}}};
+    int bad = 0, cross[2] = {}, npair[2] = {}, nside[2] = {};
+    int64_t lim[2] = {};
+    for (int c = 0; c < 2; c++) {   /* c = 0: without gp_limits (the control), 1: with */
+        ssld_opt o = {.seed = 3, .held = "", .pair_every = 2};
+        ssld_src *S = src_fake(f, 2, &o);
+        if (!S) return 1;
+        gp_fake_pair(S);
+        if (c) gp_limits(S);
+        free(S->cum);
+        if (src_finish(S) || pairs_weigh(S)) { ssld_close(S); return 1; }
+        lim[c] = S->v[1].zlim;
+        if (S->v[0].zlim != 12652) bad++;
+        for (int i = 0; i < N; i++) {
+            ssld_sample s;
+            if (ssld_plan(S, (uint64_t)i, &s)) { ssld_free(&s); continue; }
+            npair[c] += s.pair;
+            if (c && s.pair) nside[s.gside]++;
+            cross[c] += gp_cross(S, &s, 12652) > 0;
+            ssld_free(&s);
+        }
+        ssld_close(S);
+    }
+    bad += lim[0] != 2523 || lim[1] > 2096 || lim[1] < 2096 - SSLD_CELL - 1 || cross[1] || !cross[0] || npair[1] < N / 3 || !nside[0] || !nside[1];
+    printf("ssld_pair_gp: the 2.403 um scan's limit %ld at level 2 without the record, %ld with it (the GP plane at 2096); draws reaching the GP plane: "
+           "%d of %d without, %d of %d with (%d pairs, %d on the GP grid, %d on the other)\n", (long)lim[0], (long)lim[1], cross[0], N, cross[1], N, npair[1],
+           nside[0], nside[1]);
+    return bad != 0;
+}
+ULTRA_TEST(ssld_pair_gp);

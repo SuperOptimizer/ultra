@@ -10,11 +10,15 @@ typedef struct cfg {
     uint64_t seed;
     int steps, log_every, eval_every, ckpt_every, loaders;
     int arenas;                                               /* windows per optimiser step, their gradients summed (net_accum; default 1) */
+    int eval_tiles;                                           /* at most so many evaluation tiles, spread evenly over the test samples' (0: all of them) */
     int opt;                                                  /* 0 AdamW, 1 NorMuon, 2 adaptive Muon (the paired first run): net_opt */
     int intro_every;                                          /* introspection (intro.h, docs/MONITOR.md) every this many steps; 0 off; default 500 */
     int rows;                                                 /* head rows K (ref.h's row groups): 3 (ink), 19, 21, 24 */
+    int reserved;                                             /* `reserved allow` (1, the default: the whole-task phase) | `refuse` (0): data.h */
     int nsamples;
-    struct { char *path; int test; } samples[CFG_SAMPLES];   /* sample PATH [train|test] */
+    /* sample PATH [train|test [Z0 Z1]]: with a z range (the sample's own voxels, Z1 exclusive; volume pairs only, docs/DATA.md 9) a train sample
+       is trained on outside it and a test sample evaluated inside it; z1 <= z0: no range */
+    struct { char *path; int test; int64_t z0, z1; } samples[CFG_SAMPLES];
 } cfg;
 
 cfg *cfg_parse(const char *text);    /* nullptr and a message on stderr on error */

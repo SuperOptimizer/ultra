@@ -4,12 +4,19 @@
 #include "ultra.h"
 #include "zarr.h"
 #include "json.h"
+#include "http.h"
+#include "data.h"
+#include "fp.h"
+#include <ftw.h>
+#include <limits.h>
 #include <math.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { double T[3][4], Ti[3][4], org[3], sp; int n[3]; float *D; } xreg;   /* n: nz, ny, nx */
+#include "xreg.h"
 
 static char *slurp(const char *p, size_t *len)
 {
@@ -25,7 +32,7 @@ static char *slurp(const char *p, size_t *len)
     if (len) *len = (size_t)n;
     return b;
 }
-static int xreg_load(xreg *r, const char *dir)
+int xreg_load(xreg *r, const char *dir)
 {
     char p[4096];
     size_t len;
@@ -68,7 +75,7 @@ static int xreg_load(xreg *r, const char *dir)
     return 0;
 }
 /* fixed L0 (x, y, z) -> moving L0 (x, y, z) */
-static void xreg_map(const xreg *r, const double p[3], double m[3])
+void xreg_map(const xreg *r, const double p[3], double m[3])
 {
     double q[3] = {p[0], p[1], p[2]};
     if (r->D) {
@@ -219,7 +226,7 @@ static int cmd_regcheck(int argc, char **argv)
 ULTRA_CMD(regcheck, cmd_regcheck, "residual of a fine -> coarse scan registration record on random boxes: regcheck --fixed ARRAY --moving GROUP --reg DIR --box x0,y0,z0,x1,y1,z1 [--level 2] [--n 60]");
 
 
-static void xreg_inv(const xreg *r, const double m[3], double p[3])
+void xreg_inv(const xreg *r, const double m[3], double p[3])
 {
     double t[3];
     for (int a = 0; a < 3; a++) t[a] = r->T[a][0] * m[0] + r->T[a][1] * m[1] + r->T[a][2] * m[2] + r->T[a][3];
@@ -239,7 +246,38 @@ static void xreg_inv(const xreg *r, const double m[3], double p[3])
    For every sample voxel near the face (dep != 0): the mean fine probability over K^3 points spread through the voxel, each carried into
    the fine scan by the registration (nearest fine voxel), and the share of those points that have a prediction (coverage).
    Outputs in GROUP: soft (u8: 0 no target, 1..255 = mean probability (v-1)/254, written where coverage >= --cov) and ink (class sets as the
-   loader reads them today: 255 where mean >= --hi, 0 where mean <= --lo, 128 otherwise and wherever there is no target). */
+   loader reads them today: 255 where mean >= --hi, 0 where mean <= --lo, 128 otherwise and wherever there is no target).
+   GROUP is a sample the loader opens as it stands (docs/DATA.md 7): it gets the sample's attributes (source and box, which the reserved-region
+   guard reads; the target parameters and scan levels) with the origin of the probabilities added (soft_fine, soft_level, soft_reg), and ct
+   and dep as links to the sample's arrays. */
+static void jesc(char *o, size_t n, const char *v)   /* v as the inside of a JSON string */
+{
+    size_t k = 0;
+    for (; *v && k + 3 < n; v++) {
+        if ((unsigned char)*v < 0x20) continue;
+        if (*v == '"' || *v == '\\') o[k++] = '\\';
+        o[k++] = *v;
+    }
+    o[k] = 0;
+}
+static char *xfer_attrs(const char *smp, const char *fine, int L, const char *reg)
+{
+    char p[4096], ef[4096], er[4096];
+    uint8_t *raw = nullptr;
+    snprintf(p, sizeof p, "%s/.zattrs", smp);
+    int64_t n = http_get(p, &raw);
+    while (n > 0 && raw[n - 1] != '}') n--;   /* the object's closing brace */
+    jesc(ef, sizeof ef, fine), jesc(er, sizeof er, reg);
+    char *a = malloc((n > 0 ? (size_t)n : 0) + strlen(ef) + strlen(er) + 128);
+    int k = 0, any = 0;
+    if (n > 0) {
+        k = snprintf(a, (size_t)n, "%.*s", (int)(n - 1), (const char *)raw);
+        for (int64_t i = 1; i < n - 1; i++) any |= raw[i] > ' ';
+    } else k = sprintf(a, "{");
+    sprintf(a + k, "%s\"soft_fine\":\"%s\",\"soft_level\":%d,\"soft_reg\":\"%s\"}", any ? "," : "", ef, L, er);
+    if (n >= 0) free(raw);
+    return a;
+}
 static int xfer_run(const char *fine, int L, const char *reg, const char *smp, const char *out, int K, double hi, double lo_t, double covmin, double cnt[4])
 {
     xreg r;
@@ -257,7 +295,16 @@ static int xfer_run(const char *fine, int L, const char *reg, const char *smp, c
     if (!zd || !zf) return 1;
     const int64_t *shp = zarr_shape(zd), *fsh = zarr_shape(zf);
     const int ch[3] = {128, 128, 128};
-    zarr_group_create(out, 0, nullptr);
+    char *attrs = xfer_attrs(smp, fine, L, reg);
+    zarr_group_create(out, 0, attrs);
+    free(attrs);
+    for (int k = 0; k < 2; k++) {   /* ct and dep are the sample's: linked where they exist and the group has none yet */
+        char src[4200], rp[PATH_MAX], dst[4200];
+        struct stat st;
+        snprintf(src, sizeof src, "%s/%s", smp, k ? "dep" : "ct");
+        snprintf(dst, sizeof dst, "%s/%s", out, k ? "dep" : "ct");
+        if (realpath(src, rp) && lstat(dst, &st) && symlink(rp, dst)) fprintf(stderr, "xfer: cannot link %s to %s (link or copy it before training on %s)\n", dst, rp, out);
+    }
     snprintf(p, sizeof p, "%s/ink", out);
     zarr *zi = zarr_create(p, 0, shp, ch, 1, zarr_voxel_um(zd), nullptr);
     snprintf(p, sizeof p, "%s/soft", out);
@@ -358,9 +405,8 @@ ULTRA_CMD(xfer, cmd_xfer, "fine-scan ink probability volume through a registrati
 
 
 
-#include <sys/stat.h>
-#include <unistd.h>
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+static int xrm_cb(const char *p, const struct stat *, int, struct FTW *) { return unlink(p) && rmdir(p); }   /* the test's directory, files then directories */
 int test_xfer(void)
 {
     char d[256], p[512];
@@ -426,6 +472,78 @@ int test_xfer(void)
     zarr_close(z);
     for (int zz = 0; zz < 16; zz++) for (int i = 0; i < 256; i++) bad += rd[zz * 256 + i] != (zz <= 7 ? 255 : 0);
     CHECK(!bad);
+    /* the output group is a sample: the sample's attributes with the origin of the probabilities, and its dep through a link */
+    json *oa = zarr_attrs(out);
+    const json *ob = json_get(oa, "box_level0");
+    CHECK(oa && ob && ob->n == 3 && json_num(json_at(json_at(ob, 0), 1), 0) == 16 && !strcmp(json_str(json_get(oa, "soft_fine"), ""), fine) &&
+          json_num(json_get(oa, "soft_level"), -1) == 0 && !strcmp(json_str(json_get(oa, "soft_reg"), ""), reg));
+    json_free(oa);
+    struct stat ls;
+    snprintf(p, sizeof p, "%s/out.zarr/dep", d);
+    CHECK(!lstat(p, &ls) && S_ISLNK(ls.st_mode));
+    z = zarr_open(p, nullptr, 0);
+    CHECK(z && !zarr_read(z, o, cs, rd) && rd[0] == 136 && rd[16 * 16 * 16 - 1] == 136);
+    zarr_close(z);
+    snprintf(p, sizeof p, "%s/out.zarr/ct", d);
+    CHECK(lstat(p, &ls));   /* this sample has no ct: nothing to link */
+    /* end to end: probabilities carried onto the loader's planted sample (identity registration, a fine volume on its grid with every
+       value and columns without a prediction) give a group that data_open trains on as it stands: its ink mass is the sum of the
+       probabilities on the band voxels, and the hard labels of the sample are not consulted where there is a target */
+    {
+        enum { Z = 64, Y = 64, X = 448 };
+        const int64_t ss[3] = {Z, Y, X};
+        const int sc[3] = {64, 64, 64};
+        const size_t SV = (size_t)Z * Y * X;
+        uint8_t *pv = malloc(SV), *sf = malloc(SV), *dpv = malloc(SV), *ctv = malloc(SV);
+        for (size_t v = 0; v < SV; v++) { const int x = (int)(v % X), y = (int)(v / X % Y); pv[v] = x % 32 == 31 ? 0 : (uint8_t)(1 + (x * 3 + y) % 255); }
+        snprintf(fine, sizeof fine, "%s/prob.zarr", d);
+        z = zarr_create(fine, 0, ss, sc, 1, 8.64, nullptr);
+        CHECK(z && !zarr_write(z, o, ss, pv));
+        zarr_close(z);
+        snprintf(reg, sizeof reg, "%s/reg1", d);
+        mkdir(reg, 0755);
+        snprintf(p, sizeof p, "%s/reg1/transform.json", d);
+        f = fopen(p, "w");
+        CHECK(f);
+        fprintf(f, "{\"transformation_matrix\":[[1,0,0,0],[0,1,0,0],[0,0,1,0]]}\n");
+        fclose(f);
+        snprintf(smp, sizeof smp, "%s/syn.zarr", d);
+        snprintf(out, sizeof out, "%s/syn-soft.zarr", d);
+        CHECK(!data_synth(smp, "PHerc0343P/volumes/20250521134555-8.640um", 0) && !xfer_run(fine, 0, reg, smp, out, 2, 0.5, 0.02, 0.9, cnt));
+        const char *nm[3] = {"soft", "dep", "ct"};
+        uint8_t *arr[3] = {sf, dpv, ctv};
+        for (int k = 0; k < 3; k++) {
+            snprintf(p, sizeof p, "%s/%s", out, nm[k]);
+            z = zarr_open(p, nullptr, 0);
+            CHECK(z && !zarr_read(z, o, ss, arr[k]));
+            zarr_close(z);
+        }
+        double mass = 0, nt = 0;
+        for (size_t v = 0; v < SV; v++) {
+            CHECK(sf[v] == (dpv[v] ? pv[v] : 0));   /* identity: the probability itself wherever a face is near */
+            const int q = dpv[v] - 128;
+            if (ctv[v] && dpv[v] && q >= 2 && q <= 13 && sf[v]) mass += (sf[v] - 1) / 254.0, nt++;   /* the band [1, 3]: depths 0.5 .. 3.25 voxels */
+        }
+        char t[1200];
+        snprintf(t, sizeof t, "sample %s train\nseed 5\n", out);
+        cfg *c = cfg_parse(t);
+        data *dt = c ? data_open(c, (int[3]){32, 32, 64}) : nullptr;
+        CHECK(dt);
+        const double *kc = data_kind_count(dt);
+        printf("  xfer -> loader: %.0f band voxels with a target, ink mass %.1f (the loader's: ink %.1f, papyrus %.1f)\n", nt, mass, kc[T_INK], kc[T_PAP]);
+        CHECK(nt > 10000 && fabs(kc[T_INK] - mass) < 1e-6 * mass && fabs(kc[T_INK] + kc[T_PAP] - nt) < 1e-6 * nt);
+        char *man = data_manifest(dt);
+        CHECK(strstr(man, "\nsoft\tsyn-soft.zarr\t") && strstr(man, "/prob.zarr\n"));
+        free(man);
+        win w = {};
+        data_window(dt, 0, &w);
+        CHECK(w.set && w.wt);
+        win_free(&w);
+        data_close(dt);
+        cfg_free(c);
+        free(pv); free(sf); free(dpv); free(ctv);
+    }
+    nftw(d, xrm_cb, 16, FTW_DEPTH | FTW_PHYS);
     free(fv); free(dp); free(rd);
     return 0;
 }
@@ -954,3 +1072,264 @@ static int test_xmap(void)
     return bad;
 }
 ULTRA_TEST(xmap);
+
+/* ---- carry: a volume on the fixed scan's grid (a prediction) resampled onto the grid of the moving scan, through a registration record.
+   The other direction of xfer and without its depth gate: every voxel of the output array, which has the shape of --like (a level of the
+   moving scan), is the source read at the fixed point that the record maps onto the voxel's centre (p with T^-1 (p + D(p)) = m, by
+   xreg_inv), trilinear, 0 outside the source. The output is a target volume on the moving scan's own grid: `ultra pair` then makes the
+   pair of that scan's CT and it (docs/DATA.md 9). The source's 0 is a value like any other (no ink), so nothing here means "no target";
+   where --like is all 0 over a chunk (the scan's mask) the chunk is not computed.
+   The map is evaluated on a lattice of every STEP-th output voxel and interpolated between (a record's field has nodes hundreds of
+   level-0 voxels apart: test carry bounds the difference from the map at every voxel). One task per output chunk, on every core. ---- */
+#include <pthread.h>
+#include <stdatomic.h>
+enum { CCH = 128, CSTEP = 8 };
+typedef struct {
+    const xreg *r;
+    zarr *src, *like, *out;
+    int Ls, Lm;
+    int64_t S[3], lo[3], n[3], nc[3];   /* the output shape; the box to write (chunk-aligned start) and its chunks */
+    atomic_llong next, done, skipped;
+    atomic_int fail;
+} carry_ctx;
+static double carry_tri(const uint8_t *b, const int64_t n[3], double z, double y, double x)   /* trilinear, 0 outside */
+{
+    const double fz = floor(z), fy = floor(y), fx = floor(x), dz = z - fz, dy = y - fy, dx = x - fx;
+    const int64_t iz = (int64_t)fz, iy = (int64_t)fy, ix = (int64_t)fx;
+    double v = 0;
+    for (int c = 0; c < 8; c++) {
+        const int64_t zz = iz + (c >> 2), yy = iy + (c >> 1 & 1), xx = ix + (c & 1);
+        if (zz < 0 || yy < 0 || xx < 0 || zz >= n[0] || yy >= n[1] || xx >= n[2]) continue;
+        v += (c >> 2 ? dz : 1 - dz) * (c >> 1 & 1 ? dy : 1 - dy) * (c & 1 ? dx : 1 - dx) * b[(zz * n[1] + yy) * n[2] + xx];
+    }
+    return v;
+}
+static void *carry_worker(void *c_)
+{
+    carry_ctx *c = c_;
+    const int G = CCH / CSTEP + 1;
+    double *lat = malloc((size_t)G * G * G * 3 * 8);   /* source-level coordinates (z, y, x) at the lattice points */
+    uint8_t *o = malloc((size_t)CCH * CCH * CCH), *lk = malloc((size_t)CCH * CCH * CCH), *sb = nullptr;
+    size_t cap = 0;
+    const double sm = (double)(1 << c->Lm), ss = (double)(1 << c->Ls);
+    for (int64_t t; (t = atomic_fetch_add(&c->next, 1)) < c->nc[0] * c->nc[1] * c->nc[2] && !atomic_load(&c->fail);) {
+        const int64_t lo[3] = {c->lo[0] + t / (c->nc[1] * c->nc[2]) * CCH, c->lo[1] + t / c->nc[2] % c->nc[1] * CCH, c->lo[2] + t % c->nc[2] * CCH};
+        int64_t n[3];
+        for (int a = 0; a < 3; a++) n[a] = lo[a] + CCH < c->S[a] ? CCH : c->S[a] - lo[a];
+        const size_t nv = (size_t)(n[0] * n[1] * n[2]);
+        if (c->like) {
+            if (zarr_read(c->like, lo, n, lk)) { fprintf(stderr, "carry: --like read failed at %lld %lld %lld\n", (long long)lo[0], (long long)lo[1], (long long)lo[2]); atomic_store(&c->fail, 1); break; }
+            size_t any = 0;
+            for (size_t v = 0; v < nv; v++) any |= lk[v];
+            if (!any) { atomic_fetch_add(&c->skipped, 1); continue; }
+        }
+        double mn[3] = {1e30, 1e30, 1e30}, mx[3] = {-1e30, -1e30, -1e30};
+        for (int gz = 0; gz < G; gz++) for (int gy = 0; gy < G; gy++) for (int gx = 0; gx < G; gx++) {
+            /* the centre of output voxel (lo + g STEP) in level-0 voxels of the moving scan, x y z; its fixed point; that in source voxels */
+            const double m[3] = {((double)(lo[2] + gx * CSTEP) + 0.5) * sm - 0.5, ((double)(lo[1] + gy * CSTEP) + 0.5) * sm - 0.5, ((double)(lo[0] + gz * CSTEP) + 0.5) * sm - 0.5};
+            double p[3], *q = lat + ((size_t)(gz * G + gy) * G + gx) * 3;
+            xreg_inv(c->r, m, p);
+            for (int a = 0; a < 3; a++) {
+                q[a] = (p[2 - a] + 0.5) / ss - 0.5;
+                if (q[a] < mn[a]) mn[a] = q[a];
+                if (q[a] > mx[a]) mx[a] = q[a];
+            }
+        }
+        int64_t rl[3], rn[3];
+        const int64_t *fsh = zarr_shape(c->src);
+        int outside = 0;
+        for (int a = 0; a < 3; a++) {
+            rl[a] = (int64_t)floor(mn[a]) - 1, rn[a] = (int64_t)ceil(mx[a]) + 2 - rl[a];
+            outside |= rl[a] + rn[a] <= 0 || rl[a] >= fsh[a];
+        }
+        if (outside) { atomic_fetch_add(&c->skipped, 1); continue; }
+        const size_t need = (size_t)(rn[0] * rn[1] * rn[2]);
+        if (need > cap) { free(sb); sb = malloc(need); cap = need; }
+        if (zarr_read(c->src, rl, rn, sb)) {
+            fprintf(stderr, "carry: --src read failed at %lld %lld %lld + %lld %lld %lld\n", (long long)rl[0], (long long)rl[1], (long long)rl[2], (long long)rn[0], (long long)rn[1], (long long)rn[2]);
+            atomic_store(&c->fail, 1);
+            break;
+        }   /* outside the array: its fill, 0 */
+        for (int64_t z = 0; z < n[0]; z++) for (int64_t y = 0; y < n[1]; y++) for (int64_t x = 0; x < n[2]; x++) {
+            const int gz = (int)(z / CSTEP), gy = (int)(y / CSTEP), gx = (int)(x / CSTEP);
+            const double dz = (double)(z % CSTEP) / CSTEP, dy = (double)(y % CSTEP) / CSTEP, dx = (double)(x % CSTEP) / CSTEP;
+            double q[3] = {0, 0, 0};
+            for (int k = 0; k < 8; k++) {
+                const double w = (k >> 2 ? dz : 1 - dz) * (k >> 1 & 1 ? dy : 1 - dy) * (k & 1 ? dx : 1 - dx);
+                const double *l = lat + ((size_t)((gz + (k >> 2)) * G + gy + (k >> 1 & 1)) * G + gx + (k & 1)) * 3;
+                q[0] += w * l[0], q[1] += w * l[1], q[2] += w * l[2];
+            }
+            const double v = carry_tri(sb, rn, q[0] - (double)rl[0], q[1] - (double)rl[1], q[2] - (double)rl[2]);
+            o[(z * n[1] + y) * n[2] + x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : lrint(v));
+        }
+        if (zarr_write(c->out, lo, n, o)) { fprintf(stderr, "carry: write failed at %lld %lld %lld\n", (long long)lo[0], (long long)lo[1], (long long)lo[2]); atomic_store(&c->fail, 1); break; }
+        atomic_fetch_add(&c->done, 1);
+    }
+    free(lat); free(o); free(lk); free(sb);
+    return nullptr;
+}
+/* box: z0, y0, x0, nz, ny, nx in output voxels (nullptr: the whole array); its start is moved down to a chunk boundary */
+static int carry_run(const char *src, int Ls, const char *reg, const char *like, int Lm, const int64_t shape[3], const char *out, const int64_t *box)
+{
+    xreg r;
+    if (xreg_load(&r, reg)) return 1;
+    carry_ctx c = {.r = &r, .Ls = Ls, .Lm = Lm};
+    c.src = zarr_open(src, nullptr, 0);
+    c.like = like ? zarr_open(like, nullptr, 0) : nullptr;
+    if (!c.src || (like && !c.like)) { fprintf(stderr, "carry: cannot open %s\n", c.src ? like : src); return 1; }
+    for (int a = 0; a < 3; a++) c.S[a] = like ? zarr_shape(c.like)[a] : shape[a];
+    const int ch[3] = {CCH, CCH, CCH};
+    char attrs[9000], es[4096], er[4096];
+    jesc(es, sizeof es, src), jesc(er, sizeof er, reg);
+    snprintf(attrs, sizeof attrs, "{\"carried_from\":\"%s\",\"carried_level\":%d,\"carried_reg\":\"%s\",\"level\":%d}", es, Ls, er, Lm);
+    struct stat ost;
+    char op[4200];
+    snprintf(op, sizeof op, "%s/.zarray", out);
+    c.out = stat(op, &ost) ? nullptr : zarr_open(out, nullptr, 0);   /* an array from an earlier call (another box of it): written into */
+    if (c.out) for (int a = 0; a < 3; a++) if (zarr_shape(c.out)[a] != c.S[a]) { fprintf(stderr, "carry: %s exists with another shape\n", out); return 1; }
+    if (!c.out) c.out = zarr_create(out, 0, c.S, ch, 1, like ? zarr_voxel_um(c.like) : 0, attrs);
+    if (!c.out) return 1;
+    for (int a = 0; a < 3; a++) {
+        const int64_t b0 = box ? box[a] : 0, b1 = box ? box[a] + box[3 + a] : c.S[a];
+        c.lo[a] = (b0 < 0 ? 0 : b0) / CCH * CCH;
+        c.n[a] = (b1 > c.S[a] ? c.S[a] : b1) - c.lo[a];
+        c.nc[a] = c.n[a] > 0 ? (c.n[a] + CCH - 1) / CCH : 0;
+    }
+    pthread_t th[64];
+    const int nt = ultra_threads() > 64 ? 64 : ultra_threads();
+    for (int i = 1; i < nt; i++) pthread_create(&th[i], nullptr, carry_worker, &c);
+    carry_worker(&c);
+    for (int i = 1; i < nt; i++) pthread_join(th[i], nullptr);
+    zarr_close(c.src), zarr_close(c.out);
+    if (c.like) zarr_close(c.like);
+    free(r.D);
+    if (c.fail) { fprintf(stderr, "carry: a read or write failed\n"); return 1; }
+    printf("carry: %s: %lld chunks of %d^3 written, %lld left empty (masked in --like, or outside the source), of a box %lld x %lld x %lld at %lld, %lld, %lld\n", out,
+           (long long)c.done, CCH, (long long)c.skipped, (long long)c.n[0], (long long)c.n[1], (long long)c.n[2], (long long)c.lo[0], (long long)c.lo[1], (long long)c.lo[2]);
+    return 0;
+}
+static int cmd_carry(int argc, char **argv)
+{
+    const char *src = nullptr, *reg = nullptr, *like = nullptr, *out = nullptr;
+    int Ls = -1, Lm = -1, hasbox = 0;
+    long long b[6];
+    for (int i = 1; i < argc; i += 2) {
+        if (i + 1 >= argc) goto usage;
+        const char *k = argv[i], *v = argv[i + 1];
+        if (!strcmp(k, "--src")) src = v;
+        else if (!strcmp(k, "--src-level")) Ls = atoi(v);
+        else if (!strcmp(k, "--reg")) reg = v;
+        else if (!strcmp(k, "--like")) like = v;
+        else if (!strcmp(k, "--level")) Lm = atoi(v);
+        else if (!strcmp(k, "--out")) out = v;
+        else if (!strcmp(k, "--box")) hasbox = sscanf(v, "%lld,%lld,%lld,%lld,%lld,%lld", b, b + 1, b + 2, b + 3, b + 4, b + 5) == 6 ? 1 : -1;
+        else goto usage;
+    }
+    if (!src || !reg || !like || !out || Ls < 0 || Lm < 0 || Ls > 8 || Lm > 8 || hasbox < 0) goto usage;
+    return carry_run(src, Ls, reg, like, Lm, nullptr, out, hasbox ? (int64_t[6]){b[0], b[1], b[2], b[3], b[4], b[5]} : nullptr);
+usage:
+    fprintf(stderr, "usage: ultra carry --src ARRAY --src-level LS --reg DIR --like ARRAY --level LM --out ARRAY [--box z0,y0,x0,nz,ny,nx]\n"
+            "  --src: a u8 volume at level LS of the record's fixed scan (a prediction); --like: the array of the moving scan, level LM, whose grid the\n"
+            "  output takes (its masked chunks are left empty); --reg: the record (transform.json, field.json + field.f32). --box: output voxels.\n");
+    return 2;
+}
+ULTRA_CMD(carry, cmd_carry, "a volume on a record's fixed grid resampled onto the moving scan's grid (trilinear, no depth gate): carry --src ARRAY --src-level LS --reg DIR --like ARRAY --level LM --out ARRAY");
+
+/* a ramp on the fixed grid carried onto a moving grid through an affine and a field: every output voxel within one grey level of the ramp
+   at the exactly mapped point (the source's u8 rounding and the output's), 0 outside the source; a masked chunk of --like stays empty;
+   a box writes only its chunks; the result pairs with the moving CT */
+static double ramp(double x, double y, double z) { return 20 + 0.31 * x + 0.17 * y + 0.23 * z; }
+int test_carry(void)
+{
+    char d[256], p[600], srcp[512], reg[512], like[512], out[512];
+    snprintf(d, sizeof d, "/tmp/ultra_test_carry.%d", (int)getpid());
+    mkdir(d, 0755);
+    snprintf(reg, sizeof reg, "%s/reg", d);
+    mkdir(reg, 0755);
+    /* moving level-0 voxel -> fixed level-0 voxel: a little rotation and scale, a shift */
+    snprintf(p, sizeof p, "%s/transform.json", reg);
+    FILE *f = fopen(p, "w");
+    CHECK(f);
+    fprintf(f, "{\"transformation_matrix\":[[1.01,0.02,0,70.5],[-0.02,1.01,0.01,9.25],[0,-0.01,0.99,12.0]]}\n");
+    fclose(f);
+    enum { FS = 320, MS = 256 };   /* fixed level 0 is FS^3 (the source is its level 1, 160^3); the moving level 1 is MS/2 = 128... the output: 160 x 128 x 128 */
+    const int64_t fsh[3] = {FS / 2, FS / 2, FS / 2}, msh[3] = {160, 128, 128}, o0[3] = {0, 0, 0};
+    const int ch[3] = {64, 64, 64}, ch2[3] = {128, 128, 128};
+    uint8_t *sv = malloc((size_t)160 * 160 * 160), *lk = malloc((size_t)160 * 128 * 128), *got = malloc((size_t)160 * 128 * 128);
+    for (int z = 0; z < 160; z++) for (int y = 0; y < 160; y++) for (int x = 0; x < 160; x++)   /* level-1 voxel i sits at level-0 2 i + 0.5 */
+        sv[((size_t)z * 160 + y) * 160 + x] = (uint8_t)lrint(ramp(2 * x + 0.5, 2 * y + 0.5, 2 * z + 0.5));
+    memset(lk, 100, (size_t)160 * 128 * 128);
+    memset(lk + (size_t)128 * 128 * 128, 0, (size_t)32 * 128 * 128);   /* the second chunk along z: masked */
+    snprintf(srcp, sizeof srcp, "%s/src.zarr", d);
+    zarr *z = zarr_create(srcp, 0, fsh, ch, 1, 4.8, nullptr);
+    CHECK(z && !zarr_write(z, o0, fsh, sv));
+    zarr_close(z);
+    snprintf(like, sizeof like, "%s/like.zarr", d);
+    z = zarr_create(like, 0, msh, ch2, 1, 4.8, nullptr);
+    CHECK(z && !zarr_write(z, o0, msh, lk));
+    zarr_close(z);
+    xreg r;
+    double worst[2] = {0, 0};
+    for (int field = 0; field < 2; field++) {
+        if (field) {   /* a smooth displacement on the fixed grid, nodes 80 level-0 voxels apart, up to 3 voxels */
+            snprintf(p, sizeof p, "%s/field.json", reg);
+            f = fopen(p, "w");
+            CHECK(f);
+            fprintf(f, "{\"file\":\"field.f32\",\"shape\":[6,6,6,3],\"origin_xyz\":[-40,-40,-40],\"spacing\":80}\n");
+            fclose(f);
+            float D[6 * 6 * 6 * 3];
+            for (int k = 0; k < 6; k++) for (int j = 0; j < 6; j++) for (int i = 0; i < 6; i++)
+                for (int a = 0; a < 3; a++) D[((k * 6 + j) * 6 + i) * 3 + a] = (float)(3 * sin(0.7 * i + 0.4 * j + 0.9 * k + a));
+            snprintf(p, sizeof p, "%s/field.f32", reg);
+            f = fopen(p, "wb");
+            CHECK(f && fwrite(D, 4, 6 * 6 * 6 * 3, f) == 6 * 6 * 6 * 3);
+            fclose(f);
+        }
+        CHECK(!xreg_load(&r, reg) && (r.D != nullptr) == field);
+        snprintf(out, sizeof out, "%s/out%d.zarr", d, field);
+        CHECK(!carry_run(srcp, 1, reg, like, 1, nullptr, out, nullptr));
+        z = zarr_open(out, nullptr, 0);
+        CHECK(z && !zarr_read(z, o0, msh, got));
+        zarr_close(z);
+        size_t in = 0, zero = 0;
+        for (int zz = 0; zz < 160; zz++) for (int y = 0; y < 128; y++) for (int x = 0; x < 128; x++) {
+            const int g = got[((size_t)zz * 128 + y) * 128 + x];
+            if (zz >= 128) { CHECK(!g); continue; }   /* the masked chunk */
+            const double m[3] = {2 * x + 0.5, 2 * y + 0.5, 2 * zz + 0.5};
+            double q[3];
+            xreg_inv(&r, m, q);
+            const double sx = (q[0] + 0.5) / 2 - 0.5, sy = (q[1] + 0.5) / 2 - 0.5, sz = (q[2] + 0.5) / 2 - 0.5;
+            if (sx < 0 || sy < 0 || sz < 0 || sx > 159 || sy > 159 || sz > 159) { zero += !g; continue; }   /* at and past the source's edge: fades to 0 */
+            worst[field] = fmax(worst[field], fabs(g - ramp(q[0], q[1], q[2])));
+            in++;
+        }
+        if (!(in > 1000000 && zero > 0 && fp_lt(worst[field], 1.01))) fprintf(stderr, "  carry: %zu inside, %zu zero outside, worst %.3f\n", in, zero, worst[field]);
+        CHECK(in > 1000000 && zero > 0 && fp_lt(worst[field], 1.01));   /* the source's rounding (0.5) and the output's (0.5) */
+        if (field) free(r.D);
+    }
+    printf("  carry: a ramp through an affine: worst |difference| from the exactly mapped value %.3f grey levels; with a field %.3f\n", worst[0], worst[1]);
+    /* a box: only its chunk is written; the array then pairs with the moving CT */
+    snprintf(out, sizeof out, "%s/box.zarr", d);
+    CHECK(!carry_run(srcp, 1, reg, like, 1, nullptr, out, (int64_t[6]){10, 70, 5, 40, 30, 50}));   /* z 0..128 (one chunk), y 64..128, x 0..64 -> chunk-aligned start */
+    z = zarr_open(out, nullptr, 0);
+    CHECK(z && !zarr_read(z, o0, msh, got));
+    zarr_close(z);
+    size_t nz = 0;
+    for (size_t v = 0; v < (size_t)160 * 128 * 128; v++) nz += got[v] != 0;
+    CHECK(nz > 100000);
+    char pg[512];
+    snprintf(pg, sizeof pg, "%s/pair.zarr", d);
+    snprintf(out, sizeof out, "%s/out1.zarr", d);
+    CHECK(!pair_make(like, out, nullptr, nullptr, pg, "PHercParis4/volumes/20260323153942-2.400um-0.2m-137keV-masked.zarr/1", nullptr, 4.8, 1));
+    json *a = zarr_attrs(pg);
+    CHECK(a && !strcmp(json_str(json_get(a, "targets"), ""), "volume") && json_num(json_at(json_at(json_get(a, "box_level0"), 0), 1), 0) == 320);
+    json_free(a);
+    snprintf(p, sizeof p, "%s/soft", pg);
+    z = zarr_open(p, nullptr, 0);
+    CHECK(z && zarr_shape(z)[0] == 160);
+    zarr_close(z);
+    free(sv); free(lk); free(got);
+    nftw(d, xrm_cb, 16, FTW_DEPTH | FTW_PHYS);
+    return 0;
+}
+ULTRA_TEST(carry);

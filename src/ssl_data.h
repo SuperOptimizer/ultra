@@ -37,7 +37,12 @@ typedef struct {
     ssld_shape std, lng;     /* box = 0: SSLD_SHAPE_STD / SSLD_SHAPE_LONG */
     int long_every;         /* draw i uses lng when i % long_every == long_every - 1; 0: never */
     int threads;            /* for building the index (0: ultra_threads, at most 8) */
+    /* registered pairs (cross-scan views): draw i is a pair when it is not long and i % pair_every == pair_every - 1 (1: every draw); 0: none */
+    int pair_every;
+    const char *xforms;     /* directory holding <scroll>/transforms/<moving id>_to_<fixed id> registration records; nullptr: SSLD_XFORMS */
+    int pair_mask;          /* pairs: block masks on the globals as in a standard draw; 0: no masks (the views differ by scan, not by masking) */
 } ssld_opt;
+#define SSLD_XFORMS "/vesuvius/nas/volcomp"
 
 typedef struct {
     int n, global;          /* side; 1 = global (teacher and student), 0 = local (student only) */
@@ -68,12 +73,21 @@ typedef struct {
     uint8_t *score[2];
     int nscore[2];
     int redraw_off, redraw_mask;   /* times the second global's offsets were redrawn (no scorable token) and a masked global's masks (none scored) */
+    /* a registered pair (cross-scan views): the box and every view lie on the grid of volume `vol` at its level; global 1 is the other scan,
+       volume `ovol`, resampled (trilinear) onto that grid through registration record `rec`; locals are cut from `vol`. gside: 0 = the grid is
+       the record's fixed scan, 1 = its moving scan (drawn at random). valid[t] = 1 where token t of global 1 lies in the other scan's data (its
+       level-5 cell is at least half non-mask and below its z limit); score[] holds only such tokens (a pair's score is not cut by masks unless
+       pair_mask masks the view). src2: the other scan, its level and the box read from it (set by ssld_load). */
+    int pair, ovol, rec, gside;
+    uint8_t *valid;
+    wdesc src2;
 } ssld_sample;
 
 extern const int ssld_perm[6][3];
-/* The default held-out list: the 137 keV Paris4 crop scan (the crop-scan transfer yardstick) and every scan of PHerc0841 (the leave-one-scroll-out
-   yardstick); docs/SSL.md "Ink target order" 2-3, "Changes after the first measurements" 2. */
-#define SSLD_HELD "PHercParis4/20260323153942,PHerc0841"
+/* The default held-out list: the two Paris4 crop scans, 137 keV and 1.129 um (the crop-scan transfer yardsticks; the lead's ruling of 2026-12-02,
+   with the cross-scan pairs: both stay out unless a run's --held brings one in), and every scan of PHerc0841 (the leave-one-scroll-out yardstick);
+   docs/SSL.md "Ink target order" 2-3, "Changes after the first measurements" 2. */
+#define SSLD_HELD "PHercParis4/20260323153942,PHercParis4/20260608103018,PHerc0841"
 /* nonzero (and why) when path names a scan on the held-out list (nullptr: SSLD_HELD) or a scan of a scroll on it: never read for training, whatever
    its z. An entry matches a path component equal to its scroll and, with an id, a path containing the id */
 int ssld_held(const char *list, const char *path, char *why, size_t n);
@@ -83,6 +97,9 @@ void ssld_close(ssld_src *);
 int ssld_nvol(const ssld_src *);
 /* volume k: its path, level, voxel size at the level, non-mask non-reserved voxels (32^3 cells weighted by their level-5 fill), draw probability, exclusive z limit */
 const char *ssld_vol(const ssld_src *, int k, int *level, double *um, double *voxels, double *p, int64_t *zlim);
+/* registered pairs (pair_every > 0): their count; pair k: its record directory, moving and fixed volume indices, draw probability */
+int ssld_npair(const ssld_src *);
+const char *ssld_pair(const ssld_src *, int k, int *mov, int *fix, double *p);
 
 int ssld_plan(const ssld_src *, uint64_t i, ssld_sample *);    /* geometry, looks, masks and the cell map; no voxel is read. 0 ok */
 int ssld_load(const ssld_src *, ssld_sample *);                /* reads the box and makes the views. 0 ok, -1 read error, -2 refused by the guard */
@@ -91,9 +108,14 @@ void ssld_free(ssld_sample *);
 /* token t of view a -> token of view b at the same physical place, -1 outside b (any two views of one draw) */
 void ssld_cellmap(const ssld_view *a, const ssld_view *b, int32_t *map);
 /* "ssl\t<i>\t<seed>\t<volume>\t<level>\t<z0> <y0> <x0>\t<side>\t<redraws>": with the corpus index, everything needed to remake the draw */
-int ssld_manifest(const ssld_sample *, char *line, size_t n);   /* ... "\t<offset redraws> <mask redraws>" */
-/* the manifest's first line: "ssld_head\tseed S\theld LIST\texclude LIST\teq FILE\tlong_every N\tcorpus_root DIR" (the held-out list in force) */
+int ssld_manifest(const ssld_sample *, char *line, size_t n);   /* ... "\t<offset redraws> <mask redraws>"; a pair adds
+   "\tpair\t<other volume>\t<its level>\t<record>\t<gside>\t<z0 z1 y0 y1 x0 x1 read from the other volume>" */
+/* the manifest's first line: "ssld_head\tseed S\theld LIST\texclude LIST\teq FILE\tlong_every N\tcorpus_root DIR\tpair_every N\txforms DIR\tpair_mask M" (the held-out list in force) */
 int ssld_manifest_head(const ssld_src *, char *line, size_t n);
+
+/* after the head, one line per registered pair k < ssld_npair (provenance of every pair the run can draw): "ssld_pair\t<record directory>\t<moving id>\t
+   <moving volume>\t<its level>\t<its z limit>\t<fixed id>\t<fixed volume>\t<its level>\t<its z limit>\t<weight>\t<draw probability>" */
+int ssld_manifest_pair(const ssld_src *, int k, char *line, size_t n);
 
 typedef struct ssld_loader ssld_loader;
 ssld_loader *ssld_loader_open(const ssld_src *, uint64_t first, int threads, int cap);   /* draws first, first + 1, ... in order; cap: draws in flight */

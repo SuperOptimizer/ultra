@@ -4,7 +4,10 @@
 #include "json.h"
 #include "zarr.h"
 #include "label.h"
+#include "mon.h"
+#include "norm.h"
 #include <ftw.h>
+#include <limits.h>
 #include <math.h>
 #include "fp.h"
 #include <pthread.h>
@@ -19,7 +22,9 @@
 enum {
     BS = 32,          /* sampler block side: a window is placed around a block drawn by its weight mass */
     SLAB = 64,        /* z planes per step of the streaming pass (a multiple of BS) */
-    CACHE_V = 1,      /* sampler cache format: bump when anything the cache holds is computed differently */
+    CACHE_V = 2,      /* sampler cache format: bump when anything the cache holds is computed differently (2: block counts in units of 1 / SOFT_U voxel) */
+    SOFT_U = 254,     /* a soft target byte b != 0 is the ink probability (b - 1) / SOFT_U (ultra xfer's coding, docs/DATA.md 7): block counts are kept in
+                         these units, so a voxel's ink and papyrus shares are integers */
 };
 /* The split is the cfg's: a `train` sample is trained on over its whole labelled extent, a `test` sample is evaluated whole and never trained on.
    There is no held-out block inside a training sample (user, 2026-12-01: the fragments give as much training data as they have). */
@@ -42,12 +47,19 @@ typedef struct {
     double voxel_um, mm2, box[6], air, pap, noise, blur;   /* air .. blur: the scan's measured levels and sigmas (ultra target) */
     uint32_t crc;
     int64_t S[3];
-    zarr *z[3];                    /* ct, ink, dep: windows are read on demand */
+    zarr *z[4];                    /* ct, ink, dep, soft (nullptr: the sample has no soft targets): windows are read on demand */
+    zarr *zt[2];                   /* a volume pair's table arrays: its ct and soft, or coarser levels of them (ct_tab, soft_tab), 2^kt times coarser */
+    int vol, kt[2];                /* vol: a volume pair (docs/DATA.md 9): ct and soft only, the soft byte b is p = b / 255 on every material voxel */
+    int64_t zr[2];                 /* the cfg's z range of a volume pair (zr[1] <= zr[0]: none) */
+    int64_t co[3];                 /* "ct_origin" (ultra label --link-ct): ct is the scan's whole level, the sample's voxel v is ct voxel v + co */
+    char *path;                    /* the sample group as the cfg names it */
+    int level;                     /* a volume pair's level of its CT volume (attribute "level"; 0 without) */
+    char *teacher;                 /* a soft sample's "soft_fine" attribute (the probability volume ultra xfer read), for the manifest */
     int test, ax, tvoid, rvoid, band[2], ec[3], en[3];   /* ec: evaluation crop per axis, en: its window (ec padded to 32) */
     int64_t ex_lo, ex_hi, hold_lo, hold_hi, lab_lo[3], lab_hi[3];   /* along ax: eval zone [hold_lo, hold_hi), no training in [ex_lo, ex_hi): both the whole
                                                                        sample for a test sample, both empty (0, 0) for a training sample */
     int64_t bn[3], b0;             /* sampler blocks per axis; offset of the first in data.cum */
-    int32_t (*bc)[T_N];            /* training-zone kind counts per block */
+    int32_t (*bc)[T_N];            /* training-zone kind counts per block, in units of 1 / SOFT_U voxel (a soft voxel: b - 1 to ink, 255 - b to papyrus) */
     double cnt[T_N];
     int64_t (*to)[3], nto;         /* evaluation tile origins */
 } sample;
@@ -71,7 +83,7 @@ static double unif(uint64_t *s) { return (rng(s) >> 11) * 0x1p-53; }
 static int nthreads(void) { const int n = ultra_threads(); return n > 64 ? 64 : n; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-void win_free(win *w) { free(w->ct); free(w->set); free(w->wt); free(w->kind); free(w->ink); free(w->dep); *w = (win){}; }
+void win_free(win *w) { free(w->ct); free(w->set); free(w->wt); free(w->kind); free(w->ink); free(w->dep); free(w->soft); *w = (win){}; }
 
 /* ---- the guard ---- */
 static const struct { const char *scroll, *vol; int z; } reserved[] = {
@@ -79,6 +91,9 @@ static const struct { const char *scroll, *vol; int z; } reserved[] = {
     {"PHerc0257", "20250821151750", 12582}, {"PHerc0358", "20250821151737", 9830}, {"PHerc0813", "20250821151723", 11329},
     {"PHerc0826", "20250821151701", 11280}, {"PHerc1203", "20250820131727", 12652}, {"PHerc1545", "20250821151648", 13974},
     {"PHerc0268", "20251110183117", 9889}, {"PHerc0800", "20250521135224", 16199}, {"PHerc1218", "20250521120456", 15498},
+    /* PHerc1203's 2.403 um scan: 10092 is this scan's own grid. Its registration record puts the whole scan at z 7935..11820 of the prize volume
+       20250820131727, below that volume's reserved start 12652 (agent ssl, 2026-12-02): no part of it is reserved, and the limit is only stricter
+       than it needs to be */
     {"PHerc1447", "20250521151220", 16198}, {"PHerc1203", "20260319130212", 10092},
 };
 static int names(const char *src, const char *scroll)   /* the scroll id, not followed by a digit */
@@ -87,14 +102,23 @@ static int names(const char *src, const char *scroll)   /* the scroll id, not fo
         if (p[strlen(scroll)] < '0' || p[strlen(scroll)] > '9') return 1;
     return 0;
 }
-int data_guard(const char *source, const double box[6], char *why, size_t n)
+/* would REFUSE refuse this (whatever the mode): source names one of the 13 evaluation scrolls (or the table's extra PHerc1203 scan) and box
+   reaches its reserved z range, or there is no box */
+int data_reserved_hit(const char *source, const double box[6], char *why, size_t n)
 {
     const int N = sizeof reserved / sizeof *reserved;
     for (int i = 0; i < N; i++) {
-        int hit = strstr(source, reserved[i].vol) != nullptr;
+        const int hit = strstr(source, reserved[i].vol) != nullptr;
         if (!hit && names(source, reserved[i].scroll)) {
-            hit = 1;
-            for (int j = 0; j < N; j++) if (!strcmp(reserved[j].scroll, reserved[i].scroll) && strstr(source, reserved[j].vol)) hit = 0;
+            /* the scroll, but none of its listed volumes: another scan, on a grid of its own. A z of that grid says nothing about the listed
+               volume's reserved range (the rule reserves the physical region in every scan), so nothing of it is accepted until the scan is
+               registered to the listed volume and entered in the table with its own limit */
+            int other = 0;
+            for (int j = 0; j < N; j++) other |= !strcmp(reserved[j].scroll, reserved[i].scroll) && strstr(source, reserved[j].vol) != nullptr;
+            if (other) continue;
+            snprintf(why, n, "%s is a prize scroll and this is none of its listed volumes: a scan on another grid, whose z cannot be compared with the reserved "
+                     "range of %s (from z %d); register it to that volume and list it in data.c first", reserved[i].scroll, reserved[i].vol, reserved[i].z);
+            return 1;
         }
         if (!hit) continue;
         if (!box || box[1] > reserved[i].z) {
@@ -103,6 +127,47 @@ int data_guard(const char *source, const double box[6], char *why, size_t n)
         }
     }
     return 0;
+}
+/* ---- the reserved switch (data.h) ---- */
+static _Atomic int res_allow, res_saw;
+void data_reserved_set(int allow) { res_allow = !!allow; }
+int data_reserved_allow(void) { return res_allow; }
+int reserved_saw(void) { return res_saw; }
+void data_saw_reset(void) { res_saw = 0; }
+void data_saw_mark(const char *why)
+{
+    if (!atomic_exchange(&res_saw, 1)) fprintf(stderr, "reserved: this run now carries saw_reserved = 1: %s\n", why ? why : "");
+}
+int data_guard(const char *source, const double box[6], char *why, size_t n)
+{
+    if (!data_reserved_hit(source, box, why, n)) return 0;
+    if (!res_allow) return 1;
+    data_saw_mark(why);
+    return 0;
+}
+int reserved_begin(const cfg *c, const char *init_saw, mon *m)
+{
+    const int allow = c && c->reserved;
+    data_reserved_set(allow);
+    res_saw = 0;   /* a run starts clean; its init checkpoint's flag is carried below */
+    if (allow) {
+        static const char *L = "RESERVED REGIONS ALLOWED (cfg reserved allow): this run may train on the top-z third of the 13 Grand Prize volumes; "
+                               "its weights are not eligible for the 3D ink prize";
+        printf("%s\n", L), fflush(stdout);
+        if (m) mon_event(m, -1, "reserved", "%s", L);
+    } else if (m) mon_event(m, -1, "reserved", "reserved refuse: no read reaches a reserved range");
+    if (init_saw && atoi(init_saw)) {
+        if (!allow) return fprintf(stderr, "reserved: refused: the init checkpoint saw reserved regions (saw_reserved 1) and this run is reserved refuse\n"), 1;
+        data_saw_mark("the init checkpoint saw reserved regions");
+    }
+    return 0;
+}
+/* an attributes object (a sample group, its target or teacher record) that says it saw reserved data: "saw_reserved": true (or 1), at its top
+   level or in a "teacher" object */
+static int attrs_saw(const json *a)
+{
+    const json *v = json_get(a, "saw_reserved"), *t = json_get(json_get(a, "teacher"), "saw_reserved");
+    return (v && (v->type == J_BOOL || v->type == J_NUM) && v->num != 0) || (t && (t->type == J_BOOL || t->type == J_NUM) && t->num != 0);
 }
 /* an ESRF BM18 2025-2026 volume: ".../volumes/2025MMDD..." or 2026 (docs/SCANS.md) */
 static int esrf(const char *source)
@@ -155,12 +220,12 @@ static int64_t mem_available(const char *meminfo)   /* bytes, -1 if unknown */
     if (f) fclose(f);
     return kb < 0 ? -1 : kb * 1024;
 }
-/* host bytes of the data side: per loader thread one box being read (ct and distances padded by R_void <= 9, then ct, kind, ink, dep), the
-   windows in flight (ct, set, weight; queue + consumer), the zarr chunk cache and the tables */
+/* host bytes of the data side: per loader thread one box being read (ct and distances padded by R_void <= 9, then ct, kind, ink, dep, soft)
+   and the soft targets of the window being made, the windows in flight (ct, set, weight; queue + consumer), the zarr chunk cache and the tables */
 static int64_t mem_need(const int n[3], int loaders)
 {
     const int64_t V = (int64_t)n[0] * n[1] * n[2], PV = (int64_t)(n[0] + 18) * (n[1] + 18) * (n[2] + 18);
-    return loaders * (2 * PV + 4 * V) + (loaders + 2) * 3 * V + ZCACHE + ((int64_t)1 << 30);
+    return loaders * (2 * PV + 6 * V) + (loaders + 2) * 3 * V + ZCACHE + ((int64_t)1 << 30);
 }
 /* what this process's control group still allows: the least of memory.max - memory.current over the group named in `self`
    (/proc/self/cgroup, the "0::/path" line of cgroup v2) and each group above it under `root` (/sys/fs/cgroup); -1 when none of them
@@ -204,8 +269,8 @@ static int mem_refuse(int64_t need, int64_t avail) { return mem_refuse2(need, av
 /* a box of the sample read through zarr (zero outside the sample) with its target kinds. The squared distance to the nearest material voxel
    (CT >= T_void), truncated at (R_void + 1)^2, by an exact separable min-plus over |k| <= R on the box padded by R on every side: the same
    kinds as the transform over the whole sample (only distances <= R_void^2 decide a kind, and those come from within the padding) */
-typedef struct { int64_t lo[3], m[3]; uint8_t *ct, *kind, *ink, *dep; } box;
-static void box_free(box *b) { free(b->ct), free(b->kind), free(b->ink), free(b->dep); }
+typedef struct { int64_t lo[3], m[3]; uint8_t *ct, *kind, *ink, *dep, *soft; } box;   /* soft: nullptr when the sample has none */
+static void box_free(box *b) { free(b->ct), free(b->kind), free(b->ink), free(b->dep), free(b->soft); }
 
 typedef struct { const sample *s; const uint8_t *ct; uint8_t *d; int64_t P[3]; int ax; } edt_ctx;
 static void edt_x(void *c_, int64_t zy)
@@ -259,21 +324,27 @@ static void kind_row(void *c_, int64_t zy)   /* row (z, y) of the box: kinds fro
     const int64_t pb = ((z + R) * P1 + y + R) * P2 + R, ob = zy * m[2], b2 = 4 * s->band[0] - 2, b3 = 4 * s->band[1] + 1;
     const int R2 = s->rvoid * s->rvoid;
     for (int64_t x = 0; x < m[2]; x++) {
-        const int ct = c->cp[pb + x], ink = b->ink[ob + x], dep = b->dep[ob + x], q = dep - LABEL_DEP0;
+        const int ct = c->cp[pb + x], ink = b->ink ? b->ink[ob + x] : LABEL_UNK, dep = b->dep ? b->dep[ob + x] : 0, q = dep - LABEL_DEP0;
         b->ct[ob + x] = (uint8_t)ct;
         b->kind[ob + x] = !ct ? T_IGN
                         : ink != LABEL_UNK && dep && q >= b2 && q <= b3 ? (ink == LABEL_INK ? T_INK : T_PAP)
                         : ct < s->tvoid ? (c->d[pb + x] > R2 ? T_VOID : T_IGN)
                         : T_MAT;
+        /* a soft target counts on the band voxels of live CT, the voxels a hard label counts on; anywhere else the byte is cleared and the
+           kind above (today's rule) stands. Where it stays, training takes the target from it and not from the kind (data_targets) */
+        if (s->vol) b->soft[ob + x] = b->kind[ob + x] == T_MAT ? (uint8_t)(1 + (b->soft[ob + x] * SOFT_U + 127) / 255) : 0;   /* a volume pair: p = b / 255 on material */
+        else if (b->soft && !(ct && dep && q >= b2 && q <= b3)) b->soft[ob + x] = 0;
     }
 }
 static void box_read(const sample *s, const int64_t lo[3], const int64_t m[3], box *b)
 {
     const int64_t R = s->rvoid, plo[3] = {lo[0] - R, lo[1] - R, lo[2] - R}, P[3] = {m[0] + 2 * R, m[1] + 2 * R, m[2] + 2 * R};
     const size_t V = (size_t)m[0] * m[1] * m[2];
-    *b = (box){.lo = {lo[0], lo[1], lo[2]}, .m = {m[0], m[1], m[2]}, .ct = malloc(V), .kind = malloc(V), .ink = malloc(V), .dep = malloc(V)};
+    *b = (box){.lo = {lo[0], lo[1], lo[2]}, .m = {m[0], m[1], m[2]}, .ct = malloc(V), .kind = malloc(V), .ink = s->z[1] ? malloc(V) : nullptr,
+               .dep = s->z[2] ? malloc(V) : nullptr, .soft = s->z[3] ? malloc(V) : nullptr};
     uint8_t *cp = malloc((size_t)P[0] * P[1] * P[2]), *d = malloc((size_t)P[0] * P[1] * P[2]);
-    if (zarr_read(s->z[0], plo, P, cp) || zarr_read(s->z[1], lo, m, b->ink) || zarr_read(s->z[2], lo, m, b->dep)) {
+    if (zarr_read(s->z[0], (int64_t[3]){plo[0] + s->co[0], plo[1] + s->co[1], plo[2] + s->co[2]}, P, cp) || (s->z[1] && zarr_read(s->z[1], lo, m, b->ink)) || (s->z[2] && zarr_read(s->z[2], lo, m, b->dep)) ||
+        (s->z[3] && zarr_read(s->z[3], lo, m, b->soft))) {
         fprintf(stderr, "data: %s: read failed\n", s->id);
         exit(1);
     }
@@ -287,7 +358,7 @@ static void box_read(const sample *s, const int64_t lo[3], const int64_t m[3], b
 }
 
 /* ---- the streaming pass: the labelled box, the hold-out, per-block kind counts and the evaluation tiles, once per sample (cached) ---- */
-typedef struct { sample *s; const uint8_t *ink; int64_t z0, *hist[3]; pthread_mutex_t mu; } lab_ctx;
+typedef struct { sample *s; const uint8_t *ink, *soft; int64_t z0, *hist[3]; pthread_mutex_t mu; } lab_ctx;   /* soft: nullptr without soft targets */
 static void lab_plane(void *c_, int64_t z)   /* plane z0 + z: labelled box and ink voxels per coordinate */
 {
     lab_ctx *c = c_;
@@ -297,7 +368,7 @@ static void lab_plane(void *c_, int64_t z)   /* plane z0 + z: labelled box and i
     for (int64_t y = 0; y < S[1]; y++)
         for (int64_t x = 0; x < S[2]; x++) {
             const uint8_t v = c->ink[(z * S[1] + y) * S[2] + x];
-            if (v == LABEL_UNK) continue;
+            if (v == LABEL_UNK && !(c->soft && c->soft[(z * S[1] + y) * S[2] + x])) continue;   /* a soft target is a label too */
             lo[1] = y < lo[1] ? y : lo[1], hi[1] = y + 1 > hi[1] ? y + 1 : hi[1], lo[2] = x < lo[2] ? x : lo[2], hi[2] = x + 1 > hi[2] ? x + 1 : hi[2];
             any = 1;
             if (v == LABEL_INK) h[y]++, h[S[1] + x]++, nz++;
@@ -336,9 +407,13 @@ static void count_block(void *c_, int64_t i)   /* block i of the slab: training-
         for (int64_t y = by * BS; y < (by + 1) * BS && y < S[1]; y++)
             for (int64_t x = bx * BS; x < (bx + 1) * BS && x < S[2]; x++) {
                 const int64_t p[3] = {z, y, x};
-                const int k = b->kind[((z - b->lo[0]) * S[1] + y) * S[2] + x];
-                if (p[s->ax] < s->ex_lo || p[s->ax] >= s->ex_hi) o[k]++;
-                if ((k == T_INK || k == T_PAP) && z >= g0[0] && z < g1[0] && y >= g0[1] && y < g1[1] && x >= g0[2] && x < g1[2])
+                const size_t q = (size_t)(((z - b->lo[0]) * S[1] + y) * S[2] + x);
+                const int k = b->kind[q], sf = b->soft ? b->soft[q] : 0;
+                if (p[s->ax] < s->ex_lo || p[s->ax] >= s->ex_hi) {
+                    if (sf) o[T_INK] += sf - 1, o[T_PAP] += SOFT_U + 1 - sf;   /* counts become masses: p to ink, 1 - p to papyrus */
+                    else o[k] += SOFT_U;
+                }
+                if ((k == T_INK || k == T_PAP || sf) && z >= g0[0] && z < g1[0] && y >= g0[1] && y < g1[1] && x >= g0[2] && x < g1[2])
                     atomic_store_explicit(&c->flag[(((z - g0[0]) / s->ec[0]) * c->g->nt[1] + (y - g0[1]) / s->ec[1]) * c->g->nt[2] + (x - g0[2]) / s->ec[2]], 1,
                                           memory_order_relaxed);
             }
@@ -346,17 +421,18 @@ static void count_block(void *c_, int64_t i)   /* block i of the slab: training-
 static int stream(sample *s)
 {
     const int64_t *S = s->S, P = S[1] * S[2];
-    uint8_t *ink = malloc(SLAB * P);
+    uint8_t *ink = malloc(SLAB * P), *soft = s->z[3] ? malloc(SLAB * P) : nullptr;
     int64_t *hist[3] = {calloc(S[0], 8), calloc(S[1], 8), calloc(S[2], 8)};
     for (int a = 0; a < 3; a++) s->lab_lo[a] = S[a], s->lab_hi[a] = 0;
-    lab_ctx L = {s, ink, 0, {hist[0], hist[1], hist[2]}, PTHREAD_MUTEX_INITIALIZER};
+    lab_ctx L = {s, ink, soft, 0, {hist[0], hist[1], hist[2]}, PTHREAD_MUTEX_INITIALIZER};
     int bad = 0;
     for (int64_t z0 = 0; !bad && z0 < S[0]; z0 += SLAB) {
         const int64_t nz = S[0] - z0 < SLAB ? S[0] - z0 : SLAB;
         L.z0 = z0;
-        if (!(bad = zarr_read(s->z[1], (int64_t[3]){z0, 0, 0}, (int64_t[3]){nz, S[1], S[2]}, ink))) par(nz, lab_plane, &L);
+        bad = zarr_read(s->z[1], (int64_t[3]){z0, 0, 0}, (int64_t[3]){nz, S[1], S[2]}, ink) || (soft && zarr_read(s->z[3], (int64_t[3]){z0, 0, 0}, (int64_t[3]){nz, S[1], S[2]}, soft));
+        if (!bad) par(nz, lab_plane, &L);
     }
-    free(ink);
+    free(ink), free(soft);
     if (bad) { fprintf(stderr, "data: %s: read failed\n", s->id); return -1; }
     if (s->lab_hi[0] <= s->lab_lo[0]) { fprintf(stderr, "data: %s: no labelled voxels\n", s->id); return -1; }
     int64_t ext = 0;
@@ -386,6 +462,106 @@ static int stream(sample *s)
     return 0;
 }
 
+/* ---- a volume pair's tables (docs/DATA.md 9): the same per-block masses and evaluation tiles, from the pair's table arrays instead of a pass
+   over every voxel (a scroll at 9.6 um is 1.3e12 of them). A table array is the ct or the soft array itself (kt 0) or a level of the same
+   pyramid 2^kt times coarser, each of its voxels standing for 8^kt. Per 32^3 block: live = table CT > 0, material = table CT >= T_void, ink
+   mass = the sum of b / 255 over material (the two arrays on one grid) or over everything, capped at the material (different grids);
+   papyrus = material - ink, void = live - material. What the table does not resolve: the ring within R_void of material, which a window
+   ignores, is counted as void here, and a coarse CT voxel is one value for 8^kt. These masses set the class weights and the draw of
+   windows; the targets of a window are computed from the full-resolution arrays, exactly ---- */
+enum { TAB = 256 };   /* fine voxels per axis of one task: 8 blocks; (TAB >> kt)^3 table voxels are read at a time */
+typedef struct { sample *s; const tgrid *g; _Atomic uint8_t *flag; int64_t tn[3]; } tab_ctx;
+static void tab_tile(void *c_, int64_t i)
+{
+    const tab_ctx *c = c_;
+    sample *s = c->s;
+    const int64_t *S = s->S, t0[3] = {i / (c->tn[1] * c->tn[2]) * TAB, i / c->tn[2] % c->tn[1] * TAB, i % c->tn[2] * TAB}, *g0 = c->g->tlo, *g1 = c->g->thi;
+    const int nb = TAB / BS;
+    double (*acc)[3] = calloc((size_t)nb * nb * nb, sizeof *acc);   /* per block of the task, in fine voxels: live, material, ink mass */
+    uint8_t *v[2] = {nullptr, nullptr};
+    int64_t m[2];
+    for (int a = 0; a < 2; a++) {
+        m[a] = TAB >> s->kt[a];
+        v[a] = malloc((size_t)(m[a] * m[a] * m[a]));
+        if (a && s->test) continue;   /* a test sample has no training masses: its tiles need the CT only */
+        const int64_t lo[3] = {t0[0] >> s->kt[a], t0[1] >> s->kt[a], t0[2] >> s->kt[a]}, n[3] = {m[a], m[a], m[a]};
+        if (zarr_read(s->zt[a], lo, n, v[a])) { fprintf(stderr, "data: %s: read failed\n", s->id); exit(1); }
+    }
+    const int same = s->kt[0] == s->kt[1];
+    for (int a = 0; a < 2 && !s->test; a++) {   /* the whole volume: a training range is taken out of the blocks when the sample is opened (vol_zone) */
+        const int k = s->kt[a];
+        const double w = (double)((int64_t)1 << 3 * k);
+        for (int64_t z = 0; z < m[a]; z++) {
+            if (t0[0] + (z << k) >= S[0]) continue;
+            for (int64_t y = 0; y < m[a]; y++)
+                for (int64_t x = 0; x < m[a]; x++) {
+                    const size_t q = (size_t)((z * m[a] + y) * m[a] + x);
+                    double *o = acc[(((z << k) / BS) * nb + (y << k) / BS) * nb + (x << k) / BS];
+                    if (!a) o[0] += v[0][q] ? w : 0, o[1] += v[0][q] >= s->tvoid ? w : 0;
+                    else if (!same || v[0][q] >= s->tvoid) o[2] += w * v[1][q] * (1 / 255.0);
+                }
+        }
+    }
+    for (int64_t z = 0; z < m[0]; z++)   /* evaluation tiles: those with material in the evaluation zone */
+        for (int64_t y = 0; y < m[0]; y++)
+            for (int64_t x = 0; x < m[0]; x++) {
+                const int64_t f[3] = {t0[0] + (z << s->kt[0]), t0[1] + (y << s->kt[0]), t0[2] + (x << s->kt[0])};
+                if (v[0][(z * m[0] + y) * m[0] + x] < s->tvoid || f[0] < g0[0] || f[0] >= g1[0] || f[1] < g0[1] || f[1] >= g1[1] || f[2] < g0[2] || f[2] >= g1[2]) continue;
+                atomic_store_explicit(&c->flag[(((f[0] - g0[0]) / s->ec[0]) * c->g->nt[1] + (f[1] - g0[1]) / s->ec[1]) * c->g->nt[2] + (f[2] - g0[2]) / s->ec[2]], 1,
+                                      memory_order_relaxed);
+            }
+    for (int bz = 0; bz < nb; bz++)
+        for (int by = 0; by < nb; by++)
+            for (int bx = 0; bx < nb; bx++) {
+                const int64_t B[3] = {t0[0] / BS + bz, t0[1] / BS + by, t0[2] / BS + bx};
+                if (B[0] >= s->bn[0] || B[1] >= s->bn[1] || B[2] >= s->bn[2]) continue;
+                const double *a = acc[(bz * nb + by) * nb + bx], full = (double)BS * BS * BS, live = fmin(a[0], full), mat = fmin(a[1], live), ink = fmin(a[2], mat);
+                int32_t *o = s->bc[(B[0] * s->bn[1] + B[1]) * s->bn[2] + B[2]];
+                o[T_INK] = (int32_t)lrint(ink * SOFT_U), o[T_PAP] = (int32_t)lrint(mat * SOFT_U) - o[T_INK], o[T_VOID] = (int32_t)lrint((live - mat) * SOFT_U);
+            }
+    free(acc), free(v[0]), free(v[1]);
+}
+/* a volume pair's zones from the cfg's z range, and (training) the range taken out of the cached whole-volume block masses: each block
+   keeps the share of its z extent that lies outside the range. The table of a training pair therefore does not depend on the range, and
+   moving the held-out slab costs no new pass */
+static void vol_zone(sample *s, int cut)
+{
+    const int64_t *S = s->S;
+    for (int a = 0; a < 3; a++) s->lab_lo[a] = 0, s->lab_hi[a] = S[a];
+    s->ax = 0;
+    const int ranged = s->zr[1] > s->zr[0];
+    const int64_t r0 = ranged ? s->zr[0] : 0, r1 = ranged ? (s->zr[1] < S[0] ? s->zr[1] : S[0]) : S[0];
+    if (s->test) s->ex_lo = 0, s->ex_hi = S[0], s->hold_lo = r0, s->hold_hi = r1;     /* evaluated inside the range (all of it without one), never trained on */
+    else s->ex_lo = ranged ? r0 : 0, s->ex_hi = ranged ? r1 : 0, s->hold_lo = s->hold_hi = 0;   /* trained on outside the range */
+    if (!cut || s->test || s->ex_hi <= s->ex_lo) return;
+    for (int64_t bz = 0; bz < s->bn[0]; bz++) {
+        const int64_t a = bz * BS > s->ex_lo ? bz * BS : s->ex_lo, e = (bz + 1) * BS < s->ex_hi ? (bz + 1) * BS : s->ex_hi, in = e > a ? e - a : 0;
+        if (!in) continue;
+        for (int64_t i = bz * s->bn[1] * s->bn[2]; i < (bz + 1) * s->bn[1] * s->bn[2]; i++)
+            for (int k = 0; k < T_N; k++) s->bc[i][k] = (int32_t)((int64_t)s->bc[i][k] * (BS - in) / BS);
+    }
+}
+static int table(sample *s)
+{
+    const int64_t *S = s->S;
+    vol_zone(s, 0);
+    tgrid g;
+    tile_grid(s, &g);
+    _Atomic uint8_t *flag = calloc(g.nt[0] * g.nt[1] * g.nt[2] + 1, 1);
+    s->bc = calloc(s->bn[0] * s->bn[1] * s->bn[2], sizeof *s->bc);
+    tab_ctx c = {s, &g, flag, {(S[0] + TAB - 1) / TAB, (S[1] + TAB - 1) / TAB, (S[2] + TAB - 1) / TAB}};
+    par(c.tn[0] * c.tn[1] * c.tn[2], tab_tile, &c);
+    for (int64_t t = 0; t < g.nt[0] * g.nt[1] * g.nt[2]; t++) {
+        if (!flag[t]) continue;
+        s->to = realloc(s->to, (s->nto + 1) * sizeof *s->to);
+        const int64_t ti[3] = {t / (g.nt[1] * g.nt[2]), t / g.nt[2] % g.nt[1], t % g.nt[2]};
+        for (int a = 0; a < 3; a++) s->to[s->nto][a] = g.tlo[a] + ti[a] * s->ec[a];
+        s->nto++;
+    }
+    free(flag);
+    return 0;
+}
+
 /* the cache beside the sample ("X.zarr" -> "X.sampler", "X.test.sampler" when it is a test sample): keyed by the sample's attributes, the size and time of every file of its arrays,
    the hold-out mode, the evaluation crop and the cache format */
 static _Thread_local uint64_t dsig;
@@ -402,13 +578,15 @@ static uint64_t cache_key(const sample *s, const char *path)
 {
     char p[1100];
     uint64_t k = CACHE_V;
-    for (int a = 0; a < 3; a++) {
-        snprintf(p, sizeof p, "%s/%s", path, (const char *[]){"ct", "ink", "dep"}[a]);
-        dsig = 0, droot = strlen(path);
-        nftw(p, dsig_cb, 16, FTW_PHYS);
+    for (int a = 0; a < 6; a++) {   /* an array may be a link to another sample's (ultra xfer links ct and dep): the files it resolves to */
+        char rp[PATH_MAX];
+        snprintf(p, sizeof p, "%s/%s", path, (const char *[]){"ct", "ink", "dep", "soft", "ct_tab", "soft_tab"}[a]);
+        dsig = 0;
+        if (realpath(p, rp)) droot = strlen(rp), nftw(rp, dsig_cb, 16, FTW_PHYS);
         k = rng(&k) ^ dsig;
     }
-    const int64_t v[] = {s->crc, s->test, s->ec[0], s->ec[1], s->ec[2], s->tvoid, s->rvoid, s->band[0], s->band[1], BS, SPLIT_MODE};
+    const int64_t v[] = {s->crc, s->test, s->ec[0], s->ec[1], s->ec[2], s->tvoid, s->rvoid, s->band[0], s->band[1], BS, SPLIT_MODE, s->z[3] != nullptr, SOFT_U,
+                         s->vol, s->kt[0], s->kt[1], s->test ? s->zr[0] : 0, s->test ? s->zr[1] : 0};   /* a training pair's table is the whole volume's */
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) k = rng(&k) ^ (uint64_t)v[i];
     return k;
 }
@@ -478,9 +656,9 @@ static int cache_load(sample *s, const char *f, uint64_t key)
 
 /* ---- opening a sample ---- */
 static char *str(const json *j, const char *k) { const char *v = json_str(json_get(j, k), nullptr); return v ? strdup(v) : nullptr; }
-static int load(const char *path, int test, const int n[3], sample *s)
+static int load(const char *path, int test, const int64_t zr[2], const int n[3], sample *s)
 {
-    *s = (sample){.test = test};
+    *s = (sample){.test = test, .zr = {zr[0], zr[1]}};
     json *a = zarr_attrs(path);
     if (!a) { fprintf(stderr, "data: %s: no group attributes\n", path); return -1; }
     s->source = str(a, "source_url");
@@ -490,10 +668,16 @@ static int load(const char *path, int test, const int n[3], sample *s)
     s->rvoid = (int)json_num(json_get(a, "void_radius"), -1);
     s->air = json_num(json_get(a, "scan_air"), NAN), s->pap = json_num(json_get(a, "scan_papyrus"), NAN);
     s->noise = json_num(json_get(a, "scan_noise"), NAN), s->blur = json_num(json_get(a, "scan_blur"), NAN);
-    const json *b = json_get(a, "box_level0"), *bd = json_get(a, "band");
+    s->teacher = str(a, "soft_fine");
+    s->path = strdup(path), s->level = (int)json_num(json_get(a, "level"), 0);
+    s->vol = !strcmp(json_str(json_get(a, "targets"), ""), "volume");
+    const json *b = json_get(a, "box_level0"), *bd = json_get(a, "band"), *co = json_get(a, "ct_origin");
+    const int lk = co && co->n == 3;
+    for (int d = 0; d < 3 && lk; d++) s->co[d] = (int64_t)json_num(json_at(co, d), 0);
     const int hasbox = b && b->n == 3, hasband = bd && bd->n == 2;
     for (int i = 0; i < 6 && hasbox; i++) s->box[i] = json_num(json_at(json_at(b, i / 2), i % 2), 0);
     for (int i = 0; i < 2 && hasband; i++) s->band[i] = (int)json_num(json_at(bd, i), 0);
+    const int saw = attrs_saw(a);   /* the target or its teacher saw reserved data */
     json_free(a);
     if (s->source) {   /* the object is the path component before "/volumes/" */
         const char *v = strstr(s->source, "/volumes/");
@@ -505,12 +689,21 @@ static int load(const char *path, int test, const int n[3], sample *s)
     }
     char why[200];
     if (!s->source || !*s->source) { fprintf(stderr, "data: %s: refused, no \"source_url\" attribute (provenance is required)\n", path); return -1; }
-    if (data_guard(s->source, hasbox ? s->box : nullptr, why, sizeof why)) { fprintf(stderr, "data: %s: refused: %s\n", path, why); return -1; }
+    /* the reserved switch: REFUSE refuses; ALLOW takes it, and a training sample marks the run (an evaluation sample is only run on, which
+       the prize rule allows) */
+    if (data_reserved_hit(s->source, hasbox ? s->box : nullptr, why, sizeof why)) {
+        if (!data_reserved_allow()) { fprintf(stderr, "data: %s: refused: %s\n", path, why); return -1; }
+        if (!test) data_saw_mark(why);
+    }
+    if (saw) {
+        if (!data_reserved_allow()) { fprintf(stderr, "data: %s: refused: its attributes say saw_reserved (reserved refuse)\n", path); return -1; }
+        if (!test) data_saw_mark("a training sample's target or teacher saw reserved data");
+    }
     if (!esrf(s->source) && !dls(s->source)) {
         fprintf(stderr, "data: %s: refused, %s is neither an ESRF BM18 2025-2026 volume nor a resampled DLS fragment store\n", path, s->source);
         return -1;
     }
-    if (s->tvoid < 1 || s->rvoid < 0 || s->rvoid > 9 || !hasband || s->band[1] < s->band[0] ||
+    if (s->tvoid < 1 || s->rvoid < 0 || s->rvoid > 9 || (!s->vol && (!hasband || s->band[1] < s->band[0])) ||
         !fp_isfinite(s->air) || !fp_isfinite(s->pap) || !fp_isfinite(s->noise) || !fp_isfinite(s->blur) ||   /* NaN: the attribute is absent */
         s->pap <= s->air || s->noise < 0 || s->blur < 0) {
         fprintf(stderr, "data: %s: no void_below / void_radius / scan_* attributes (ultra target) or no band (ultra audit)\n", path);
@@ -525,35 +718,77 @@ static int load(const char *path, int test, const int n[3], sample *s)
     const int64_t rn = http_get(f, &raw);
     s->crc = rn < 0 ? 0 : (uint32_t)crc32(crc32(0, nullptr, 0), raw, (uInt)rn);
     if (rn >= 0) free(raw);
+    if (zr[1] > zr[0] && !s->vol) { fprintf(stderr, "data: %s: a z range in the cfg is for volume pairs (\"targets\": \"volume\") only\n", path); return -1; }
     for (int k = 0; k < 3; k++) {
+        if (s->vol && k) continue;   /* a volume pair has no ink and no dep: its targets are its soft array's */
         snprintf(f, sizeof f, "%s/%s", path, (const char *[]){"ct", "ink", "dep"}[k]);
         if (!(s->z[k] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
+    }
+    for (int k = 0; k < 3; k++) {   /* with ct_origin the box is ink's and ct holds it at the origin */
+        if (s->vol && k) continue;
         for (int d = 0; d < 3; d++) {
-            if (!k) s->S[d] = zarr_shape(s->z[0])[d];
-            if (zarr_shape(s->z[k])[d] != s->S[d]) { fprintf(stderr, "data: %s: array shapes differ\n", path); return -1; }
+            if (!k) s->S[d] = zarr_shape(s->z[lk && !s->vol ? 1 : 0])[d];
+            const int64_t e = zarr_shape(s->z[k])[d];
+            if (lk && !k ? s->co[d] < 0 || s->co[d] + s->S[d] > e : e != s->S[d]) { fprintf(stderr, "data: %s: array shapes differ\n", path); return -1; }
         }
+    }
+    /* soft targets (ultra xfer, docs/DATA.md 7) are optional: read when the group has an array "soft". The guard above has already passed on
+       the group's source and box, which is all it looks at: a soft sample is refused exactly where a hard one is */
+    for (int v3 = 0; v3 < 2 && !s->z[3]; v3++) {
+        snprintf(f, sizeof f, "%s/soft/%s", path, v3 ? "zarr.json" : ".zarray");
+        const int64_t mn = http_get(f, &raw);
+        if (mn < 0) continue;
+        free(raw);
+        snprintf(f, sizeof f, "%s/soft", path);
+        if (!(s->z[3] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
+        for (int d = 0; d < 3; d++) if (zarr_shape(s->z[3])[d] != s->S[d]) { fprintf(stderr, "data: %s: array shapes differ\n", path); return -1; }
     }
     /* the inference crop (NETSPEC 5: 2.5 mm, the largest multiple of 8 voxels within it: 288 at 8.64 um, 264 at 9.362 um) on a window padded to
        a multiple of 32; tests with a smaller training window use that */
     const int crop = 8 * (int)floor(2500 / (8 * s->voxel_um)), side = (crop + 31) / 32 * 32;
     for (int a = 0; a < 3; a++) s->ec[a] = side <= n[a] ? crop : n[a], s->en[a] = side <= n[a] ? side : n[a];
     for (int a = 0; a < 3; a++) s->bn[a] = (s->S[a] + BS - 1) / BS;
+    if (s->vol) {
+        if (!s->z[3]) { fprintf(stderr, "data: %s: a volume pair needs an array soft\n", path); return -1; }
+        for (int a = 0; a < 2; a++) {   /* the table arrays: ct_tab / soft_tab if the group has them, else the arrays themselves */
+            snprintf(f, sizeof f, "%s/%s/zarr.json", path, a ? "soft_tab" : "ct_tab");
+            int64_t mn = http_get(f, &raw);
+            if (mn < 0) snprintf(f, sizeof f, "%s/%s/.zarray", path, a ? "soft_tab" : "ct_tab"), mn = http_get(f, &raw);
+            if (mn >= 0) free(raw);
+            snprintf(f, sizeof f, "%s/%s", path, a ? (mn < 0 ? "soft" : "soft_tab") : (mn < 0 ? "ct" : "ct_tab"));
+            if (!(s->zt[a] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
+            for (s->kt[a] = 0; s->kt[a] < 4; s->kt[a]++) {   /* 2^kt times coarser, the last plane rounded up or down */
+                int ok = 1;
+                for (int d = 0; d < 3; d++) { const int64_t t = zarr_shape(s->zt[a])[d]; ok &= t == s->S[d] >> s->kt[a] || t == (s->S[d] + ((int64_t)1 << s->kt[a]) - 1) >> s->kt[a]; }
+                if (ok) break;
+            }
+            if (s->kt[a] == 4) { fprintf(stderr, "data: %s: %s is not the array's grid nor 2, 4 or 8 times coarser\n", path, f); return -1; }
+        }
+    }
     cache_name(path, s->test, f, sizeof f);
     const uint64_t key = cache_key(s, path);
-    if (!cache_load(s, f, key)) return 0;
-    const double t0 = now();
-    if (stream(s)) return -1;
     const int64_t nb = s->bn[0] * s->bn[1] * s->bn[2];
-    for (int64_t i = 0; i < nb; i++) for (int k = 0; k < T_N; k++) s->cnt[k] += s->bc[i][k];
-    fprintf(stderr, "data: %s: streaming pass %.1f s, cached in %s\n", s->id, now() - t0, f);
-    cache_save(s, f, key);
+    const int cached = !cache_load(s, f, key);
+    if (cached && !s->vol) return 0;
+    const double t0 = now();
+    if (!cached) {
+        if (s->vol ? table(s) : stream(s)) return -1;
+        fprintf(stderr, "data: %s: %s %.1f s, cached in %s\n", s->id, s->vol ? "table pass" : "streaming pass", now() - t0, f);
+        if (s->vol) cache_save(s, f, key);   /* before the range is taken out */
+    }
+    if (s->vol) vol_zone(s, 1);
+    int64_t u[T_N] = {};
+    for (int64_t i = 0; i < nb; i++) for (int k = 0; k < T_N; k++) u[k] += s->bc[i][k];
+    for (int k = 0; k < T_N; k++) s->cnt[k] = (double)(u[k] / SOFT_U) + (double)(u[k] % SOFT_U) / SOFT_U;   /* voxels; whole numbers stay exact */
+    if (!s->vol) cache_save(s, f, key);
     return 0;
 }
 
 static void sfree(sample *s)
 {
-    for (int k = 0; k < 3; k++) zarr_close(s->z[k]);
-    free(s->object), free(s->source), free(s->bc), free(s->to);
+    for (int k = 0; k < 4; k++) if (s->z[k]) zarr_close(s->z[k]);
+    for (int k = 0; k < 2; k++) if (s->zt[k]) zarr_close(s->zt[k]);
+    free(s->object), free(s->source), free(s->path), free(s->teacher), free(s->bc), free(s->to);
 }
 void data_close(data *d)
 {
@@ -572,7 +807,7 @@ data *data_open(const cfg *c, const int n[3])
     memcpy(d->n, n, sizeof d->n);
     d->s = calloc(c->nsamples ? c->nsamples : 1, sizeof *d->s);
     for (int i = 0; i < c->nsamples; i++) {
-        const int r = load(c->samples[i].path, c->samples[i].test, n, &d->s[d->ns]);
+        const int r = load(c->samples[i].path, c->samples[i].test, (int64_t[2]){c->samples[i].z0, c->samples[i].z1}, n, &d->s[d->ns]);
         d->ns++;
         if (r) { data_close(d); return nullptr; }
         for (int k = 0; k < T_N; k++) d->cnt[k] += d->s[i].cnt[k];
@@ -586,7 +821,7 @@ data *data_open(const cfg *c, const int n[3])
     double acc = 0;
     for (int i = 0; i < d->ns; i++)
         for (int64_t b = 0; b < d->s[i].bn[0] * d->s[i].bn[1] * d->s[i].bn[2]; b++) {
-            for (int k = T_VOID; k <= T_MAT; k++) acc += d->cw[k] * d->s[i].bc[b][k];
+            for (int k = T_VOID; k <= T_MAT; k++) acc += d->cw[k] * d->s[i].bc[b][k] * (1.0 / SOFT_U);
             d->cum[d->s[i].b0 + b] = acc;
         }
     if (!(acc > 0)) { fprintf(stderr, "data: no supervised voxels in the training zones\n"); data_close(d); return nullptr; }
@@ -595,6 +830,10 @@ data *data_open(const cfg *c, const int n[3])
             d->ev = realloc(d->ev, (d->ne + 1) * sizeof *d->ev);
             d->ev[d->ne].s = i, memcpy(d->ev[d->ne++].o, d->s[i].to[t], sizeof d->ev->o);
         }
+    if (c->eval_tiles > 0 && d->ne > c->eval_tiles) {   /* the cfg's cap: tiles at even steps through the list (a scroll's held-out slab has thousands) */
+        for (int i = 0; i < c->eval_tiles; i++) d->ev[i] = d->ev[(int64_t)i * d->ne / c->eval_tiles];
+        d->ne = c->eval_tiles;
+    }
     return d;
 }
 const double *data_class_weight(const data *d) { return d->cw; }
@@ -603,17 +842,19 @@ int data_neval(const data *d) { return d->ne; }
 
 char *data_manifest(const data *d)
 {
-    char *out = malloc(4096 * (d->ns + 2));
+    char *out = malloc(4096 * (2 * d->ns + 2));
     size_t len = 0;
     for (int i = 0; i < d->ns; i++) {
         const sample *s = &d->s[i];
         char split[160];
-        if (s->test) snprintf(split, sizeof split, "test (whole sample)");
+        if (s->vol && s->zr[1] > s->zr[0]) snprintf(split, sizeof split, "%s z %ld:%ld", s->test ? "test, only" : "train, all but", (long)s->zr[0], (long)s->zr[1]);
+        else if (s->test) snprintf(split, sizeof split, "test (whole sample)");
         else snprintf(split, sizeof split, "train (whole labelled extent)");
         len += snprintf(out + len, 4096, "sample\t%s\t%08x\t%s\t%s\t%.2000s\t%g\t%.0f:%.0f %.0f:%.0f %.0f:%.0f\t%g\n"
                         "target\t%s\tt_void %d\tr_void %d\tband %d %d\tair %g\tpapyrus %g\tnoise %g\tblur %g\n",
                         s->id, s->crc, split, s->object ? s->object : "?", s->source, s->voxel_um, s->box[0], s->box[1], s->box[2], s->box[3], s->box[4],
                         s->box[5], s->mm2, s->id, s->tvoid, s->rvoid, s->band[0], s->band[1], s->air, s->pap, s->noise, s->blur);
+        if (s->z[3]) len += snprintf(out + len, 4096, "soft\t%s\t%.3000s\n", s->id, s->teacher ? s->teacher : "?");   /* the teacher's volume, as ultra xfer recorded it */
     }
     len += snprintf(out + len, 4096, "class_weight %.6g %.6g %.6g %.6g\nwindow %d %d %d\naugment", d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK], d->cw[T_MAT],
                     d->n[0], d->n[1], d->n[2]);
@@ -628,11 +869,13 @@ static const int perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 
 
 /* output window n (output axis a reads source axis perms[perm][a], reversed if bit a of flip) of the box b (read at the source box at o of
    the output extent lim <= n): ct and kind, zero (mask) outside the sample and at output positions >= lim; kinds only inside (inside = 1) or
-   only outside (0) the zone [zlo, zhi) along the sample's axis, T_OUT elsewhere; ext: ink / dep too (128 / 0 outside the zone) */
+   only outside (0) the zone [zlo, zhi) along the sample's axis, T_OUT elsewhere; soft targets with the kinds (0 where the kind is T_OUT);
+   ext: ink / dep too (128 / 0 outside the zone) */
 static void gather(const sample *s, const box *b, const int n[3], const int lim[3], int perm, int flip, int64_t zlo, int64_t zhi, int inside, int ext, win *w)
 {
     const size_t V = (size_t)n[0] * n[1] * n[2];
-    w->ct = calloc(V, 1), w->kind = calloc(V, 1);
+    w->ct = calloc(V, 1), w->kind = calloc(V, 1), w->soft = b->soft ? calloc(V, 1) : nullptr;
+    ext = ext && b->ink && b->dep;   /* a volume pair has neither */
     if (ext) w->ink = malloc(V), memset(w->ink, LABEL_UNK, V), w->dep = calloc(V, 1);
     memcpy(w->n, n, sizeof w->n);
     const int *P = perms[perm];
@@ -656,6 +899,7 @@ static void gather(const sample *s, const box *b, const int n[3], const int lim[
                 w->ct[ob + i2] = b->ct[sv];
                 if (!rz || (za == 2 && (c2 >= zlo && c2 < zhi) != inside)) { w->kind[ob + i2] = T_OUT; continue; }
                 w->kind[ob + i2] = b->kind[sv];
+                if (b->soft) w->soft[ob + i2] = b->soft[sv];
                 if (ext) w->ink[ob + i2] = b->ink[sv], w->dep[ob + i2] = b->dep[sv];
             }
         }
@@ -673,7 +917,9 @@ static void cut(const sample *s, const int64_t o[3], const int n[3], const int l
 
 /* training window i: sample and block by weight mass, the window placed uniformly around the block, one of the 48 cube symmetries; za: the
    output axis that reads the sample's z */
-static uint64_t draw(const data *d, uint64_t i, win *w, int *za)
+/* training window i's place: sample, origin in sample voxels (extent d->n permuted by perm), symmetry, and the stream after them */
+typedef struct { int si, perm, flip, m[3]; int64_t o[3]; uint64_t r; } place;
+static void pick(const data *d, uint64_t i, place *p)
 {
     uint64_t r = d->c->seed * 0x9e3779b97f4a7c15ull ^ i * 0xd6e8feb86659fd93ull;
     r = rng(&r) ^ i;
@@ -684,15 +930,32 @@ static uint64_t draw(const data *d, uint64_t i, win *w, int *za)
     while (d->s[si].b0 > lo) si--;
     const sample *s = &d->s[si];
     const int64_t b = lo - s->b0, bp[3] = {b / (s->bn[1] * s->bn[2]) * BS, b / s->bn[2] % s->bn[1] * BS, b % s->bn[2] * BS};
-    const int perm = (int)(rng(&r) % 6), flip = (int)(rng(&r) % 8);
-    int m[3];
-    int64_t o[3];
-    for (int a = 0; a < 3; a++) m[perms[perm][a]] = d->n[a];
-    for (int a = 0; a < 3; a++) o[a] = bp[a] + BS - m[a] + (int64_t)(rng(&r) % (uint64_t)(m[a] - BS + 1));
-    for (int a = 0; a < 3; a++) if (!perms[perm][a]) *za = a;
-    *w = (win){.sample = si};
-    cut(s, o, d->n, d->n, perm, flip, s->ex_lo, s->ex_hi, 0, 0, w);
-    return r;
+    p->si = si, p->perm = (int)(rng(&r) % 6), p->flip = (int)(rng(&r) % 8);
+    for (int a = 0; a < 3; a++) p->m[perms[p->perm][a]] = d->n[a];
+    for (int a = 0; a < 3; a++) p->o[a] = bp[a] + BS - p->m[a] + (int64_t)(rng(&r) % (uint64_t)(p->m[a] - BS + 1));
+    p->r = r;
+}
+static uint64_t draw(const data *d, uint64_t i, win *w, int *za)
+{
+    place p;
+    pick(d, i, &p);
+    for (int a = 0; a < 3; a++) if (!perms[p.perm][a]) *za = a;
+    *w = (win){.sample = p.si};
+    cut(&d->s[p.si], p.o, d->n, d->n, p.perm, p.flip, d->s[p.si].ex_lo, d->s[p.si].ex_hi, 0, 0, w);
+    return p.r;
+}
+void data_desc(const data *d, uint64_t i, wdesc *w)
+{
+    place p;
+    pick(d, i, &p);
+    const sample *s = &d->s[p.si];
+    *w = (wdesc){.level = s->vol ? s->level : 0, .tgt_level = s->vol ? s->level : 0, .kind = s->vol ? WK_INK : WK_SAMPLE};
+    snprintf(w->ct, sizeof w->ct, "%s", s->vol ? s->source : s->path);
+    if (s->vol && s->teacher) snprintf(w->tgt, sizeof w->tgt, "%s", s->teacher);
+    for (int a = 0; a < 3; a++) {   /* a pair's array is a whole level (box_level0 from 0); a sample's box is in its own voxels */
+        const int64_t b0 = s->vol ? (int64_t)s->box[2 * a] >> s->level : 0;
+        w->box[2 * a] = b0 + p.o[a], w->box[2 * a + 1] = b0 + p.o[a] + p.m[a];
+    }
 }
 
 /* ---- intensity augmentation of a training window's ct (NETSPEC 6: ranges measured by ultra norm), deterministic from the window's stream ----
@@ -779,21 +1042,35 @@ static void aug_apply(const sample *s, const augp *p, uint8_t *ct, const int n[3
     free(v);
 }
 
+/* The window's class sets and weights from its kinds, each voxel by its own hash of (r, v): the class weight of the kind dithered to an
+   integer (unbiased), and before that, on a voxel with a soft target b, the kind itself drawn: ink with probability p = (b - 1) / SOFT_U,
+   else papyrus. The loss is linear in the target, so the expected loss and gradient of the draw are those of the weighted soft cross-entropy
+   cw_ink p (-log q_ink) + cw_papyrus (1 - p) (-log q_papyrus), and the loss kernel and the window format stay as they are (docs/DATA.md 7,
+   "Soft targets in the loader"). The two draws are the first and second value of the voxel's stream: independent, and a window without soft
+   targets is what it was before they existed. kind and set may be the same array. */
+void data_targets(const double *cwd, uint64_t r, size_t V, const uint8_t *kind, const uint8_t *soft, uint8_t *set, uint8_t *wt)
+{
+    float cw[T_N];
+    for (int k = 0; k < T_N; k++) cw[k] = (float)cwd[k];
+    for (size_t v = 0; v < V; v++) {
+        int k = kind[v];
+        uint64_t h = r ^ v * 0x9e3779b97f4a7c15ull;
+        const float u = (float)(rng(&h) >> 40) * 0x1p-24f;
+        if (soft && soft[v]) k = (rng(&h) >> 40) * SOFT_U < (uint64_t)(soft[v] - 1) << 24 ? T_INK : T_PAP;   /* integers: p = 0 never, p = 1 always */
+        const float x = floorf(cw[k] + u);
+        wt[v] = (uint8_t)(x > 255 ? 255 : x);
+        set[v] = SETS[k];
+    }
+}
+
 void data_window(const data *d, uint64_t i, win *w)
 {
     int za;
     uint64_t r = draw(d, i, w, &za);
     const size_t V = (size_t)w->n[0] * w->n[1] * w->n[2];
     w->set = w->kind, w->kind = nullptr, w->wt = malloc(V);
-    float cw[T_N];
-    for (int k = 0; k < T_N; k++) cw[k] = (float)d->cw[k];
-    for (size_t v = 0; v < V; v++) {   /* weight: the class weight dithered to an integer, unbiased */
-        const int k = w->set[v];
-        uint64_t h = r ^ v * 0x9e3779b97f4a7c15ull;
-        const float x = floorf(cw[k] + (float)(rng(&h) >> 40) * 0x1p-24f);
-        w->wt[v] = (uint8_t)(x > 255 ? 255 : x);
-        w->set[v] = SETS[k];
-    }
+    data_targets(d->cw, r, V, w->set, w->soft, w->set, w->wt);
+    free(w->soft), w->soft = nullptr;   /* it is in the sets now */
     augp p;
     aug_draw(&d->s[w->sample], r, &p);
     aug_apply(&d->s[w->sample], &p, w->ct, w->n, za);
@@ -904,6 +1181,12 @@ static int cmd_windows(int argc, char **argv)
         const size_t V = (size_t)side * side * side;
         for (size_t v = 0; v < V; v++) {
             const int k = w.kind[v], cl = !w.ct[v] ? MASK : k == T_OUT ? OUT : k == T_VOID ? VOID : k == T_IGN ? NEAR : k == T_MAT ? MAT : k == T_PAP ? PAP : INK;
+            if (w.soft && w.soft[v]) {   /* a soft target: its shares of ink and papyrus */
+                const double pi = (w.soft[v] - 1) / (double)SOFT_U;
+                f[w.sample][INK] += pi, f[w.sample][PAP] += 1 - pi;
+                wm[w.sample][INK] += pi * d->cw[T_INK], wm[w.sample][PAP] += (1 - pi) * d->cw[T_PAP];
+                continue;
+            }
             f[w.sample][cl]++;
             wm[w.sample][cl] += d->cw[k];
         }
@@ -929,6 +1212,64 @@ usage:
 }
 ULTRA_CMD(windows, cmd_windows, "windows --cfg FILE [--count N] [--side S]: class weights and the make-up of training windows per sample");
 
+/* ---- ultra pairstat: where a volume pair's teacher puts its ink, by the kinds the CT gives (docs/DATA.md 9) ---- */
+static int cmd_pairstat(int argc, char **argv)
+{
+    const char *path = nullptr;
+    int count = 16, side = 256;
+    uint64_t seed = 1;
+    for (int i = 1; i < argc; i += 2) {
+        if (i + 1 >= argc) goto usage;
+        if (!strcmp(argv[i], "--pair")) path = argv[i + 1];
+        else if (!strcmp(argv[i], "--count")) count = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--side")) side = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], nullptr, 10);
+        else goto usage;
+    }
+    if (!path || count < 1 || side < 32 || side % 32) goto usage;
+    char t[4200];
+    snprintf(t, sizeof t, "sample %s train\nseed %llu\n", path, (unsigned long long)seed);
+    cfg *c = cfg_parse(t);
+    data *d = c ? data_open(c, (int[3]){side, side, side}) : nullptr;
+    if (!d) return 1;
+    const sample *s = &d->s[0];
+    if (!s->vol) { fprintf(stderr, "pairstat: %s is not a volume pair\n", path); return 1; }
+    enum { MASK, VOID, RING, MAT, NC };
+    double n[NC] = {}, nz[NC] = {}, hi[NC] = {}, mass[NC] = {}, tm = 0;
+    const size_t V = (size_t)side * side * side;
+    uint8_t *raw = malloc(V);
+    for (int i = 0; i < count; i++) {   /* boxes as training windows are drawn (by block mass), unrotated */
+        uint64_t r = seed * 0x9e3779b97f4a7c15ull ^ (uint64_t)i * 0xd6e8feb86659fd93ull;
+        const double u = unif(&r) * d->cum[d->nb - 1];
+        int64_t lo = 0, hb = d->nb - 1;
+        while (lo < hb) { const int64_t m = (lo + hb) / 2; if (d->cum[m] > u) hb = m; else lo = m + 1; }
+        const int64_t o[3] = {lo / (s->bn[1] * s->bn[2]) * BS + BS / 2 - side / 2, lo / s->bn[2] % s->bn[1] * BS + BS / 2 - side / 2, lo % s->bn[2] * BS + BS / 2 - side / 2},
+                      m[3] = {side, side, side};
+        box b;
+        box_read(s, o, m, &b);
+        if (zarr_read(s->z[3], o, m, raw)) return 1;
+        for (size_t v = 0; v < V; v++) {
+            const int k = b.kind[v], cl = !b.ct[v] ? MASK : k == T_VOID ? VOID : k == T_IGN ? RING : MAT;
+            n[cl]++, nz[cl] += raw[v] > 0, hi[cl] += raw[v] >= 128, mass[cl] += raw[v] / 255.0, tm += raw[v] / 255.0;
+        }
+        box_free(&b);
+    }
+    printf("%d boxes of %d^3 drawn as training windows are (T_void %d, R_void %d):\n%-34s %14s %9s %12s %12s %12s\n", count, side, s->tvoid, s->rvoid, "kind by the CT", "voxels", "share",
+           "teacher > 0", "teacher>=.5", "of its mass");
+    const char *nm[NC] = {"mask (CT 0)", "void (CT < T_void, far)", "ring (CT < T_void, near material)", "material (CT >= T_void)"};
+    for (int k = 0; k < NC; k++)
+        printf("%-34s %14.0f %8.3f%% %11.4f%% %11.4f%% %11.3f%%\n", nm[k], n[k], 100 * n[k] / ((double)V * count), n[k] ? 100 * nz[k] / n[k] : 0, n[k] ? 100 * hi[k] / n[k] : 0,
+               tm > 0 ? 100 * mass[k] / tm : 0);
+    free(raw);
+    data_close(d);
+    cfg_free(c);
+    return 0;
+usage:
+    fprintf(stderr, "usage: ultra pairstat --pair GROUP.zarr [--count 16] [--side 256] [--seed 1]\n");
+    return 2;
+}
+ULTRA_CMD(pairstat, cmd_pairstat, "pairstat --pair GROUP.zarr [--count N] [--side S]: a volume pair's teacher mass by the kinds its CT gives");
+
 /* ---------------- tests ---------------- */
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 
@@ -948,12 +1289,19 @@ static uint8_t sct(int z, int y, int x)
     uint64_t h = (((uint64_t)z * SY + y) * SX + x) * 0x9e3779b97f4a7c15ull;
     return z >= 56 ? 0 : (uint8_t)((d >= 0 && d < 8 ? 150 : 20) + (int)(rng(&h) % 11) - 5 + (lab && sink(y, x) && d >= 1 && d <= 3) * 40);
 }
-int data_synth(const char *dir, const char *source, int zoff)
+/* the soft fixture's target byte: wherever ink / dep are written (as ultra xfer writes it wherever dep != 0, in and out of the band), every
+   value 1..255, and 0 (no target: the hard label stands) on every 16th column */
+static uint8_t ssoft(int z, int y, int x)
+{
+    const int d = z - sface(x), lab = y >= 4 && y < 60 && d >= -8 && d < 24;
+    return !lab || x % 16 == 15 ? 0 : (uint8_t)(1 + (x * 37 + y * 11 + z * 5) % 255);
+}
+static int synth(const char *dir, const char *source, int zoff, int soft)
 {
     const int64_t shape[3] = {SZ, SY, SX};
     const int chunk[3] = {32, 32, 64};
     const size_t V = (size_t)SZ * SY * SX;
-    uint8_t *a[3] = {malloc(V), malloc(V), malloc(V)};
+    uint8_t *a[4] = {malloc(V), malloc(V), malloc(V), malloc(V)};
     for (int z = 0; z < SZ; z++)
         for (int y = 0; y < SY; y++)
             for (int x = 0; x < SX; x++) {
@@ -962,20 +1310,65 @@ int data_synth(const char *dir, const char *source, int zoff)
                 a[0][v] = sct(z, y, x);
                 a[1][v] = !lab ? LABEL_UNK : sink(y, x) ? LABEL_INK : LABEL_NO;
                 a[2][v] = lab ? (uint8_t)(LABEL_DEP0 + 4 * d) : 0;
+                a[3][v] = ssoft(z, y, x);
             }
-    char attrs[800], p[1100];
+    char attrs[900], p[1100];
     snprintf(attrs, sizeof attrs, "{\"source_url\":\"%s\",\"voxel_size_um\":8.64,\"labelled_mm2\":0.5,\"void_below\":80,\"void_radius\":2,\"band\":[1,3],"
-             "\"scan_air\":20,\"scan_papyrus\":150,\"scan_noise\":3.2,\"scan_blur\":0.5,\"box_level0\":[[%d,%d],[0,%d],[0,%d]]}", source, zoff, zoff + SZ, SY, SX);
+             "\"scan_air\":20,\"scan_papyrus\":150,\"scan_noise\":3.2,\"scan_blur\":0.5,\"box_level0\":[[%d,%d],[0,%d],[0,%d]]%s}", source, zoff, zoff + SZ, SY, SX,
+             soft ? ",\"soft_fine\":\"teacher/ink-2.215um.zarr/0\"" : "");
     int bad = zarr_group_create(dir, 0, attrs);
-    for (int k = 0; k < 3 && !bad; k++) {
-        snprintf(p, sizeof p, "%s/%s", dir, (const char *[]){"ct", "ink", "dep"}[k]);
+    for (int k = 0; k < 3 + soft && !bad; k++) {
+        snprintf(p, sizeof p, "%s/%s", dir, (const char *[]){"ct", "ink", "dep", "soft"}[k]);
         zarr *z = zarr_create(p, 0, shape, chunk, 1, 0, nullptr);
         bad |= !z || zarr_write(z, (int64_t[3]){0, 0, 0}, shape, a[k]);
         zarr_close(z);
     }
-    for (int k = 0; k < 3; k++) free(a[k]);
+    for (int k = 0; k < 4; k++) free(a[k]);
     return bad ? -1 : 0;
 }
+/* the pair fixture's teacher byte (p = b / 255): strong on the planted ink, a faint speckle through the sheet, and some of it in the air above
+   the face, where it must not become a target */
+static uint8_t vsoft(int z, int y, int x)
+{
+    const int d = z - sface(x);
+    if (z >= 56) return 0;
+    if (d == -5) return x % 16 == 0 ? 100 : 0;
+    if (d < 0 || d >= 8) return 0;
+    return sink(y, x) && d >= 1 && d <= 3 ? (uint8_t)(200 + x % 50) : (x * 7 + y) % 23 == 0 ? 30 : 0;
+}
+/* a volume pair of the planted sample: ct and soft (vsoft), no ink, no dep, no band; tab: also ct_tab and soft_tab, the 2x means */
+int data_synth_pair(const char *dir, const char *source, int zoff, int tab)
+{
+    const int64_t shape[3] = {SZ, SY, SX}, half[3] = {SZ / 2, SY / 2, SX / 2};
+    const int chunk[3] = {32, 32, 64};
+    const size_t V = (size_t)SZ * SY * SX;
+    uint8_t *a[4] = {malloc(V), malloc(V), calloc(V / 8, 1), calloc(V / 8, 1)};
+    for (int z = 0; z < SZ; z++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SX; x++) a[0][((size_t)z * SY + y) * SX + x] = sct(z, y, x), a[1][((size_t)z * SY + y) * SX + x] = vsoft(z, y, x);
+    for (int k = 0; k < 2; k++)
+        for (int z = 0; z < SZ / 2; z++)
+            for (int y = 0; y < SY / 2; y++)
+                for (int x = 0; x < SX / 2; x++) {
+                    int t = 4;
+                    for (int c = 0; c < 8; c++) t += a[k][((size_t)(2 * z + (c >> 2)) * SY + 2 * y + (c >> 1 & 1)) * SX + 2 * x + (c & 1)];
+                    a[2 + k][((size_t)z * (SY / 2) + y) * (SX / 2) + x] = (uint8_t)(t / 8);
+                }
+    char attrs[900], p[1100];
+    snprintf(attrs, sizeof attrs, "{\"source_url\":\"%s\",\"voxel_size_um\":9.6,\"targets\":\"volume\",\"void_below\":80,\"void_radius\":2,\"scan_air\":20,\"scan_papyrus\":150,"
+             "\"scan_noise\":3.2,\"scan_blur\":0.5,\"box_level0\":[[%d,%d],[0,%d],[0,%d]],\"soft_fine\":\"teacher/ink3d.zarr/2\"}", source, zoff, zoff + SZ, SY, SX);
+    int bad = zarr_group_create(dir, 0, attrs);
+    for (int k = 0; k < (tab ? 4 : 2) && !bad; k++) {
+        snprintf(p, sizeof p, "%s/%s", dir, (const char *[]){"ct", "soft", "ct_tab", "soft_tab"}[k]);
+        zarr *z = zarr_create(p, 0, k < 2 ? shape : half, chunk, 1, 0, nullptr);
+        bad |= !z || zarr_write(z, (int64_t[3]){0, 0, 0}, k < 2 ? shape : half, a[k]);
+        zarr_close(z);
+    }
+    for (int k = 0; k < 4; k++) free(a[k]);
+    return bad ? -1 : 0;
+}
+int data_synth(const char *dir, const char *source, int zoff) { return synth(dir, source, zoff, 0); }
+int data_synth_soft(const char *dir, const char *source, int zoff) { return synth(dir, source, zoff, 1); }
 
 static cfg *tcfg(const char *dir, const char *extra)
 {
@@ -1362,6 +1755,12 @@ static int test_guard(void)
     CHECK(!data_guard("PHerc1203 2.4um 20260319130212", (double[6]){0, 10092, 0, 1, 0, 1}, why, sizeof why));
     CHECK(!data_guard("PHerc0343P/volumes/20250521134555", bad, why, sizeof why));
     CHECK(!data_guard("PHerc01255", bad, why, sizeof why) && !data_guard("PHerc0841/20250821151531", bad, why, sizeof why));
+    /* a prize scroll's scan that is not a listed volume is refused whatever its box (its z is on another grid); the listed ones keep their limits */
+    CHECK(data_guard("PHerc0125/volumes/20260101120000-2.400um", (double[6]){0, 10, 0, 10, 0, 10}, why, sizeof why) && strstr(why, "another grid"));
+    CHECK(data_guard("https://x/PHerc1203/volumes/20251231000000-4.8um/", (double[6]){0, 1, 0, 1, 0, 1}, why, sizeof why));
+    CHECK(data_guard("PHerc0800 overview", (double[6]){0, 1, 0, 1, 0, 1}, why, sizeof why));
+    CHECK(!data_guard("PHerc1203/volumes/20250820131727-9.362um", (double[6]){0, 12652, 0, 1, 0, 1}, why, sizeof why));
+    CHECK(!data_guard("PHerc1203/volumes/20260319130212-2.403um", (double[6]){0, 10092, 0, 1, 0, 1}, why, sizeof why));
     CHECK(esrf("https://x/PHerc0500P2/volumes/20250820143440-9.362um-1.2m-113keV-masked.zarr/0") && esrf(SRC));
     CHECK(dls("/s/ct/PHercParis2Fr47/volumes/dls-54keV-8.640um.zarr/0") && dls("PHerc51Cr4Fr8/volumes/dls-53keV-3.240um.zarr") && !dls("PHerc0172/volumes/dls-x") &&
           !dls("XPHercParis2Fr47/volumes/dls-x") && !dls("PHercParis2Fr47/volumes/54keV_3.24um.zarr") && !dls(SRC));
@@ -1383,6 +1782,464 @@ static int test_guard(void)
     return 0;
 }
 ULTRA_TEST(guard);
+
+/* soft targets (docs/DATA.md 7, "Soft targets in the loader"): the fixture's soft array through the loader. The target byte survives exactly
+   on band voxels of live CT and nowhere else; kinds are today's everywhere; counts are masses (p to ink, 1 - p to papyrus) and the class
+   weights their inverse frequency; in training windows a soft voxel is {ink} in the share p of its draws and {papyrus} in the rest, weighted
+   by the class it drew, and every other voxel is what its kind says; a test sample's windows carry the bytes beside the hard kinds */
+static int test_soft(void)
+{
+    syn_rm();
+    CHECK(!data_synth_soft(SYN, SRC, 0));
+    cfg *c = tcfg(SYN, "");
+    data *d = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d && d->ns == 1 && d->s[0].z[3]);
+    const sample *s = &d->s[0];
+    static uint8_t K[SZ][SY][SX], E[SZ][SY][SX];   /* brute force: the hard kind; the soft byte that counts */
+    double cnt[T_N] = {}, mn = DBL_MAX;
+    int64_t nsoft = 0, nhard = 0, bad = 0;
+    for (int z = 0; z < SZ; z++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SX; x++) {
+                const int k = K[z][y][x] = (uint8_t)brute_kind(z, y, x), dd = z - sface(x);
+                const int e = E[z][y][x] = sct(z, y, x) && dd >= 1 && dd <= 3 ? ssoft(z, y, x) : 0;
+                if (e) cnt[T_INK] += (e - 1) / 254.0, cnt[T_PAP] += (255 - e) / 254.0, nsoft++;
+                else cnt[k]++, nhard += k == T_INK || k == T_PAP;
+            }
+    box b;
+    box_read(s, (int64_t[3]){0, 0, 0}, (int64_t[3]){SZ, SY, SX}, &b);
+    CHECK(b.soft);
+    for (size_t v = 0; v < (size_t)SZ * SY * SX; v++) bad += b.kind[v] != (&K[0][0][0])[v] || b.soft[v] != (&E[0][0][0])[v];
+    box_free(&b);
+    CHECK(!bad && nsoft > 10000 && nhard > 500);   /* every 16th column of the band keeps its hard label */
+    for (int k = T_VOID; k <= T_MAT; k++) {
+        CHECK(fabs(d->cnt[k] - cnt[k]) < 1e-6 * cnt[k] + 1e-9);
+        mn = cnt[k] < mn ? cnt[k] : mn;
+    }
+    CHECK(fabs(d->cnt[T_INK] - round(d->cnt[T_INK])) > 1e-3);   /* a mass, not a count */
+    for (int k = T_VOID; k <= T_MAT; k++) CHECK(fabs(d->cw[k] - 255 * mn / cnt[k]) < 1e-6 * d->cw[k]);
+    printf("  soft: %ld band voxels with a soft target, %ld with a hard label; masses: papyrus %.1f, ink %.1f; class weights: void %.3f papyrus %.3f ink %.3f "
+           "material %.3f\n", (long)nsoft, (long)nhard, d->cnt[T_PAP], d->cnt[T_INK], d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK], d->cw[T_MAT]);
+    /* windows: per target byte, the share of {ink} draws; the mean weight of each drawn class; hard voxels as ever */
+    static double n[256], ni[256];
+    double sw[2] = {}, nw[2] = {}, chi = 0, hn[T_N] = {}, hw[T_N] = {};
+    memset(n, 0, sizeof n), memset(ni, 0, sizeof ni);
+    for (int i = 0; i < 400; i++) {
+        win w, k, w2;
+        int za;
+        data_window(d, (uint64_t)i, &w);
+        draw(d, (uint64_t)i, &k, &za);
+        CHECK(!w.soft && !w.kind && k.soft);
+        if (i < 4) { data_window(d, (uint64_t)i, &w2); CHECK(!memcmp(w.set, w2.set, 32 * 32 * 64) && !memcmp(w.wt, w2.wt, 32 * 32 * 64)); win_free(&w2); }
+        for (size_t v = 0; v < (size_t)32 * 32 * 64; v++) {
+            const int e = k.soft[v], ink = w.set[v] == SETS[T_INK];
+            if (!e) {
+                CHECK(w.set[v] == SETS[k.kind[v]] && fabsf((float)w.wt[v] - (float)d->cw[k.kind[v]]) < 1);
+                hn[k.kind[v]]++, hw[k.kind[v]] += w.wt[v];
+                continue;
+            }
+            CHECK(k.ct[v] && k.kind[v] != T_OUT && (ink || w.set[v] == SETS[T_PAP]) && !(e == 1 && ink) && !(e == 255 && !ink));
+            CHECK(fabsf((float)w.wt[v] - (float)d->cw[ink ? T_INK : T_PAP]) < 1);
+            n[e]++, ni[e] += ink, sw[ink] += w.wt[v], nw[ink]++;
+        }
+        win_free(&w), win_free(&k);
+    }
+    double worst = 0, tot = 0, dev = 0;
+    int bins = 0;
+    for (int e = 1; e < 256; e++) {
+        if (n[e] < 200) continue;
+        const double p = (e - 1) / 254.0, q = ni[e] / n[e], sd = sqrt(p * (1 - p) / n[e]);
+        if (sd > 0) chi += (q - p) * (q - p) / (sd * sd), bins++;
+        worst = fmax(worst, fabs(q - p)), tot += n[e], dev += n[e] * (q - p);
+    }
+    printf("  soft: %.0f soft voxels in 400 windows over %d target values: ink share of the draws against p: worst |diff| %.4f, mean signed %.5f, chi2 / bins %.2f; "
+           "mean weight drawn ink %.2f, drawn papyrus %.3f\n", tot, bins, worst, dev / tot, chi / bins, sw[1] / nw[1], sw[0] / nw[0]);
+    /* unbiased: the share is p within its binomial spread at every value (chi2 per bin about 1; 2 would be a 30-sigma excess over >= 200 bins) */
+    CHECK(bins >= 200 && fp_lt(chi / bins, 2) && fp_lt(fabs(dev / tot), 0.002));
+    CHECK(fp_lt(fabs(sw[1] / nw[1] - d->cw[T_INK]), 0.02 * d->cw[T_INK] + 0.01) && fp_lt(fabs(sw[0] / nw[0] - d->cw[T_PAP]), 0.02 * d->cw[T_PAP] + 0.01));
+    CHECK(hn[T_INK] > 0 && hn[T_PAP] > 0 && hn[T_VOID] > 0);   /* hard-labelled band voxels and void are still there */
+    /* data_targets: without soft bytes it is the hard rule, bit for bit, whether soft is absent or all zero */
+    {
+        enum { V = 4096 };
+        static uint8_t kd[V], z0[V], s1[V], w1[V], s2[V], w2[V];
+        for (int v = 0; v < V; v++) kd[v] = (uint8_t)(v % T_N);
+        data_targets(d->cw, 77, V, kd, nullptr, s1, w1), data_targets(d->cw, 77, V, kd, z0, s2, w2);
+        CHECK(!memcmp(s1, s2, V) && !memcmp(w1, w2, V));
+        for (int v = 0; v < V; v++) CHECK(s1[v] == SETS[kd[v]]);
+    }
+    char *m = data_manifest(d);
+    CHECK(strstr(m, "\nsoft\t") && strstr(m, "\tteacher/ink-2.215um.zarr/0\n"));
+    free(m);
+    /* the cache of a soft sample is read back; taking the soft array away rebuilds it and gives the hard sample's counts */
+    char f[1100], sp[1100];
+    struct stat st;
+    cache_name(SYN, 0, f, sizeof f);
+    CHECK(!stat(f, &st));
+    const struct timespec t0 = st.st_mtim;
+    data *d1 = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d1 && !stat(f, &st) && st.st_mtim.tv_sec == t0.tv_sec && st.st_mtim.tv_nsec == t0.tv_nsec && d1->cnt[T_INK] == d->cnt[T_INK] && d1->cum[d1->nb - 1] == d->cum[d->nb - 1]);
+    data_close(d1);
+    /* as a test sample: evaluation windows carry the soft bytes beside the hard kinds (evaluation scores the kinds) */
+    char ex[1200];
+    snprintf(ex, sizeof ex, "sample %s test\n", SYN);
+    cfg *c2 = tcfg(SYN, ex);
+    data *d2 = data_open(c2, (int[3]){32, 32, 64});
+    CHECK(d2 && d2->ne > 0);
+    int64_t es = 0;
+    for (int e = 0; e < d2->ne; e++) {
+        win w = {};
+        data_eval(d2, e, &w);
+        const int64_t *o = d2->ev[e].o;
+        CHECK(w.soft && w.kind && w.ink);
+        for (int z = 0; z < 32; z++)
+            for (int y = 0; y < 32; y++)
+                for (int x = 0; x < 64; x++) {
+                    const size_t ov = ((size_t)z * 32 + y) * 64 + x;
+                    const int64_t gz = o[0] + z, gy = o[1] + y, gx = o[2] + x;
+                    if (gz >= SZ || gy >= SY || gx >= SX) { CHECK(!w.soft[ov]); continue; }
+                    CHECK(w.soft[ov] == E[gz][gy][gx] && w.kind[ov] == K[gz][gy][gx]);
+                    es += w.soft[ov] != 0;
+                }
+        win_free(&w);
+    }
+    CHECK(es > 0);
+    data_close(d2);
+    cfg_free(c2);
+    data_close(d);
+    snprintf(sp, sizeof sp, "%s/soft/.zarray", SYN);   /* the array is gone for the loader */
+    CHECK(!unlink(sp));
+    d = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d && !d->s[0].z[3] && d->cnt[T_INK] == round(d->cnt[T_INK]) && !stat(f, &st) && (st.st_mtim.tv_sec != t0.tv_sec || st.st_mtim.tv_nsec != t0.tv_nsec));
+    char *m0 = data_manifest(d);
+    CHECK(!strstr(m0, "\nsoft\t"));
+    free(m0);
+    data_close(d);
+    cfg_free(c);
+    syn_rm();
+    return 0;
+}
+ULTRA_TEST(soft);
+
+/* the reserved-region guard on soft-target samples: it reads the group's source and box, never its arrays, so a sample with teacher
+   probabilities is refused exactly where one with hard labels is: for each of the reserved volumes, a box reaching one voxel into the
+   reserved z range is refused and the box ending at it is opened (with its soft array); no box at all is refused */
+static int test_softguard(void)
+{
+    const int N = sizeof reserved / sizeof *reserved;
+    int refused = 0, opened = 0;
+    for (int i = 0; i < N; i++)
+        for (int over = 0; over < 2; over++) {
+            char src[160];
+            snprintf(src, sizeof src, "%s/volumes/%s-9.362um", reserved[i].scroll, reserved[i].vol);
+            syn_rm();
+            CHECK(!data_synth_soft(SYN, src, reserved[i].z - SZ + over));
+            cfg *c = tcfg(SYN, "");
+            data *d = data_open(c, (int[3]){32, 32, 32});
+            /* the same boxes with hard labels only: the same answer */
+            syn_rm();
+            CHECK(!data_synth(SYN, src, reserved[i].z - SZ + over));
+            data *h = data_open(c, (int[3]){32, 32, 32});
+            CHECK((d != nullptr) == !over && (h != nullptr) == !over && (!d || d->s[0].z[3]));
+            refused += !d, opened += d != nullptr;
+            data_close(d), data_close(h);
+            cfg_free(c);
+        }
+    /* a soft sample whose attributes lost the box: refused (a reserved scroll with no box is always refused) */
+    syn_rm();
+    CHECK(!data_synth_soft(SYN, "PHerc0125/volumes/20250821151825-9.362um", 0));
+    char at[1100], t[2000] = {};
+    snprintf(at, sizeof at, "%s/.zattrs", SYN);
+    FILE *o = fopen(at, "r+");
+    CHECK(o && fread(t, 1, sizeof t - 1, o) > 0);
+    char *k = strstr(t, "\"box_level0\"");
+    CHECK(k);
+    memcpy(k, "\"box_levelX\"", 12);
+    rewind(o), fputs(t, o), fclose(o);
+    cfg *c = tcfg(SYN, "");
+    CHECK(!data_open(c, (int[3]){32, 32, 32}));
+    cfg_free(c);
+    printf("  softguard: %d reserved volumes: soft samples reaching the reserved range refused %d, ending at it opened %d; without a box refused\n", N, refused, opened);
+    CHECK(refused == N && opened == N);
+    syn_rm();
+    return 0;
+}
+ULTRA_TEST(softguard);
+
+/* volume pairs (docs/DATA.md 9): a CT array and a teacher volume on its grid, no labels. Kinds come from the CT alone; the teacher's byte is
+   the target on material and nowhere else (its ink in the air above the face is not a target); the tables' masses are the brute-force ones
+   (the ring counted as void); windows draw {ink} in the share p; a z range in the cfg is trained around and evaluated inside; coarser table
+   arrays give nearly the same masses; eval_tiles caps the tiles; the guard reads a pair as any sample */
+static int vkind(int z, int y, int x)   /* brute force: 0 mask, T_VOID, T_IGN (the ring), T_MAT */
+{
+    const int ct = sct(z, y, x);
+    if (!ct) return T_IGN;
+    if (ct >= 80) return T_MAT;
+    for (int a = -2; a <= 2; a++)
+        for (int b = -2; b <= 2; b++)
+            for (int e = -2; e <= 2; e++) {
+                const int zz = z + a, yy = y + b, xx = x + e;
+                if (a * a + b * b + e * e > 4 || zz < 0 || zz >= SZ || yy < 0 || yy >= SY || xx < 0 || xx >= SX) continue;
+                if (sct(zz, yy, xx) >= 80) return T_IGN;
+            }
+    return T_VOID;
+}
+/* files, then directories: a pair written after another must not find the other's table arrays */
+static int prm_cb(const char *p, const struct stat *, int, struct FTW *) { return unlink(p) && rmdir(p); }
+static void pair_rm(void)
+{
+    char f[1100];
+    nftw(syn_path(), prm_cb, 16, FTW_DEPTH | FTW_PHYS);
+    for (int t = 0; t < 2; t++) cache_name(syn_path(), t, f, sizeof f), unlink(f);
+}
+static int test_pair(void)
+{
+    static uint8_t K[SZ][SY][SX], E[SZ][SY][SX];
+    enum { Z0 = 32, Z1 = 64 };   /* block-aligned: the range is taken out of the block masses by the share of each block's z extent */
+    double cnt[2][T_N] = {}, air = 0;   /* masses as the table counts them, whole and outside z Z0..Z1 */
+    for (int z = 0; z < SZ; z++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SX; x++) {
+                const int k = K[z][y][x] = (uint8_t)vkind(z, y, x), b = vsoft(z, y, x), ct = sct(z, y, x);
+                E[z][y][x] = k == T_MAT ? (uint8_t)(1 + (b * 254 + 127) / 255) : 0;
+                air += k != T_MAT && b;
+                for (int r = 0; r < 2; r++) {
+                    if (r && z >= Z0 && z < Z1) continue;
+                    if (k == T_MAT) cnt[r][T_INK] += b / 255.0, cnt[r][T_PAP] += 1 - b / 255.0;
+                    else if (ct) cnt[r][T_VOID]++;
+                }
+            }
+    CHECK(air > 100);
+    for (int tab = 0; tab < 2; tab++) {
+        pair_rm();
+        CHECK(!data_synth_pair(SYN, "PHercParis4/volumes/20260411134726-2.400um", 0, tab));
+        char t[2400];
+        snprintf(t, sizeof t, "sample %s train\nseed 5\n", SYN);
+        cfg *c = cfg_parse(t);
+        data *d = data_open(c, (int[3]){32, 32, 64});
+        CHECK(d && d->s[0].vol && !d->s[0].z[1] && !d->s[0].z[2] && d->s[0].kt[0] == tab && d->s[0].kt[1] == tab && d->ne == 0);
+        const sample *s = &d->s[0];
+        double worst = 0;
+        for (int k = T_VOID; k <= T_INK; k++) worst = fmax(worst, fabs(d->cnt[k] - cnt[0][k]) / cnt[0][k]);
+        printf("  pair: tables %s: void %.0f papyrus %.1f ink %.1f (brute force %.0f %.1f %.1f; worst relative difference %.4f); class weights %.3f %.3f %.3f\n",
+               tab ? "from the 2x coarser arrays" : "from the arrays", d->cnt[T_VOID], d->cnt[T_PAP], d->cnt[T_INK], cnt[0][T_VOID], cnt[0][T_PAP], cnt[0][T_INK], worst,
+               d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK]);
+        CHECK(fp_lt(worst, tab ? 0.2 : 1e-3) && d->cnt[T_MAT] == 0 && d->cw[T_MAT] == 0 && fabs(d->cw[T_INK] - 255) < 1e-9);
+        if (!tab) {
+            int64_t bad = 0;
+            box b;
+            box_read(s, (int64_t[3]){0, 0, 0}, (int64_t[3]){SZ, SY, SX}, &b);
+            CHECK(!b.ink && !b.dep && b.soft);
+            for (size_t v = 0; v < (size_t)SZ * SY * SX; v++) bad += b.kind[v] != (&K[0][0][0])[v] || b.soft[v] != (&E[0][0][0])[v] || (b.soft[v] && b.kind[v] != T_MAT);
+            box_free(&b);
+            CHECK(!bad);
+            double ni = 0, np = 0, ep = 0, nv = 0;
+            for (int i = 0; i < 200; i++) {
+                win w, k;
+                int za;
+                data_window(d, (uint64_t)i, &w);
+                draw(d, (uint64_t)i, &k, &za);
+                wdesc e;   /* the descriptor names the same voxels: its box's CT sum is the unaugmented window's */
+                data_desc(d, (uint64_t)i, &e);
+                CHECK(e.kind == WK_INK && !strcmp(e.ct, "PHercParis4/volumes/20260411134726-2.400um") && !strcmp(e.tgt, "teacher/ink3d.zarr/2") && !e.level);
+                CHECK((e.box[1] - e.box[0]) * (e.box[3] - e.box[2]) * (e.box[5] - e.box[4]) == 32 * 32 * 64);
+                int64_t sb = 0, sw = 0;
+                for (int64_t z = e.box[0]; z < e.box[1]; z++)
+                    for (int64_t y = e.box[2]; y < e.box[3]; y++)
+                        for (int64_t x = e.box[4]; x < e.box[5]; x++) sb += z >= 0 && z < SZ && y >= 0 && y < SY && x >= 0 && x < SX ? sct((int)z, (int)y, (int)x) : 0;
+                for (size_t v = 0; v < (size_t)32 * 32 * 64; v++) sw += k.ct[v];
+                CHECK(sb == sw);
+                for (size_t v = 0; v < (size_t)32 * 32 * 64; v++) {
+                    if (k.kind[v] == T_MAT) {
+                        CHECK(k.soft[v] && (w.set[v] == SETS[T_INK] || w.set[v] == SETS[T_PAP]));
+                        ni += w.set[v] == SETS[T_INK], np++, ep += (k.soft[v] - 1) / 254.0;
+                    } else CHECK(!k.soft[v] && w.set[v] == SETS[k.kind[v]] && (k.kind[v] == T_VOID || !w.wt[v]));
+                    nv += k.kind[v] == T_VOID;
+                }
+                win_free(&w), win_free(&k);
+            }
+            printf("  pair: 200 windows: %.0f material voxels, drawn ink %.4f of them (the teacher's mean probability there %.4f); %.0f void voxels\n", np, ni / np, ep / np, nv);
+            CHECK(np > 100000 && nv > 100000 && fp_lt(fabs(ni - ep), 5 * sqrt(np * 0.25)));
+        }
+        data_close(d);
+        cfg_free(c);
+        /* a z range: trained on outside it, evaluated inside it */
+        snprintf(t, sizeof t, "sample %s train %d %d\nsample %s test %d %d\nseed 5\n", SYN, Z0, Z1, SYN, Z0, Z1);
+        c = cfg_parse(t);
+        d = data_open(c, (int[3]){32, 32, 64});
+        CHECK(d && d->ns == 2);
+        worst = 0;
+        for (int k = T_VOID; k <= T_INK; k++) worst = fmax(worst, fabs(d->cnt[k] - cnt[1][k]) / cnt[1][k]);
+        if (tab) printf("  pair: the same outside z %d:%d (the sheet's lower voxels are held out): worst relative difference %.4f\n", Z0, Z1, worst);
+        CHECK(fp_lt(worst, tab ? 0.5 : 1e-3));
+        if (!tab) {
+            int64_t nout = 0;
+            for (int i = 0; i < 40; i++) {
+                win w, k;
+                int za;
+                data_window(d, (uint64_t)i, &w);
+                draw(d, (uint64_t)i, &k, &za);
+                CHECK(k.sample == 0);
+                for (size_t v = 0; v < (size_t)32 * 32 * 64; v++) {
+                    nout += k.kind[v] == T_OUT;
+                    CHECK(k.kind[v] != T_OUT || (!w.wt[v] && !k.soft[v]));
+                }
+                win_free(&w), win_free(&k);
+            }
+            CHECK(nout > 0);
+            const sample *e2 = &d->s[1];
+            CHECK(e2->test && e2->hold_lo == Z0 && e2->hold_hi == Z1 && e2->ex_lo == 0 && e2->ex_hi == SZ && d->ne > 0);
+            int64_t es = 0;
+            for (int e = 0; e < d->ne; e++) {
+                win w = {};
+                data_eval(d, e, &w);
+                const int64_t *o = d->ev[e].o;
+                CHECK(o[0] >= Z0 && o[0] < Z1 && !w.ink && !w.dep && w.soft && w.kind);
+                for (int z = 0; z < 32; z++)
+                    for (int y = 0; y < 32; y++)
+                        for (int x = 0; x < 64; x++) {
+                            const size_t ov = ((size_t)z * 32 + y) * 64 + x;
+                            const int64_t gz = o[0] + z, gy = o[1] + y, gx = o[2] + x;
+                            if (gz >= SZ || gy >= SY || gx >= SX) { CHECK(!w.soft[ov] && !w.ct[ov]); continue; }
+                            const int in = gz >= Z0 && gz < Z1;
+                            CHECK(w.kind[ov] == (in ? K[gz][gy][gx] : T_OUT) && w.soft[ov] == (in ? E[gz][gy][gx] : 0));
+                            es += w.soft[ov] != 0;
+                        }
+                win_free(&w);
+            }
+            CHECK(es > 0);
+            char *m = data_manifest(d);
+            CHECK(strstr(m, "\ttrain, all but z 32:64\t") && strstr(m, "\ttest, only z 32:64\t") && strstr(m, "\nsoft\t"));
+            free(m);
+            const int all = d->ne;
+            data_close(d);
+            cfg_free(c);
+            snprintf(t, sizeof t, "sample %s train %d %d\nsample %s test %d %d\nseed 5\neval_tiles 3\n", SYN, Z0, Z1, SYN, Z0, Z1);
+            c = cfg_parse(t);
+            d = data_open(c, (int[3]){32, 32, 64});
+            CHECK(d && all > 3 && d->ne == 3);
+        }
+        data_close(d);
+        cfg_free(c);
+    }
+    /* the guard: a pair of a prize volume reaching its reserved range is refused, one ending at it is opened; a z range on a labelled sample is refused */
+    for (int over = 0; over < 2; over++) {
+        pair_rm();
+        CHECK(!data_synth_pair(SYN, "PHerc0191/volumes/20250821151635-9.362um", 12652 - SZ + over, 0));
+        cfg *c = tcfg(SYN, "");
+        data *d = data_open(c, (int[3]){32, 32, 32});
+        CHECK((d != nullptr) == !over);
+        data_close(d);
+        cfg_free(c);
+    }
+    pair_rm();
+    CHECK(!data_synth(SYN, SRC, 0));
+    char t[2400];
+    snprintf(t, sizeof t, "sample %s train 8 16\nseed 5\n", SYN);
+    cfg *c = cfg_parse(t);
+    CHECK(c && !data_open(c, (int[3]){32, 32, 32}));
+    cfg_free(c);
+    pair_rm();
+    return 0;
+}
+ULTRA_TEST(pair);
+/* The reserved switch (data.h). REFUSE (the process default) refuses and marks nothing; ALLOW refuses nothing and marks the run for what REFUSE
+   would have refused: a box past the limit (data_guard), a read past it (norm_read), a training sample reaching it, a training sample whose
+   attributes (or their "teacher") say saw_reserved; an evaluation sample past it is taken unmarked. reserved_begin: the mode from cfg, the init
+   checkpoint's flag refused under REFUSE and carried under ALLOW, and the flag reset at a run's start. */
+static int test_reserved(void)
+{
+    char why[200];
+    const double bad[6] = {0, 13895, 0, 1, 0, 1};
+    const char *src = "https://x/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr/";
+    int res[32] = {}, k = 0;
+    data_reserved_set(0), data_saw_reset();
+    res[k++] = data_guard(src, bad, why, sizeof why) == 1 && !reserved_saw() && data_reserved_hit(src, bad, why, sizeof why);
+    data_reserved_set(1);
+    res[k++] = data_guard(src, bad, why, sizeof why) == 0 && reserved_saw() && data_reserved_hit(src, bad, why, sizeof why);
+    data_saw_reset();
+    res[k++] = data_guard(src, (const double[6]){0, 13894, 0, 1, 0, 1}, why, sizeof why) == 0 && !reserved_saw();   /* below the limit: no mark */
+    /* norm_read past the limit of a store named for PHerc0125 (level 7: the limit 13894 >> 7 = 108 of 160) */
+    char g[96];
+    snprintf(g, sizeof g, "/tmp/ultra_test_res.%d.PHerc0125.zarr", (int)getpid());
+    zarr *z = zarr_create(g, 0, (const int64_t[3]){160, 8, 8}, (const int[3]){32, 8, 8}, 0, 0, nullptr);
+    uint8_t buf[64 * 64];
+    CHECK(z);
+    data_reserved_set(0), data_saw_reset();
+    res[k++] = norm_read(z, g, 7, (const int64_t[3]){100, 0, 0}, (const int64_t[3]){32, 8, 8}, buf) == -2 && !reserved_saw() &&
+               norm_z_limit(g, 7, zarr_shape(z)) == 108;
+    data_reserved_set(1);
+    res[k++] = norm_read(z, g, 7, (const int64_t[3]){100, 0, 0}, (const int64_t[3]){32, 8, 8}, buf) == 0 && reserved_saw() &&
+               norm_z_limit(g, 7, zarr_shape(z)) == 160 && norm_z_reserved(g, 7, zarr_shape(z)) == 108;
+    zarr_close(z);
+    rmrf(g);
+    /* data_open: a training sample reaching the limit, the same as an evaluation sample, a clean sample with saw_reserved in its attributes or
+       its teacher's: REFUSE refuses each, ALLOW opens each and marks all but the evaluation sample */
+    const struct { const char *src; int zoff, test; const char *attr; } cs[] = {
+        {"PHerc0191/volumes/20250821151635-9.362um", 12652 - SZ + 1, 0, nullptr}, {"PHerc0191/volumes/20250821151635-9.362um", 12652 - SZ + 1, 1, nullptr},
+        {"PHerc0343P/volumes/20250521134555-8.640um", 0, 0, "\"saw_reserved\":true"}, {"PHerc0343P/volumes/20250521134555-8.640um", 0, 0, "\"teacher\":{\"saw_reserved\":1}"}};
+    char cl[96];
+    snprintf(cl, sizeof cl, "/tmp/ultra_test_res_clean.%d.zarr", (int)getpid());
+    rmrf(cl);
+    CHECK(!data_synth(cl, "PHerc0343P/volumes/20250521134555-8.640um", 0));
+    for (int i = 0; i < 4; i++)
+        for (int allow = 0; allow < 2; allow++) {
+            syn_rm();
+            CHECK(!data_synth(SYN, cs[i].src, cs[i].zoff));
+            if (cs[i].attr) {   /* the attribute added to the group's .zattrs */
+                char p[300], t[2000];
+                snprintf(p, sizeof p, "%s/.zattrs", SYN);
+                FILE *f = fopen(p, "r");
+                CHECK(f);
+                const size_t n = fread(t, 1, sizeof t - 1, f);
+                fclose(f);
+                t[n] = 0;
+                char *e = strrchr(t, '}');
+                CHECK(e);
+                snprintf(e, sizeof t - (size_t)(e - t), ",%s}", cs[i].attr);
+                CHECK((f = fopen(p, "w")) && fputs(t, f) >= 0 && !fclose(f));
+            }
+            char t[600];   /* an evaluation sample goes with a clean training sample (class weights come from the training zones) */
+            snprintf(t, sizeof t, "sample %s %s\n%s%s%sseed 5\n", SYN, cs[i].test ? "test" : "train", cs[i].test ? "sample " : "", cs[i].test ? cl : "",
+                     cs[i].test ? " train\n" : "");
+            cfg *c = cfg_parse(t);
+            CHECK(c);
+            data_reserved_set(allow), data_saw_reset();
+            data *d = data_open(c, (int[3]){32, 32, 32});
+            res[k++] = allow ? d && reserved_saw() == !cs[i].test : !d && !reserved_saw();
+            data_close(d);
+            cfg_free(c);
+        }
+    syn_rm(), rmrf(cl);
+    /* refuse: an unregistered other scan of a prize scroll (named scroll, unlisted volume id) is refused whole, by the reserved table and by
+       norm's limit (0), whatever its box; a registered and listed one (PHerc1203's 2.403 um scan) keeps its own limit. A scan of another scroll
+       whose z size only happens to equal a prize volume's (PHerc0139 pag0 has PHerc1545's 20961) is not reserved; the same size with neither
+       a scroll name nor an id (a renamed copy) is still taken as the prize volume */
+    data_reserved_set(0), data_saw_reset();
+    const char *other = "/x/PHerc0125/volumes/20260101120000-2.400um-0.2m-78keV-masked.zarr";
+    const int64_t sh125[3] = {300, 9, 9}, s1545[3] = {20961, 9, 9};
+    res[k++] = data_guard(other, (const double[6]){0, 1, 0, 1, 0, 1}, why, sizeof why) == 1 && norm_z_limit(other, 2, sh125) == 0 &&
+               norm_z_limit("/x/PHerc1203/volumes/20260319130212-2.403um.zarr", 0, (const int64_t[3]){15137, 9, 9}) == 10092 &&
+               norm_z_limit("/x/PHerc0139/volumes/20251107132835-9.362um-1.2m-113keV-pag0-masked.zarr", 0, s1545) == 20961 &&
+               norm_z_limit("/renamed/copy", 0, s1545) == 13974 && !reserved_saw();
+    /* reserved_begin */
+    cfg *ca = cfg_parse("seed 1\n"), *cr = cfg_parse("reserved refuse\n");
+    CHECK(ca && cr && ca->reserved == 1 && cr->reserved == 0);
+    data_saw_mark("a test mark from before the run");
+    res[k++] = reserved_begin(cr, "1", nullptr) != 0 && !data_reserved_allow();
+    res[k++] = reserved_begin(cr, "0", nullptr) == 0 && !reserved_saw();
+    res[k++] = reserved_begin(ca, "1", nullptr) == 0 && data_reserved_allow() && reserved_saw();
+    res[k++] = reserved_begin(ca, nullptr, nullptr) == 0 && !reserved_saw();
+    cfg_free(ca), cfg_free(cr);
+    data_reserved_set(0), data_saw_reset();
+    int nok = 0;
+    for (int i = 0; i < k; i++) nok += res[i];
+    printf("reserved: %d of %d switch checks hold:", nok, k);
+    for (int i = 0; i < k; i++) printf(" %d", res[i]);
+    printf("\n");
+    CHECK(nok == k);
+    return 0;
+}
+ULTRA_TEST(reserved);
 
 static uint32_t wcrc(const win *w)
 {

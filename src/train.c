@@ -59,7 +59,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     if (!log || !ev) { fprintf(stderr, "train: cannot write in %s\n", out); return 1; }
     if (!step) {
         fprintf(log, "# step\tloss\ts/step\tMvox/s\tloader_wait_%%\tnon-finite\n");
-        fprintf(ev, "# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\n");
+        fprintf(ev, "# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\n");
     }
     const int na = c->arenas;   /* windows per step: window s na + k is arena k of step s */
     loader *l = loader_open(d, (uint64_t)step * na, c->loaders, c->loaders + 1);   /* one window ahead per loader: host RAM (data_open's estimate) */
@@ -91,7 +91,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         }
         if (done % c->eval_every == 0 && data_neval(d)) {
             const evalres r = eval_run(m, d, 0);
-            fprintf(ev, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\n", done, r.auc, r.ap, r.npos, r.nneg, r.void_mass, r.void_mean);
+            fprintf(ev, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\n", done, r.auc, r.ap, r.npos, r.nneg, r.void_mass, r.void_mean, r.pfrac, r.ce);
             fflush(ev);
             t0 = now(), w0 = loader_wait(l);
         }
@@ -129,6 +129,15 @@ static int manifest(const char *path)
             if (!pass && nf == 8) printf("| %s | %s | %s | %s | %s | %s | %s | %s |\n", f[0], f[3], f[4], f[5], f[6], f[7], f[2], f[1]);
             if (pass && nf == 8) printf("| %s | %s | %s | %s | %s | %s | %s | %s |\n", f[0], f[1] + 7, f[2] + 7, f[3] + 5, f[4] + 4, f[5] + 8, f[6] + 6, f[7] + 5);
         }
+    }
+    for (const char *q = k->header, *hd = "\nSoft targets (teacher probabilities carried onto the sample grid by ultra xfer, docs/DATA.md 7; the loader draws {ink} with the "
+                                         "probability per window):\n\n| sample | teacher's probability volume |\n|---|---|\n";
+         q && strncmp(q, "cfg\n", 4); q = strchr(q, '\n') ? strchr(q, '\n') + 1 : nullptr) {
+        if (strncmp(q, "soft\t", 5)) continue;
+        const char *e = strchr(q, '\n'), *t = memchr(q + 5, '\t', e - q - 5);
+        if (!t) continue;
+        printf("%s| %.*s | %.*s |\n", hd, (int)(t - q - 5), q + 5, (int)(e - t - 1), t + 1);
+        hd = "";
     }
     const char *cw = ckpt_key(k, "class_weight");
     if (cw) printf("\nClass weights (void, papyrus, ink, other material; inverse frequency, the rarest 255): %.*s\n", (int)strcspn(cw, "\n"), cw);
@@ -356,3 +365,49 @@ static int test_trainlock(void)
     return bad;
 }
 ULTRA_TEST(trainlock);
+
+/* a volume pair end to end on the CPU: trained outside a z range, evaluated inside it against the teacher (the two extra columns of
+   eval.tsv), the checkpoint's manifest names the split and the teacher */
+static char psyn[64], pr1[64];
+static int prm_cb(const char *p, const struct stat *, int, struct FTW *) { return unlink(p) && rmdir(p); }
+static void test_trainpair_clean(void)
+{
+    char f[80];
+    nftw(psyn, prm_cb, 16, FTW_DEPTH | FTW_PHYS), nftw(pr1, prm_cb, 16, FTW_DEPTH | FTW_PHYS);
+    snprintf(f, sizeof f, "/tmp/ultra_test_tpair.%d.sampler", (int)getpid()), unlink(f);
+    snprintf(f, sizeof f, "/tmp/ultra_test_tpair.%d.test.sampler", (int)getpid()), unlink(f);
+}
+static int test_trainpair(void)
+{
+    atexit(test_trainpair_clean);
+    snprintf(psyn, sizeof psyn, "/tmp/ultra_test_tpair.%d.zarr", (int)getpid());
+    snprintf(pr1, sizeof pr1, "/tmp/ultra_test_tpair_run.%d", (int)getpid());
+    test_trainpair_clean();
+    CHECK(!data_synth_pair(psyn, "PHercParis4/volumes/20260411134726-2.400um", 0, 1));
+    char t[512], p[256], l[512];
+    snprintf(t, sizeof t, "sample %s train 32 64\nsample %s test 32 64\nseed 3\nsteps 2\nlog_every 1\neval_every 2\neval_tiles 4\nckpt_every 2\nloaders 1\n", psyn, psyn);
+    cfg *c = cfg_parse(t);
+    CHECK(c && !train_run(c, (int[3]){32, 32, 32}, pr1, nullptr, -1));
+    cfg_free(c);
+    snprintf(p, sizeof p, "%s/eval.tsv", pr1);
+    FILE *f = fopen(p, "r");
+    CHECK(f);
+    int rows = 0;
+    double auc = -1, pf = -1, ce = -1, ni = 0, np = 0;
+    while (fgets(l, sizeof l, f)) {
+        int st;
+        double ap, vm, vp;
+        if (sscanf(l, "%d %lf %lf %lf %lf %lf %lf %lf %lf", &st, &auc, &ap, &ni, &np, &vm, &vp, &pf, &ce) == 9) rows++;
+    }
+    fclose(f);
+    printf("  trainpair: held-out z 32:64 after 2 steps: AUC %.4f, precision at the teacher's ink fraction %.4f, soft cross-entropy %.4f over %.0f ink and %.0f papyrus voxels\n",
+           auc, pf, ce, ni, np);
+    CHECK(rows == 1 && fp_isfinite(auc) && fp_isfinite(pf) && fp_isfinite(ce) && auc >= 0 && auc <= 1 && pf >= 0 && pf <= 1 && ce > 0 && ni > 0 && np > ni);
+    snprintf(p, sizeof p, "%s/ckpt.bin", pr1);
+    ckpt *k = ckpt_read(p);
+    CHECK(k && strstr(k->header, "\ttrain, all but z 32:64\t") && strstr(k->header, "\nsoft\t") && strstr(k->header, "teacher/ink3d.zarr/2"));
+    ckpt_free(k);
+    test_trainpair_clean();
+    return 0;
+}
+ULTRA_TEST(trainpair);

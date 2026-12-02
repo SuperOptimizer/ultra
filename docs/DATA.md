@@ -11,6 +11,32 @@ Common to all rows: zarr_format 2. Root `.zgroup` = `{"zarr_format":2}`. Root `.
 
 Reserved range = `z >= ceil(2*Z/3)`. The ceil rounding is our assumption, not a published rule.
 
+**The reserved switch** (2026-12-02, the whole-task phase: one model for the whole Grand Prize task; the rule applies when specialising to 3D
+ink). cfg key `reserved allow | refuse`, training's default `allow`; without a cfg every process is `refuse`, and tools other than training
+(norm, eq, band, xfer, fetch) stay `refuse` unless their caller sets the mode (`data_reserved_set`). Under `refuse` the guards refuse as
+before (`data_guard`, `norm_z_limit`, `norm_read`, the SSL loader's limits). Under `allow` nothing is refused, and whatever `refuse` would have
+refused in training data marks the run: a training sample reaching a reserved range, a training sample whose attributes (or their `teacher`
+object) say `"saw_reserved": true`, a read past `norm_z_reserved`, an SSL draw or pair read past the volume's refuse limit (GP partner
+limits included). An evaluation sample is taken unmarked (running on reserved regions is allowed). The run prints `RESERVED REGIONS ALLOWED`
+on stdout and as a `reserved` event in metrics.jsonl (`reserved_begin`). The flag `saw_reserved` goes into every checkpoint header
+(`saw_reserved 0|1`; `ultra train --manifest` prints it) and into run.json (`mon_reserved` after each checkpoint), and it carries over
+from an init or resume checkpoint. Under `refuse` a run refuses an init / resume checkpoint with `saw_reserved 1` and any sample whose
+attributes say saw_reserved. A store written by a run should copy the flag into its attributes. Tests: `reserved`, `cfg`, `mon_reserved`,
+`train_reserved` (the last lands with the trainer hook in train.c).
+
+**Size-only matches** (norm.c `eval_index`). A store whose path names none of the 13 prize scrolls is still matched to one by its z size
+(within 1 at its level), so that a renamed copy of a prize volume stays guarded. Since 2026-12-02 a size-only match that carries a 14-digit
+volume id which is none of the listed ones (the 13 GP volumes and PHerc1203's 20260319130212) is taken as another scroll's scan and gets its
+own z. Scans this changes on the desk corpus: PHerc0139 20251107132835 (pag0) and 20251107135911 (pag50), z 20961 = PHerc1545's, which were
+cut at 13974 before (the conservative loss noted in section 8) and are now whole. Why it cannot weaken the rule: a scan of a prize scroll
+names that scroll in its path (volcomp `<scroll>/volumes/`, ufsm `v2/ct/<scroll>/`, the local copy `<scroll>/`), so it is matched by name,
+never by size, and there the rule is unchanged: a listed volume keeps its table limit, PHerc1203's registered 2.403 um scan its own, and any
+other (unregistered) scan of a prize scroll is refused whole (`data_reserved_hit` and `norm_z_reserved` both give limit 0) under `refuse`. A
+size match without any id (a renamed or cropped copy) is still the prize volume. A partner joined by a record to a GP scan has the GP plane
+carried through the record (section 8, `gp_limits`), but only once it is listed; unlisted it stays refused whole. Test `reserved`: an
+unregistered other scan of PHerc0125 is refused by the table and has norm limit 0; PHerc1203's 2.403 um scan keeps 10092; PHerc0139 pag0 at
+20961 is whole; an id-less 20961 is PHerc1545's 13974.
+
 | # | PHerc | volume id | px um / keV | Z,Y,X (level 0) | reserved z >= | volume URL (B + path) |
 |---|---|---|---|---|---|---|
 | 1 | 0125 | 20250821151825 | 9.362 / 113 | 20840, 8387, 8387 | 13894 | B + `PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr/` |
@@ -180,7 +206,7 @@ table, the evaluation tiles) comes from a streaming pass (64-plane slabs, about 
 beside the sample (`X.zarr` → `X.sampler`, 3.3 MB and 16.8 MB for the two fragments; a sample opened as a test sample has its own
 `X.test.sampler`, so that training and test runs do not rebuild each other's). The cache is keyed by the CRC of `.zattrs` (T_void, R_void, band, everything
 `ultra label` wrote), the name, size and mtime of every file of the three arrays, the split mode, the evaluation crop and a format
-number; any change rebuilds it. Before any allocation `data_open` reads MemAvailable from /proc/meminfo and what the process's control group still allows (cgroup v2:
+number; any change rebuilds it (a `soft` array is a fourth array of the key; an array that is a link is followed to its files). Before any allocation `data_open` reads MemAvailable from /proc/meminfo and what the process's control group still allows (cgroup v2:
 the least `memory.max` − `memory.current` from its own group up to the root) and refuses (message, exit 1)
 when its estimate of the data side (per loader a padded box and a window, the windows in flight, the chunk cache, 1 GiB of tables)
 would leave less than 16 GB available.
@@ -266,12 +292,15 @@ neighbours. `ultra xfer` carries a fine-scan ink probability volume onto the gri
 - **Per sample voxel with a face nearby (`dep` != 0)**: K^3 points spread evenly through the voxel are mapped into the fine scan and read
   (nearest voxel); the target is the mean probability of the points that have a prediction, kept where at least `--cov` of them do.
 - **Output group**: `soft` (0 = no target, 1..255 = mean probability) and `ink` in the class-set coding the loader reads today (255 where the
-  mean >= `--hi`, 0 where <= `--lo`, 128 elsewhere). `ct` and `dep` are not copied: link the sample's.
+  mean >= `--hi`, 0 where <= `--lo`, 128 elsewhere). The group is a training sample as it stands: `xfer` gives it the sample's attributes
+  (`source_url` and `box_level0`, which the reserved-region guard reads; T_void, R_void, band, the scan levels) plus `soft_fine`, `soft_level`
+  and `soft_reg` (the probability volume, its level and the registration record, as given on the command line), and `ct` and `dep` as
+  links to the sample's arrays (made where the sample has them and the group has none). `sample GROUP.zarr train` in a cfg trains on it.
 - `ultra regcheck` measures a record's residual on random boxes: the fine scan's level nearest the fixed voxel is resampled through the map
   and the 3-D shift of best correlation against the fixed scan is reported (p50, p90, mean signed shift per axis).
 
 Measured 2026-12-01 with `regcheck` (40 boxes of 24^3 fixed voxels): PHerc0343P 2.215 -> 8.64 um p50 1.29 um, p90 4.57 um; PHerc0500P2
-2.215 -> 9.362 um 1.30 / 5.56 um; PHerc0009B 2.401 -> 8.64 um 2.03 / 7.23 um. The loader does not read `soft` yet.
+2.215 -> 9.362 um 1.30 / 5.56 um; PHerc0009B 2.401 -> 8.64 um 2.03 / 7.23 um. The loader reads `soft` (below, "Soft targets in the loader").
 
 ### Depth of the ink signal (`ultra fauc`)
 
@@ -329,7 +358,7 @@ centreline), unedited.
 - A (warped photo mask) loses to published on PHerc0343P (+0.017 against +0.041) and shows nothing at 8.64 um; B is the strongest there but
   reads +0.02 in air 30..40 um outside the face, where nothing can differ, on 15 k ink columns: its numbers carry that much doubt.
 
-### Soft targets in the loader: proposal (not implemented; `src/data.c` and the loss kernel are unchanged)
+### Soft targets in the loader (`src/data.c`; implemented 2026-12-02)
 
 What the precedent says (ufsm D9, the 9 um student of a fine-scan teacher): after pooling to 8-9 um a volume-fraction target is almost all
 background, 0.0-0.3 % ink per window, and no voxel is "ink" in the hard sense: a 10 um layer crossing 8.64 um voxels fills one voxel
@@ -337,29 +366,74 @@ to between 0.58 and 1 and its neighbours with the rest. Thresholding `soft` at `
 10 um layer, 8.64 um voxels, uniform offset) and calls every kept voxel all ink; a tilted face or a narrow stroke keeps less. The class-set
 `ink` array is therefore the stand-in, `soft` the target.
 
-How the loader's two mechanisms carry over without a new hand-set number:
+A sample group with an array `soft` (0 = no target, b = 1..255: p = (b - 1) / 254) is a soft sample; nothing in the cfg says so. What the
+loader does with it:
 
-1. **Counts become masses.** Today the class weights are the inverse frequency of the kinds by voxel count, the rarest kind at 255, and a 32³
-   block is drawn in proportion to the sum of the class weights of its voxels. With p = (soft - 1) / 254 on a band voxel, the ink count is
-   the sum of p and the papyrus count the sum of 1 - p, per block and per sample (the sampler cache holds them as sums instead of
-   counts). The inverse-frequency rule and the block mass keep their form; ink still carries a quarter of the loss mass and of the draws
-   however sparse it is.
-2. **The target is dithered, like the weight.** The loss is linear in the target, so a voxel given {ink} with probability p and {papyrus}
-   otherwise, by the per-voxel hash of (seed, window index) the weight dither already uses, has the soft cross-entropy p · (-log q_ink) +
-   (1 - p) · (-log q_papyrus) as its expectation, gradient included. This needs no change to the loss kernel or the window format (set bitmask
-   + u8 weight). The alternative is a second target channel and a two-term loss in the kernel: the same expectation, less noise per step,
-   one more u8 per voxel on the device path. Which of the two is gpuopt's call.
-3. **Where there is no target** (`soft` = 0: under `--cov` of the points had a prediction, or no face nearby) the voxel keeps today's rule:
-   other material, {papyrus, ink}, or void / ignored by its CT value.
+1. **Where a soft target counts.** On a band voxel (live CT, `dep` within the sample's label band: the voxels a hard label counts on) with
+   b != 0, the target is p, whatever the `ink` array says there. Everywhere else the byte is ignored and today's rule stands: a soft byte
+   outside the band (`xfer` writes one wherever a face is near, air above the face included, where "papyrus without ink" would be wrong),
+   and b = 0 inside it (the hard label if `ink` has one, else other material / void / ignored by the CT value).
+2. **Counts are masses.** A soft voxel counts p towards ink and 1 - p towards papyrus, per 32³ block and per sample; a hard voxel counts 1
+   towards its kind. The sampler cache holds the block counts in units of 1/254 voxel (integers; cache format 2, older caches are rebuilt).
+   The class weights are the inverse frequency of these masses, the rarest kind at 255, and a block is drawn by the sum of class weight ×
+   mass over its kinds: the two rules keep their form. The labelled box of a sample is that of its hard labels and its soft bytes together.
+3. **The target is drawn, like the weight.** Per window, each soft voxel is `{ink}` with probability p and `{papyrus}` otherwise, by the
+   second value of the per-voxel hash stream of (seed, window index) whose first value dithers the weight; the weight is then the class
+   weight of the class drawn, dithered as ever (`data_targets`). The loss is linear in the target, so the expected loss and gradient are
+   those of the weighted soft cross-entropy cw_ink · p · (-log q_ink) + cw_papyrus · (1 - p) · (-log q_papyrus). The window format (set
+   bitmask + u8 weight), `net_grad`, the reference's loss and the device's loss kernel are unchanged; a sample without `soft` gives the
+   windows it gave before, byte for byte.
+4. **Evaluation** scores a voxel against its soft target where it has one (the band voxels above, every material voxel of a volume pair):
+   p counts as ink and 1 - p as papyrus, what the mean over the loader's draws would give; elsewhere the hard kinds, as before. With the
+   fractional counts it prints AUC, AP, the precision at the targets' ink fraction and the weighted soft cross-entropy (section 9).
+5. **The guard and the manifest.** The reserved-region guard reads the group's `source_url` and `box_level0` before any array is opened:
+   a soft sample is refused exactly where a hard one is (test `softguard`: all 14 reserved volumes, one voxel into the reserved range
+   refused, ending at it opened; no box refused). The checkpoint header gets a line `soft <sample> <soft_fine>` per soft sample and
+   `ultra train --manifest` lists them: the prize rules ask where a teacher's predictions came from.
 
-Two consequences to know before training on it:
+**Why the draw and not a second target channel.** The alternative is the two-term loss itself in the kernels: one more u8 per voxel on
+the device path and new kernel code, for the same expectation and less noise per step. Measured on the CPU reference (`ultra softexp`:
+the real network on a planted 32³ window, a sheet whose core holds squares the teacher calls 0.3 and squares it calls 0.7, 30 grey levels
+apart; AdamW 3e-4, 120 steps, 2 seeds; the exact two-term loss is two passes of the unchanged loss whose gradients are added; ink and
+papyrus weigh the same in both runs, so the draw is the only difference). Excess of the true soft cross-entropy over its floor (0.3053,
+every soft voxel predicted at its probability), and the RMS distance of p_ink from the teacher over the soft voxels:
+
+| | fp32, drawn | fp32, exact | fp4, drawn | fp4, exact |
+|---|---|---|---|---|
+| one window trained on throughout: excess (nats), seeds 1 / 2 | 0.0068 / 0.0064 | 0.0016 / 0.0004 | 0.0135 / 0.0124 | 0.0113 / 0.0116 |
+| the same: rms | 0.070 / 0.069 | 0.034 / 0.014 | 0.103 / 0.094 | 0.091 / 0.094 |
+| a new window every step, scored on one never trained on: excess | 0.0302 / 0.0220 | 0.0239 / 0.0200 | 0.0359 / 0.0251 | 0.0345 / 0.0256 |
+| the same: rms | 0.085 / 0.085 | 0.090 / 0.083 | 0.140 / 0.099 | 0.122 / 0.102 |
+
+The draw costs something where a net can learn its window by heart, and then mostly in fp32: there the exact loss ends 0.005-0.006 nats
+lower and at half the scatter or less. In fp4, the precision ultra trains in, the same window gives 0.013 against 0.011: the rounding noise of the
+network is most of what is left, the draw adds about 0.0015 nats. With a new window every step, which is every real run (no window comes
+twice), the two differ in fp4 by far less than two seeds of either do (drawn less exact: +0.0014 and -0.0005; seed to seed 0.009-0.011).
+In fp32 the differences are +0.006 and +0.002 against 0.004-0.008 from seed to seed: a small cost of the draw is possible there and two
+seeds do not establish it; ultra does not train in fp32. No
+voxel is pushed to an end in any run (share of soft voxels with p_ink below 0.05 or above 0.95: at most 0.5 %). So the draw was chosen:
+it needs no kernel code, no extra device memory and no change to the window format, and the experiment shows no loss that a second
+channel would win back. The comparison is one command to repeat if a real distillation run suggests otherwise (`--fresh 1` for the
+second pair of rows; 2 x 15 minutes on 8 cores).
+
+Tests (`ultra test`): `soft` (the fixture's soft array through the loader: bytes survive on band voxels only, masses, class weights, the
+ink share of 1.34 M draws against p per target value, hard voxels untouched, the cache, evaluation windows), `softguard`, `xfer` (its
+output group opened by the loader as it stands; ink mass = the sum of the probabilities), `softgrad` (the draw's mean loss and gradient
+through `ref_loss` against the soft cross-entropy and its fp64 finite differences), `gsoft` (the same through the device kernel; CPU /
+GPU parity of the loss on drawn windows and of a whole training step on a soft window), `softfit` and `gsoftfit` (the reference and the
+device net trained on redrawn targets predict 0.3 and 0.7 where the teacher does, no voxel at 0 or 1).
+
+Three consequences to know before training on it:
 
 - With ink at 0.3 % of the band mass the papyrus weight is 255 × 0.003 ≈ 0.8, and void's lower still: most non-ink voxels of a window get
   weight 0 from the dither and a few get 1. Unbiased, but the papyrus gradient of one window rests on few voxels. If that noise shows in
   training, the fix is in the weight's scale (u16 weights, or the rarest kind above 255), not in the frequencies.
 - The network's ink output is then the class-balanced posterior, not the volume fraction: a voxel with p = 0.1 is pushed towards
   0.1 × 255 / (0.1 × 255 + 0.9 × 0.8) = 0.97. The ranking of voxels is the same as p's; the value is not a fraction of ink. Today's hard
-  targets behave the same way.
+  targets behave the same way. (`softfit` and `gsoftfit` plant equal ink and papyrus mass, so there the posterior is p itself.)
+- The band decides which soft voxels train. It is the sample's `band` attribute (whole voxels below the face, [1, 3] on today's samples,
+  where the 8.64 um scan shows the layer: "Depth of the ink signal" above); a teacher's probabilities outside it are not used. Widening
+  it is a change of the sample's attribute, not of the loader.
 
 What the transfer does not give: targets exist only where a fine scan of the same object overlaps the evaluation-recipe scan (three
 fragments today), so D9's other half applies too: most of its student's training was the fine scans themselves pooled to 9 um with their
@@ -374,17 +448,23 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   0.5 / 0.55 um). A scroll is drawn in proportion to its non-mask non-reserved voxels (the largest of its volumes), a volume of the scroll in proportion
   to its own. Non-mask: per 32^3 cell of the level, the share of its level-5 voxels that are not 0, read once from the level-5 array and cached in the
   `index` file; only cells wholly below the z limit count.
-- **Local corpus copy** (option `corpus_root` / `--corpus-root DIR`; the desk's copy is /scratch/ultra-corpus): a volume found under the roots is
+- **Local corpus copy** (option `corpus_root` / `--corpus-root DIR`; the desk's copy is /data/ultra-corpus): a volume found under the roots is
   read from `DIR/<scroll>/<name>.zarr` when that copy holds a `.copied` marker (`SRC LEVEL ZLIM BYTES`, written after the copy's size check) for
   its level; otherwise from the root. The volume keeps its root path as its identity (guard, norm, index cache, manifest `ct`); the manifest head
   names the corpus root. The copy holds the group and level `zarr.json`, the level's shards below the z limit and level 5, unchanged; the z limit
   is never above the marker's. `ultra ssl --corpus-root DIR --verify K` compares every copy with its root byte for byte (K random 128^3 boxes of
   the level, and level 5, below the limit). Test `ssld_corpus`.
-- **Reserved guard.** A volume's limit is the lower of `norm_z_limit` and what `data_guard` accepts (the 2.403 um scan of PHerc1203 is known to
+- **Reserved guard.** Two limits per volume: `rlim`, the refuse limit below, and `zlim`, what draws keep to: `rlim` under `reserved refuse`,
+  the volume's own z under `allow` (a held-out volume stays at 0: held out is not reserved). Under `refuse` a local copy's marker caps
+  `zlim`; under `allow` a copy that stops short of `zlim` is passed over for the root (the desk copy holds no shards past `rlim`, so an
+  `allow` run reads the 13 GP volumes and any other limited scan from the NAS). Under `allow` a draw or pair read past `rlim` marks the run.
+  A volume's refuse limit is the lower of `norm_z_reserved` and what the reserved table accepts (the 2.403 um scan of PHerc1203 is known to
   `data_guard` by its id only: `norm_z_limit` returns the 9.362 um scan's limit for it, which is too high at level 2, 3163 against 2523). Boxes are
   placed below the limit, the context read around them is cut at it, and `ssld_load` checks both ranges again and reads through `norm_read`.
-- **Held-out list** (`ssld_held`; option `held` / `--held`, default `SSLD_HELD` = `PHercParis4/20260323153942,PHerc0841`; `""` holds nothing out):
-  the 137 keV Paris4 crop scan (the crop-scan transfer yardstick, docs/SSL.md "Ink target order" 2) and every scan of PHerc0841 (the
+- **Held-out list** (`ssld_held`; option `held` / `--held`, default `SSLD_HELD` =
+  `PHercParis4/20260323153942,PHercParis4/20260608103018,PHerc0841`; `""` holds nothing out): the two Paris4 crop scans, 137 keV and 1.129 um (the
+  crop-scan transfer yardsticks, docs/SSL.md "Ink target order" 2; the 1.129 um scan added 2026-12-02 by the lead's ruling with the pairs), and
+  every scan of PHerc0841 (the
   leave-one-scroll-out scroll, ibid. 3). Matched by scroll directory and volume id in the path, like the
   reserved table: the corpus scan leaves them out, their z limit is 0, and `ssld_load` refuses a box in them whatever its z. Other loaders can call
   `ssld_held` on a path.
@@ -406,9 +486,37 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
 - **Out, per view:** `ct` (student input), and for globals `tch` (unmasked: teacher input), `ref` (no look, shift or noise: the masked grey model's
   target), `mask`. **Cell map** `map[a][t]`: the token of the other global at the same physical place, exact because offsets are multiples of the
   token; `score[a][t]`: masked, mapped, and 32 voxels from every face of both views.
+- **Registered pairs** (cross-scan views for the consistency loss; option `pair_every` / `--pair-every K`: every K-th draw that is not long, 1 =
+  every draw; `xforms` / `--xforms DIR`, default /vesuvius/nas/volcomp; `pair_mask` / `--pair-mask 1` masks pair globals like standard ones, default
+  none). A pair is a ufsm registration record `DIR/<scroll>/transforms/<moving id>_to_<fixed id>` (transform.json: affine moving -> fixed; field.json
+  + field.f32: displacement on the fixed grid; read by `xreg_load`, as `ultra xmap` does) whose two scans are both in the corpus at their 8-9 um
+  level, so a held-out, excluded or level-less scan never pairs (by default the two Paris4 crops and PHerc0841; `--held` can bring a crop in, for a
+  run that gives up its yardstick). On the desk corpus 15 records qualify: PHerc0009B, 0139 x4, 0343P, 0500P2 x2, 0814 x2, 0846A, 1203, 1451, 1667,
+  MANBp (`ultra ssl --pair-every 1 --list` prints them with both scan ids, levels, weights and draw shares). Drawn like
+  volumes: a scroll in proportion to its largest pair weight, a pair in proportion to its own; weight = the smaller scan's non-mask voxels. Per draw
+  the grid side is drawn (`gside` 0: the fixed scan, 1: the moving); the cell is drawn from the smaller scan's fill and, if that is not the grid
+  side, its centre carried through the record; the box and global 0 are cut from the grid scan as in a standard draw; a pair has no locals (the cross-scan loss reads globals only). Global 1 is the
+  other scan resampled (trilinear) onto the grid over the view and 16 voxels about it, then made like any view with the other scan's look and its
+  equalisation as base. The map from the grid to the other scan is exact on an 8-voxel lattice and trilinear in between. A resampled voxel is 0
+  (unknown) where any of its 8 neighbours is 0 or unread. The read of the other scan stops below its z limit and passes its guard (`ssld_load`
+  refuses otherwise), so both scans' reserved ranges are kept. `valid[t]` per token of global 1: all 8 token corners map at least one voxel
+  inside the other scan, below its limit, into level-5 cells at least half non-mask; `score[a]` = mapped, 32 voxels from every face of both,
+  valid (not cut by masks unless `pair_mask` masks the view). Offsets are redrawn up to 64 times and the box placed again up to 16 times while
+  nothing scores. Measured (400 planned pairs on the desk corpus): 4,012 scored tokens per pair (both directions), no failed plan. Manifest: the
+  pair adds `pair <other volume> <its level> <record> <gside> <z0 z1 y0 y1 x0 x1 read from it>`; the head adds `pair_every N xforms DIR pair_mask M`,
+  and after it one line per pair the run can draw (`ssld_manifest_pair`): `ssld_pair <record directory> <moving id> <moving volume> <level> <z limit>
+  <fixed id> <fixed volume> <level> <z limit> <weight> <draw share>`. Tests `ssld_pair`, `ssld_pair_gp`.
+- **Reserved third through the records** (prize rule: a GP volume's top-z third "plus any other scan covering the same physical region"). The table
+  limits the 13 GP scans in their own z and PHerc1203's 2.403 um scan by a third of its own z, which is not the physical plane. For every other scan
+  joined by a record to a GP scan (level 0, limited), the loader carries the GP plane through the record: the partner's limit becomes the first z
+  (at its level) at which any of 17 x 17 columns over its extent maps to the GP scan's limit or past it, less one 32-voxel cell; a partner whose z
+  runs against the GP scan's is refused whole. The cut applies to the volume itself (standard draws too), the records of a scroll with a GP scan
+  are read for it even without pairs, and `ssld_load` refuses a box past the volume's limit. On the desk corpus the one such partner is
+  PHerc1203's 2.403 um scan: through its record (fixed z = 0.2566 moving z + 7935, level 0) its whole extent lies below the GP plane (it maps
+  to GP z 7935..11821, the plane is 12652), so nothing changes and its table limit (2523 at level 2) stays, conservative. Test `ssld_pair_gp`.
 - **Descriptor** (`src/wdesc.h`): `{ct, level, box, tgt, tgt_level, kind}`; this loader fills ct, level, box, tgt_level = level, tgt = "" and
   `kind` = `WK_NONE`. Manifest: a header line
-  `ssld_head seed S held LIST exclude LIST eq FILE long_every N corpus_root DIR` (the held-out list in force), then per draw
+  `ssld_head seed S held LIST exclude LIST eq FILE long_every N corpus_root DIR pair_every N xforms DIR pair_mask M` (the held-out list in force), then per draw
   `ssl <i> <seed> <volume> <level> <z0 y0 x0> <side> <offset redraws> <mask redraws>`.
 
 Tests (`ultra test ssld_*`): `ssld_cellmap` (48 symmetries on either side, against voxel content), `ssld_reserved` (60,000 draws over the 14 reserved
@@ -416,4 +524,107 @@ volumes at their published shapes; a draw moved past the limit is refused), `ssl
 token scores none), `ssld_held` (names matched and not; a corpus holding the held-out volumes never draws them; loads moved into them refused),
 `ssld_degrade` (look
 draws, the float filter against `eq_apply`, measured noise and level of whole views), `ssld_draw` (a store on disk: repeated draws, loader on 1 and 3
-threads, cached index give the same bytes; the corpus scan leaves held-out volumes out).
+threads, cached index give the same bytes; the corpus scan leaves held-out volumes out). `ssld_pair_gp` (PHerc1203's two scans store-less at their published shapes with a record moved up in z so
+that the 2.403 um scan crosses the GP plane: its limit falls from 2523 to 2064 at level 2, the plane at 2096; 0 of 4,000 standard and pair draws reach
+the plane against 199 without the cut), `ssld_pair` (a synthetic scroll of two scans, 9 um and 4.5 um, under a known affine and
+constant field: matched tokens of 48 pairs on both grid sides agree in mean grey within 0.44, a neighbouring token differs by 25 on average; a
+local copy marker that cuts the moving scan's limit is never read past; a held-out moving scan leaves no pair).
+
+
+## 9. Volume pairs: a CT level and a target volume on its grid (`src/pair.c`, `src/data.c`, `src/eval.c`)
+
+A teacher that predicts a whole scan (first: the team's published 3-D ink predictions of PHercParis4, on the grid of its 78 keV 2.4 um scan)
+is trained on without cutting samples. `ultra pair` writes a group of links: `ct` (a level of the scan), `soft` (the target volume on the
+same grid, u8), optionally `ct_tab` / `soft_tab` (levels 2, 4 or 8 times coarser, for the tables), and the attributes the loader and the
+guard read (`source_url`, `box_level0` = the whole level in level-0 voxels, `voxel_size_um`, `targets: "volume"`, `soft_fine` = where the
+target came from). `ultra target --sample GROUP --norm SCAN.json` then sets T_void, R_void and the scan levels from the scan's `ultra norm`
+measurement, as for any sample. No `ink`, no `dep`, no band. A cfg names the group like any sample.
+
+**Targets.** The teacher gives one number per voxel, the ink probability; the three classes come from it and from the CT by the rule of
+section 6, nothing new:
+
+| voxel | target |
+|---|---|
+| CT 0 (the mask: outside the scroll) | none (weight 0). This is the only "no target" of a pair |
+| CT < T_void, farther than R_void from material | {void}, whatever the teacher says |
+| CT < T_void within R_void of material | none (the ring, as everywhere) |
+| CT ≥ T_void (material) | the teacher's p = b / 255: {ink} with probability p, else {papyrus}, drawn per window (section 7). b = 0 is p = 0, "no ink" |
+
+The teacher's 0 is a value, not a gap: inside the scroll every material voxel has a target. Whether the teacher's ink outside the material
+should count was measured (`ultra pairstat`, 16 boxes of 256³ drawn as training windows are, T_void 59, R_void 2, PHercParis4 2026-12-02):
+
+| kind by the CT | share of voxels | teacher > 0 | teacher ≥ 0.5 | share of the teacher's mass |
+|---|---|---|---|---|
+| mask | 11.1 % | 0.21 % | 0 | 0.008 % |
+| void, far from material | 20.0 % | 7.9 % | 0.0017 % | 0.74 % |
+| ring | 12.3 % | 30.4 % | 0.12 % | 3.8 % |
+| material | 56.6 % | 55.3 % | 3.6 % | 95.5 % |
+
+95.5 % of the teacher's ink mass lies on what the CT calls material, 3.8 % in the ring that carries no loss anyway, and the 0.74 % in far void
+is a faint halo (2 voxels in 100,000 there reach 0.5). So void stays {void} and no threshold on the teacher is needed anywhere.
+
+**Tables without a pass over the scroll's voxels.** The class weights and the draw of windows need, per 32³ block, the masses of void,
+papyrus and ink. A labelled sample gets them from a streaming pass over every voxel; a scroll at 9.6 um has 1.3 × 10¹² voxels. A pair takes
+them from its table arrays: per block, live = table CT > 0, material = table CT ≥ T_void, ink = the sum of b / 255 over material (the two
+tables on one grid) or over everything, capped at the material (different grids); papyrus = material − ink; void = live − material. Not
+resolved by the table: the ring (counted as void) and, with a coarser CT, the mixing inside a coarse voxel (test `pair`: 2× coarser arrays
+change the masses of the planted sample by up to 12 %). The table sets weights and where windows fall; every window's targets are computed
+from the full-resolution arrays, exactly. A training pair's table is of the whole volume and cached (`GROUP.sampler`, 0.93 GB for
+PHercParis4); the held-out range is taken out of the block masses when the pair is opened, so moving it costs nothing. Measured: @TABLE@
+
+**Window sampling.** As for every sample: a block is drawn in proportion to the sum over kinds of class weight × mass, and the class weights
+are inverse frequencies, so void, papyrus and ink each carry a third of the draw mass however rare ink is: a third of the windows are
+centred on blocks by their ink mass, and the window is placed uniformly around the block. No new constant. @WEIGHTS@
+
+**Held-out range and the generalisation number.** `sample GROUP train Z0 Z1` trains on everything but z in [Z0, Z1) (the group's own
+voxels; a training window that reaches into the range has weight 0 there), `sample GROUP test Z0 Z1` evaluates inside it and never trains
+on the group. `eval_tiles N` caps the evaluation at N tiles spread evenly through the list (the slab below has thousands of 256³ crops).
+The first run holds out level-2 z 7020..14079 of the 78 keV scan (level-0 z 28080..56316, 67.7 mm of the scroll's 182 mm; 37 % of the
+planes): the z extent of the 1.129 um crop scan (level-0 28082..56314) rounded outward to whole level-2 planes, which holds the 137 keV crop
+scan's slab (42124..48751) too; this is yardstick 1 of docs/SSL.md. Chosen to contain both crops rather than lie away from them, so that the
+scores separate two things: the 78 keV slab = papyrus the net has not seen, on the scan it was trained on; the same voxels of either crop
+scan = papyrus not seen and a scan not seen (the transfer drop, yardstick 2). Held out away from the crops, every crop score would mix seen
+papyrus into the transfer number.
+
+`eval.tsv` and `ultra eval` score p_ink against the teacher on the held-out tiles, a soft target counting p as ink and 1 − p as papyrus
+(what the mean over the loader's draws would give):
+
+- AUC and AP of p_ink, as before, now with fractional counts;
+- **precision at the teacher's ink fraction**: of the voxels the net ranks highest, as many as the teacher's ink mass, the share of that
+  mass they hold (precision = recall there). 1 for the teacher itself up to its own softness: a net that predicts a uniform teacher's
+  probability exactly scores 0.75, a constant net scores the ink fraction (test `evalscore`);
+- **weighted soft cross-entropy**: the training loss on the held-out tiles (class weights of the run; from the u8 probabilities);
+- the p_ink mass in void, as before. The depth profile needs `dep` and is printed for labelled samples only.
+
+Reused from `eval.c` as it was: the histograms, AUC / AP, the void mass, the tile loop over `data_eval`; new: the fractional counts and the
+two numbers above. **The crop scans' hook** is the same command with another cfg: `ultra eval --ckpt CKPT --cfg FILE`, FILE = the run's
+cfg plus one `sample CROP_PAIR test [Z0 Z1]` line per crop pair (the training line stays, it gives the class weights; nothing is trained).
+A crop pair is the crop scan's CT level and the prediction carried onto its grid by `ultra carry` (below), with T_void and levels from that
+scan's own `ultra norm` measurement.
+
+**The guard** reads a pair as any sample: `source_url` and `box_level0`. PHercParis4 is not a prize scroll and passes; a pair of a prize
+volume would need a box below the reserved z, and a pair of any other scan of a prize scroll is refused outright (section 1's table; the
+guard no longer compares a z across grids).
+
+**`ultra carry`** (`src/xfer.c`): a volume on a record's fixed grid resampled onto the moving scan's grid, the other direction of `xfer` and
+without its depth gate. `carry --src PRED/2 --src-level 2 --reg <moving>_to_<fixed> --like CROP/L --level L --out ARRAY`: every voxel of
+the output (the shape of `--like`) is the source at the fixed point the record maps onto the voxel's centre (p with T⁻¹(p + D(p)) = m),
+trilinear, 0 outside the source; chunks where `--like` is all mask are not computed. The source's 0 means no ink, so the output is a target
+volume like the original and `ultra pair --ct CROP/L --soft ARRAY ...` makes the crop pair. The map is evaluated every 8 output voxels and
+interpolated (a record's field has nodes 187 level-0 voxels apart; test `carry`: within 0.8 grey levels of the exactly mapped value on a
+ramp, which is the two u8 roundings). One task per 128³ output chunk on every core.
+
+**What the trainer assumes that the unified (self-distillation + targets) trainer will have to lift** (not changed here):
+
+- `train_run` takes one window, calls `net_grad` then `net_apply`: the step index is at once the window index of the loader, the SR seed's
+  step and the checkpoint's `step`, and a resume opens the loader at that index. `ref_grad` zeroes the gradient and `gnet_grad` overwrites
+  the device gradient per call (only the residual scales' entries are cleared and summed), and `gopt_step` consumes it in place: several
+  windows per optimiser step need an accumulate mode in `ref.c` / `net_gpu.c` (or a second buffer) and a window counter apart from the step.
+- The loss of a window is normalised by its own Σw (NETSPEC 4), so accumulated windows would count equally whatever their supervised mass.
+- The window size is a parameter everywhere (`--win`, `data_open(cfg, n)`, the device arena regrows); the evaluation crop is derived from
+  the voxel size and capped by the window.
+- Three classes are `REF_K` / `NK` and `SETS[]` in `data.c`; the set is a u8 bitmask and the loss kernel rounds one 8-channel word, so up
+  to 8 exclusive classes fit the format; other head rows (regressions) have no loss path yet.
+- "No target in this whole window" already works and costs nothing new: a window whose weights are all 0 has loss 0 and a zero logit
+  gradient (max(Σw, 1) guards the division). The loader produces one only by chance (a window of mask); an explicit unlabelled window is
+  a `win` with `wt` all 0, and the target loss could then be skipped instead of computed.
