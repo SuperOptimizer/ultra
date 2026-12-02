@@ -621,8 +621,10 @@ static void converge(ssl *s, const lbb *b, int h, const float *e5, const float *
 /* gpu < 0: the CPU reference. healthy 0: no centring, no Sinkhorn, no KoLeo. Returns the monitors' trip bits of the last read.
    synth_tconst: the teacher sees one constant input (a collapsed teacher: its targets carry nothing); synth_un: the per-read
    targets' entropy and student loss over log K, into synth_un[read][4] (global target, global loss, dense target, dense loss) */
-static int synth_tconst;
+static int synth_tconst, synth_tc_from, synth_tc_until = 1 << 30;   /* the teacher sees the constant in steps [from, until) only */
+static int synth_sd_from;   /* no student call before this step (an MGM-only warm start: the SD terms off) */
 static double (*synth_un)[4];
+static void (*synth_hook)(ssl *, int step, const ssl_mon *, const lbb *);   /* called after each read */
 static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
 {
     ssl_cfg c = ssl_defaults();
@@ -653,18 +655,19 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
         for (int p = 0; p < PB; p++) place(r5 + p * 2 * RD, r3 + p * 2 * NC * RD);
         ssl_begin(s, (uint64_t)t, 2 * PB, 2 * PB);
         static float cst[NC * RD];
-        for (int i = 0; i < NC * RD; i++) cst[i] = synth_tconst ? 0.5f : 0.f;
+        const int tc = synth_tconst && t >= synth_tc_from && t < synth_tc_until;
+        for (int i = 0; i < NC * RD; i++) cst[i] = tc ? 0.5f : 0.f;
         for (int a = 0; a < 2 * PB; a++) {
-            lbb_fwd(&b, 0, 1, synth_tconst ? cst : r5 + a * RD, 1, t5);
+            lbb_fwd(&b, 0, 1, tc ? cst : r5 + a * RD, 1, t5);
             if (gpu >= 0) gpu_up(d5, t5, c.cg * 4);
             ssl_teacher_global(s, d5, nullptr, n5, box, 1, a);
-            lbb_fwd(&b, 1, 1, synth_tconst ? cst : r3 + a * NC * RD, NC, t3);
+            lbb_fwd(&b, 1, 1, tc ? cst : r3 + a * NC * RD, NC, t3);
             if (gpu >= 0) gpu_up(d3, t3, NC * c.cd * 4);
             ssl_teacher_dense(s, d3, id, NC, a * NC);
         }
         ssl_teacher_end(s);
         double lg = 0, ld = 0;
-        for (int a = 0; a < 2 * PB; a++) {
+        for (int a = 0; a < 2 * PB && t >= synth_sd_from; a++) {
             const ssl_tok tok = {{0, 0, 0, 1, 1, 1}, {a ^ 1, -1}, a / 2, 1};
             lbb_fwd(&b, 0, 0, r5 + a * RD, 1, t5);
             if (gpu >= 0) gpu_up(d5, t5, c.cg * 4);
@@ -688,6 +691,7 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
                 double *u = synth_un[(t + 1) / 100 - 1];
                 u[0] = m.tent_g / lg; u[1] = m.loss[0] / lg; u[2] = m.tent_d / ld; u[3] = m.loss[2] / ld;
             }
+            if (synth_hook) synth_hook(s, t + 1, &m, &b);
             anytrip |= m.trip;
             double sg, og, sd, od;
             converge(s, &b, 0, e5, e3, &sg, &og);
@@ -733,6 +737,72 @@ static int test_sslunin(void)
     return bad;
 }
 ULTRA_TEST(sslunin);
+
+/* ---- the per-head guard: a healthy start (400 steps), a collapsed teacher (one constant input) for 400, then the real inputs again. While a head's
+   targets teach nothing (un at SSL_UN_READS) its masters and teacher stay as they are and its held count is the read's steps; the
+   backbone keeps training; once the targets carry information again the head is released and moves ---- */
+typedef struct { int step, held_g, held_d, un_g, un_d, trip, probe_d; double dpg, dpd, dtg, dtd, dbb, tent_d; } hrec;
+static hrec hr[80];
+static int nhr;
+static float *hp0, *ht0, *hb0;
+static void hold_hook(ssl *s, int step, const ssl_mon *m, const lbb *b)
+{
+    const size_t np = ssl_np(s), n0 = ssl_hsize(&s->c, 0), nb = (size_t)ssl_cin(&s->c, 1) * RD;
+    const float *p = ssl_params(s), *t = ssl_teacher(s);
+    hrec *r = &hr[nhr++];
+    *r = (hrec){step, (int)m->held_g, (int)m->held_d, m->un_g, m->un_d, m->trip, m->probe_d, 0, 0, 0, 0, 0, m->tent_d / log((double)s->c.kd)};
+    if (hp0)
+        for (size_t i = 0; i < np; i++) {
+            const double a = fabs((double)p[i] - hp0[i]), c = fabs((double)t[i] - ht0[i]);
+            if (i < n0) r->dpg = fmax(r->dpg, a), r->dtg = fmax(r->dtg, c);
+            else r->dpd = fmax(r->dpd, a), r->dtd = fmax(r->dtd, c);
+        }
+    if (hb0) for (size_t i = 0; i < nb; i++) r->dbb = fmax(r->dbb, fabs((double)b->B[1][i] - hb0[i]));
+    if (!hp0) { hp0 = malloc(np * 4); ht0 = malloc(np * 4); hb0 = malloc(nb * 4); }
+    memcpy(hp0, p, np * 4); memcpy(ht0, t, np * 4); memcpy(hb0, b->B[1], nb * 4);
+}
+/* one run: healthy until t0 (no student call before sd), a collapsed teacher until t1, healthy until t2. Checks: a head is never held
+   or counted before its SD terms are on; a held head's masters and teacher do not move; the backbone trains meanwhile; held reads
+   come at most SSL_UN_READS in a row, then a free read (the probe); after t1 the dense head is released for good and moves again */
+static int hold_run(int gpu, const char *what, int sd, int t0, int t1, int t2)
+{
+    int bad = 0;
+    double r[6];
+    nhr = 0; hp0 = ht0 = hb0 = nullptr;
+    synth_hook = hold_hook; synth_tconst = 1; synth_tc_from = t0; synth_tc_until = t1; synth_sd_from = sd;
+    synth_run(gpu, 1, t2, 1, r);
+    synth_hook = nullptr; synth_tconst = 0; synth_tc_from = 0; synth_tc_until = 1 << 30; synth_sd_from = 0;
+    printf("  %s:\n  step  held g / d  un g / d  probe  trip  dense targets / log K   max |change| since the last read: masters g / d, teacher g / d, backbone\n", what);
+    int heldsome = 0, frozen = 1, bbmoved = 1, released = -1, moved_after = 0, early = 0, run = 0, maxrun = 0;
+    for (int i = 0; i < nhr; i++) {
+        const hrec *h = &hr[i];
+        printf("  %4d  %4d / %4d  %2d / %2d  %5d  %4d  %.4f                %.2e / %.2e, %.2e / %.2e, %.2e\n", h->step, h->held_g, h->held_d, h->un_g, h->un_d,
+               h->probe_d, h->trip, h->tent_d, h->dpg, h->dpd, h->dtg, h->dtd, h->dbb);
+        if (h->step <= sd) early |= h->held_g || h->held_d || h->un_g || h->un_d;
+        if (h->held_d == 100) { heldsome = 1; frozen &= h->dpd == 0 && h->dtd == 0; bbmoved &= h->dbb > 0; }
+        if (h->held_g == 100) frozen &= h->dpg == 0 && h->dtg == 0;
+        run = h->held_d ? run + 1 : 0;
+        maxrun = run > maxrun ? run : maxrun;
+        if (h->step > t1 && !h->held_d && !h->un_d && released < 0) released = h->step;
+        if (released > 0 && h->step > released && h->dpd > 0 && h->dtd > 0) moved_after = 1;
+    }
+    for (int i = 0; released > 0 && i < nhr; i++) if (hr[i].step > released) bad |= hr[i].held_d != 0;   /* released for good */
+    free(hp0); free(ht0); free(hb0); hp0 = ht0 = hb0 = nullptr;
+    printf("  nothing before the SD terms: %s; held while uninformative: %s; held heads unchanged: %s; backbone trained meanwhile: %s; longest hold %d reads (probe after %d); "
+           "released at step %d and moved again: %s\n", early ? "NO" : "yes", heldsome ? "yes" : "NO", frozen ? "yes" : "NO", bbmoved ? "yes" : "NO", maxrun,
+           (int)SSL_UN_READS, released, moved_after ? "yes" : "NO");
+    CHECK(!bad && !early && heldsome && frozen && bbmoved && maxrun <= SSL_UN_READS && released > 0 && moved_after, "%s: the per-head guard does not hold and release", what);
+    return bad;
+}
+static int hold_check(int gpu)
+{
+    int bad = hold_run(gpu, "a healthy start, a collapsed teacher in steps 400-800, healthy again", 0, 400, 800, 2400);
+    /* the deadlock case: the teacher uninformative from the first SD step on, so the heads are held before they learned anything */
+    bad += hold_run(gpu, "SD terms on at step 200 with a collapsed teacher until step 800 (uniform-looking first reads)", 200, 0, 800, 6000);
+    return bad;
+}
+static int test_sslhold(void) { return hold_check(-1); }
+ULTRA_TEST(sslhold);
 
 static int test_sslrun(void)
 {
@@ -1039,6 +1109,8 @@ static int test_gsslrun(void)
     return bad;
 }
 ULTRA_TEST(gsslrun);
+static int test_gsslhold(void) { GPU_TEST_DEV(dev); return hold_check(dev); }
+ULTRA_TEST(gsslhold);
 static int test_gsslxscan(void) { GPU_TEST_DEV(dev); return xscan_check(dev); }
 ULTRA_TEST(gsslxscan);
 
@@ -1284,6 +1356,8 @@ static int test_sslckpt(void)
     ckpt *ck8 = ckpt_new();
     for (int i = 0; i < ck->nt; i++) {
         const ckpt_t *t = &ck->t[i];
+        if (!strcmp(t->name, "ssl_opt")) { const float one[3] = {0}; ckpt_add(ck8, t->name, (int[]){3}, 1, one); continue; }   /* and one optimiser state of
+                                                                                    another size: from before the per-head optimisers */
         if (strcmp(t->name, "ssl_state")) { ckpt_add(ck8, t->name, t->dim, t->nd, t->d); continue; }
         const double *w = (const double *)t->d;
         const size_t head = 5 + (size_t)c.kg, nd = t->n / 2, n8 = nd - 2 * (SSL_NL - 8);
@@ -1309,8 +1383,8 @@ static int test_sslckpt(void)
                      a->dqn == b->dqn && a->dqpos == b->dqpos && !memcmp(a->dqz, b->dqz, (size_t)c.dq * c.emb * 4);
     printf("  step 3 after save / load: losses %.6f %.6f against %.6f %.6f; state %s\n", lb[0], lb[1], la[0], la[1], same ? "identical" : "DIFFERS");
     CHECK(same && fp_lt(fabs(la[0] - lb[0]), 1e-12) && fp_lt(fabs(la[1] - lb[1]), 1e-12), "the heads do not continue from their checkpoint");
-    const int same8 = !memcmp(a->p, b8->p, a->np * 4) && !memcmp(a->bv, b8->bv, sizeof a->bv) && !memcmp(a->bt, b8->bt, sizeof a->bt);
-    printf("  an 8-slot checkpoint (before the slot list grew to %d): loads, step 3 losses %.6f %.6f; state %s\n", SSL_NL, l8[0], l8[1], same8 ? "identical" : "DIFFERS");
+    const int same8 = !memcmp(a->bv, b8->bv, sizeof a->bv) && !memcmp(a->bt, b8->bt, sizeof a->bt);   /* (its optimisers start afresh: the masters part after the step) */
+    printf("  an 8-slot checkpoint with one optimiser state over both heads (before the slot list grew to %d and the per-head optimisers): loads, step 3 losses %.6f %.6f; state %s\n", SSL_NL, l8[0], l8[1], same8 ? "identical" : "DIFFERS");
     CHECK(same8 && l8[0] == lb[0] && l8[1] == lb[1], "an 8-slot checkpoint does not load");
     ssl_close(b8);
     scene_free(&q);

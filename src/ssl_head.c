@@ -87,9 +87,12 @@ ssl *ssl_open(const ssl_cfg *c, int gpu, uint64_t seed)
     s->slot_g = SSL_GLOBAL; s->slot_d = SSL_DENSE;
     if (gpu >= 0) s->d = sslg_open(s);
     else {
-        const opt_seg seg = {0, 0, 0, 0, s->np};
-        s->o = opt_open(c->opt, &seg, 1, s->np, seed);
-        opt_lr(s->o, c->lr);
+        for (int h = 0; h < 2; h++) {
+            const size_t n = ssl_hsize(c, h);
+            const opt_seg seg = {0, 0, 0, 0, n};
+            s->o[h] = opt_open(c->opt, &seg, 1, n, seed + (uint64_t)h);
+            opt_lr(s->o[h], c->lr);
+        }
         s->xt = calloc((size_t)c->max_row * c->cd, 8);
         s->q = calloc((size_t)c->max_row * c->kd, 8);
         s->dpend = calloc((size_t)c->max_row * c->emb, 4);
@@ -100,7 +103,7 @@ void ssl_close(ssl *s)
 {
     if (!s) return;
     if (s->d) sslg_close(s->d);
-    opt_close(s->o);
+    opt_close(s->o[0]); opt_close(s->o[1]);
     free(s->p); free(s->t); free(s->g); free(s->ema); free(s->lt); free(s->tq); free(s->slot_ok); free(s->cen); free(s->csum);
     free(s->queue); free(s->pend); free(s->hg); free(s->hd); free(s->hgt); free(s->hdt); free(s->xt); free(s->q); free(s->dqz); free(s->dpend);
     free(s->tokg); free(s->tokd);
@@ -497,6 +500,7 @@ double ssl_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const i
 {
     if (nt < 1 || nt > s->c.max_tok) { fprintf(stderr, "ssl_student_global: %d tokens (max_tok %d)\n", nt, s->c.max_tok); exit(2); }
     for (int i = 0; i < nt; i++) boxck(n5, tok[i].box, "ssl_student_global");
+    if (s->slot_g == SSL_GLOBAL) s->armed[0] = 1;
     if (s->d) { s->host_new = 1; return sslg_student_global(s, tap5, mk5, n5, tok, nt, gtap5); }
     const int C = s->c.cg, K = s->c.kg, E = s->c.emb;
     const size_t V = (size_t)n5[0] * n5[1] * n5[2];
@@ -530,6 +534,7 @@ double ssl_student_dense(ssl *s, const float *tap3, size_t V3, const int32_t *ce
     if (!s->tdone || !s->nrow) { fprintf(stderr, "ssl_student_dense: the step has no dense teacher targets\n"); exit(2); }
     for (int i = 0; i < n; i++)
         if (row[i] < 0 || row[i] >= s->nrow || cell[i] < 0 || (size_t)cell[i] >= V3) { fprintf(stderr, "ssl_student_dense: token %d: cell %d of %zu, row %d of %d\n", i, cell[i], V3, row[i], s->nrow); exit(2); }
+    if (s->slot_d == SSL_DENSE) s->armed[1] = 1;
     if (s->d) { s->host_new = 1; s->ntokd = n; return sslg_student_dense(s, tap3, V3, cell, row, n, gtap3); }
     const int C = s->c.cd, K = s->c.kd;
     const double its = 1.0 / s->c.ts;
@@ -694,17 +699,30 @@ void ssl_head_rows(ssl *s, float *lg, int K, const uint8_t *set, const uint8_t *
             for (size_t v = 0; v < V; v++) if (!(live >> k & 1) || (skip && skip[v])) lg[k * V + v] = 0;
     ssl_gz_pack(s, lg, K, sc, V, seed, gz);
 }
+/* the guard: a head whose targets teach nothing (ssl_mon un_g / un_d at SSL_UN_READS, ssl_monitor's last read) is held. It arms
+   with the head's first student call, so never in the MGM-only warm start. After SSL_UN_READS reads held in a row, the head gets
+   one free read (the release probe: it steps and its teacher follows), then the next read decides again on the same rule: a head
+   frozen where its own targets cannot recover (a run's first reads uniform-looking) is not held for ever. A held head: its
+   optimiser step and its teacher EMA are skipped, so the student does not learn the marginal of uniform targets and the teacher
+   does not follow it; the backbone (its gradients came back from the calls as usual) and the other head go on */
+int ssl_hold(const ssl *s, int head) { return s->armed[head] && (head ? s->un_d : s->un_g) >= SSL_UN_READS && !s->probe[head]; }
 int ssl_apply(ssl *s)
 {
+    const int hold[2] = {ssl_hold(s, 0), ssl_hold(s, 1)};
     if (s->d) {
         s->host_new = 1;
-        if (!sslg_apply(s)) return 0;
+        if (!sslg_apply(s, hold)) return 0;
     } else {
         if (!fp_all_finite(s->g, s->np)) return 0;
-        opt_step(s->o, s->p, s->g, s->ema);
         const float m = s->c.ema;
-        for (size_t i = 0; i < s->np; i++) s->t[i] = m * s->t[i] + (1.f - m) * s->p[i];
+        for (int h = 0; h < 2; h++) {
+            if (hold[h]) continue;
+            const size_t o = h ? ssl_hsize(&s->c, 0) : 0, n = ssl_hsize(&s->c, h);
+            opt_step(s->o[h], s->p + o, s->g + o, s->ema + o);
+            for (size_t i = o; i < o + n; i++) s->t[i] = m * s->t[i] + (1.f - m) * s->p[i];
+        }
     }
+    for (int h = 0; h < 2; h++) s->held[h] += hold[h];
     ssl_post(s);
     return 1;
 }
@@ -747,6 +765,8 @@ void ssl_monitor(ssl *s, ssl_mon *m)
     }
     m->n_g = s->ng; m->n_d = s->nd;
     m->k_g = s->c.kg; m->k_d = s->c.kd;
+    m->held_g = s->held[0]; m->held_d = s->held[1];
+    s->held[0] = s->held[1] = 0;
     if (s->ng) {
         double vt;
         m->ent_g = entropy(s->hg, s->c.kg, s->ng, &m->ent_g_v);
@@ -771,8 +791,15 @@ void ssl_monitor(ssl *s, ssl_mon *m)
         m->tent_d = s->nd ? s->th_d / (double)s->nd : 0;
         const int ug = s->ng && m->tent_g > (1 - SSL_UN_T) * lg && s->loss[0] > (1 - SSL_UN_L) * lg;
         const int ud = s->nd && m->tent_d > (1 - SSL_UN_T) * ld && s->loss[2] > (1 - SSL_UN_L) * ld;
-        s->un_g = ug ? s->un_g + 1 : 0;
-        s->un_d = ud ? s->un_d + 1 : 0;
+        s->un_g = ug && s->armed[0] ? s->un_g + 1 : 0;
+        s->un_d = ud && s->armed[1] ? s->un_d + 1 : 0;
+        for (int h = 0; h < 2; h++) {   /* the release probe: after SSL_UN_READS held reads, one free read */
+            const int un = h ? s->un_d : s->un_g, was = (h ? m->held_d : m->held_g) > 0;   /* held in the interval just read */
+            s->probe[h] = 0;
+            s->hreads[h] = un >= SSL_UN_READS && was ? s->hreads[h] + 1 : 0;
+            if (s->hreads[h] >= SSL_UN_READS) { s->probe[h] = 1; s->hreads[h] = 0; }
+        }
+        m->probe_g = s->probe[0]; m->probe_d = s->probe[1];
         m->un_g = s->un_g; m->un_d = s->un_d;
         if (s->un_g >= SSL_UN_READS) m->trip |= 16;
         if (s->un_d >= SSL_UN_READS) m->trip |= 32;
@@ -812,9 +839,10 @@ void ssl_save(ssl *s, ckpt *c)
     host(s);
     put(c, "ssl_p", s->p, s->np * 4);
     put(c, "ssl_t", s->t, s->np * 4);
-    const size_t no = s->d ? sslg_state(s, nullptr) : opt_state(s->o, nullptr), ns = state_bytes(s, SSL_NL);
+    const size_t no = s->d ? sslg_state(s, nullptr) : opt_state(s->o[0], nullptr) + opt_state(s->o[1], nullptr), ns = state_bytes(s, SSL_NL);
     void *ob = malloc(no);
-    if (s->d) sslg_state(s, ob); else opt_state(s->o, ob);
+    if (s->d) sslg_state(s, ob);
+    else opt_state(s->o[1], (char *)ob + opt_state(s->o[0], ob));
     put(c, "ssl_opt", ob, no);
     free(ob);
     double *st = malloc(ns), *w = st;
@@ -835,9 +863,19 @@ void ssl_load(ssl *s, const ckpt *c)
     memcpy(s->t, get(c, "ssl_t", s->np * 4), s->np * 4);
     const ckpt_t *st = ckpt_get(c, "ssl_state");
     const int nl = st && st->n == (state_bytes(s, 8) + 3) / 4 ? 8 : SSL_NL;   /* an older checkpoint: the first 8 slots */
-    const size_t no = s->d ? sslg_state(s, nullptr) : opt_state(s->o, nullptr), ns = state_bytes(s, nl);
-    if (s->d) { sslg_up(s); sslg_restore(s, get(c, "ssl_opt", no), no); s->host_new = 0; }
-    else opt_restore(s->o, get(c, "ssl_opt", no), no);
+    const size_t n0 = s->d ? 0 : opt_state(s->o[0], nullptr), no = s->d ? sslg_state(s, nullptr) : n0 + opt_state(s->o[1], nullptr),
+                 ns = state_bytes(s, nl);
+    const ckpt_t *ot = ckpt_get(c, "ssl_opt");
+    if (ot && ot->n != (no + 3) / 4) {   /* a checkpoint from before the per-head optimisers: one state over both heads */
+        fprintf(stderr, "ssl_load: the checkpoint's heads have one optimiser state over both heads (before the per-head guard): "
+                "the heads' masters and teacher are loaded, their optimisers start afresh\n");
+        if (s->d) { sslg_up(s); s->host_new = 0; }
+    } else if (s->d) { sslg_up(s); sslg_restore(s, get(c, "ssl_opt", no), no); s->host_new = 0; }
+    else {
+        const char *b = get(c, "ssl_opt", no);
+        opt_restore(s->o[0], b, n0);
+        opt_restore(s->o[1], b + n0, no - n0);
+    }
     const double *w = get(c, "ssl_state", ns);
     if (w[0] != s->c.kg || w[1] != s->c.emb || w[2] != s->c.queue) { fprintf(stderr, "ssl_load: the checkpoint's heads have another shape\n"); exit(1); }
     s->qn = (int)w[3]; s->qpos = (int)w[4]; w += 5;

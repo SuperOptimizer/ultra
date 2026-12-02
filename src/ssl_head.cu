@@ -18,6 +18,7 @@
 #include "ssl_head_k.h"
 #include "gopt.h"
 #include "mx.cuh"
+#include "fp.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
 #include <stdio.h>
@@ -476,7 +477,7 @@ struct sslg {
     int NR, NQ, KM, CM;              /* rows of the work buffers and of the dense targets (multiples of 16), the larger K and input width */
     size_t np, bytes;
     char *base;
-    gopt *go;
+    gopt *go[2];                     /* one optimiser per head (the guard holds one head at a time) */
     float *P, *T, *G, *EM;
     float *X, *A1, *H1, *A2, *H2, *Y, *Z, *R, *Wn, *vn, *L, *LT, *D1, *D2, *DY, *DZ, *DZX, *DX, *WT, *SC, *Q, *XT, *U, *VV;
     float *DQ, *DQP;                 /* the dense queue's ring [dq][emb]; this step's teacher rows [NQ][emb] (pushed by ssl_apply) */
@@ -526,8 +527,14 @@ static size_t plan(sslg *d, char *base)
 }
 static size_t seg_bytes(const ssl_cfg *c, size_t np)
 {
-    const opt_seg seg = {0, 0, 0, 0, np};
-    return gopt_bytes(c->opt, &seg, 1, np);
+    size_t b = 0;
+    (void)np;
+    for (int h = 0; h < 2; h++) {
+        const size_t n = ssl_hsize(c, h);
+        const opt_seg seg = {0, 0, 0, 0, n};
+        b += gopt_bytes(c->opt, &seg, 1, n);
+    }
+    return b;
 }
 ULTRA_C size_t sslg_bytes(const ssl_cfg *c)
 {
@@ -545,9 +552,12 @@ ULTRA_C struct sslg *sslg_open(ssl *s)
     GPU_CK(cudaMalloc((void **)&d->base, d->bytes));
     plan(d, d->base);
     GPU_CK(cudaMemset(d->base, 0, d->bytes));
-    const opt_seg seg = {0, 0, 0, 0, d->np};
-    d->go = gopt_open(s->c.opt, &seg, 1, d->np);
-    gopt_lr(d->go, s->c.lr);
+    for (int h = 0; h < 2; h++) {
+        const size_t n = ssl_hsize(&s->c, h);
+        const opt_seg seg = {0, 0, 0, 0, n};
+        d->go[h] = gopt_open(s->c.opt, &seg, 1, n);
+        gopt_lr(d->go[h], s->c.lr);
+    }
     const int nrg = p16(s->c.max_tok > s->c.max_slot ? s->c.max_tok : s->c.max_slot);
     d->hf = (float *)malloc(((size_t)nrg * d->c.kg + (size_t)d->NR * d->c.emb + (size_t)d->NR * d->CM) * 4);
     d->hd = (double *)malloc(((size_t)nrg * d->c.kg * 2 + (size_t)nrg * d->c.emb * 2) * 8);
@@ -558,7 +568,7 @@ ULTRA_C struct sslg *sslg_open(ssl *s)
 }
 ULTRA_C void sslg_close(struct sslg *d)
 {
-    gopt_close(d->go);
+    gopt_close(d->go[0]); gopt_close(d->go[1]);
     GPU_CK(cudaFree(d->base));
     free(d->hf); free(d->hd);
     free(d);
@@ -575,8 +585,17 @@ ULTRA_C void sslg_dqcopy(ssl *s, int to, int from, int n)
     const size_t E = (size_t)s->c.emb;
     GPU_CK(cudaMemcpyAsync(s->d->DQ + (size_t)to * E, s->d->DQP + (size_t)from * E, (size_t)n * E * 4, cudaMemcpyDeviceToDevice, 0));
 }
-ULTRA_C size_t sslg_state(ssl *s, void *buf) { return gopt_state(s->d->go, buf); }
-ULTRA_C void sslg_restore(ssl *s, const void *buf, size_t n) { gopt_restore(s->d->go, buf, n); }
+ULTRA_C size_t sslg_state(ssl *s, void *buf)
+{
+    const size_t n0 = gopt_state(s->d->go[0], buf);
+    return n0 + gopt_state(s->d->go[1], buf ? (char *)buf + n0 : nullptr);
+}
+ULTRA_C void sslg_restore(ssl *s, const void *buf, size_t n)
+{
+    const size_t n0 = gopt_state(s->d->go[0], nullptr);
+    gopt_restore(s->d->go[0], buf, n0);
+    gopt_restore(s->d->go[1], (const char *)buf + n0, n - n0);
+}
 ULTRA_C void sslg_usage(ssl *s)
 {
     sslg *d = s->d;
@@ -798,11 +817,20 @@ ULTRA_C double sslg_rows_ce(ssl *s, int slot, const float *lg, int nr, const uin
     }
     return acc[1] / fmax(acc[0], 1.0);
 }
-ULTRA_C int sslg_apply(ssl *s)
+ULTRA_C int sslg_apply(ssl *s, const int hold[2])
 {
     sslg *d = s->d;
-    if (!gopt_step(d->go, d->P, d->G, d->EM)) return 0;
-    ssl_ema_k<<<nblk(d->np), 256>>>(d->T, d->P, d->np, s->c.ema);
+    double ss;   /* a non-finite gradient anywhere: no head steps (as one optimiser over both would) */
+    GPU_CK(cudaMemsetAsync(d->sc, 0, 8, 0));
+    ssl_sumsq_k<<<(unsigned)((d->np + 4095) / 4096), 256>>>(d->G, d->np, d->sc);
+    gpu_down(&ss, d->sc, 8);
+    if (!fp_isfinite(ss)) return 0;
+    for (int h = 0; h < 2; h++) {
+        if (hold[h]) continue;
+        const size_t o = h ? ssl_hsize(&s->c, 0) : 0, n = ssl_hsize(&s->c, h);
+        if (!gopt_step(d->go[h], d->P + o, d->G + o, d->EM + o)) return 0;
+        ssl_ema_k<<<nblk(n), 256>>>(d->T + o, d->P + o, n, s->c.ema);
+    }
     return 1;
 }
 ULTRA_C void sslg_embed(ssl *s, int head, int teacher, const float *x, int n, float *z)

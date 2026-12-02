@@ -34,7 +34,10 @@ struct ssl {
     int gpu;
     size_t np;
     float *p, *t, *g, *ema;      /* host: masters, teacher, the step's gradient sum, the optimiser's 0.999 EMA (kept, unused) */
-    opt *o;                      /* the host optimiser (CPU reference) */
+    opt *o[2];                   /* the host optimisers (CPU reference), one per head: a held head skips its step (ssl_apply) */
+    long held[2];                /* steps a head was held since the last ssl_monitor */
+    int armed[2];                /* the guard of a head is armed by its first student call (the SD terms are on: never in the MGM warm start) */
+    int hreads[2], probe[2];     /* consecutive reads a head was held; 1: the next read is the release probe (the head steps) */
     struct sslg *d;              /* the device side (gpu >= 0) */
     int host_new;                /* gpu: the host copies p, t, g are older than the device's */
     /* the step */
@@ -95,7 +98,7 @@ void   sslg_teacher_end(ssl *s);
 double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const int n5[3], const ssl_tok *tok, int nt, float *gtap5);
 double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const int32_t *cell, const int32_t *row, int n, float *gtap3);
 double sslg_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale);
-int    sslg_apply(ssl *s);
+int    sslg_apply(ssl *s, const int hold[2]);   /* hold[h]: skip head h's optimiser step and teacher EMA */
 double sslg_rows_ce(ssl *s, int slot, const float *lg, int nr, const uint8_t *set, const uint8_t *wt, size_t V, float *g, float *scale);
 void   sslg_down(ssl *s);        /* device masters, teacher, gradient -> s->p, s->t, s->g */
 void   sslg_up(ssl *s);

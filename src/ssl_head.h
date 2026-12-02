@@ -152,6 +152,7 @@ void   ssl_head_geom(ssl *, struct sgeo *q, const float *tgt, const float *wt);
    gives those of the last call: sum[SSL_MAXID], cnt[SSL_MAXID] (host). The id plane must live until the call that reads it */
 void   ssl_mgm_ids(ssl *, const uint8_t *id);
 void   ssl_mgm_id_sums(ssl *, double *sum, double *cnt);
+int    ssl_hold(const ssl *, int head);                   /* 1: head 0 (global) / 1 (dense) is held by the uninformative guard */
 int    ssl_apply(ssl *);                                    /* 0: a non-finite head gradient, nothing changed */
 
 /* the balancer's scale of loss `slot` for a gradient of sum of squares sumsq over nelem elements (updates its EMA); also for the
@@ -167,6 +168,9 @@ typedef struct {
                                       what centring and Sinkhorn spread; the trip bits 1 / 2 read these */
     double tent_g, tent_d;         /* the targets' mean per-row entropy since the last read (global softmax after centring, dense Q
                                       after Sinkhorn), in nats; log K is uniform targets, which teach nothing */
+    long   held_g, held_d;         /* steps since the last read in which the head was held (ssl_hold: its optimiser step and
+                                      teacher EMA skipped while its targets teach nothing) */
+    int    probe_g, probe_d;       /* 1: the next read is the head's release probe (free after SSL_UN_READS held reads) */
     int    un_g, un_d;             /* consecutive reads with the targets within SSL_UN_T of log K AND the head's student loss (last
                                       step's DINO / iBOT) within SSL_UN_L of log K: trip bits 4 / 5 at SSL_UN_READS */
     double ent_g_tv, ent_d_tv;     /* the same variance (below) of the targets' usage, for ent_g_t / ent_d_t */
