@@ -140,6 +140,7 @@ static uint8_t *conv_in(const ref *r, int i, int n[3])
         ref_unfold(r->a[i - 1].q, c->ci / 2, n, u);
         ref_concat(u, r->a[2 * c->l + 1].q, c->ci / 2, V, q);
         free(u);
+        ref_mzero(q, c->ci, V, r->mk[c->lev]);   /* the unfolded half is not zero at this level's masked cells; the net's concat is (NETSPEC 5) */
     } else memcpy(q, s->q, ref_mxbytes(c->ci, V));
     return q;
 }
