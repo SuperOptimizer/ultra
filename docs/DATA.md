@@ -252,3 +252,23 @@ Make-up of 512³ training windows (share of voxels, in brackets share of the los
 |---|---|---|---|---|---|---|---|
 | PHerc0343P 8.64 µm | 40.6 % (0) | 14.9 % (13.6 %) | 8.2 % (0) | 34.9 % (31.3 %) | 0.40 % (30.4 %) | 0.02 % (24.6 %) | 0.9 % (0) |
 | PHerc0500P2 9.362 µm | 38.7 % (0) | 22.2 % (18.4 %) | 11.5 % (0) | 23.9 % (19.4 %) | 0.36 % (25.2 %) | 0.03 % (37.0 %) | 3.4 % (0) |
+
+## 7. Fine scan -> evaluation-recipe scan transfer (`src/xfer.c`)
+
+Ink is a layer about 10 um thick: a model at a fragment's finest scan (2.2-2.4 um) sees it, an 8.64 / 9.362 um voxel averages it with its
+neighbours. `ultra xfer` carries a fine-scan ink probability volume onto the grid of an evaluation-recipe sample of the same fragment.
+
+- **Registration record**: a directory with `transform.json` (`transformation_matrix`, moving level-0 voxel x, y, z -> fixed level-0 voxel)
+  and optionally `field.json` + `field.f32` (displacement D on the fixed grid, trilinear, clamped). A fixed point p maps to the moving point
+  m = T^-1 (p + D(p)). These are the records `ufsm reg` writes; the fixed scan is the evaluation-recipe one. A level-L voxel index i sits at
+  level-0 coordinate (i + 0.5) 2^L - 0.5.
+- **Fine volume**: u8, 0 = no prediction, 1..255 = probability (v - 1) / 254, at level `--level` of the fine scan.
+- **Per sample voxel with a face nearby (`dep` != 0)**: K^3 points spread evenly through the voxel are mapped into the fine scan and read
+  (nearest voxel); the target is the mean probability of the points that have a prediction, kept where at least `--cov` of them do.
+- **Output group**: `soft` (0 = no target, 1..255 = mean probability) and `ink` in the class-set coding the loader reads today (255 where the
+  mean >= `--hi`, 0 where <= `--lo`, 128 elsewhere). `ct` and `dep` are not copied: link the sample's.
+- `ultra regcheck` measures a record's residual on random boxes: the fine scan's level nearest the fixed voxel is resampled through the map
+  and the 3-D shift of best correlation against the fixed scan is reported (p50, p90, mean signed shift per axis).
+
+Measured 2026-12-01 with `regcheck` (40 boxes of 24^3 fixed voxels): PHerc0343P 2.215 -> 8.64 um p50 1.29 um, p90 4.57 um; PHerc0500P2
+2.215 -> 9.362 um 1.30 / 5.56 um; PHerc0009B 2.401 -> 8.64 um 2.03 / 7.23 um. The loader does not read `soft` yet.
