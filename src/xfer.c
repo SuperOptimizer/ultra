@@ -430,3 +430,450 @@ int test_xfer(void)
     return 0;
 }
 ULTRA_TEST(xfer);
+
+
+/* ---- fauc: where in depth a scan tells ink from no ink (docs/DATA.md 7, "Depth of the ink signal").
+   A label and a mask live on a mesh canvas (tifxyz, node spacing 1 / scale canvas px); the mesh points are voxels of scan M. On columns every
+   `stride` canvas px the mesh normal is walked from -80 to +160 um in the face volume (scan M itself, or --ct when no face volume is given)
+   and the face is the steepest rise over +-15 um (at least 8 grey levels: a u8 scan's papyrus stands 50-80 above its air). The --ct volume is
+   then read at depths d0..d1 about that face, through the chain of registration records when it is another scan (f: a record's fixed ->
+   moving map, i: its inverse). Per depth: AUC of the single voxel value, ink against no ink; the same with the label shifted `shift` canvas px
+   in the four canvas directions (what the region's brightness alone gives); both per third of the rows that hold ink.
+   Side check per tile of columns: the normal's sign (far end brighter than near end) must agree with the face-wide one, found on every 7th
+   tile first; and with --air, the level 20..40 um outside the face must lie nearer the air than the level 5..25 um inside does. A tile that
+   fails is left out and counted: on a thin sheet the steepest rise can be the back face or the next sheet. */
+#include "tiff.h"
+enum { FA_NS = 256, FA_ND = 64, FA_NL = 3 };
+typedef struct {
+    const char *ct, *face_ct;        /* face_ct nullptr: the face is found in ct */
+    double org[3];                   /* z, y, x of ct's voxel 0 in its scan */
+    const xreg *rg; const int *inv; int nrg;   /* mesh scan -> ct scan */
+    const float *g[3]; int gw, gh;   /* mesh x, y, z (<= 0: no node) */
+    double mesh_um, canvas_um, scale;
+    const uint8_t *lb[FA_NL], *mk[FA_NL]; int nl, w, h;   /* > 127 ink; mask != 0 labelled */
+    int win[4], stride, tile, every, shift, normal;   /* win r0, c0, nr, nc (nr 0: all); normal 0 found, 1 as given, -1 reversed */
+    double step, d0, d1, air;        /* step 0: the coarser voxel; air 0: no level check */
+} fauc_in;
+typedef struct {
+    int nd, flip, stride, rlo, rhi, tiles, t_side, t_air, t_out;
+    double step, ct_um;
+    uint64_t cols, noface, zeroed, offn;
+    double face_um, off_mean, off_med, air_p[3], pap_p[3];   /* face from the mesh; ct's own rise about depth 0; tile levels p5, p50, p95 */
+    double level[FA_ND];
+    double face_ink[FA_NL], face_ink_ctl[FA_NL];   /* mean face position under ink minus under no ink, um into the papyrus; with the shifted label */
+    double auc[FA_NL][4][FA_ND], ctl[FA_NL][4][FA_ND], n_ink[FA_NL][4][FA_ND], n_no[FA_NL][4][FA_ND];   /* [.][0..2] thirds, [.][3] all */
+} fauc_out;
+typedef struct { zarr *z; double org[3]; uint8_t *v; int64_t lo[3], n[3]; size_t cap; } fa_vol;
+static int fa_read(fa_vol *V, const double mn[3], const double mx[3])   /* mn, mx: x, y, z scan voxels; 1 = nothing inside, -1 = error */
+{
+    const int64_t *sh = zarr_shape(V->z);
+    for (int a = 0; a < 3; a++) {
+        int64_t lo = (int64_t)floor(mn[2 - a] - V->org[a]) - 1, hi = (int64_t)ceil(mx[2 - a] - V->org[a]) + 2;
+        if (lo < 0) lo = 0;
+        if (hi > sh[a]) hi = sh[a];
+        if (hi - lo < 2) return 1;
+        V->lo[a] = lo; V->n[a] = hi - lo;
+    }
+    const double nv = (double)V->n[0] * (double)V->n[1] * (double)V->n[2];
+    if (nv > 3e9) { fprintf(stderr, "fauc: a tile's box of %ld x %ld x %ld voxels is too large: smaller --tile\n", (long)V->n[0], (long)V->n[1], (long)V->n[2]); return -1; }
+    if ((size_t)nv > V->cap) { free(V->v); V->cap = (size_t)nv + (size_t)nv / 4; V->v = malloc(V->cap); if (!V->v) return -1; }
+    return zarr_read(V->z, V->lo, V->n, V->v) ? -1 : 0;
+}
+static inline float fa_tri(const fa_vol *V, double x, double y, double z)   /* -1 outside the box read */
+{
+    x -= V->org[2] + (double)V->lo[2]; y -= V->org[1] + (double)V->lo[1]; z -= V->org[0] + (double)V->lo[0];
+    const int x0 = (int)floor(x), y0 = (int)floor(y), z0 = (int)floor(z);
+    if (x0 < 0 || y0 < 0 || z0 < 0 || x0 >= V->n[2] - 1 || y0 >= V->n[1] - 1 || z0 >= V->n[0] - 1) return -1;
+    const double gx = x - x0, gy = y - y0, gz = z - z0;
+    const size_t sy = (size_t)V->n[2], sz = (size_t)(V->n[1] * V->n[2]);
+    const uint8_t *q = V->v + (size_t)z0 * sz + (size_t)y0 * sy + (size_t)x0;
+    return (float)((1 - gz) * ((1 - gy) * ((1 - gx) * q[0] + gx * q[1]) + gy * ((1 - gx) * q[sy] + gx * q[sy + 1])) +
+                   gz * ((1 - gy) * ((1 - gx) * q[sz] + gx * q[sz + 1]) + gy * ((1 - gx) * q[sz + sy] + gx * q[sz + sy + 1])));
+}
+static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
+static int fauc_run(const fauc_in *in, fauc_out *o)
+{
+    memset(o, 0, sizeof *o);
+    const int nl = in->nl, w = in->w, h = in->h, gw = in->gw, gh = in->gh, two = in->face_ct != nullptr;
+    int rc = 1;
+    fa_vol C = {0}, F = {0};
+    C.z = zarr_open(in->ct, nullptr, 0);
+    if (!C.z) return 1;
+    memcpy(C.org, in->org, sizeof C.org);
+    if (two && !(F.z = zarr_open(in->face_ct, nullptr, 0))) { zarr_close(C.z); return 1; }
+    const double cum = zarr_voxel_um(C.z), fum = two ? zarr_voxel_um(F.z) : cum, mum = in->mesh_um, canum = in->canvas_um > 0 ? in->canvas_um : mum;
+    if (cum <= 0 || fum <= 0 || mum <= 0 || nl < 1 || nl > FA_NL) { fprintf(stderr, "fauc: a volume or the mesh without a voxel size, or no label\n"); zarr_close(C.z); if (two) zarr_close(F.z); return 1; }
+    const double step = in->step > 0 ? in->step : cum < fum ? fum : cum, d0 = in->d0, d1 = in->d1;
+    const int stride = in->stride > 0 ? in->stride : (int)(cum / canum + 0.5) < 1 ? 1 : (int)(cum / canum + 0.5);
+    const int tile = in->tile > 0 ? in->tile : 512, every = in->every > 1 ? in->every : 1;
+    int win[4] = {in->win[0], in->win[1], in->win[2], in->win[3]};
+    if (!win[2]) { win[0] = win[1] = 0; win[2] = h; win[3] = w; }
+    const int ns = (int)(240 / fum) + 1 < FA_NS ? (int)(240 / fum) + 1 : FA_NS;   /* the walk: 80 um outside the mesh to 160 um inside */
+    const int half = (int)(15 / fum) < 1 ? 1 : (int)(15 / fum), pre = (int)ceil(-d0 / fum) + 1, post = (int)ceil(d1 / fum) + 1;
+    const int nd = (int)((d1 - d0) / step + 1e-6) + 1 < FA_ND ? (int)((d1 - d0) / step + 1e-6) + 1 : FA_ND;
+    const int hb = (int)(15 / step) < 1 ? 1 : (int)(15 / step);
+    const int a0 = (int)(40 / fum), a1 = (int)(20 / fum), p0 = (int)(5 / fum) + 1, p1 = (int)(25 / fum) + 1;
+    int rlo = h, rhi = -1;   /* the rows that hold ink, for the thirds */
+    for (int r = win[0]; r < win[0] + win[2] && r < h; r += stride) {
+        int any = 0;
+        for (int c = win[1]; c < win[1] + win[3] && c < w && !any; c += stride)
+            for (int l = 0; l < nl; l++) any |= in->mk[l][(size_t)r * (size_t)w + (size_t)c] && in->lb[l][(size_t)r * (size_t)w + (size_t)c] > 127;
+        if (any) { if (r < rlo) rlo = r; rhi = r; }
+    }
+    const int tcap = tile / stride + 1, ntr = (win[2] + tile - 1) / tile, ntc = (win[3] + tile - 1) / tile;
+    double (*P)[12] = malloc((size_t)tcap * (size_t)tcap * sizeof *P);   /* per column: both ends of the walk in the mesh scan, then in ct's scan (x, y, z) */
+    int (*RC)[2] = malloc((size_t)tcap * (size_t)tcap * sizeof *RC), *best = malloc((size_t)tcap * (size_t)tcap * sizeof *best);
+    float *prof = malloc((size_t)tcap * (size_t)tcap * FA_NS * sizeof *prof), *airv = malloc((size_t)ntr * (size_t)ntc * sizeof *airv), *papv = malloc((size_t)ntr * (size_t)ntc * sizeof *papv);
+    uint64_t (*hh)[5][3][FA_ND][2][256] = calloc(FA_NL, sizeof *hh), offh[FA_ND] = {0};   /* label, true / 4 shifts, third, depth, class, grey */
+    double lev[FA_ND][2] = {{0}}, offsum = 0, facesum = 0, fpos[FA_NL][5][2][2] = {{{{0}}}};
+    int ndone = 0, flip = in->normal < 0;
+    if (!P || !RC || !best || !prof || !airv || !papv || !hh) goto done;
+    if (rhi < 0) { fprintf(stderr, "fauc: no ink px in the window\n"); goto done; }
+    for (int pass = in->normal ? 1 : 0; pass < 2; pass++) {   /* 0: the normal's sign; 1: the table */
+        double sgnall = 0;
+        int seen = 0;
+        const double tend = pass && flip ? 80 : 160, t0 = tend - (ns - 1) * fum;   /* um along the mesh normal as given */
+        for (int ti = 0; ti < ntr; ti++) for (int tj = 0; tj < ntc; tj++) {
+            if ((ti + tj * 3) % every) continue;
+            size_t nc = 0;
+            double mn[2][3] = {{1e30, 1e30, 1e30}, {1e30, 1e30, 1e30}}, mx[2][3] = {{-1e30, -1e30, -1e30}, {-1e30, -1e30, -1e30}};
+            for (int r = win[0] + ti * tile; r < win[0] + (ti + 1) * tile && r < win[0] + win[2] && r < h; r += stride)
+                for (int c = win[1] + tj * tile; c < win[1] + (tj + 1) * tile && c < win[1] + win[3] && c < w; c += stride) {
+                    int any = 0;
+                    for (int l = 0; l < nl; l++) any |= in->mk[l][(size_t)r * (size_t)w + (size_t)c];
+                    if (!any) continue;
+                    const double gx = c * in->scale, gy = r * in->scale;
+                    const int x0 = (int)gx, y0 = (int)gy;
+                    if (x0 >= gw - 1 || y0 >= gh - 1) continue;
+                    const double fx = gx - x0, fy = gy - y0;
+                    double Q[3], du[3], dv[3];
+                    int bad = 0;
+                    for (int k = 0; k < 3; k++) {
+                        const float *q = in->g[k] + (size_t)y0 * (size_t)gw + (size_t)x0;
+                        if (q[0] <= 0 || q[1] <= 0 || q[gw] <= 0 || q[gw + 1] <= 0) { bad = 1; break; }
+                        Q[k] = (1 - fy) * ((1 - fx) * q[0] + fx * q[1]) + fy * ((1 - fx) * q[gw] + fx * q[gw + 1]);
+                        du[k] = (1 - fy) * (q[1] - q[0]) + fy * (q[gw + 1] - q[gw]);
+                        dv[k] = (1 - fx) * (q[gw] - q[0]) + fx * (q[gw + 1] - q[1]);
+                    }
+                    if (bad) continue;
+                    const double n[3] = {du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]};
+                    const double nlen = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                    if (nlen < 1e-9) continue;
+                    double *e = P[nc], e0[3], e1[3];
+                    for (int k = 0; k < 3; k++) { e0[k] = e[k] = Q[k] + n[k] / nlen * (t0 / mum); e1[k] = e[3 + k] = Q[k] + n[k] / nlen * (tend / mum); }
+                    for (int j = 0; j < in->nrg; j++) {
+                        double u[3], v[3];
+                        if (in->inv[j]) { xreg_inv(&in->rg[j], e0, u); xreg_inv(&in->rg[j], e1, v); } else { xreg_map(&in->rg[j], e0, u); xreg_map(&in->rg[j], e1, v); }
+                        memcpy(e0, u, sizeof u); memcpy(e1, v, sizeof v);
+                    }
+                    memcpy(e + 6, e0, sizeof e0); memcpy(e + 9, e1, sizeof e1);
+                    for (int q = 0; q < 2; q++) for (int k = 0; k < 3; k++) {
+                        const double a = e[6 * q + k], b = e[6 * q + 3 + k], lo = a < b ? a : b, hi = a < b ? b : a;
+                        if (lo < mn[q][k]) mn[q][k] = lo;
+                        if (hi > mx[q][k]) mx[q][k] = hi;
+                    }
+                    RC[nc][0] = r; RC[nc][1] = c;
+                    nc++;
+                }
+            if (!nc) continue;
+            if (!pass && seen++ % 7) continue;
+            o->tiles += pass;
+            fa_vol *FV = two ? &F : &C;
+            const int fo = two ? 0 : 6;
+            int e = fa_read(FV, mn[two ? 0 : 1], mx[two ? 0 : 1]);
+            if (!e && two) e = fa_read(&C, mn[1], mx[1]);
+            if (e < 0) goto done;
+            if (e > 0) { o->t_out += pass; continue; }
+            double sgn = 0;
+            for (size_t i = 0; i < nc; i++) {
+                float *f = prof + i * FA_NS;
+                const double *q = P[i] + fo;
+                int bad = 0;
+                for (int s = 0; s < ns; s++) {
+                    const double u = (double)s / (double)(ns - 1);
+                    f[s] = fa_tri(FV, q[0] + u * (q[3] - q[0]), q[1] + u * (q[4] - q[1]), q[2] + u * (q[5] - q[2]));
+                    bad |= f[s] < 0.5f;   /* outside the box, or the zeroed surround of a masked scan */
+                }
+                if (bad) { f[0] = -1; continue; }
+                sgn += (double)f[ns - 1] - (double)f[0];
+            }
+            if (!pass) { sgnall += sgn; continue; }
+            if ((sgn < 0) != flip) { o->t_side++; continue; }
+            double sa = 0, sp = 0;
+            size_t nface = 0;
+            for (size_t i = 0; i < nc; i++) {
+                const float *f = prof + i * FA_NS;
+                best[i] = -1;
+                if (f[0] < 0) { o->zeroed++; continue; }
+                float v[FA_NS], bg = 8;
+                for (int s = 0; s < ns; s++) v[s] = f[flip ? ns - 1 - s : s];
+                for (int s = half > pre ? half : pre; s < ns - half - post; s++) { const float d = v[s + half] - v[s - half]; if (d > bg) { bg = d; best[i] = s; } }
+                if (best[i] < 0) { o->noface++; continue; }
+                nface++;
+                for (int s = best[i] - a0; s <= best[i] - a1; s++) sa += v[s < 0 ? 0 : s];
+                for (int s = best[i] + p0; s <= best[i] + p1; s++) sp += v[s < ns ? s : ns - 1];
+            }
+            if (!nface) continue;
+            const double am = sa / ((double)nface * (a0 - a1 + 1)), pm = sp / ((double)nface * (p1 - p0 + 1));
+            airv[ndone] = (float)am; papv[ndone] = (float)pm; ndone++;
+            if (in->air > 0 && am > 0.5 * (in->air + pm)) { o->t_air++; continue; }
+            for (size_t i = 0; i < nc; i++) {
+                if (best[i] < 0) continue;
+                const float *f = prof + i * FA_NS;
+                const int r = RC[i][0], c = RC[i][1];
+                const double tf = flip ? tend - best[i] * fum : t0 + best[i] * fum, dirn = flip ? -1 : 1, *q = P[i] + 6;
+                float tv[FA_ND];
+                for (int d = 0; d < nd; d++) {
+                    if (!two && step == fum) { const int s = best[i] + (int)lrint((d0 + d * step) / fum), k = flip ? ns - 1 - s : s; tv[d] = k >= 0 && k < ns ? f[k] : -1; continue; }
+                    const double u = (tf + dirn * (d0 + d * step) - t0) / (tend - t0);
+                    tv[d] = fa_tri(&C, q[0] + u * (q[3] - q[0]), q[1] + u * (q[4] - q[1]), q[2] + u * (q[5] - q[2]));
+                }
+                int cls[FA_NL][5], th = (int)((int64_t)(r - rlo) * 3 / (rhi - rlo + 1));
+                th = th < 0 ? 0 : th > 2 ? 2 : th;
+                static const int sh[5][2] = {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                for (int l = 0; l < nl; l++) for (int k = 0; k < 5; k++) {
+                    const int rr = r + sh[k][0] * in->shift, cq = c + sh[k][1] * in->shift;
+                    cls[l][k] = !in->mk[l][(size_t)r * (size_t)w + (size_t)c] || rr < 0 || cq < 0 || rr >= h || cq >= w || !in->mk[l][(size_t)rr * (size_t)w + (size_t)cq] ? -1 :
+                                in->lb[l][(size_t)rr * (size_t)w + (size_t)cq] > 127;
+                }
+                o->cols++;
+                facesum += tf;
+                for (int l = 0; l < nl; l++) for (int k = 0; k < 5; k++) if (cls[l][k] >= 0) { fpos[l][k][cls[l][k]][0] += dirn * tf; fpos[l][k][cls[l][k]][1] += 1; }
+                int ob = -1;
+                float og = 8;
+                for (int d = hb; d < nd - hb; d++) if (tv[d + hb] >= 0.5f && tv[d - hb] >= 0.5f && tv[d + hb] - tv[d - hb] > og) { og = tv[d + hb] - tv[d - hb]; ob = d; }
+                if (ob >= 0) { offh[ob]++; offsum += d0 + ob * step; o->offn++; }
+                for (int d = 0; d < nd; d++) {
+                    if (tv[d] < 0.5f) continue;
+                    const int val = (int)(tv[d] + 0.5f) > 255 ? 255 : (int)(tv[d] + 0.5f);
+                    lev[d][0] += tv[d]; lev[d][1] += 1;
+                    for (int l = 0; l < nl; l++) for (int k = 0; k < 5; k++) if (cls[l][k] >= 0) hh[l][k][th][d][cls[l][k]][val]++;
+                }
+            }
+        }
+        if (!pass) flip = sgnall < 0;
+    }
+    o->nd = nd; o->flip = flip; o->stride = stride; o->rlo = rlo; o->rhi = rhi; o->step = step; o->ct_um = cum;
+    o->face_um = o->cols ? facesum / (double)o->cols : 0;
+    if (ndone) {
+        qsort(airv, (size_t)ndone, sizeof *airv, cmpf); qsort(papv, (size_t)ndone, sizeof *papv, cmpf);
+        const int q[3] = {ndone / 20, ndone / 2, ndone - 1 - ndone / 20};
+        for (int k = 0; k < 3; k++) { o->air_p[k] = airv[q[k]]; o->pap_p[k] = papv[q[k]]; }
+    }
+    if (o->offn) {
+        uint64_t acc = 0;
+        int med = 0;
+        for (; med < nd - 1; med++) { acc += offh[med]; if (acc * 2 >= o->offn) break; }
+        o->off_mean = offsum / (double)o->offn; o->off_med = d0 + med * step;
+    }
+    for (int l = 0; l < nl; l++) {
+        double df[5];
+        for (int k = 0; k < 5; k++) df[k] = fpos[l][k][0][1] > 0 && fpos[l][k][1][1] > 0 ? fpos[l][k][1][0] / fpos[l][k][1][1] - fpos[l][k][0][0] / fpos[l][k][0][1] : 0;
+        o->face_ink[l] = df[0]; o->face_ink_ctl[l] = (df[1] + df[2] + df[3] + df[4]) / 4;
+    }
+    for (int d = 0; d < nd; d++) {
+        o->level[d] = lev[d][1] > 0 ? lev[d][0] / lev[d][1] : 0;
+        for (int l = 0; l < nl; l++) for (int t = 0; t < 4; t++) {
+            double au[5] = {0};
+            for (int k = 0; k < 5; k++) {
+                double below = 0, a = 0, c0 = 0, c1 = 0;
+                for (int b = 0; b < 256; b++) {
+                    double h0 = 0, h1 = 0;
+                    for (int q = t < 3 ? t : 0; q < (t < 3 ? t + 1 : 3); q++) { h0 += (double)hh[l][k][q][d][0][b]; h1 += (double)hh[l][k][q][d][1][b]; }
+                    a += h1 * (below + 0.5 * h0); below += h0; c0 += h0; c1 += h1;
+                }
+                au[k] = c0 > 0 && c1 > 0 ? a / (c0 * c1) : 0.5;
+                if (!k) { o->n_ink[l][t][d] = c1; o->n_no[l][t][d] = c0; }
+            }
+            o->auc[l][t][d] = au[0]; o->ctl[l][t][d] = (au[1] + au[2] + au[3] + au[4]) / 4;
+        }
+    }
+    rc = 0;
+done:
+    free(P); free(RC); free(best); free(prof); free(airv); free(papv); free(hh); free(C.v); free(F.v);
+    zarr_close(C.z);
+    if (two) zarr_close(F.z);
+    return rc;
+}
+static float *tif_f32(const char *path, int *w, int *h)
+{
+    tiff *t = tiff_open_file(path);
+    tiff_page pg;
+    if (!t || tiff_page_info(t, 0, &pg) || pg.fmt != 3 || pg.bits != 32 || pg.spp != 1) { fprintf(stderr, "fauc: %s: not a one-channel float tiff\n", path); return nullptr; }
+    float *g = malloc((size_t)pg.w * (size_t)pg.h * 4);
+    if (!g || tiff_read_page(t, 0, g)) return nullptr;
+    *w = pg.w; *h = pg.h;
+    tiff_close(t);
+    return g;
+}
+static uint8_t *tif_u8(const char *path, int *w, int *h)
+{
+    tiff *t = tiff_open_file(path);
+    tiff_page pg;
+    if (!t || tiff_page_info(t, 0, &pg) || pg.bits != 8 || pg.spp != 1) { fprintf(stderr, "fauc: %s: not an 8-bit grey tiff\n", path); return nullptr; }
+    uint8_t *g = malloc((size_t)pg.w * (size_t)pg.h);
+    if (!g || tiff_read_page(t, 0, g)) return nullptr;
+    *w = pg.w; *h = pg.h;
+    tiff_close(t);
+    return g;
+}
+static int cmd_fauc(int argc, char **argv)
+{
+    fauc_in in = {.mesh_um = 0, .scale = 0.05, .shift = 250, .tile = 512, .d0 = -40, .d1 = 60};
+    const char *mesh = nullptr, *lab = nullptr, *msk = nullptr, *chain = nullptr;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        const char *a = argv[i], *v = argv[i + 1];
+        if (!strcmp(a, "--ct")) in.ct = v;
+        else if (!strcmp(a, "--face-ct")) in.face_ct = v;
+        else if (!strcmp(a, "--mesh")) mesh = v;
+        else if (!strcmp(a, "--label")) lab = v;
+        else if (!strcmp(a, "--mask")) msk = v;
+        else if (!strcmp(a, "--chain")) chain = v;
+        else if (!strcmp(a, "--mesh-um")) in.mesh_um = atof(v);
+        else if (!strcmp(a, "--canvas-um")) in.canvas_um = atof(v);
+        else if (!strcmp(a, "--scale")) in.scale = atof(v);
+        else if (!strcmp(a, "--step")) in.step = atof(v);
+        else if (!strcmp(a, "--shift")) in.shift = atoi(v);
+        else if (!strcmp(a, "--stride")) in.stride = atoi(v);
+        else if (!strcmp(a, "--tile")) in.tile = atoi(v);
+        else if (!strcmp(a, "--every")) in.every = atoi(v);
+        else if (!strcmp(a, "--air")) in.air = atof(v);
+        else if (!strcmp(a, "--normal")) in.normal = !strcmp(v, "rev") ? -1 : 1;
+        else if (!strcmp(a, "--depths")) sscanf(v, "%lf,%lf", &in.d0, &in.d1);
+        else if (!strcmp(a, "--origin")) sscanf(v, "%lf,%lf,%lf", in.org, in.org + 1, in.org + 2);
+        else if (!strcmp(a, "--win")) sscanf(v, "%d,%d,%d,%d", in.win, in.win + 1, in.win + 2, in.win + 3);
+    }
+    if (!in.ct || !mesh || !lab || !msk || in.mesh_um <= 0 || in.d0 >= 0 || in.d1 <= 0 || in.d1 - in.d0 > 160) {
+        fprintf(stderr, "fauc --ct ARRAY [--origin z,y,x] [--chain f:DIR,i:DIR] [--face-ct ARRAY] --mesh TIFXYZ --mesh-um U [--canvas-um U] [--scale 0.05]\n"
+                        "     --label TIF[,TIF,TIF] --mask TIF[,TIF,TIF] [--win r0,c0,nr,nc] [--stride px] [--tile 512] [--every n] [--step um] [--depths -40,60]\n"
+                        "     [--air level] [--shift 250] [--normal as|rev]\n");
+        return 1;
+    }
+    xreg rg[4];
+    int inv[4], nrg = 0;
+    if (chain) {
+        char *c = strdup(chain), *s = nullptr;
+        for (char *t = strtok_r(c, ",", &s); t && nrg < 4; t = strtok_r(nullptr, ",", &s)) {
+            if ((t[0] != 'f' && t[0] != 'i') || t[1] != ':') { fprintf(stderr, "fauc: --chain entries are f:DIR or i:DIR\n"); return 1; }
+            inv[nrg] = t[0] == 'i';
+            if (xreg_load(&rg[nrg], t + 2)) return 1;
+            nrg++;
+        }
+    }
+    in.rg = rg; in.inv = inv; in.nrg = nrg;
+    char p[4096], *lname[FA_NL];
+    static const char *nm[3] = {"x", "y", "z"};
+    for (int a = 0; a < 3; a++) { snprintf(p, sizeof p, "%s/%s.tif", mesh, nm[a]); if (!(in.g[a] = tif_f32(p, &in.gw, &in.gh))) return 1; }
+    {
+        char *a = strdup(lab), *b = strdup(msk), *sa = nullptr, *sb = nullptr;
+        char *ta = strtok_r(a, ",", &sa), *tb = strtok_r(b, ",", &sb);
+        for (; ta && tb && in.nl < FA_NL; ta = strtok_r(nullptr, ",", &sa), tb = strtok_r(nullptr, ",", &sb), in.nl++) {
+            int w2 = 0, h2 = 0, w3 = 0, h3 = 0;
+            in.lb[in.nl] = tif_u8(ta, &w2, &h2); in.mk[in.nl] = tif_u8(tb, &w3, &h3);
+            if (!in.lb[in.nl] || !in.mk[in.nl] || w2 != w3 || h2 != h3 || (in.nl && (w2 != in.w || h2 != in.h))) { fprintf(stderr, "fauc: %s / %s: unreadable, or not one canvas\n", ta, tb); return 1; }
+            in.w = w2; in.h = h2;
+            lname[in.nl] = ta;
+        }
+    }
+    fauc_out *o = malloc(sizeof *o);
+    if (!o || fauc_run(&in, o)) return 1;
+    const double canum = in.canvas_um > 0 ? in.canvas_um : in.mesh_um;
+    printf("fauc %s (%.3f um)%s%s\n", in.ct, o->ct_um, in.face_ct ? "; face from " : "", in.face_ct ? in.face_ct : "");
+    printf("  columns every %d canvas px (%.2f um), tiles of %d px%s: %d labelled tiles, %d left out for the normal's sign, %d for the level outside the face, %d outside the volume\n", o->stride,
+           o->stride * canum, in.tile, in.every > 1 ? " (a subset: --every)" : "", o->tiles, o->t_side, o->t_air, o->t_out);
+    printf("  %llu columns with a face (%llu more without a rise of 8 grey, %llu touching zeroed voxels); normal %s; face %+.1f um from the mesh on average\n", (unsigned long long)o->cols,
+           (unsigned long long)o->noface, (unsigned long long)o->zeroed, o->flip ? "reversed" : "as given", o->face_um);
+    printf("  per tile, face volume: level 20..40 um outside the face p5 / p50 / p95 = %.1f / %.1f / %.1f; 5..25 um inside = %.1f / %.1f / %.1f\n", o->air_p[0], o->air_p[1], o->air_p[2], o->pap_p[0],
+           o->pap_p[1], o->pap_p[2]);
+    if (o->offn) printf("  --ct's own steepest rise lies at %+.1f um mean, %+.1f um median, of depth 0 (%llu columns)\n", o->off_mean, o->off_med, (unsigned long long)o->offn);
+    printf("  depth step %.3f um; control: label shifted %d canvas px (%.0f um) in 4 directions; thirds: canvas rows %d..%d (the rows with ink) split in three\n", o->step, in.shift, in.shift * canum,
+           o->rlo, o->rhi);
+    for (int l = 0; l < in.nl; l++) {
+        printf("label %s\n face under ink minus face under no ink: %+.2f um into the papyrus (shifted label: %+.2f)\n depth_um  level    n_ink    n_no_ink   AUC   shifted  excess | excess by third (n_ink in thousands)\n", lname[l], o->face_ink[l], o->face_ink_ctl[l]);
+        for (int d = 0; d < o->nd; d++)
+            printf("%+7.1f %7.1f %9.0f %10.0f  %.4f  %.4f  %+.4f | %+.4f %+.4f %+.4f  (%.0f %.0f %.0f)\n", in.d0 + d * o->step, o->level[d], o->n_ink[l][3][d], o->n_no[l][3][d], o->auc[l][3][d],
+                   o->ctl[l][3][d], o->auc[l][3][d] - o->ctl[l][3][d], o->auc[l][0][d] - o->ctl[l][0][d], o->auc[l][1][d] - o->ctl[l][1][d], o->auc[l][2][d] - o->ctl[l][2][d],
+                   o->n_ink[l][0][d] / 1e3, o->n_ink[l][1][d] / 1e3, o->n_ink[l][2][d] / 1e3);
+    }
+    return 0;
+}
+ULTRA_CMD(fauc, cmd_fauc, "single-voxel ink AUC by depth about the CT-found face over a labelled mesh face, on any registered scan: fauc --ct ARRAY --mesh TIFXYZ --mesh-um U --label TIF --mask TIF");
+
+/* a flat sheet: air 50, papyrus 120 behind a smooth face at z = 96 (2 um voxels), the mesh at z = 92; under ink, 3..7 voxels inside the face, 30 grey more; a
+   second scan at twice the voxel size through a registration record. Labels in 8 px squares; shifted by 4 px they overlap half. */
+int test_fauc(void)
+{
+    char d[256], p[512], fine[512], coarse[512], reg[512];
+    snprintf(d, sizeof d, "/tmp/ultra_test_fauc.%d", (int)getpid());
+    mkdir(d, 0755);
+    enum { NZ = 192, NY = 72, NX = 72, CW = 64, GW = 18 };
+    uint8_t *fv = malloc((size_t)NZ * NY * NX), *cv = malloc((size_t)NZ * NY * NX / 8), *lb = malloc(CW * CW), *mk = malloc(CW * CW);
+    float *g[3];
+    for (int k = 0; k < 3; k++) g[k] = malloc(GW * GW * sizeof(float));
+    for (int j = 0; j < GW; j++) for (int i = 0; i < GW; i++) { g[0][j * GW + i] = 4.0f + 4.0f * (float)i; g[1][j * GW + i] = 4.0f + 4.0f * (float)j; g[2][j * GW + i] = 92; }   /* 4 canvas px per node: scale 0.25 */
+    for (int r = 0; r < CW; r++) for (int c = 0; c < CW; c++) { lb[r * CW + c] = ((r / 8) + (c / 8)) & 1 ? 255 : 0; mk[r * CW + c] = 255; }
+    uint64_t s = 99;
+    for (int z = 0; z < NZ; z++) for (int y = 0; y < NY; y++) for (int x = 0; x < NX; x++) {
+        const int r = y - 4, c = x - 4, ink = r >= 0 && c >= 0 && r < CW && c < CW && lb[r * CW + c];
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        const double noise = (double)((s >> 33) % 21) - 10;
+        fv[((size_t)z * NY + y) * NX + x] = (uint8_t)(50 + 70 / (1 + exp(-(z - 96) / 3.0)) + (ink && z >= 99 && z <= 103 ? 30 : 0) + noise + 0.5);
+    }
+    for (int z = 0; z < NZ / 2; z++) for (int y = 0; y < NY / 2; y++) for (int x = 0; x < NX / 2; x++) {
+        int a = 0;
+        for (int k = 0; k < 8; k++) a += fv[((size_t)(2 * z + (k >> 2)) * NY + 2 * y + ((k >> 1) & 1)) * NX + 2 * x + (k & 1)];
+        cv[((size_t)z * (NY / 2) + y) * (NX / 2) + x] = (uint8_t)((a + 4) / 8);
+    }
+    const int64_t fs[3] = {NZ, NY, NX}, cs[3] = {NZ / 2, NY / 2, NX / 2}, o0[3] = {0, 0, 0};
+    const int ch[3] = {64, 64, 64};
+    snprintf(fine, sizeof fine, "%s/fine.zarr", d);
+    zarr *z = zarr_create(fine, 0, fs, ch, 1, 2.0, nullptr);
+    CHECK(z && !zarr_write(z, o0, fs, fv));
+    zarr_close(z);
+    snprintf(coarse, sizeof coarse, "%s/coarse.zarr", d);
+    z = zarr_create(coarse, 0, cs, ch, 1, 4.0, nullptr);
+    CHECK(z && !zarr_write(z, o0, cs, cv));
+    zarr_close(z);
+    snprintf(reg, sizeof reg, "%s/reg", d);
+    mkdir(reg, 0755);
+    snprintf(p, sizeof p, "%s/reg/transform.json", d);
+    FILE *f = fopen(p, "w");
+    CHECK(f);
+    fprintf(f, "{\"transformation_matrix\":[[0.5,0,0,-0.25],[0,0.5,0,-0.25],[0,0,0.5,-0.25]]}\n");   /* fine (moving) -> coarse (fixed) */
+    fclose(f);
+    xreg r;
+    CHECK(!xreg_load(&r, reg));
+    const int inv = 1;
+    fauc_in in = {.ct = fine, .g = {g[0], g[1], g[2]}, .gw = GW, .gh = GW, .mesh_um = 2, .scale = 0.25, .lb = {lb}, .mk = {mk}, .nl = 1, .w = CW, .h = CW, .stride = 1, .tile = 32, .shift = 4,
+                  .d0 = -40, .d1 = 60, .air = 50};
+    fauc_out *o = malloc(sizeof *o);
+    CHECK(o && !fauc_run(&in, o));
+    CHECK(o->nd == 51 && o->step == 2 && !o->flip && o->tiles == 4 && !o->t_side && !o->t_air && o->cols > 3000);
+    CHECK(fabs(o->face_um - 8) < 2.1);   /* z = 96 against the mesh at z = 92; the layer pulls it outward under ink */
+    CHECK(fabs(o->air_p[1] - 50) < 3 && fabs(o->pap_p[1] - 120) < 8);
+    int dpk = 0;
+    for (int k = 0; k < o->nd; k++) if (o->auc[0][3][k] > o->auc[0][3][dpk]) dpk = k;
+    printf("  fine: face %+.1f um from the mesh, %+.2f um under ink (shifted label %+.2f); peak AUC %.3f (control %.3f) at %+.0f um; AUC at -20 um %.3f\n", o->face_um, o->face_ink[0], o->face_ink_ctl[0], o->auc[0][3][dpk], o->ctl[0][3][dpk], -40.0 + 2 * dpk, o->auc[0][3][10]);
+    CHECK(o->auc[0][3][dpk] > 0.95 && -40 + 2 * dpk >= 6 && -40 + 2 * dpk <= 14);   /* the layer is 6..14 um inside the face */
+    CHECK(fabs(o->ctl[0][3][dpk] - 0.5) < 0.06 && fabs(o->auc[0][3][10] - 0.5) < 0.06 && fabs(o->auc[0][3][45] - 0.5) < 0.06);
+    CHECK(o->n_ink[0][0][dpk] > 0 && o->n_ink[0][2][dpk] > 0 && o->auc[0][0][dpk] > 0.95 && o->auc[0][2][dpk] > 0.95);
+    /* the reversed mesh normal is found and gives the same table */
+    for (int j = 0; j < GW; j++) for (int i = 0; i < GW; i++) { g[0][j * GW + i] = 4.0f + 4.0f * (float)j; g[1][j * GW + i] = 4.0f + 4.0f * (float)i; }   /* transposed: the labels are symmetric */
+    fauc_out *o2 = malloc(sizeof *o2);
+    CHECK(o2 && !fauc_run(&in, o2));
+    printf("  reversed normal: face %+.1f um from the mesh, %llu columns, AUC %.3f at the same depth\n", o2->face_um, (unsigned long long)o2->cols, o2->auc[0][3][dpk]);
+    CHECK(o2->flip && fabs(o2->face_um + 8) < 2.1 && fabs(o2->auc[0][3][dpk] - o->auc[0][3][dpk]) < 0.02);
+    CHECK(o->face_ink[0] < -0.5 && fabs(o->face_ink_ctl[0]) < 0.5 && fabs(o2->face_ink[0] - o->face_ink[0]) < 0.3);
+    /* the coarse scan about the fine face */
+    in.ct = coarse; in.face_ct = fine; in.rg = &r; in.inv = &inv; in.nrg = 1;
+    CHECK(!fauc_run(&in, o2));
+    int dp2 = 0;
+    for (int k = 0; k < o2->nd; k++) if (o2->auc[0][3][k] > o2->auc[0][3][dp2]) dp2 = k;
+    printf("  coarse about the fine face: step %.0f um, own rise at %+.1f um; peak AUC %.3f at %+.0f um\n", o2->step, o2->off_mean, o2->auc[0][3][dp2], -40.0 + o2->step * dp2);
+    CHECK(o2->step == 4 && o2->nd == 26 && o2->cols == o->cols && fabs(o2->off_mean) < 4.1);
+    CHECK(o2->auc[0][3][dp2] > 0.9 && -40 + 4 * dp2 >= 4 && -40 + 4 * dp2 <= 16 && fabs(o2->ctl[0][3][dp2] - 0.5) < 0.06);
+    free(fv); free(cv); free(lb); free(mk); free(o); free(o2);
+    for (int k = 0; k < 3; k++) free(g[k]);
+    return 0;
+}
+ULTRA_TEST(fauc);

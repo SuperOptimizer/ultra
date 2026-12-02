@@ -272,3 +272,95 @@ neighbours. `ultra xfer` carries a fine-scan ink probability volume onto the gri
 
 Measured 2026-12-01 with `regcheck` (40 boxes of 24^3 fixed voxels): PHerc0343P 2.215 -> 8.64 um p50 1.29 um, p90 4.57 um; PHerc0500P2
 2.215 -> 9.362 um 1.30 / 5.56 um; PHerc0009B 2.401 -> 8.64 um 2.03 / 7.23 um. The loader does not read `soft` yet.
+
+### Depth of the ink signal (`ultra fauc`)
+
+`ultra fauc` measures at which depths below the papyrus face a scan's voxel values separate ink from no ink, for a 2-D label on a mesh
+canvas (tifxyz + label + mask TIFFs, as `ultra label` reads them; up to three label / mask pairs in one pass).
+
+- Columns every `--stride` canvas px over the labelled face (default: one per `--ct` voxel), read in tiles of `--tile` canvas px, one box
+  per tile and volume. On each column the mesh normal is walked from 80 um outside the mesh to 160 um inside and the **face** is the steepest
+  rise over ±15 um (at least 8 grey levels). Depth 0 is that face, on every column.
+- `--face-ct F` names the volume the mesh was made in; the face is found there and `--ct` (another scan of the object, through `--chain`,
+  a comma list of registration records: `f:DIR` applies a record's fixed -> moving map, `i:DIR` its inverse) is read at depths about F's
+  face. `--ct`'s own steepest rise is reported as an offset from depth 0. Without `--face-ct` the face is found in `--ct`.
+- Per depth (`--depths -40,60`, `--step` um): the **AUC** of the single voxel value, ink against no ink; the **shifted** control, the same
+  with the label moved `--shift` canvas px in each of the four canvas directions (mean of the four): what the region's brightness gives
+  without the strokes' shape; **excess** = AUC − shifted; and the excess in each third of the canvas rows that hold ink.
+- **Side check**, per tile: the normal's sign (far end of the walk brighter than the near end) must agree with the face-wide sign, found
+  first on every 7th tile; with `--air LEVEL`, the level 20..40 um outside the face must lie nearer LEVEL than the level 5..25 um inside does.
+  Failing tiles are left out and counted (on a thin sheet the steepest rise can be the back face or the next sheet). Columns that touch a
+  zeroed voxel (the surround of a masked scan) are left out.
+- Also printed: the face's mean position under ink minus under no ink, with the shifted label's value. A bright layer just inside the
+  face pulls the steepest rise, so depths within the ±15 um of the rise measure are not independent of the layer (the test's flat sheet shows
+  it: the face is found 2.6 um further out under ink, and the AUC 20 um outside the face reads 0.45 where nothing differs).
+
+The numbers in the tool are the tool's own (walk −80..+160 um, rise over ±15 um, 8 grey levels, every 7th tile, shift 250 px): they set what
+is measured, not anything a model is trained with.
+
+Measured 2026-12-01 over the whole labelled face, columns every 8.86 um, face from the 2.215 um scan, shift 554 um; excess at the peak with
+the three thirds in brackets. "published" = the 8.64 / 9.362 um samples' labels; A, B = photo-derived variants (warped photo mask; photo-validated
+centreline), unedited.
+
+| fragment, scan | columns | published | A | B |
+|---|---|---|---|---|
+| PHerc0343P 2.215 um | 3.28 M | +0.041 at +13.2 um (0.060 / 0.021 / 0.043); AUC 0.619, shifted 0.578 | +0.017 at +13.2 (0.010 / 0.043 / 0.011) | +0.074 at +13.2 (0.103 / 0.081 / 0.028) |
+| PHerc0343P 8.64 um | 3.28 M | +0.023 at +17.6 um (0.039 / 0.007 / 0.023); AUC 0.597, shifted 0.574 | +0.001 at +13.2 (−0.008 / 0.014 / 0.015) | +0.033 at +13.2 (0.051 / 0.032 / 0.019) |
+| PHerc0500P2 2.215 um | 13.1 M | +0.005 at +26.4 um (−0.001 / −0.001 / 0.014); at +13.2 +0.003 (−0.027 / 0.000 / 0.015) | +0.013 at +13.2 (0.018 / 0.006 / 0.029) | +0.013 at +13.2 (0.013 / 0.003 / 0.042) |
+| PHerc0500P2 9.362 um | 13.1 M (11.7 M inside the scan) | +0.004 at +22.0 um (−0.013 / −0.002 / 0.026) | +0.004 at +13.2 (0.006 / −0.001 / 0.019) | +0.010 at +22.0 (0.002 / −0.001 / 0.046) |
+
+- **Where the signal is.** PHerc0343P, 2.215 um: one layer, +8.7..+19.8 um below the face (excess ≥ 0.01 in all thirds), peak +13.2 um. At 8.64 um
+  the same layer reads +13.2..+26.4 um, peak +17.6 um, at a little over half the excess: voxels +1..+3 below the face, the `band` [1, 3] of
+  today's samples. Published labels also read darker than their surroundings about the face itself (−0.020 at 0 um in the fine scan, −0.031 at
+  −13.4 um in the 8.64 um scan, all thirds); the face lies 2.0 um further out under ink than under the shifted label, so this is at least
+  partly the rise measure being pulled by the layer, as in the test.
+- **PHerc0500P2 carries much less.** With published labels there is no depth where the thirds agree, at either resolution; A and B give
+  +0.013 at +13.2 um in the fine scan (the same depth as PHerc0343P) and under +0.01 at 9.362 um. Whether its ink is fainter or its labels
+  are placed less well, this table cannot say.
+- **Nothing at +30..+46 um.** Mean excess there: PHerc0343P +0.006 (thirds 0.002 / 0.008 / 0.011), PHerc0500P2 +0.004 fine, +0.001 at
+  9.362 um. A contrast of +0.07 at +37 um seen in one 1.7 mm window of PHerc0500P2 came from one 0.57 mm strip of it (+0.28), fell to +0.008
+  when the label was shifted by only 55 um, and had the opposite sign with variant B (−0.09): a patch of the sheet, not strokes. The sheet
+  ends near there (thickness from the face to the fall behind the layer: median 29 um on PHerc0500P2, 35 um on PHerc0343P), and thickness
+  itself does not differ under ink (AUC of thickness 0.49 against 0.49 / 0.50 shifted).
+- **The coarse face is the fine face.** The 8.64 / 9.362 um scans' own steepest rise sits +0.8 / +1.0 um (mean; median −0.1 um, step 4.43 um)
+  from the fine face carried through the registration record.
+- **Region brightness is most of the raw AUC.** Shifted-label AUC inside the sheet is 0.55-0.58 on PHerc0343P: written areas are brighter
+  as areas. A model can reach that much without seeing a stroke; scores on these fragments should be read against a shifted-label control.
+- A (warped photo mask) loses to published on PHerc0343P (+0.017 against +0.041) and shows nothing at 8.64 um; B is the strongest there but
+  reads +0.02 in air 30..40 um outside the face, where nothing can differ, on 15 k ink columns: its numbers carry that much doubt.
+
+### Soft targets in the loader: proposal (not implemented; `src/data.c` and the loss kernel are unchanged)
+
+What the precedent says (ufsm D9, the 9 um student of a fine-scan teacher): after pooling to 8-9 um a volume-fraction target is almost all
+background, 0.0-0.3 % ink per window, and no voxel is "ink" in the hard sense: a 10 um layer crossing 8.64 um voxels fills one voxel
+to between 0.58 and 1 and its neighbours with the rest. Thresholding `soft` at `--hi` 0.5 keeps 78 % of a flat layer's ink mass (geometry:
+10 um layer, 8.64 um voxels, uniform offset) and calls every kept voxel all ink; a tilted face or a narrow stroke keeps less. The class-set
+`ink` array is therefore the stand-in, `soft` the target.
+
+How the loader's two mechanisms carry over without a new hand-set number:
+
+1. **Counts become masses.** Today the class weights are the inverse frequency of the kinds by voxel count, the rarest kind at 255, and a 32³
+   block is drawn in proportion to the sum of the class weights of its voxels. With p = (soft - 1) / 254 on a band voxel, the ink count is
+   the sum of p and the papyrus count the sum of 1 - p, per block and per sample (the sampler cache holds them as sums instead of
+   counts). The inverse-frequency rule and the block mass keep their form; ink still carries a quarter of the loss mass and of the draws
+   however sparse it is.
+2. **The target is dithered, like the weight.** The loss is linear in the target, so a voxel given {ink} with probability p and {papyrus}
+   otherwise, by the per-voxel hash of (seed, window index) the weight dither already uses, has the soft cross-entropy p · (-log q_ink) +
+   (1 - p) · (-log q_papyrus) as its expectation, gradient included. This needs no change to the loss kernel or the window format (set bitmask
+   + u8 weight). The alternative is a second target channel and a two-term loss in the kernel: the same expectation, less noise per step,
+   one more u8 per voxel on the device path. Which of the two is gpuopt's call.
+3. **Where there is no target** (`soft` = 0: under `--cov` of the points had a prediction, or no face nearby) the voxel keeps today's rule:
+   other material, {papyrus, ink}, or void / ignored by its CT value.
+
+Two consequences to know before training on it:
+
+- With ink at 0.3 % of the band mass the papyrus weight is 255 × 0.003 ≈ 0.8, and void's lower still: most non-ink voxels of a window get
+  weight 0 from the dither and a few get 1. Unbiased, but the papyrus gradient of one window rests on few voxels. If that noise shows in
+  training, the fix is in the weight's scale (u16 weights, or the rarest kind above 255), not in the frequencies.
+- The network's ink output is then the class-balanced posterior, not the volume fraction: a voxel with p = 0.1 is pushed towards
+  0.1 × 255 / (0.1 × 255 + 0.9 × 0.8) = 0.97. The ranking of voxels is the same as p's; the value is not a fraction of ink. Today's hard
+  targets behave the same way.
+
+What the transfer does not give: targets exist only where a fine scan of the same object overlaps the evaluation-recipe scan (three
+fragments today), so D9's other half applies too: most of its student's training was the fine scans themselves pooled to 9 um with their
+labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size; it does not carry labels).
