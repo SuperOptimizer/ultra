@@ -33,6 +33,56 @@ __global__ void sg_conv_k(const float *__restrict__ in, float *__restrict__ out,
     for (int q = lo; q <= hi; q++) s += t[q + r] * p[(size_t)(c + q) * st];
     out[i] = s;
 }
+/* the same convolution through shared memory (TR <= 64 taps each side): along x, one row segment of 256 outputs per block; along z or y,
+   a 32-wide x strip by 64 positions of the axis per block (each thread 8 outputs), loads coalesced along x in both */
+enum { TR = 64, CXL = 256, CYL = 64 };
+__global__ void __launch_bounds__(256) sg_convx_k(const float *__restrict__ in, float *__restrict__ out, int n2, const float *__restrict__ t, int r)
+{
+    __shared__ float sm[CXL + 2 * TR];
+    const size_t row = blockIdx.x;   /* plane x z x y rows (grid x: up to 2^31 - 1) */
+    const int x0 = blockIdx.y * CXL;
+    const float *p = in + row * n2;
+    for (int i = threadIdx.x; i < CXL + 2 * r; i += blockDim.x) {
+        const int x = x0 - r + i;
+        sm[i] = x >= 0 && x < n2 ? p[x] : 0.f;
+    }
+    __syncthreads();
+    const int x = x0 + threadIdx.x;
+    if (x >= n2) return;
+    float s = 0;
+    for (int q = 0; q <= 2 * r; q++) s += t[q] * sm[threadIdx.x + q];
+    out[row * n2 + x] = s;
+}
+__global__ void __launch_bounds__(256) sg_convzy_k(const float *__restrict__ in, float *__restrict__ out, int n0, int n1, int n2, int ax,
+                                                     const float *__restrict__ t, int r)
+{
+    __shared__ float sm[(CYL + 2 * TR) * 32];
+    const int L = ax == 0 ? n0 : n1, x = blockIdx.x * 32 + threadIdx.x, a0 = blockIdx.y * CYL;
+    const int other = blockIdx.z % (ax == 0 ? n1 : n0), plane = blockIdx.z / (ax == 0 ? n1 : n0);
+    const size_t V = (size_t)n0 * n1 * n2;
+    const size_t st = ax == 0 ? (size_t)n1 * n2 : (size_t)n2;
+    const size_t base = plane * V + (ax == 0 ? (size_t)other * n2 : (size_t)other * n1 * n2);
+    for (int i = threadIdx.y; i < CYL + 2 * r; i += blockDim.y) {
+        const int a = a0 - r + i;
+        sm[i * 32 + threadIdx.x] = a >= 0 && a < L && x < n2 ? in[base + a * st + x] : 0.f;
+    }
+    __syncthreads();
+    if (x >= n2) return;
+    for (int k = threadIdx.y; k < CYL; k += blockDim.y) {
+        const int a = a0 + k;
+        if (a >= L) break;
+        float s = 0;
+        for (int q = 0; q <= 2 * r; q++) s += t[q] * sm[(k + q) * 32 + threadIdx.x];
+        out[base + a * st + x] = s;
+    }
+}
+static void conv_d(const float *in, float *out, int nc, const int n[3], int ax, const float *taps, int r)
+{
+    const size_t V = (size_t)n[0] * n[1] * n[2];
+    if (r > TR) { sg_conv_k<<<nblk((size_t)nc * V), 256>>>(in, out, nc, n[0], n[1], n[2], ax, taps, r); return; }
+    if (ax == 2) sg_convx_k<<<dim3((unsigned)((size_t)nc * n[0] * n[1]), (n[2] + CXL - 1) / CXL), CXL>>>(in, out, n[2], taps, r);
+    else sg_convzy_k<<<dim3((n[2] + 31) / 32, ((ax == 0 ? n[0] : n[1]) + CYL - 1) / CYL, (unsigned)nc * (ax == 0 ? n[1] : n[0])), dim3(32, 8)>>>(in, out, n[0], n[1], n[2], ax, taps, r);
+}
 /* max (mode 0) and min (mode 1) over |q| <= h along an axis; a: max plane, b: min plane */
 __global__ void sg_mm_k(const float *__restrict__ a, const float *__restrict__ b, float *__restrict__ oa, float *__restrict__ ob, int n0, int n1, int n2, int ax, int h)
 {
@@ -488,9 +538,9 @@ static void smooth_d(sg_ws *w, float *a, int nc, const int n[3], double s)
     gpu_up(w->taps, tf, (size_t)(2 * r + 1) * 4);
     const size_t V = (size_t)n[0] * n[1] * n[2];
     /* z: a -> T, y: T -> a, x: a -> T, one copy back */
-    sg_conv_k<<<nblk((size_t)nc * V), 256>>>(a, w->T, nc, n[0], n[1], n[2], 0, w->taps, r);
-    sg_conv_k<<<nblk((size_t)nc * V), 256>>>(w->T, a, nc, n[0], n[1], n[2], 1, w->taps, r);
-    sg_conv_k<<<nblk((size_t)nc * V), 256>>>(a, w->T, nc, n[0], n[1], n[2], 2, w->taps, r);
+    conv_d(a, w->T, nc, n, 0, w->taps, r);
+    conv_d(w->T, a, nc, n, 1, w->taps, r);
+    conv_d(a, w->T, nc, n, 2, w->taps, r);
     GPU_CK(cudaMemcpyAsync(a, w->T, (size_t)nc * V * 4, cudaMemcpyDeviceToDevice, 0));
 }
 typedef struct { double key, w; } kw;

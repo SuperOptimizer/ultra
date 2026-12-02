@@ -313,8 +313,9 @@ voxels, from distance-transform ties), `sgeoloss` (numerical gradient), `gsgeo` 
 
 **Memory.** Training arena (`gnet_bytes`, GiB) at K = 32: 256^3 4.25, 512^3 31.99 (K = 19: 3.43 / 25.49). On top: targets and weights,
 48 B per voxel (0.81 GB at 256^3, 6.4 GB at 512^3), and the device work of `sgeo_targets` (`sgeo_bytes`: 83 B per voxel, measured 0.93 GB at 224^3 and 1.39 GB at 256^3; 11.1 GB at 512^3 by
-the same formula). Time per view (`gsgeobench`, PRO 6000 MIG 1g.24gb): 158 ms at 224^3, 235 ms at 256^3, after moving the per-voxel
-face, distance and cell-pitch kernels to fp32 (FP64 runs at 1/64 rate on these cards; 512 / 772 ms before). `SGEO_PROF=1` prints the
+the same formula). Time per view (`gsgeobench`, PRO 6000 MIG 1g.24gb): 141 ms at 224^3, 209 ms at 256^3, after moving the per-voxel
+face, distance and cell-pitch kernels to fp32 (FP64 runs at 1/64 rate on these cards) and the smoothing to shared-memory tiles
+(512 / 772 ms before). `SGEO_PROF=1` prints the
 per-stage times. At 512^3
 K = 32 needs the PRO 6000; desk runs use 256^3 arenas.
 
