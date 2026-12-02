@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -373,8 +374,11 @@ typedef struct {
     int *acq_of, *scan_of;
     const char *prefix, *out;
     float step;
-    _Atomic int next;
+    _Atomic int next, stop, nfail;
     _Atomic int64_t in, outb, done;
+    int64_t had, max_out;   /* bytes of containers already under --out (resumed runs), the output budget (0: none) */
+    double min_free;        /* stop taking files when the output file system's free fraction falls below this */
+    int fail[256];
     pthread_mutex_t mu;
     double t0;
 } ingest;
@@ -389,7 +393,9 @@ static int done_already(const ingest *G, const obj *o)
     if (!f) return 0;
     const size_t n = fread(h, 1, sizeof h, f);
     const int ok = !fseeko(f, -4, SEEK_END) && fread(t, 1, 4, f) == 4 && !memcmp(t, "UPFE", 4) && !field(h, n, "etag", e, sizeof e) && !strcmp(e, o->etag);
+    const int64_t sz = ok ? (int64_t)ftello(f) : 0;
     fclose(f);
+    ((ingest *)G)->had += sz;
     return ok;
 }
 /* fetch, verify, pack, write one object; keep (or nullptr): hand the verified source bytes back */
@@ -431,15 +437,43 @@ static int one(ingest *G, int i, uint8_t **keep)
     else free(b);
     return 0;
 }
+/* the guards, before each file: the output budget (with one source's size per stream in flight as the bound of what is still being
+   written) and the free space of the output file system. Either stops the run; nothing is skipped. */
+static int guard(ingest *G, int streams)
+{
+    if (G->stop) return 1;
+    struct statvfs v;
+    const int64_t out = G->had + G->outb + (int64_t)streams * 606767024 / 2;
+    if (G->max_out && out > G->max_out) {
+        if (!atomic_exchange(&G->stop, 1)) printf("STOP: output %.1f GB (with files in flight) would pass the budget %.1f GB\n", out / 1e9, G->max_out / 1e9);
+        return 1;
+    }
+    if (!statvfs(G->out, &v) && v.f_blocks && (double)v.f_bavail / v.f_blocks < G->min_free) {
+        if (!atomic_exchange(&G->stop, 1)) printf("STOP: %s has %.1f %% free, below %.1f %%\n", G->out, 100.0 * v.f_bavail / v.f_blocks, 100 * G->min_free);
+        return 1;
+    }
+    return 0;
+}
+static int nstreams;
+/* a failed file is retried once, then listed (and the run exits non-zero); never skipped silently */
+static void one_retry(ingest *G, int i)
+{
+    if (!one(G, i, nullptr)) return;
+    fprintf(stderr, "proj: %s: retrying once\n", G->o[i].key);
+    if (!one(G, i, nullptr)) return;
+    const int k = atomic_fetch_add(&G->nfail, 1);
+    if (k < 256) G->fail[k] = i;
+    printf("FAILED %s (twice)\n", G->o[i].key), fflush(stdout);
+}
 static void *worker(void *u)
 {
     ingest *G = u;
-    for (int k; (k = atomic_fetch_add(&G->next, 1)) < G->nj;) one(G, G->job[k], nullptr);
+    for (int k; !guard(G, nstreams) && (k = atomic_fetch_add(&G->next, 1)) < G->nj;) one_retry(G, G->job[k]);
     return nullptr;
 }
 static void run_jobs(ingest *G, int streams)
 {
-    G->next = 0;
+    G->next = 0, nstreams = streams;
     pthread_t th[64];
     for (int t = 0; t < streams; t++) pthread_create(&th[t], nullptr, worker, G);
     for (int t = 0; t < streams; t++) pthread_join(th[t], nullptr);
@@ -456,6 +490,8 @@ static int cmd_proj(int argc, char **argv)
 {
     ingest G = {.step = 1};
     int streams = 8, dry = 0, limit = -1;
+    const char *only = nullptr;
+    G.min_free = 0.10;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--prefix")) G.prefix = argv[i + 1];
         else if (!strcmp(argv[i], "--out")) G.out = argv[i + 1];
@@ -463,10 +499,13 @@ static int cmd_proj(int argc, char **argv)
         else if (!strcmp(argv[i], "--step")) G.step = (float)atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--limit")) limit = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--dry")) dry = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--only")) only = argv[i + 1];
+        else if (!strcmp(argv[i], "--max-out-gb")) G.max_out = (int64_t)(atof(argv[i + 1]) * 1e9);
+        else if (!strcmp(argv[i], "--min-free")) G.min_free = atof(argv[i + 1]);
         else G.prefix = nullptr, i = argc;
     }
     if (!G.prefix || !G.out || argc % 2 == 0 || streams < 1 || streams > 64 || G.step < 0) {
-        fprintf(stderr, "usage: ultra proj --prefix BUCKET_PREFIX/ --out DIR [--streams 8] [--step 1] [--limit N] [--dry 1]\n");
+        fprintf(stderr, "usage: ultra proj --prefix BUCKET_PREFIX/ --out DIR [--streams 8] [--step 1] [--limit N] [--only KEY_SUBSTRING] [--max-out-gb GB] [--min-free 0.1] [--dry 1]\n");
         return 2;
     }
     pthread_mutex_init(&G.mu, nullptr);
@@ -495,6 +534,7 @@ static int cmd_proj(int argc, char **argv)
     for (int i = 0; i < G.no; i++)
         if (G.scan_of[i] < 0 && !done_already(&G, &G.o[i])) G.job[G.nj++] = i;
     run_jobs(&G, streams);
+    if (G.nfail || G.stop) return printf("stopped after phase 1\n"), 1;
     for (int a = 0; a < G.nacq; a++) {
         const char *base = strrchr(G.A[a].dir, '/');
         char mk[2048], p[4200];
@@ -557,13 +597,17 @@ static int cmd_proj(int argc, char **argv)
     /* 3. every other detector file */
     G.nj = 0;
     for (int i = 0; i < G.no && (limit < 0 || G.nj < limit); i++)
-        if (G.scan_of[i] >= 0 && !done_already(&G, &G.o[i])) G.job[G.nj++] = i;
+        if (G.scan_of[i] >= 0 && (!only || strstr(G.o[i].key, only)) && !done_already(&G, &G.o[i])) G.job[G.nj++] = i;
+    printf("phase 3: %d detector files to do; %.1f GB of containers already under %s\n", G.nj, G.had / 1e9, G.out), fflush(stdout);
     run_jobs(&G, streams);
     const double el = now() - G.t0;
-    printf("done: %ld files, %.3f GB in, %.3f GB out (%.2fx), %.0f s, %.1f MB/s in\n", (long)G.done, G.in / 1e9, G.outb / 1e9, (double)G.in / fmax(G.outb, 1), el, G.in / 1e6 / el);
-    return 0;
+    printf("%s: %ld files, %.3f GB in, %.3f GB out (%.2fx), %.0f s, %.1f MB/s in\n", G.stop ? "stopped" : "done", (long)G.done, G.in / 1e9, G.outb / 1e9,
+           (double)G.in / fmax(G.outb, 1), el, G.in / 1e6 / el);
+    for (int k = 0; k < G.nfail && k < 256; k++) printf("FAILED %s\n", G.o[G.fail[k]].key);
+    if (G.nfail) printf("%d files failed verification twice\n", G.nfail);
+    return G.nfail || G.stop ? 1 : 0;
 }
-ULTRA_CMD(proj, cmd_proj, "raw projections from the open-data bucket into pcodec containers: proj --prefix BUCKET_PREFIX/ --out DIR [--streams 8] [--step 1] [--limit N] [--dry 1]");
+ULTRA_CMD(proj, cmd_proj, "raw projections from the open-data bucket into pcodec containers: proj --prefix BUCKET_PREFIX/ --out DIR [--streams 8] [--step 1] [--limit N] [--only KEY_SUBSTRING] [--max-out-gb GB] [--min-free 0.1] [--dry 1]");
 
 /* the source file back, byte-exact (ETag checked) when every frame was stored losslessly. Lossy frames are not the original: the
    rebuilt HDF5 then holds the decoded values rounded to u16, which is refused without --lossy 1; a reconstruction should read the
@@ -571,15 +615,16 @@ ULTRA_CMD(proj, cmd_proj, "raw projections from the open-data bucket into pcodec
 static int cmd_unproj(int argc, char **argv)
 {
     const char *in = nullptr, *out = nullptr, *fo = nullptr;
-    int allow = 0;
+    int allow = 0, check = 0;
     for (int i = 1; i + 1 < argc; i += 2)
         if (!strcmp(argv[i], "--in")) in = argv[i + 1];
         else if (!strcmp(argv[i], "--out")) out = argv[i + 1];
         else if (!strcmp(argv[i], "--f32")) fo = argv[i + 1];
         else if (!strcmp(argv[i], "--lossy")) allow = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--check")) check = atoi(argv[i + 1]);
         else in = nullptr, i = argc;
-    if (!in || (!out && !fo) || !(argc & 1)) {
-        fprintf(stderr, "usage: ultra unproj --in FILE.upc [--out FILE] [--f32 FRAMES.f32] [--lossy 1]\n");
+    if (!in || (!out && !fo && !check) || !(argc & 1)) {
+        fprintf(stderr, "usage: ultra unproj --in FILE.upc [--out FILE] [--f32 FRAMES.f32] [--lossy 1] [--check 1]\n");
         return 2;
     }
     size_t n, on = 0;
@@ -588,8 +633,14 @@ static int cmd_unproj(int argc, char **argv)
     uint32_t nf = 0;
     float *fl = nullptr;
     char e[64] = "";
-    if (!c || unpack(c, n, out ? &o : nullptr, &on, &ll, fo ? &fl : nullptr, &nf, &H, &W)) return fprintf(stderr, "unproj: %s: corrupt or unreadable\n", in), 1;
+    if (!c || unpack(c, n, out || check ? &o : nullptr, &on, &ll, fo ? &fl : nullptr, &nf, &H, &W)) return fprintf(stderr, "unproj: %s: corrupt or unreadable\n", in), 1;
     int rc = 0;
+    if (check) {   /* every CRC and the decode were checked by unpack; a lossless container must also rebuild its source's ETag */
+        field(c, n, "etag", e, sizeof e);
+        const int et = ll && etag_ok(o, on, e);
+        printf("%s: %s\n", in, ll ? (et ? "OK lossless, source ETag verified" : "ETAG MISMATCH") : "OK lossy (stream CRCs and decode verified)");
+        rc |= ll && !et;
+    }
     if (fo) {
         rc |= write_file(fo, (const uint8_t *)fl, (size_t)nf * H * W * 4);
         printf("%s: %u frames of %d x %d float32%s\n", fo, nf, H, W, ll ? " (exact)" : " (lossy: the decoded cell values)");
@@ -608,7 +659,7 @@ static int cmd_unproj(int argc, char **argv)
     free(c), free(o), free(fl);
     return rc;
 }
-ULTRA_CMD(unproj, cmd_unproj, "rebuild a pcodec container's source file (byte-exact if lossless; lossy needs --lossy 1) or its float frames: unproj --in FILE.upc [--out FILE] [--f32 FRAMES.f32] [--lossy 1]");
+ULTRA_CMD(unproj, cmd_unproj, "rebuild a pcodec container's source file (byte-exact if lossless; lossy needs --lossy 1) or its float frames: unproj --in FILE.upc [--out FILE] [--f32 FRAMES.f32] [--lossy 1] [--check 1]");
 
 /* ---------------- ultra pcodec: the codec on one acquisition's sample files ---------------- */
 static uint16_t *frames_of(const char *p, int *n, int *H, int *W)

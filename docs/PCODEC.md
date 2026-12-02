@@ -7,8 +7,9 @@ container, `ultra proj`, `ultra unproj`, `ultra pcodec`, `ultra pctomo`). Task: 
 
 ```
 ultra pcodec --dark D.h5 --flat F.h5 --proj P.h5 [--frames 100]       the table below for one acquisition
-ultra proj --prefix PHerc0306B/projections/20250510062844/ --out DIR/PHerc0306B [--streams 8] [--step 1] [--limit N] [--dry 1]
-ultra unproj --in X.upc [--out X.h5] [--f32 X.f32] [--lossy 1]       rebuild a source file (lossless: byte-exact, ETag checked) or write
+ultra proj --prefix PHerc0306B/projections/20250510062844/ --out DIR/PHerc0306B [--streams 8] [--step 1] [--limit N] [--only KEY_SUBSTRING]
+           [--max-out-gb GB] [--min-free 0.1] [--dry 1]
+ultra unproj --in X.upc [--out X.h5] [--f32 X.f32] [--lossy 1] [--check 1]   (--check: verify only) rebuild a source file (lossless: byte-exact, ETag checked) or write
                                                                        the float frames; a lossy file is refused without --lossy 1
 ultra pctomo [--angles 2000]                                           the reconstruction test below
 ultra test pcodec | pcodec_bias | pcodec_noise | proj_md5 | proj_sample   (proj_sample: ULTRA_PROJ_SAMPLES=<dir of the sample .h5>)
@@ -159,6 +160,11 @@ thread of encode + verify, 8 threads handle ~400 MB/s, above what the link measu
   MD5-of-MD5s with 8 MiB parts, which matches the listing), pack, decode once to verify, then write `<out>/<key>.upc` via a
   temporary file and rename.
 - Resumable: an output whose header ETag matches and that ends in "UPFE" is skipped. No raw data touches a disk.
+- Guards, checked before each file: `--max-out-gb` (containers already under `--out` + this run's + one half-size source per stream in
+  flight) and `--min-free` (free fraction of the output file system). Either stops the run (STOP line, exit 1); nothing is skipped.
+- A file that fails (download, ETag, round trip, write) is retried once, then printed as FAILED and listed at the end (exit 1).
+- Link test (2026-12-01, PHerc0306B scan0005): 4 streams 32-35 MB/s each, ~92 MB/s total; 8 streams 15-25 MB/s each, ~110-120 MB/s
+  total (the link, ~1 Gbit/s). Max RSS 5.2 GB (4 streams), 9.2 GB (8). Real bulk ratio at 1 sigma 6.69-6.77x.
 - Memory per stream: ~600 MB source + ~600 MB q + output, so 8 streams stay near 12 GB.
 - An acquisition without darks or flats stores its projections losslessly.
 - HTTP: libcurl, user agent "curl", nothing else sent.
