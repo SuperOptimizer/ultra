@@ -40,7 +40,9 @@
 extern "C" {
 #endif
 
-enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_INK, SSL_NL = 8 };   /* balancer slots; 4 .. 7 are free for the further target losses */
+/* balancer slots (one owner of this list: ssl_head; add new slots at the end): global tap, dense tap, MGM rows, ink rows, the
+   void loss (planned), the geometry rows 24-31 (ssl_geom), the cross-scan dense and global losses; 8 .. 15 free */
+enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_INK, SSL_VOID, SSL_GEOM, SSL_XDENSE, SSL_XGLOBAL, SSL_NL = 16 };
 enum { SSL_BINS = 16 };                                /* grey bins of the MGM row group */
 enum { SSL_MAXID = 256 };                              /* crop ids of ssl_mgm_ids: a u8 plane */
 
@@ -138,6 +140,8 @@ typedef struct {
     double emb_std;        /* mean per-dimension standard deviation of the queue's unit embeddings x sqrt(emb): 1 = isotropic */
     double ent_g, ent_d;   /* entropy of the prototype usage (argmax of the raw teacher logits) since the last read, in nats */
     double ent_g_max, ent_d_max;   /* log min(K, samples): what the entropy can reach */
+    double ent_g_v, ent_d_v;       /* variance of the surprisal under the empirical usage, sum p (log p)^2 - H^2: the plug-in
+                                      entropy's standard error is about sqrt(v / n) (delta method) */
     long   n_g, n_d;
     double agree;          /* student argmax = target argmax, share of the dense tokens since the last read */
     double koleo_nn;       /* mean nearest-neighbour distance of the KoLeo tokens since the last read */

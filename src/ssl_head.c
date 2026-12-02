@@ -694,10 +694,11 @@ void ssl_embed(ssl *s, int head, int teacher, const float *x, int n, float *z)
 }
 
 /* ---- monitors ---- */
-static double entropy(double *h, int K, long n)
+static double entropy(double *h, int K, long n, double *var)
 {
-    double e = 0;
-    for (int k = 0; k < K; k++) if (h[k] > 0) { const double p = h[k] / (double)n; e -= p * log(p); }
+    double e = 0, e2 = 0;
+    for (int k = 0; k < K; k++) if (h[k] > 0) { const double p = h[k] / (double)n, l = log(p); e -= p * l; e2 += p * l * l; }
+    *var = fmax(e2 - e * e, 0);
     memset(h, 0, (size_t)K * 8);
     return e;
 }
@@ -720,12 +721,12 @@ void ssl_monitor(ssl *s, ssl_mon *m)
     }
     m->n_g = s->ng; m->n_d = s->nd;
     if (s->ng) {
-        m->ent_g = entropy(s->hg, s->c.kg, s->ng);
+        m->ent_g = entropy(s->hg, s->c.kg, s->ng, &m->ent_g_v);
         m->ent_g_max = log((double)(s->ng < s->c.kg ? s->ng : s->c.kg));
         if (s->ng >= 16 && !fp_le(0.5 * m->ent_g_max, m->ent_g)) m->trip |= 2;
     }
     if (s->nd) {
-        m->ent_d = entropy(s->hd, s->c.kd, s->nd);
+        m->ent_d = entropy(s->hd, s->c.kd, s->nd, &m->ent_d_v);
         m->ent_d_max = log((double)(s->nd < s->c.kd ? s->nd : s->c.kd));
         if (s->nd >= 16 && !fp_le(0.5 * m->ent_d_max, m->ent_d)) m->trip |= 4;
     }
@@ -756,13 +757,14 @@ static const void *get(const ckpt *c, const char *name, size_t bytes)
     if (!t || t->n != (bytes + 3) / 4) { fprintf(stderr, "ssl_load: checkpoint tensor %s missing or of another size (heads of another configuration)\n", name); exit(1); }
     return t->d;
 }
-static size_t state_bytes(const ssl *s) { return (8 + (size_t)s->c.kg + 2 * SSL_NL) * 8 + ((size_t)s->c.queue + (size_t)s->c.dq) * s->c.emb * 4; }
+/* nl: the balancer slots stored (SSL_NL; 8 in checkpoints from before the slot list grew to 16) */
+static size_t state_bytes(const ssl *s, int nl) { return (8 + (size_t)s->c.kg + 2 * (size_t)nl) * 8 + ((size_t)s->c.queue + (size_t)s->c.dq) * s->c.emb * 4; }
 void ssl_save(ssl *s, ckpt *c)
 {
     host(s);
     put(c, "ssl_p", s->p, s->np * 4);
     put(c, "ssl_t", s->t, s->np * 4);
-    const size_t no = s->d ? sslg_state(s, nullptr) : opt_state(s->o, nullptr), ns = state_bytes(s);
+    const size_t no = s->d ? sslg_state(s, nullptr) : opt_state(s->o, nullptr), ns = state_bytes(s, SSL_NL);
     void *ob = malloc(no);
     if (s->d) sslg_state(s, ob); else opt_state(s->o, ob);
     put(c, "ssl_opt", ob, no);
@@ -783,15 +785,19 @@ void ssl_load(ssl *s, const ckpt *c)
 {
     memcpy(s->p, get(c, "ssl_p", s->np * 4), s->np * 4);
     memcpy(s->t, get(c, "ssl_t", s->np * 4), s->np * 4);
-    const size_t no = s->d ? sslg_state(s, nullptr) : opt_state(s->o, nullptr), ns = state_bytes(s);
+    const ckpt_t *st = ckpt_get(c, "ssl_state");
+    const int nl = st && st->n == (state_bytes(s, 8) + 3) / 4 ? 8 : SSL_NL;   /* an older checkpoint: the first 8 slots */
+    const size_t no = s->d ? sslg_state(s, nullptr) : opt_state(s->o, nullptr), ns = state_bytes(s, nl);
     if (s->d) { sslg_up(s); sslg_restore(s, get(c, "ssl_opt", no), no); s->host_new = 0; }
     else opt_restore(s->o, get(c, "ssl_opt", no), no);
     const double *w = get(c, "ssl_state", ns);
     if (w[0] != s->c.kg || w[1] != s->c.emb || w[2] != s->c.queue) { fprintf(stderr, "ssl_load: the checkpoint's heads have another shape\n"); exit(1); }
     s->qn = (int)w[3]; s->qpos = (int)w[4]; w += 5;
     memcpy(s->cen, w, (size_t)s->c.kg * 8); w += s->c.kg;
-    memcpy(s->bv, w, sizeof s->bv); w += SSL_NL;
-    for (int i = 0; i < SSL_NL; i++) s->bt[i] = (long)*w++;
+    memset(s->bv, 0, sizeof s->bv);
+    memset(s->bt, 0, sizeof s->bt);
+    memcpy(s->bv, w, (size_t)nl * 8); w += nl;
+    for (int i = 0; i < nl; i++) s->bt[i] = (long)*w++;
     if (w[0] != s->c.dq) { fprintf(stderr, "ssl_load: the checkpoint's dense queue has another length\n"); exit(1); }
     s->dqn = (int)w[1]; s->dqpos = (int)w[2]; w += 3;
     memcpy(s->queue, w, (size_t)s->c.queue * s->c.emb * 4);

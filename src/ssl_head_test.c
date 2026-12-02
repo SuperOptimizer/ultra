@@ -351,8 +351,8 @@ static int test_sslbal(void)
         ssl_monitor(s, &m);
         double e = 0;
         for (int k = 0; k < 3; k++) e = fmax(e, fabs(m.rms[k] * m.scale[k] - r[k]));
-        printf("  monitor: scale global %.3g, dense %.3g, MGM %.3g; |rms x scale - balanced RMS| <= %.1e; unused slot 7: scale %g\n", m.scale[0], m.scale[1], m.scale[2], e, m.scale[7]);
-        CHECK(fp_lt(e, 1e-4) && m.scale[7] == 0, "the monitor's balancer scales are off");
+        printf("  monitor: scale global %.3g, dense %.3g, MGM %.3g; |rms x scale - balanced RMS| <= %.1e; unused slot %d: scale %g\n", m.scale[0], m.scale[1], m.scale[2], e, SSL_NL - 1, m.scale[SSL_NL - 1]);
+        CHECK(fp_lt(e, 1e-4) && m.scale[SSL_NL - 1] == 0, "the monitor's balancer scales are off");
     }
     /* three losses whose raw mean squares differ by 10^7, jitter by +-20 % and drift by x 3 over 600 steps */
     double lo = DBL_MAX, hi = 0;
@@ -370,6 +370,30 @@ static int test_sslbal(void)
     return bad;
 }
 ULTRA_TEST(sslbal);
+
+/* ---- the usage entropy's surprisal variance (ssl_mon ent_g_v / ent_d_v): uniform usage 0; a usage over two prototypes with p 1/4,
+   3/4 its closed form p q (log p - log q)^2; dense usage from counts set directly ---- */
+static int test_sslent(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();
+    ssl *s = ssl_open(&c, -1, 1);
+    ssl_mon m;
+    for (int k = 0; k < c.kd; k++) s->hd[k] = 3;
+    s->nd = 3L * c.kd;
+    ssl_monitor(s, &m);
+    const double u = m.ent_d_v, uh = m.ent_d;
+    memset(s->hd, 0, (size_t)c.kd * 8);
+    s->hd[0] = 25; s->hd[7] = 75; s->nd = 100;
+    ssl_monitor(s, &m);
+    const double want = 0.25 * 0.75 * pow(log(0.25) - log(0.75), 2);
+    printf("  uniform over %d prototypes: entropy %.6f (log K %.6f), surprisal variance %.1e; 1/4 : 3/4: variance %.9f (closed form %.9f)\n",
+           c.kd, uh, log((double)c.kd), u, m.ent_d_v, want);
+    CHECK(fp_lt(fabs(u), 1e-12) && fp_lt(fabs(m.ent_d_v - want), 1e-12), "the surprisal variance is off");
+    ssl_close(s);
+    return bad;
+}
+ULTRA_TEST(sslent);
 
 /* ---- ssl_rows_ce: the class-set loss of a row group (NETSPEC 4) on fp32 planes. A window of nr rows: logits N(0, 3) with a few
    far out, sets every non-empty subset (the full set included), weights 0 .. 255 (a quarter 0) ---- */
@@ -1075,15 +1099,39 @@ static int test_sslckpt(void)
     ckpt *ck = ckpt_new();
     ssl_save(a, ck);
     ssl_load(b, ck);
+    /* a checkpoint from before the slot list grew (8 slots): the same state with bv and bt cut to 8 entries each */
+    ckpt *ck8 = ckpt_new();
+    for (int i = 0; i < ck->nt; i++) {
+        const ckpt_t *t = &ck->t[i];
+        if (strcmp(t->name, "ssl_state")) { ckpt_add(ck8, t->name, t->dim, t->nd, t->d); continue; }
+        const double *w = (const double *)t->d;
+        const size_t head = 5 + (size_t)c.kg, nd = t->n / 2, n8 = nd - 2 * (SSL_NL - 8);
+        double *o = malloc(n8 * 8);
+        memcpy(o, w, head * 8);
+        memcpy(o + head, w + head, 8 * 8);                       /* bv, first 8 */
+        memcpy(o + head + 8, w + head + SSL_NL, 8 * 8);          /* bt, first 8 */
+        memcpy(o + head + 16, w + head + 2 * SSL_NL, (nd - head - 2 * SSL_NL) * 8);
+        ckpt_add(ck8, t->name, (int[]){(int)(n8 * 2)}, 1, (const float *)o);
+        free(o);
+    }
+    ssl *b8 = ssl_open(&c, -1, 3);
+    ssl_load(b8, ck8);
+    ckpt_free(ck8);
     ckpt_free(ck);
     double la[2], lb[2];
     la[0] = step_host(a, &q, 0, 4, 3); la[1] = ssl_student_dense(a, q.tap3, V3, q.cell, q.row, NR, q.g3); ssl_apply(a);
     lb[0] = step_host(b, &q, 0, 4, 3); lb[1] = ssl_student_dense(b, q.tap3, V3, q.cell, q.row, NR, q.g3); ssl_apply(b);
+    double l8[2];
+    l8[0] = step_host(b8, &q, 0, 4, 3); l8[1] = ssl_student_dense(b8, q.tap3, V3, q.cell, q.row, NR, q.g3); ssl_apply(b8);
     const int same = !memcmp(a->p, b->p, a->np * 4) && !memcmp(a->t, b->t, a->np * 4) && a->qn == b->qn && a->qpos == b->qpos &&
                      !memcmp(a->queue, b->queue, (size_t)c.queue * c.emb * 4) && !memcmp(a->cen, b->cen, (size_t)c.kg * 8) && !memcmp(a->bv, b->bv, sizeof a->bv) &&
                      a->dqn == b->dqn && a->dqpos == b->dqpos && !memcmp(a->dqz, b->dqz, (size_t)c.dq * c.emb * 4);
     printf("  step 3 after save / load: losses %.6f %.6f against %.6f %.6f; state %s\n", lb[0], lb[1], la[0], la[1], same ? "identical" : "DIFFERS");
     CHECK(same && fp_lt(fabs(la[0] - lb[0]), 1e-12) && fp_lt(fabs(la[1] - lb[1]), 1e-12), "the heads do not continue from their checkpoint");
+    const int same8 = !memcmp(a->p, b8->p, a->np * 4) && !memcmp(a->bv, b8->bv, sizeof a->bv) && !memcmp(a->bt, b8->bt, sizeof a->bt);
+    printf("  an 8-slot checkpoint (before the slot list grew to %d): loads, step 3 losses %.6f %.6f; state %s\n", SSL_NL, l8[0], l8[1], same8 ? "identical" : "DIFFERS");
+    CHECK(same8 && l8[0] == lb[0] && l8[1] == lb[1], "an 8-slot checkpoint does not load");
+    ssl_close(b8);
     scene_free(&q);
     ssl_close(a); ssl_close(b);
     return bad;
