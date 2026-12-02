@@ -25,7 +25,7 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 **Heads (fp32, not part of the backbone).**
 - Global head: 192 -> 2048 -> 2048 -> 256, unit length, weight-normed prototype layer (U: bottleneck 256).
 - Dense head: same shape, input = decoder level-3 features (1/8 resolution, 128 channels; one token = 8^3 voxels, matching U's patch 8).
-- Prototypes: U uses 32,768 (refactor config) or 131,072. D rule: prototypes <= half the teacher targets per step. Dense: sample 16,384 masked tokens per step -> 8,192 prototypes. Global: 4,096 with centring (below). Both M by usage entropy.
+- Prototypes: U uses 32,768 (refactor config) or 131,072. D rule: prototypes <= half the teacher targets per step. Dense: 8,192 prototypes over the step's scored masked tokens plus a 16,384-token queue (see 'Changes after the first measurements'). Global: 4,096 with centring (below). Both M by usage entropy.
 
 **Losses.**
 - L_dino: cross-entropy, student global and local tokens against the teacher's two global tokens (other view only). Student temp 0.1 (U); teacher temp 0.04 -> 0.07 over 37,500 steps (U).
@@ -97,7 +97,7 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 **(b) Unlabelled two-view loader.** Files: new src/ssl_data.c; data.c only through existing `data_guard` / `norm_z_limit`.
 - `ssl_draw(seed, i) -> source box, 2 global + n local crops, symmetry, shift, degradation, block masks, cell map between views`.
 - Reserved guard on every source box; manifest line per draw (volume, level, coordinates) for reproducibility.
-- Interface with soft: a window descriptor `{ct volume, level, box, optional target volume, level, kind}`. soft's pair loader fills the target fields; (b) leaves them empty. train.c takes a list of descriptors per step, so both merge at one struct.
+- Interface with soft: a window descriptor (src/wdesc.h) `{ct, level, box (z0 z1 y0 y1 x0 x1, exclusive), tgt, kind}`, kind one of none, ink, surface, fibre, lasagna, sample. A target lies on the CT array's grid at the same level (`ultra pair` sample group; other scans resampled offline by `ultra carry`), so the descriptor carries no target level, box or registration. (b) leaves tgt empty; soft's loader fills it and applies one symmetry to CT and target together. Every descriptor passes data_guard on its box before any read; its manifest line names ct, level, box and, for a target window, the sample group, whose attrs hold the teacher's provenance. train.c takes a list of descriptors per step.
 - Tests: cell map round-trips under all 48 symmetries; no draw crosses a reserved z; scored tokens >= 32 voxels from both edges.
 - About 600 lines, 4 days.
 
@@ -167,7 +167,7 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 
 # Addendum: ink-first ordering
 
-The user's priority is ink. This it replaces the ordering in parts 1-2; the method is unchanged.
+The user's priority is ink. This replaces the ordering in parts 1-2; the method is unchanged.
 
 ## First runnable configuration (R1): self-distillation + ink
 
@@ -191,7 +191,7 @@ The user's priority is ink. This it replaces the ordering in parts 1-2; the meth
 
 1. Paris4 fullsup probabilities (dense, 9.6 um grid; training set clean per cards).
 2. The same targets carried onto the 137 keV and 1.129 um crop scans through the own records, as extra training inputs ONLY in runs that do not use those scans as the transfer test. Keep one of the two (I suggest 137 keV, the larger look shift) permanently held out as the transfer yardstick.
-3. Upstream's mesh ink segments (per-vertex +1 / -1 / 0, resolved from the bucket metadata.json). Not held locally; which scrolls they cover I have not listed. This is the only provided ink label source on scrolls other than Paris4, so it is what makes cross-scroll ink training and testing possible. Fetching the segment list is the next small job; on prize scrolls, clip at the reserved z.
+3. The team's mesh ink label segments: 28 segments on 7 non-prize scrolls (PHercParis4, 1667, 0139, 0841, 0009B, 0500P2, 0814), fetched to /vesuvius/ultra/labels/ink-segments with a manifest. Each label canvas matches exactly one mesh, the copy on the label's own scan (not the "-t2" copies, not the meshes published on the 8-9 um scans, which land about 4.5 coarse voxels off); it reaches the 8-9 um scan through our registration records. Proposed hold-out for the leave-one-scroll-out yardstick: PHerc0841 (no mesh ink label of it enters training).
 4. Fragment infrared labels, when the user's labelling is ready.
 
 ## Yardsticks, ranked
