@@ -3,22 +3,31 @@
 #   make check      build/ultra test
 #   make MCC=/path/to/mcc B=/some/build/dir
 MCC  ?= $(HOME)/.local/mcc/mcc
-# mcudahw: <mcc dir>/cudahw on the desk (~/.local/mcc), <mcc dir>/cuda in microc's hostfs image (/usr/mcc, /usr/cuda)
-CUDA ?= $(firstword $(wildcard $(dir $(MCC))cudahw $(dir $(MCC))cuda) $(dir $(MCC))cudahw)
-# the C library: glibc (mcc -mglibc) where the mcc install has its glibc mode (the desk), mcc's own static one in the hostfs image
-LIBC ?= $(if $(wildcard $(dir $(MCC))glibc),-mglibc,-static)
+# mcudahw beside mcc: <mcc dir>/cuda (the hostfs image: /usr/mcc, /usr/cuda; the desk: ~/.local/mcc-<rev>, the image's /usr)
+CUDA ?= $(dir $(MCC))cuda
+# the C library: microc's own, linked static (no glibc anywhere: user, 2026-12-01). In a dynamic hostfs image,
+# `make LIBC=` leaves the choice to the compiler's default. The third-party libraries are mcc's own (<mcc dir>/linux-x64/ext,
+# which mcc searches by itself): no pkg-config, whose answers on a glibc system name glibc's headers.
+LIBC ?= -static
 B    ?= build
 # no revision pin: ultra builds with the latest microc; a failure is fixed in microc (user, 2026-12-01)
 ifeq ($(wildcard $(CUDA)/include/mcuda_device.h),)
-$(error no mcudahw at $(CUDA))
+ifneq ($(wildcard $(dir $(MCC))cudahw $(dir $(MCC))glibc),)
+$(error $(MCC) is an old glibc-layout install (cudahw/, glibc/). ultra now builds static on microc's libc: use an install with the hostfs layout (mcc, cuda/, linux-x64/ext, VERSION beside it), e.g. ~/.local/mcc or the image's /usr/mcc)
 endif
-DEPS   := libcurl libzstd blosc zlib
-CFLAGS := $(LIBC) -std=c23 -O3 -march=native -g -pthread -fno-math-errno -D_GNU_SOURCE -MMD -Isrc \
-          -DMCC_REV='"$(shell cat $(dir $(MCC))VERSION 2>/dev/null || echo unknown)"' \
-          $(shell pkg-config --cflags $(DEPS)) -isystem $(CUDA)/include
+$(error no mcudahw at $(CUDA): MCC must be an install with the hostfs layout (mcc, cuda/, linux-x64/ext, VERSION))
+endif
+# what -march=native means on this machine, once per build
+$(info $(MCC): $(shell $(MCC) -march=native -v 2>/dev/null | grep 'x86-64 extensions'))
+# FPFLAGS: how host floating point is compiled, in one place. Full fast math (-ffast-math, user, 2026-12-01) once the
+# compiler honours the sources' strict regions (`ultra test fp`: its strict part PASS, not SKIP); until then fused
+# multiply-adds and no errno. The GPU kernels have their own, --cuda-fast-math.
+FPFLAGS := -ffp-contract=fast -fno-math-errno
+CFLAGS := $(LIBC) -std=c23 -O3 -march=native $(FPFLAGS) -g -pthread -D_GNU_SOURCE -MMD -Isrc \
+          -DMCC_REV='"$(shell cat $(dir $(MCC))VERSION 2>/dev/null || echo unknown)"' -isystem $(CUDA)/include
 CUFLAGS := $(LIBC) -O3 -D_GNU_SOURCE -MMD -Isrc -isystem $(CUDA)/include -include $(CUDA)/include/mcuda_device.h \
           --cuda-arch=1200a --cuda-fast-math
-LIBS   := -L$(CUDA)/lib64 -lcudart -lstdc++ -ldl -lm -lpthread $(shell pkg-config --libs $(DEPS))
+LIBS   := -L$(CUDA)/lib64 -lcudart -lcurl -lzstd -lblosc -lz -lm -lpthread
 OBJ    := $(patsubst src/%.c,$(B)/%.o,$(wildcard src/*.c)) $(patsubst src/%.cu,$(B)/%.cu.o,$(wildcard src/*.cu))
 
 $(B)/ultra: $(OBJ)
