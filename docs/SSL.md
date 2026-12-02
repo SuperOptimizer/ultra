@@ -97,7 +97,7 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 **(b) Unlabelled two-view loader.** Files: new src/ssl_data.c; data.c only through existing `data_guard` / `norm_z_limit`.
 - `ssl_draw(seed, i) -> source box, 2 global + n local crops, symmetry, shift, degradation, block masks, cell map between views`.
 - Reserved guard on every source box; manifest line per draw (volume, level, coordinates) for reproducibility.
-- Interface with soft: a window descriptor (src/wdesc.h) `{ct, level, box (z0 z1 y0 y1 x0 x1, exclusive), tgt, kind}`, kind one of none, ink, surface, fibre, lasagna, sample. A target lies on the CT array's grid at the same level (`ultra pair` sample group; other scans resampled offline by `ultra carry`), so the descriptor carries no target level, box or registration. (b) leaves tgt empty; soft's loader fills it and applies one symmetry to CT and target together. Every descriptor passes data_guard on its box before any read; its manifest line names ct, level, box and, for a target window, the sample group, whose attrs hold the teacher's provenance. train.c takes a list of descriptors per step.
+- Interface with soft: a window descriptor (src/wdesc.h) `{ct, level, box (z0 z1 y0 y1 x0 x1, exclusive), tgt, tgt_level, kind}`, kind one of none, ink, surface, fibre, lasagna, sample. A target lies on the CT array's grid at the same level (`ultra pair` sample group; other scans resampled offline by `ultra carry`), so the descriptor carries no target box or registration, and its tgt_level must equal level (train.c refuses a descriptor that breaks this). (b) leaves tgt empty; soft's loader fills it and applies one symmetry to CT and target together. Every descriptor passes data_guard on its box before any read; its manifest line names ct, level, box and, for a target window, the sample group, whose attrs hold the teacher's provenance. train.c takes a list of descriptors per step.
 - Tests: cell map round-trips under all 48 symmetries; no draw crosses a reserved z; scored tokens >= 32 voxels from both edges.
 - About 600 lines, 4 days.
 
@@ -216,8 +216,11 @@ Measured by the loader package: a 224^3 pair from a 384^3 box yields about 1,100
    embeddings (256-d; the small-batch device of SwAV). The 8,192 dense prototypes stay. The queue is off until it is
    full and until step 5,000.
 2. **Mask placement** is biased toward the scorable region (inside the view overlap, at least 32 voxels from both
-   views' edges) until at least half the masked volume is scorable; a masked global with no scored token has its masks
-   redrawn. Box size, mask probability and ratio stay upstream's.
+   views' edges) until half the masked volume is scorable or no scorable token is left unmasked (measured: the view overlap
+   caps the scored share at about 35%, giving 1,869 scored tokens per 224^3 pair and 81,111 per 512^3 pair); a masked
+   global with no scored token has its masks redrawn, and a pair with no scorable region has its crop offsets redrawn.
+   The loader also refuses a configurable held-out list, by default the 137 keV Paris4 crop 20260323153942 and all of
+   PHerc0841, which keeps the transfer and leave-one-scroll-out yardsticks clean. Box size, mask probability and ratio stay upstream's.
 
 Settled where the spec was silent: crop offsets on the 8-voxel grid; the 512^3 long-range draw is two views of one box;
 the two block scales are drawn with equal probability; CT 0 stays 0 inside masked blocks; where no equalisation
