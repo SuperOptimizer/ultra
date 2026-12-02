@@ -241,3 +241,31 @@ Settled where the spec was silent: crop offsets on the 8-voxel grid; the 512^3 l
 the two block scales are drawn with equal probability; CT 0 stays 0 inside masked blocks; where no equalisation
 constants exist for a scan, the look jitter is centred on the scan's own look and the manifest line records that.
 The number of source places per optimiser step is a configuration value, to be set from the pilot's token counts.
+
+# Void head (planned)
+
+Status: design accepted 2026-12-02, not built. The user wants it "eventually", after the MGM + DINO run works.
+
+**Goal.** A learned void mask that is better than one iso cutoff, which fails where scrolls differ in level, where brightness drifts within a scan, and inside the scroll, where air is brighter than outside it (docs/NORM.md: z drift of air -26..+42 over a scan, block-to-block spread of T_void 1.5-11.9).
+
+**Targets, no labels, on every corpus window.** These extend NETSPEC 4's void rule ("< T_void, farther than R_void from material") to unlabelled windows:
+- For each 64^3 block of the window, fit air and papyrus levels as `ultra norm` does (eroded Otsu masks, medians). T_void is the block's histogram valley. Where a block has none (10 of 39 scans have no valley), T_void is the corpus position, 0.16 of the way from air to papyrus. Thresholds are interpolated between block centres.
+- Voxels below T_void and at least R_void from Otsu material get the set {void}. Voxels above Otsu, eroded by 1, get {papyrus, ink}, which carries no ink signal. The band in between has weight 0. Weights are inverse class frequency.
+
+**Placement.** Row 0 of the ink group: no new rows, and consistent with the labelled windows. It gets its own balancer slot, `SSL_VOID` = 4: each arena is either a corpus window (void targets, slot 4) or a target window (ink sets, slot `SSL_INK`), so `ssl_head_rows` picks the slot per arena. Without its own slot, the void/material mass of the corpus windows would dominate the ink-vs-papyrus gradient.
+
+**Checking the targets.** SAM2 masks cannot check interior void: their outside is stored as 0, which is already skipped (NETSPEC 5), and they say nothing about the gaps between sheets. The checks are therefore:
+- synthetic sheets (`norm_synth`), where the truth is known;
+- a hand check of 50 band points on each of four looks (8.64 um 116 keV, 9.36 um 113 keV, Paris4 2.4 um at level 2, a DLS scan);
+- the share of Paris4 fullsup ink / papyrus voxels that the rule calls void.
+
+**Use.**
+- Inference: p_void exists only at the end of a forward, so it cannot skip compute in that forward. Run the net at a coarse level (level 2, 1/64 of the voxels), dilate the void by R_void plus a margin, and set CT to 0 there at full resolution. The tile mask then skips it.
+- Loader: candidate blocks are ranked by predicted material fraction, in place of the level-5 Otsu quarter.
+- SSL losses: MGM voxels and iBOT tokens that are all void are dropped, by the fixed iso targets at first (not the learned head), so the masking cannot feed back into training.
+
+**Evaluation.**
+- Held-out windows: AUC / accuracy of p_void against the confident targets (expected > 0.99).
+- The band: p_void against signed distance to the Otsu surface. Its 50 % point should sit at the blur edge, with the same curve across the four looks and across z slabs; a curve that moves with z means the head copies the drift.
+- The no-valley scans: the share confident under the rule against the share the head assigns.
+- The hand check: accuracy of the learned head against the iso cutoff.

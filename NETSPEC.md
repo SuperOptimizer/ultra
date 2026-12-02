@@ -429,3 +429,5 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   entropy of the prototype usage, counted from the argmax of the RAW teacher logits (after Sinkhorn every prototype has equal mass
   by construction), trip below half of log min(K, samples); student / target argmax agreement on dense tokens (trip above 0.95);
   KoLeo's nearest-neighbour distance; each loss's raw gradient RMS.
+- Per-token read-out (`ssl_tok_losses`): DINO and KoLeo per global token, iBOT per dense token of the last call, undivided; MGM
+  sums per u8 crop id (`ssl_mgm_ids`); for the per-source table.
