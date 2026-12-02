@@ -21,6 +21,11 @@ void   net_save(const net *, ckpt *);
 double net_grad(net *, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3], uint64_t step);
 void   net_apply(net *);                         /* optimiser step + EMA on the stored gradient */
 void   net_infer(net *, const uint8_t *ct, const int n[3], uint8_t *prob);   /* K planes, round(255 p_k), EMA weights */
+/* feature taps (docs/SSL.md 4d, src/feat.c): the forward of net_infer, then tensor k (0 bottleneck: 192 channels on the 1/32 grid;
+   1 d_3: 128 on 1/8; 2 d_0: 32 on 1/1) as its stored MX4 bytes (ref.h layout, ref_mxbytes(C, V_l)) into q[k]; a nullptr q[k] is skipped */
+enum { NET_FEATS = 3 };
+extern const int net_feat_cv[NET_FEATS], net_feat_ch[NET_FEATS], net_feat_lev[NET_FEATS];
+void   net_feat(net *, const uint8_t *ct, const int n[3], uint8_t *const q[NET_FEATS]);
 
 /* Registries: entries are collected by the linker into sections, no central table.
    ULTRA_TEST(name) after "int test_name(void)" (0 = pass); ULTRA_CMD(name, fn, "help") with "int fn(int argc, char **argv)":

@@ -877,3 +877,80 @@ int test_fauc(void)
     return 0;
 }
 ULTRA_TEST(fauc);
+
+/* ---- xmap: box origins on a level of the fixed scan -> the boxes about the same physical centres on a level of the moving scan
+   (docs/SSL.md 4d: the same test voxels on another scan of the scroll). One line "z y x" per box, voxels of the level; a box is
+   `side` voxels on both grids, so on a level of another voxel size it covers a little more or less around the same centre. ---- */
+static int xmap_run(const char *reg, const char *in, const char *out, int lf, int lm, int side)
+{
+    xreg r;
+    if (xreg_load(&r, reg)) return 1;
+    FILE *f = fopen(in, "r"), *o = fopen(out, "w");
+    if (!f || !o) { perror(f ? out : in); return 1; }
+    char line[256];
+    long long z, y, x;
+    int n = 0;
+    fprintf(o, "# boxes of %s (level %d of the fixed scan) carried through %s to level %d of the moving scan: origin z y x, side %d\n", in, lf, reg, lm, side);
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || sscanf(line, "%lld %lld %lld", &z, &y, &x) != 3) continue;
+        const double sf = (double)(1 << lf), sm = (double)(1 << lm), h = side / 2.0;
+        /* the centre of the box in level-0 voxels of the fixed scan (voxel i of level l covers [i 2^l, (i + 1) 2^l) - 0.5) */
+        const double p[3] = {((double)x + h) * sf - 0.5, ((double)y + h) * sf - 0.5, ((double)z + h) * sf - 0.5};
+        double m[3];
+        xreg_map(&r, p, m);
+        fprintf(o, "%lld %lld %lld\n", (long long)lrint((m[2] + 0.5) / sm - h), (long long)lrint((m[1] + 0.5) / sm - h), (long long)lrint((m[0] + 0.5) / sm - h));
+        n++;
+    }
+    fclose(f);
+    free(r.D);
+    if (fclose(o)) { perror(out); return 1; }
+    printf("xmap: %d boxes\n", n);
+    return 0;
+}
+static int cmd_xmap(int argc, char **argv)
+{
+    const char *reg = nullptr, *in = nullptr, *out = nullptr;
+    int lf = -1, lm = -1, side = 256;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--reg")) reg = argv[i + 1];
+        else if (!strcmp(argv[i], "--in")) in = argv[i + 1];
+        else if (!strcmp(argv[i], "--out")) out = argv[i + 1];
+        else if (!strcmp(argv[i], "--fixed-level")) lf = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--moving-level")) lm = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--side")) side = atoi(argv[i + 1]);
+        else { reg = nullptr; break; }
+    }
+    if (!reg || !in || !out || lf < 0 || lm < 0 || lf > 8 || lm > 8 || side < 1) { fprintf(stderr, "usage: ultra xmap --reg DIR --in BOXES --out BOXES --fixed-level L --moving-level L [--side 256]\n"); return 2; }
+    return xmap_run(reg, in, out, lf, lm, side);
+}
+ULTRA_CMD(xmap, cmd_xmap, "box origins on a level of a registration's fixed scan to the boxes about the same centres on a level of the moving scan: xmap --reg DIR --in BOXES --out BOXES --fixed-level L --moving-level L [--side 256]");
+
+/* a record with a known affine (moving = (fixed - t) / 2, no field): a box of level 2 lands about the same centre on level 1 */
+static int test_xmap(void)
+{
+    char d[64], p[128], q[128];
+    snprintf(d, sizeof d, "/tmp/ultra_test_xmap.%d", (int)getpid());
+    mkdir(d, 0777);
+    snprintf(p, sizeof p, "%s/transform.json", d);
+    FILE *f = fopen(p, "w");
+    if (!f) return 1;
+    fprintf(f, "{\"transformation_matrix\": [[2, 0, 0, 100], [0, 2, 0, 200], [0, 0, 2, 300]]}\n");
+    fclose(f);
+    snprintf(p, sizeof p, "%s/in.txt", d), snprintf(q, sizeof q, "%s/out.txt", d);
+    f = fopen(p, "w");
+    fprintf(f, "# a comment\n1000 2000 3000\n");
+    fclose(f);
+    int bad = xmap_run(d, p, q, 2, 1, 64) != 0;
+    long long z = 0, y = 0, x = 0;
+    char line[256];
+    f = fopen(q, "r");
+    while (f && fgets(line, sizeof line, f)) if (line[0] != '#') sscanf(line, "%lld %lld %lld", &z, &y, &x);
+    if (f) fclose(f);
+    /* centre x: fixed level 0 = (3000 + 32) 4 - 0.5 = 12127.5; moving level 0 = (12127.5 - 100) / 2 = 6013.75; level 1 = (6013.75 + 0.5) / 2 - 0.5 = 3006.625;
+       origin = 3006.625 + 0.5 - 32 = 2975.125 -> 2975; y: ((2032 4 - 0.5 - 200) / 2 + 0.5) / 2 - 32 = 1950.125; z: ((1032 4 - 0.5 - 300) / 2 + 0.5) / 2 - 32 = 925.125 */
+    bad |= x != 2975 || y != 1950 || z != 925;
+    snprintf(line, sizeof line, "%s/transform.json", d);
+    unlink(line), unlink(p), unlink(q), rmdir(d);
+    return bad;
+}
+ULTRA_TEST(xmap);

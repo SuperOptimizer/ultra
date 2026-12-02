@@ -111,6 +111,26 @@ void net_infer(net *n, const uint8_t *ct, const int s[3], uint8_t *prob)
     n->r->p = p;
 }
 
+/* Feature taps of the inference forward (EMA weights; docs/SSL.md 4d): the stored, pre-activation MX4 tensors of the bottleneck
+   (r8b), d_3 (d_3b) and d_0 (d_0b), zero in masked cells. On the device they are what gnet_infer leaves in its layout. */
+const int net_feat_cv[NET_FEATS] = {27, 33, 42}, net_feat_ch[NET_FEATS] = {192, 128, 32}, net_feat_lev[NET_FEATS] = {5, 3, 0};
+void net_feat(net *n, const uint8_t *ct, const int s[3], uint8_t *const q[NET_FEATS])
+{
+    const size_t V = (size_t)s[0] * s[1] * s[2];
+    size_t i = 0;
+    while (i < V && !ct[i]) i++;
+    uint8_t *prob = i < V ? malloc(V * REF_K) : nullptr;
+    if (prob) net_infer(n, ct, s, prob);
+    free(prob);
+    for (int k = 0; k < NET_FEATS; k++) {
+        if (!q[k]) continue;
+        const size_t b = ref_mxbytes(net_feat_ch[k], V >> 3 * net_feat_lev[k]);
+        if (i == V) memset(q[k], 0, b);   /* an all-zero crop: nothing runs, every tensor is zero */
+        else if (n->gn) gpu_down(q[k], n->gn->a[net_feat_cv[k]], b);
+        else memcpy(q[k], n->r->a[net_feat_cv[k]].q, b);
+    }
+}
+
 /* save, load into a net of another seed, and both continue identically; inference planes; an all-zero crop gives zero */
 static int test_net(void)
 {
