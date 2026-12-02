@@ -552,6 +552,162 @@ static int cmd_dlsnorm(int argc, char **argv)
 }
 ULTRA_CMD(dlsnorm, cmd_dlsnorm, "scan JSON for ultra label from a level-mapped DLS store: measured air and noise, papyrus / T_void / blur by analogy: dlsnorm --measured NORM.json --target NORM_DIR --blur S --out SCAN.json");
 
+/* ---- meshcut ---- */
+
+static uint8_t *tif_u8(const char *path, int *w, int *h)
+{
+    tiff *t = tiff_open_file(path);
+    tiff_page pi;
+    if (!t || tiff_page_info(t, 0, &pi) || pi.bits != 8 || pi.spp != 1) return fprintf(stderr, "meshcut: cannot read %s as a u8 plane\n", path), nullptr;
+    uint8_t *o = malloc((size_t)pi.w * pi.h);
+    if (tiff_read_page(t, 0, o)) return fprintf(stderr, "meshcut: cannot read %s\n", path), nullptr;
+    *w = pi.w, *h = pi.h;
+    tiff_close(t);
+    return o;
+}
+
+/* A piece of a tifxyz mesh and of the label planes on its canvas, for `ultra label`: canvas rows A..B (multiples of the vertex spacing), the label and
+   mask planes cut to the piece (they may be larger than the vertex canvas (gw - 1) / s + 1 by less than one vertex spacing: the published planes are
+   gw / s wide), the mask optionally AND / AND NOT another plane (a validation region kept out of training, or made the hold-out sample). */
+static int cmd_meshcut(int argc, char **argv)
+{
+    const char *mesh = nullptr, *labp = nullptr, *mskp = nullptr, *andp = nullptr, *notp = nullptr, *out = nullptr;
+    long r0 = 0, r1 = -1, c0 = 0, c1 = -1;
+    int sup = 1, ero = 0;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        const char *k = argv[i], *v = argv[i + 1];
+        if (!strcmp(k, "--mesh")) mesh = v;
+        else if (!strcmp(k, "--label")) labp = v;
+        else if (!strcmp(k, "--mask")) mskp = v;
+        else if (!strcmp(k, "--and")) andp = v;
+        else if (!strcmp(k, "--and-not")) notp = v;
+        else if (!strcmp(k, "--out")) out = v;
+        else if (!strcmp(k, "--rows") && sscanf(v, "%ld:%ld", &r0, &r1) == 2) ;
+        else if (!strcmp(k, "--cols") && sscanf(v, "%ld:%ld", &c0, &c1) == 2) ;
+        else if (!strcmp(k, "--super") && (sup = atoi(v)) >= 1 && sup <= 16) ;
+        else if (!strcmp(k, "--erode") && (ero = atoi(v)) >= 0 && ero <= 64) ;
+        else mesh = nullptr, i = argc;
+    }
+    if (!mesh || !labp || !mskp || argc % 2 != 1) {
+        fprintf(stderr, "usage: ultra meshcut --mesh TIFXYZ --label TIF --mask TIF [--and TIF] [--and-not TIF] [--rows A:B] [--cols A:B] [--super K] [--erode N] [--out DIR]\n"
+                        "  without --out: the mask's area per band of 20 vertex rows (to choose the pieces)\n"
+                        "  --super K: planes repeated K x K (nearest), mesh scale / K; --erode N: ink only where every px within N (square) is ink,\n"
+                        "  no ink only where none is, the rest out of the mask\n");
+        return 2;
+    }
+    char p[4200], mt[65536];
+    snprintf(p, sizeof p, "%s/meta.json", mesh);
+    FILE *f = fopen(p, "r");
+    const size_t mn = f ? fread(mt, 1, sizeof mt - 1, f) : 0;
+    if (f) fclose(f);
+    json *mj = json_parse(mt, mn);
+    const double sc = json_num(json_at(json_get(mj, "scale"), 0), 0);
+    json_free(mj);
+    const int step = sc > 0 ? (int)lrint(1 / sc) : 0;
+    if (step < 1 || fabs(step * sc - 1) > 1e-6) return fprintf(stderr, "meshcut: %s: scale must be 1 / integer\n", mesh), 1;
+    float *g[3];
+    int gw = 0, gh = 0;
+    for (int k = 0; k < 3; k++) {
+        snprintf(p, sizeof p, "%s/%c.tif", mesh, "xyz"[k]);
+        tiff *t = tiff_open_file(p);
+        tiff_page pi;
+        if (!t || tiff_page_info(t, 0, &pi) || pi.bits != 32 || pi.fmt != 3 || pi.spp != 1 || (k && (pi.w != gw || pi.h != gh))) return fprintf(stderr, "meshcut: bad %s\n", p), 1;
+        gw = pi.w, gh = pi.h, g[k] = malloc(sizeof(float) * (size_t)gw * gh);
+        if (tiff_read_page(t, 0, g[k])) return fprintf(stderr, "meshcut: cannot read %s\n", p), 1;
+        tiff_close(t);
+    }
+    const int W = (gw - 1) * step + 1, HF = (gh - 1) * step + 1;
+    int lw, lh, w2, h2;
+    uint8_t *L = tif_u8(labp, &lw, &lh), *M = tif_u8(mskp, &w2, &h2), *A = nullptr, *N = nullptr;
+    if (!L || !M) return 1;
+    int bad = w2 != lw || h2 != lh || lw < W || lh < HF || lw >= W + step || lh >= HF + step;
+    if (andp) bad |= !(A = tif_u8(andp, &w2, &h2)) || w2 != lw || h2 != lh;
+    if (notp) bad |= !(N = tif_u8(notp, &w2, &h2)) || w2 != lw || h2 != lh;
+    if (bad) return fprintf(stderr, "meshcut: the planes must be %d..%d x %d..%d px (the mesh canvas, or up to a vertex spacing more)\n", W, W + step - 1, HF, HF + step - 1), 1;
+    if (r1 < 0) r1 = HF - 1;
+    if (r0 < 0 || r0 % step || r1 <= r0 || r1 >= HF) return fprintf(stderr, "meshcut: --rows %ld:%ld (0..%d, the first a multiple of %d)\n", r0, r1, HF - 1, step), 2;
+    if (c1 < 0) c1 = W - 1;
+    if (c0 < 0 || c0 % step || c1 <= c0 || c1 >= W) return fprintf(stderr, "meshcut: --cols %ld:%ld (0..%d, the first a multiple of %d)\n", c0, c1, W - 1, step), 2;
+    const int i0 = (int)(r0 / step), ph = (int)((r1 - r0) / step) + 1, H = (ph - 1) * step + 1, j0 = (int)(c0 / step), pw = (int)((c1 - c0) / step) + 1, WP = (pw - 1) * step + 1;
+    if (ero) {   /* the label's core: min and max of the ink plane over the (2 ero + 1)^2 square, rows then columns; outside the planes counts as its edge */
+        uint8_t *mn = malloc((size_t)lw * lh), *mx = malloc((size_t)lw * lh), *t0 = malloc((size_t)lw * lh), *t1 = malloc((size_t)lw * lh);
+        for (int r = 0; r < lh; r++)
+            for (int c = 0; c < lw; c++) {
+                int a_ = 1, o_ = 0;
+                for (int e = c - ero < 0 ? 0 : c - ero; e <= c + ero && e < lw; e++) a_ &= L[(size_t)r * lw + e] > 127, o_ |= L[(size_t)r * lw + e] > 127;
+                t0[(size_t)r * lw + c] = (uint8_t)a_, t1[(size_t)r * lw + c] = (uint8_t)o_;
+            }
+        for (int r = 0; r < lh; r++)
+            for (int c = 0; c < lw; c++) {
+                int a_ = 1, o_ = 0;
+                for (int e = r - ero < 0 ? 0 : r - ero; e <= r + ero && e < lh; e++) a_ &= t0[(size_t)e * lw + c], o_ |= t1[(size_t)e * lw + c];
+                mn[(size_t)r * lw + c] = (uint8_t)a_, mx[(size_t)r * lw + c] = (uint8_t)o_;
+            }
+        for (size_t i = 0; i < (size_t)lw * lh; i++) if (mn[i] != mx[i]) M[i] = 0;   /* within ero px of a stroke edge: unlabelled */
+        free(mn), free(mx), free(t0), free(t1);
+    }
+#define MSET(i) (M[i] > 127 && (!A || A[i] > 127) && (!N || N[i] <= 127))
+    if (!out) {
+        printf("mesh %d x %d vertices, canvas %d x %d (planes %d x %d); mask px and ink px per band of 20 vertex rows (%d canvas rows), and the z range of its set vertices\n", gw, gh, W,
+               HF, lw, lh, 20 * step);
+        for (int b = 0; b * 20 < gh - 1; b++) {
+            long nm = 0, ni = 0;
+            double zl = 1e30, zh = -1e30;
+            for (int r = b * 20 * step; r < (b + 1) * 20 * step && r < HF; r++)
+                for (int c = 0; c < W; c++) {
+                    const size_t i = (size_t)r * lw + c;
+                    nm += MSET(i), ni += MSET(i) && L[i] > 127;
+                }
+            for (int i = b * 20; i <= (b + 1) * 20 && i < gh; i++)
+                for (int jx = 0; jx < gw; jx++)
+                    if (g[2][(size_t)i * gw + jx] >= 0) zl = fmin(zl, g[2][(size_t)i * gw + jx]), zh = fmax(zh, g[2][(size_t)i * gw + jx]);
+            printf("rows %5d..%5d: mask %9ld ink %9ld  z %.0f..%.0f\n", b * 20 * step, (b + 1) * 20 * step, nm, ni, zl, zh);
+        }
+        return 0;
+    }
+    const int K = sup, WO = (WP - 1) * K + 1, HO = (H - 1) * K + 1;
+    uint8_t *OL = malloc((size_t)WO * HO), *OM = malloc((size_t)WO * HO);
+    long nm = 0, ni = 0;
+    for (int r = 0; r < HO; r++)
+        for (int c = 0; c < WO; c++) {
+            const size_t i = (size_t)((r + K / 2) / K + r0) * lw + (c + K / 2) / K + c0, d = (size_t)r * WO + c;
+            OM[d] = MSET(i) ? 255 : 0, OL[d] = OM[d] && L[i] > 127 ? 255 : 0;
+            nm += OM[d] != 0, ni += OL[d] != 0;
+        }
+#undef MSET
+    mkdir(out, 0777);
+    snprintf(p, sizeof p, "%s/tifxyz_raw", out);
+    mkdir(p, 0777);
+    double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+    float *cg = malloc(sizeof(float) * (size_t)pw * ph);
+    for (int k = 0; k < 3; k++) {
+        for (int i = 0; i < ph; i++)
+            for (int jx = 0; jx < pw; jx++) {
+                const size_t q = (size_t)(i0 + i) * gw + j0 + jx;
+                cg[(size_t)i * pw + jx] = g[k][q];
+                if (g[0][q] >= 0 && g[1][q] >= 0 && g[2][q] >= 0) lo[k] = fmin(lo[k], g[k][q]), hi[k] = fmax(hi[k], g[k][q]);
+            }
+        snprintf(p, sizeof p, "%s/tifxyz_raw/%c.tif", out, "xyz"[k]);
+        bad |= tif_write(p, cg, pw, ph, 32);
+    }
+    free(cg);
+    snprintf(p, sizeof p, "%s/inklabels_raw.tif", out);
+    bad |= tif_write(p, OL, WO, HO, 8);
+    snprintf(p, sizeof p, "%s/mask_raw.tif", out);
+    bad |= tif_write(p, OM, WO, HO, 8);
+    snprintf(p, sizeof p, "%s/tifxyz_raw/meta.json", out);
+    f = fopen(p, "w");
+    bad |= !f || json_fprintf(f, "{\"format\": \"tifxyz\", \"type\": \"seg\", \"uuid\": \"tifxyz_raw\", \"scale\": [%.17g, %.17g], \"bbox\": [[%.3f, %.3f, %.3f], [%.3f, %.3f, %.3f]], "
+                                 "\"source\": \"ultra meshcut %s rows %ld..%ld cols %ld..%ld super %d erode %d; label %s; mask %s%s%s%s%s\"}\n", sc / K, sc / K, lo[0], lo[1], lo[2], hi[0], hi[1],
+                                 hi[2], mesh, r0, r0 + H - 1, c0, c0 + WP - 1, K, ero, labp, mskp, andp ? " AND " : "", andp ? andp : "", notp ? " AND NOT " : "", notp ? notp : "") < 0;
+    if (f) fclose(f);
+    if (bad) return fprintf(stderr, "meshcut: cannot write %s\n", out), 1;
+    printf("meshcut %s: rows %ld..%ld cols %ld..%ld, grid %d x %d, planes %d x %d (super %d, erode %d); bbox x %.0f..%.0f y %.0f..%.0f z %.0f..%.0f; mask %ld px, ink %ld px (%.2f %%)\n", out, r0,
+           r0 + H - 1, c0, c0 + WP - 1, pw, ph, WO, HO, K, ero, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], nm, ni, 100.0 * ni / (nm ? nm : 1));
+    return 0;
+}
+ULTRA_CMD(meshcut, cmd_meshcut, "a piece (canvas rows) of a tifxyz mesh with its label and mask planes, mask optionally AND / AND NOT a third plane: meshcut --mesh --label --mask [--and] [--and-not] [--rows A:B] [--out DIR]");
+
 /* ---- tests ---- */
 
 int test_dls_resample(void)
@@ -675,6 +831,35 @@ int test_dls_volpkg(void)
         if (t) tiff_close(t);
     }
     for (int i = 0; i < 41 * 61 && !bad; i++) bad |= M[i] != (i % 41 >= 4 ? 255 : 0) || L[i] != (i % 41 >= 4 && i % 41 < 10 ? 255 : 0);
+    /* meshcut on that product: rows 20..60, columns 0..20, planes doubled, label core at 2 px. Ink is columns 4..9, so the core keeps
+       ink columns 6..7 and no-ink columns from 12; output column co is input column (co + 1) / 2 */
+    char cu[512], *av2[] = {"meshcut", "--mesh", p, "--label", a[0], "--mask", a[1], "--rows", "20:60", "--cols", "0:20", "--super", "2", "--erode", "2", "--out", cu};
+    snprintf(cu, sizeof cu, "%s/cut", d), snprintf(p, sizeof p, "%s/tifxyz_raw", o), snprintf(a[0], 512, "%s/inklabels_raw.tif", o), snprintf(a[1], 512, "%s/mask_raw.tif", o);
+    fflush(stdout);
+    const int so2 = dup(1), dn2 = open("/dev/null", O_WRONLY);
+    dup2(dn2, 1);
+    bad |= cmd_meshcut(17, av2);
+    fflush(stdout);
+    dup2(so2, 1), close(so2), close(dn2);
+    uint8_t *cl = malloc(41 * 81), *cm = malloc(41 * 81);
+    float cz[2 * 3];
+    for (int k = 0; k < 3 && !bad; k++) {
+        snprintf(p, sizeof p, "%s/%s", cu, k == 2 ? "tifxyz_raw/z.tif" : k ? "mask_raw.tif" : "inklabels_raw.tif");
+        tiff *t = tiff_open_file(p);
+        tiff_page pi;
+        bad |= !t || tiff_page_info(t, 0, &pi) || pi.w != (k == 2 ? 2 : 41) || pi.h != (k == 2 ? 3 : 81) || tiff_read_page(t, 0, k == 2 ? (void *)cz : k ? (void *)cm : (void *)cl);
+        if (t) tiff_close(t);
+    }
+    for (int i = 0; i < 41 * 81 && !bad; i++) {
+        const int ci = (i % 41 + 1) / 2;
+        bad |= cl[i] != (ci == 6 || ci == 7 ? 255 : 0) || cm[i] != (ci == 6 || ci == 7 || ci >= 12 ? 255 : 0);
+    }
+    for (int i = 0; i < 3 && !bad; i++) bad |= fabs(cz[i * 2] - ((20.5 + 20 * (i + 1)) * 0.375 - 0.5)) > 1e-4 || fabs(cz[i * 2 + 1] - cz[i * 2]) > 1e-4;
+    free(cl), free(cm);
+    const char *fc[] = {"cut/tifxyz_raw/x.tif", "cut/tifxyz_raw/y.tif", "cut/tifxyz_raw/z.tif", "cut/tifxyz_raw/meta.json", "cut/inklabels_raw.tif", "cut/mask_raw.tif"};
+    for (int i = 0; i < 6; i++) snprintf(p, sizeof p, "%s/%s", d, fc[i]), unlink(p);
+    snprintf(p, sizeof p, "%s/cut/tifxyz_raw", d), rmdir(p);
+    snprintf(p, sizeof p, "%s/cut", d), rmdir(p);
     const char *fs[] = {"out/tifxyz_raw/x.tif", "out/tifxyz_raw/y.tif", "out/tifxyz_raw/z.tif", "out/tifxyz_raw/meta.json", "out/inklabels_raw.tif", "out/mask_raw.tif", "s.ppm", "ink.png", "mask.png"};
     for (int i = 0; i < 9; i++) snprintf(p, sizeof p, "%s/%s", d, fs[i]), unlink(p);
     snprintf(p, sizeof p, "%s/out/tifxyz_raw", d), rmdir(p);

@@ -912,7 +912,7 @@ static int cmd_windows(int argc, char **argv)
     }
     printf("opened in %.1f s, first window %.2f s later, %.2f s per window\n", t1 - t0, tw, (now() - t1) / nw);
     printf("%d windows of %d^3; per sample: share of window voxels (share of the loss weight)\n%-36s %7s %15s %15s %15s %15s %15s %15s %15s\n", nw, side,
-           "sample", "windows", "mask", "void", "near face (w0)", "unlab. mat.", "lab. papyrus", "lab. ink", "held-out zone");
+           "sample", "windows", "mask", "void", "near face (w0)", "unlab. mat.", "lab. papyrus", "lab. ink", "test zone");
     for (int i = 0; i < d->ns; i++) {
         double t = 0, tm = 0;
         for (int k = 0; k < NC; k++) t += f[i][k], tm += wm[i][k];

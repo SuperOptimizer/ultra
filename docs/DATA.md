@@ -248,7 +248,7 @@ it, so void loses 138.7 M and the ignored ring 119.8 M. The band counts do not d
 Make-up of 512³ training windows (share of voxels, in brackets share of the loss weight); 12 of the 64 windows came from 0343P, 52 from
 0500P2:
 
-| sample | mask | void | near face (w 0) | unlabelled material | labelled papyrus | labelled ink | held-out zone (w 0) |
+| sample | mask | void | near face (w 0) | unlabelled material | labelled papyrus | labelled ink | test zone (w 0) |
 |---|---|---|---|---|---|---|---|
 | PHerc0343P 8.64 µm | 40.6 % (0) | 14.9 % (13.6 %) | 8.2 % (0) | 34.9 % (31.3 %) | 0.40 % (30.4 %) | 0.02 % (24.6 %) | 0.9 % (0) |
 | PHerc0500P2 9.362 µm | 38.7 % (0) | 22.2 % (18.4 %) | 11.5 % (0) | 23.9 % (19.4 %) | 0.36 % (25.2 %) | 0.03 % (37.0 %) | 3.4 % (0) |

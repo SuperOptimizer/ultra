@@ -25,6 +25,7 @@ enum {
     MARGIN = 48,         /* CT box margin around the mesh, voxels: face <= +19.5, band < +24 */
 };
 #define NONE 0xFFFF
+#define REACH(J) ((J)->reach > 1 ? (J)->reach : 1)
 
 typedef struct { double px, ink, fpx, fink, wpx[5], zb[8][2]; int64_t n, nf; } rowstat;   /* wpx: no-face mm2 by find_face's why (1..4), [0]: CT 0 at the mesh point; zb: labelled, no-face mm2 by z eighth of the box */
 typedef struct {
@@ -33,6 +34,7 @@ typedef struct {
     const uint8_t *ct; int64_t lo[3], n[3];        /* CT box at the level, origin lo */
     int level; double um0;                         /* level-0 voxel size */
     int side; double air, pap, iso;
+    int reach;                                     /* --reach K (0 and 1: none): the mesh lies within K times the usual distance of the face */
     float *face;                                   /* per canvas px: face t, NAN = none */
     _Atomic(_Atomic uint16_t *) *work; int64_t nc[3];  /* per voxel: dist2 * 20 << 12 | ink << 8 | dep, min wins; NONE = untouched */
     rowstat *rs;
@@ -139,7 +141,7 @@ static int levels(job *J)
     for (int r = st / 2; r < J->H; r += st)
         for (int c = st / 2; c < J->W; c += st) {
             if (J->msk[(size_t)r * J->W + c] <= 127 || pn(J, r, c, P, N, &mm2)) continue;
-            for (int t = -16; t <= 16; t++) mean[t + 16] += v[nc * 33 + t + 16] = tri_at(J, P, N, t);
+            for (int t = -16; t <= 16; t++) mean[t + 16] += v[nc * 33 + t + 16] = tri_at(J, P, N, t * REACH(J));
             nc++;
         }
     if (!nc) {
@@ -152,7 +154,7 @@ static int levels(job *J)
     for (size_t i = 0; i < nc; i++)
         for (int k = 0; k < 7; k++) a[i * 7 + k] = v[i * 33 + 16 - J->side * (10 + k)], p[i * 7 + k] = v[i * 33 + 16 + J->side * (4 + k)];
     J->air = median(a, nc * 7), J->pap = median(p, nc * 7), J->iso = (J->air + J->pap) / 2;
-    printf("mean CT profile over %zu columns, t = -16..16 voxels along du x dv:", nc);
+    printf("mean CT profile over %zu columns, t = -16..16 x %d voxels along du x dv:", nc, REACH(J));
     for (int t = 0; t < 33; t++) printf(" %.0f", mean[t] / nc);
     printf("\npapyrus side %+d, air %.1f, papyrus %.1f, iso %.1f\n", J->side, J->air, J->pap, J->iso);
     free(v), free(a), free(p);
@@ -165,13 +167,15 @@ static float gk[13];
    *why: NF_MASK if the profile touches the mask, else for no face NF_DARK (the searched profile stays below iso), NF_BRIGHT (stays at or
    above iso) or NF_OTHER (crossings that fail the checks), else 0 */
 enum { NF_MASK = 1, NF_DARK, NF_BRIGHT, NF_OTHER, NF_N };
-static double find_face(const job *J, const double P[3], const double N[3], int *why)
+/* the search on samples t = c + K (-10 + 0.5 i): K = 1, c = 0 is the rule above. near < 0: the first crossing; else the crossing nearest
+   sample `near` among samples i0..i1 */
+static double face_scan(const job *J, const double P[3], const double N[3], int *why, double c, int K, int i0, int i1, int near)
 {
     float raw[NS], g[NS];
     int lo = 0, hi = NS;
     for (int i = 0; i < NS; i++) {
-        raw[i] = tri_at(J, P, N, -10 + 0.5 * i);
-        if (masked_at(J, P, N, -10 + 0.5 * i)) {
+        raw[i] = tri_at(J, P, N, c + K * (-10 + 0.5 * i));
+        if (masked_at(J, P, N, c + K * (-10 + 0.5 * i))) {
             if (i == lo) lo++;
             else if (hi == NS) hi = i;
         }
@@ -183,13 +187,31 @@ static double find_face(const job *J, const double P[3], const double N[3], int 
         g[i] = s;
     }
     float iso = (float)J->iso, gmin = FLT_MAX, gmax = -FLT_MAX;
-    for (int i = lo + 8 > 8 ? lo + 8 : 8; i <= hi - 10; i++) {
-        if (g[i - 2] < iso && g[i - 1] < iso && g[i] >= iso && g[i + 1] >= iso && g[i + 2] >= iso && g[i + 3] >= iso)
-            return -10 + 0.5 * (i - 1) + 0.5 * (iso - g[i - 1]) / (g[i] - g[i - 1]);
+    double best = NAN;
+    int bd = INT_MAX;
+    i0 = i0 > lo + 8 ? i0 : lo + 8, i0 = i0 > 8 ? i0 : 8, i1 = i1 < hi - 10 ? i1 : hi - 10;
+    for (int i = i0; i <= i1; i++) {
+        if (g[i - 2] < iso && g[i - 1] < iso && g[i] >= iso && g[i + 1] >= iso && g[i + 2] >= iso && g[i + 3] >= iso) {
+            const double t = c + K * (-10 + 0.5 * (i - 1) + 0.5 * (iso - g[i - 1]) / (g[i] - g[i - 1]));
+            if (near < 0) return t;
+            if (abs(i - near) < bd) bd = abs(i - near), best = t;
+        }
         gmin = g[i] < gmin ? g[i] : gmin, gmax = g[i] > gmax ? g[i] : gmax;
     }
-    if (!*why) *why = gmax < iso ? NF_DARK : gmin >= iso ? NF_BRIGHT : NF_OTHER;
-    return NAN;
+    if (!*why && fp_isnan(best)) *why = gmax < iso ? NF_DARK : gmin >= iso ? NF_BRIGHT : NF_OTHER;
+    return best;
+}
+/* --reach K (a mesh made on another scan or coarser than this one: the face is up to K times as far from it): the same search on samples
+   K times as far apart (t in [-6.5 K, 19.5 K], smoothing sigma K voxels, K voxels below and 2 K above), then the usual search within 2 K
+   voxels of that crossing, the crossing nearest it; the coarse one where the fine search finds none */
+static double find_face(const job *J, const double P[3], const double N[3], int *why)
+{
+    const int K = REACH(J);
+    const double tc = face_scan(J, P, N, why, 0, K, 0, NS, -1);
+    if (K == 1 || fp_isnan(tc)) return tc;
+    int w2;
+    const double tf = face_scan(J, P, N, &w2, tc, 1, 20 - 4 * K, 20 + 4 * K, 20);
+    return fp_isnan(tf) ? tc : tf;
 }
 
 static _Atomic uint16_t *wchunk(job *J, size_t ci)
@@ -496,7 +518,8 @@ static int set_target(const char *sp, const char *normp, const norm_scan *ns);
 static int label(int argc, char **argv)
 {
     const char *ct = nullptr, *mesh = nullptr, *labp = nullptr, *mskp = nullptr, *out = nullptr, *normp = nullptr;
-    int level = 0;
+    int level = 0, reach = 0;   /* reach 0: from the voxel size */
+    const char *ctof = nullptr;
     for (int i = 1; i < argc; i += 2) {
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
         if (!v) goto usage;
@@ -506,6 +529,8 @@ static int label(int argc, char **argv)
         else if (!strcmp(k, "--mask")) mskp = v;
         else if (!strcmp(k, "--out")) out = v;
         else if (!strcmp(k, "--level")) level = atoi(v);
+        else if (!strcmp(k, "--reach")) reach = atoi(v) > 1 ? atoi(v) : 1;
+        else if (!strcmp(k, "--ct-of")) ctof = v;
         else if (!strcmp(k, "--norm")) normp = v;
         else goto usage;
     }
@@ -513,7 +538,7 @@ static int label(int argc, char **argv)
     norm_scan ns;
     if (target_of(normp, ct, &ns)) return 1;
     double t0 = now();
-    job J = {.level = level};
+    job J = {.level = level, .reach = reach};
     char p[4200];
     snprintf(p, sizeof p, "%s/meta.json", mesh);
     FILE *f = fopen(p, "rb");
@@ -553,6 +578,9 @@ static int label(int argc, char **argv)
     const int64_t *shape = zarr_shape(z);
     double um = zarr_voxel_um(z);
     J.um0 = um / (1 << level);
+    /* the search distances are voxels of the 8.64 um scans they were set on: on a finer level the same physical reach is K voxels per voxel */
+    if (!reach) reach = um > 0 && lrint(8.64 / um) > 1 ? (int)lrint(8.64 / um) : 1;
+    J.reach = reach;
     double mn3[3] = {DBL_MAX, DBL_MAX, DBL_MAX}, mx3[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
     for (size_t i = 0; i < (size_t)gw * gh; i++)
         for (int d = 0; d < 3 && g[0][i] >= 0 && g[1][i] >= 0 && g[2][i] >= 0; d++) {
@@ -561,7 +589,7 @@ static int label(int argc, char **argv)
         }
     for (int d = 0; d < 3; d++) {
         const int none = mn3[d] > mx3[d];   /* no mesh point in the volume: the seeds are as they were, and not cast */
-        int64_t a = none ? 0 : (int64_t)floor(mn3[d]) - MARGIN, b = none ? 0 : (int64_t)ceil(mx3[d]) + MARGIN + 1;
+        int64_t a = none ? 0 : (int64_t)floor(mn3[d]) - MARGIN * reach, b = none ? 0 : (int64_t)ceil(mx3[d]) + MARGIN * reach + 1;
         a = a < 0 ? 0 : a, b = b > shape[d] ? shape[d] : b;
         if (um <= 0 || b <= a) {
             fprintf(stderr, "label: the mesh misses %s (or no voxel size)\n", p);
@@ -572,6 +600,26 @@ static int label(int argc, char **argv)
     size_t nv = (size_t)J.n[0] * J.n[1] * J.n[2];
     printf("CT %s %s, %g um, %s keV; box lo (%ld, %ld, %ld) n (%ld, %ld, %ld) = %.2f Gvox; canvas %d x %d\n", p, zarr_codec(z), um, energy,
            J.lo[0], J.lo[1], J.lo[2], J.n[0], J.n[1], J.n[2], nv / 1e9, J.W, J.H);
+    printf("face search reach %d (8.64 um / voxel size, or --reach)\n", reach);
+    char ctlink[4200] = "";
+    if (ctof) {   /* another label on the same mesh piece: this sample's ct is that sample's (same level, same box), linked, not written again */
+        char a[4300], zt[65536];
+        snprintf(a, sizeof a, "%s/.zattrs", ctof);
+        FILE *zf = fopen(a, "rb");
+        const size_t zn = zf ? fread(zt, 1, sizeof zt - 1, zf) : 0;
+        if (zf) fclose(zf);
+        json *zj = json_parse(zt, zn);
+        const json *bx = json_get(zj, "box");
+        int same = zj && (int)json_num(json_get(zj, "level"), -1) == level;
+        for (int d = 0; d < 3 && same; d++)
+            same = (int64_t)json_num(json_at(json_at(bx, d), 0), -1) == J.lo[d] && (int64_t)json_num(json_at(json_at(bx, d), 1), -1) == J.lo[d] + J.n[d];
+        json_free(zj);
+        snprintf(a, sizeof a, "%s/ct", ctof);
+        if (!same || !realpath(a, ctlink)) {
+            fprintf(stderr, "label: --ct-of %s: not a sample of this level and box (the same mesh piece is needed)\n", ctof);
+            return 1;
+        }
+    }
     uint8_t *ctb = malloc(nv);
     if (!ctb || zarr_read(z, J.lo, J.n, ctb)) {
         fprintf(stderr, "label: CT read failed\n");
@@ -620,12 +668,15 @@ static int label(int argc, char **argv)
     int rc = zarr_group_create(out, 0, at) || set_target(out, normp, &ns);
     const int ch[3] = {CH, CH, CH};
     zarr *zc, *zi, *zd;
-    snprintf(p, sizeof p, "%s/ct", out), zc = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
+    snprintf(p, sizeof p, "%s/ct", out);
+    if (*ctlink) zc = nullptr, rc = rc || symlink(ctlink, p);
+    else zc = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
     snprintf(p, sizeof p, "%s/ink", out), zi = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
     snprintf(p, sizeof p, "%s/dep", out), zd = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
-    rc = !zc || !zi || !zd || zarr_write(zc, (int64_t[3]){0, 0, 0}, J.n, ctb) || write_labels(&J, zi, zd);
-    zarr_close(zc), zarr_close(zi), zarr_close(zd);
-    printf("%s %s, %.1f s\n", rc ? "FAILED writing" : "wrote", out, now() - t0);
+    rc = rc || (!*ctlink && (!zc || zarr_write(zc, (int64_t[3]){0, 0, 0}, J.n, ctb))) || !zi || !zd || write_labels(&J, zi, zd);
+    if (zc) zarr_close(zc);
+    zarr_close(zi), zarr_close(zd);
+    printf("%s %s%s%s, %.1f s\n", rc ? "FAILED writing" : "wrote", out, *ctlink ? ", ct linked to " : "", ctlink, now() - t0);
     char base[4200];
     snprintf(base, sizeof base, "%s", out);
     if (strlen(base) > 5 && !strcmp(base + strlen(base) - 5, ".zarr")) base[strlen(base) - 5] = 0;
@@ -636,10 +687,10 @@ static int label(int argc, char **argv)
     free(ctb), free(lab), free(msk), free(g[0]), free(g[1]), free(g[2]);
     return rc;
 usage:
-    fprintf(stderr, "usage: ultra label --ct VOLUME.zarr --mesh TIFXYZ --label TIF --mask TIF --norm SCAN.json --out SAMPLE.zarr [--level L]\n");
+    fprintf(stderr, "usage: ultra label --ct VOLUME.zarr --mesh TIFXYZ --label TIF --mask TIF --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr]\n");
     return 2;
 }
-ULTRA_CMD(label, label, "training sample from a registered fragment label: label --ct ZARR --mesh TIFXYZ --label TIF --mask TIF --norm SCAN.json --out SAMPLE.zarr [--level L]");
+ULTRA_CMD(label, label, "training sample from a registered fragment label: label --ct ZARR --mesh TIFXYZ --label TIF --mask TIF --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr]");
 
 /* ---- ultra audit: raw-CT AUC of ink vs no-ink voxels per 1-voxel depth bin from the found face ---- */
 enum { AB0 = -6, AB1 = 12, NAB = AB1 - AB0 + 1 };
