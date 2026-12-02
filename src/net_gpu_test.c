@@ -348,7 +348,13 @@ ULTRA_TEST(gnet);
    3.8e-6: the device optimiser's fp16 Newton-Schulz products, about 1e-3 of the update, and its atomics; a lost momentum or row
    EMA would show as 1e-3). Later steps of two nets part: a master that rounds to another e2m1 code, or a backward-data sum that
    rounds one step differently (gparity), changes what the SR roundings downstream do, the gradients differ by about the SR noise
-   (gfull's twin) and the trajectories separate: there only the loss is held, within 5 % (measured 1e-4, 6e-3) */
+   (gfull's twin) and the trajectories separate: there only the loss is held, within 5 % (measured 1e-4, 6e-3).
+   The interchange from the GPU's checkpoint G is a first step from one state, but G changes from run to run (the GPU's atomics),
+   and about 1 run in 50 inside a full suite G holds a value within fp32 summation-order noise of an SR or e2m1 boundary: the CPU
+   and GPU sums round it apart and the step parts by the full twin distance (9.8e-4; gpuopt-2's analysis, 3 sightings in suites,
+   0 in 150 runs alone). So that check takes a second draw (another window and step, the same G) when the first fails and passes
+   if either is within 3e-5: a boundary flip fails both at about p^2, a real fault (a lost momentum or row EMA, ~1e-3) fails both,
+   which the test shows with the CPU net's optimiser state dropped after the load */
 static double one(net *m, const int s[3], uint64_t k)
 {
     const size_t V = vol(s);
@@ -376,6 +382,24 @@ static int ckdiff(const char *what, const ckpt *a, const ckpt *b, double tol)
     printf("  %s: p %zu, ema %zu, optimiser state %zu values differ; worst |diff| %.2e of max |p|\n", what, nd[0], nd[1], nd[2], d / m);
     return !fp_le(d, tol * m);
 }
+/* the interchange from the GPU's checkpoint G: a CPU net and a GPU net loaded from it, one step on window and step k each (the GPU
+   net is the thread's only one while it lives); drop: the CPU net's optimiser state is dropped after the load. 1: p or ema beyond
+   3e-5 of max |p| apart, or the loss beyond 1e-7 */
+static int xstep(int dev, const ckpt *G, const int s[3], uint64_t k, int drop, const char *tag)
+{
+    net *cg = net_open(-1, 99), *gg = net_open(dev, 98);
+    net_load(cg, G);
+    net_load(gg, G);
+    if (drop) net_opt(cg, 2);   /* a fresh optimiser of net_open's kind: momentum and row statistics gone */
+    const double l1 = one(cg, s, k), l3 = one(gg, s, k);
+    ckpt *b = snap(cg), *f = snap(gg);
+    char what[192];
+    snprintf(what, sizeof what, "%s, window %d: CPU net from the GPU's checkpoint / GPU net from it (loss %.9f / %.9f)", tag, (int)k, l1, l3);
+    const int bad = ckdiff(what, b, f, 3e-5) || fabs(l1 - l3) > 1e-7 * l3;
+    ckpt_free(b); ckpt_free(f);
+    net_close(cg); net_close(gg);
+    return bad;
+}
 static int test_gsteps(void)
 {
     GPU_TEST_DEV(dev);
@@ -398,16 +422,20 @@ static int test_gsteps(void)
     const double l0 = one(c, s, N), l2 = one(gc, s, N);
     ckpt *a = snap(c), *e = snap(gc);
     net_close(gc);
-    net *cg = net_open(-1, 99), *gg = net_open(dev, 98);
-    net_load(cg, G);
-    net_load(gg, G);
-    const double l1 = one(cg, s, N), l3 = one(gg, s, N);
-    ckpt *b = snap(cg), *f = snap(gg);
-    printf("  step %d after the interchange: loss CPU %.9f, GPU from the CPU's checkpoint %.9f; GPU from its own %.9f, CPU from the GPU's %.9f\n", N, l0, l2, l3, l1);
-    bad |= ckdiff("GPU net from the CPU's checkpoint / CPU net", e, a, 3e-5) || ckdiff("CPU net from the GPU's checkpoint / GPU net from it", b, f, 3e-5);
-    bad |= fabs(l2 - l0) > 1e-7 * l0 || fabs(l1 - l3) > 1e-7 * l3;
-    ckpt_free(G); ckpt_free(C); ckpt_free(a); ckpt_free(b); ckpt_free(e); ckpt_free(f);
-    net_close(c); net_close(cg); net_close(gg);
+    printf("  step %d after the interchange: loss CPU %.9f, GPU from the CPU's checkpoint %.9f\n", N, l0, l2);
+    bad |= ckdiff("GPU net from the CPU's checkpoint / CPU net", e, a, 3e-5) || fabs(l2 - l0) > 1e-7 * l0;
+    int x = xstep(dev, G, s, N, 0, "first draw");
+    if (x) {
+        printf("  the first draw is off: a second draw from the same checkpoint\n");
+        x = xstep(dev, G, s, N + 1, 0, "second draw");
+    }
+    bad |= x;
+    /* the fault the retry must not hide: both draws fail */
+    const int d1 = xstep(dev, G, s, N, 1, "optimiser state dropped"), d2 = xstep(dev, G, s, N + 1, 1, "optimiser state dropped");
+    printf("  a dropped optimiser state: %s\n", d1 && d2 ? "caught by both draws" : "MISSED");
+    bad |= !(d1 && d2);
+    ckpt_free(G); ckpt_free(C); ckpt_free(a); ckpt_free(e);
+    net_close(c);
     return bad;
 }
 ULTRA_TEST(gsteps);
