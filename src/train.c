@@ -170,9 +170,12 @@ ULTRA_CMD(train, cmd_train, "train: --cfg FILE --out RUNDIR [--resume CKPT] [--g
 static int rm_cb(const char *p, const struct stat *, int, struct FTW *) { return remove(p); }
 static void rmrf(const char *p) { nftw(p, rm_cb, 16, FTW_DEPTH | FTW_PHYS); }
 
+static char syn[64], r1[64], r2[64];   /* per process: test runs of other builds share /tmp */
+static void test_train_clean(void) { rmrf(syn), rmrf(r1), rmrf(r2); }
+
 static int test_train(void)
 {
-    char syn[64], r1[64], r2[64];   /* per process: test runs of other builds share /tmp */
+    atexit(test_train_clean);   /* a failed check returns early; the run directories are 0.8 GB each */
     snprintf(syn, sizeof syn, "/tmp/ultra_test_train.%d.zarr", (int)getpid());
     snprintf(r1, sizeof r1, "/tmp/ultra_test_run.%d", (int)getpid());
     snprintf(r2, sizeof r2, "/tmp/ultra_test_run2.%d", (int)getpid());
