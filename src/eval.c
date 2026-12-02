@@ -91,7 +91,7 @@ static int cmd_eval(int argc, char **argv)
     const char *wk = ckpt_key(k, "window");
     if (wk) sscanf(wk, "%d %d %d", &n[0], &n[1], &n[2]);
     data *d = c ? data_open(c, n) : nullptr;
-    net *m = d ? net_open(gpu, c->seed) : nullptr;
+    net *m = d ? net_open_k(gpu, c->seed, c->rows) : nullptr;
     if (!m) return 1;
     net_opt(m, atoi(ckpt_key(k, "opt")));   /* the checkpoint's optimiser state has that kind's size */
     if (!data_neval(d)) { fprintf(stderr, "eval: this configuration has no `test` sample, so there is nothing to evaluate (add a line: sample PATH test)\n"); return 1; }

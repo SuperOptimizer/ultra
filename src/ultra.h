@@ -11,8 +11,12 @@
 #include "cfg.h"
 #include "ckpt.h"
 typedef struct net net;                          /* NETSPEC 7 */
-net   *net_open(int gpu, uint64_t seed);         /* gpu < 0: CPU reference */
+net   *net_open(int gpu, uint64_t seed);         /* gpu < 0: CPU reference; 3 head rows (the ink group) */
+net   *net_open_k(int gpu, uint64_t seed, int K);   /* K head rows (ref.h: 3, 19, 21, 24; cfg "rows") */
 void   net_close(net *);
+/* a checkpoint of another head row count (tensor "K"; none: 3) loads exactly into the rows both have (the row groups are separate
+   softmaxes): ref_remap of "p" and "ema", the other rows keep this net's initialisation; its optimiser state (laid out for its own
+   parameter count) is then not loaded and the optimiser starts afresh, which net_load says on stderr */
 void   net_load(net *, const ckpt *);
 /* what the net computes, stored in a checkpoint (tensor "net") and required by net_load: 2 = masked regions are skipped (NETSPEC 5) */
 enum { NET_VERSION = 2 };

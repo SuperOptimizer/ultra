@@ -7,8 +7,8 @@
 
    Convs, in NETSPEC order (index i): 0..11 e0a e0b .. e5a e5b (e_la = 2l, e_lb = 2l + 1); 12..27 r1a r1b .. r8a r8b
    (r_ka = 10 + 2k); for l = 4..0 at 28 + 3 (4 - l): u_l, d_la, d_lb; 43 head. Matrices are co x 27 ci, row-major as
-   W[co][ci][27] (tap t = (kz 3 + ky) 3 + kx innermost); the head's matrix has 32 rows of which rows >= K = 3
-   are zero, never standardised and get zero gradient. Flat parameter array (fp32): W_0 .. W_43, then for i = 0..43: b_i [rows],
+   W[co][ci][27] (tap t = (kz 3 + ky) 3 + kx innermost); the head's matrix has 32 rows of which rows >= K (r->K, the run's
+   head rows) are zero, never standardised and get zero gradient. Flat parameter array (fp32): W_0 .. W_43, then for i = 0..43: b_i [rows],
    g_i [rows] (rows: co, the head K), then s[8] (residual scales of r1..r8).
    Segments for the optimiser: 44 matrices, then one run of the biases, gains and scales (ref_segs).
    Tensors are channels-last, t[v][C], v = (z H + y) W + x, at their level's grid; MX4 tensors are NETSPEC's layout
@@ -24,6 +24,12 @@
 
 enum { REF_F64, REF_F32, REF_FP4 };
 enum { REF_NCONV = 44, REF_K = 3, REF_HEAD = 43 };
+/* Head rows (NETSPEC 4): row groups, each its own softmax. REF_K = 3 is the ink group {void, papyrus, ink} at rows 0-2 and the class-set
+   loss's (ref_loss, setloss, probs: rows 0-2 for every K). A run uses the first K rows (r->K), a prefix of whole groups: 3 (ink),
+   19 (+ grey: masked grey model, 16 bins), 21 (+ surface), 24 (+ fibre); rows 24-31 are free. The MX4 logit gradient is 32 channels
+   whatever K */
+enum { REF_KMAX = 32, REF_ROW_INK = 0, REF_ROW_GREY = 3, REF_ROW_SURF = 19, REF_ROW_FIBRE = 21, REF_ROW_FREE = 24 };
+static inline int ref_rows_ok(int K) { return K == REF_ROW_GREY || K == REF_ROW_SURF || K == REF_ROW_FIBRE || K == REF_ROW_FREE; }
 enum { RK_EA, RK_EB, RK_RA, RK_RB, RK_U, RK_DA, RK_DB, RK_HEAD };
 /* conv i: input / output channels (co of the head padded to 32; rows = its K real rows), level of its grid, kind, its l (or
    residual block k = 1..8), the conv whose output it reads (-1: x), relu on read; parameter offsets */
@@ -32,6 +38,7 @@ typedef struct { int ci, co, rows, lev, kind, l, src, relu; size_t w, b, g, wo; 
 typedef struct { int C, n[3]; size_t V, es; void *f; uint8_t *q; } ref_t;
 typedef struct ref {
     int mode, threads;
+    int K;                      /* head rows in use (ref_rows_ok); logits are [K][V] */
     uint32_t run;
     size_t np, nw, nwq;         /* parameters; of them conv weights (W_0 .. W_43); conv-layout weights (27 ci co per conv) */
     size_t soff;                /* s[8] */
@@ -57,7 +64,13 @@ typedef struct ref {
     size_t scn, scg;
 } ref;
 
-ref *ref_open(int mode, uint64_t seed, int threads);    /* threads <= 0: every core; parameters initialised per NETSPEC 2 */
+ref *ref_open(int mode, uint64_t seed, int threads);    /* threads <= 0: every core; parameters initialised per NETSPEC 2; K = 3 */
+ref *ref_open_k(int mode, uint64_t seed, int threads, int K);   /* K head rows (ref_rows_ok; else a message and exit) */
+/* parameters of a K-row head (src, the flat array of ref_np(K)) into r's layout (dst, r->np): every tensor copied; the head's
+   weights, biases and gains row by row for rows < min(K, r->K); rows the source lacks keep dst's values (the caller's
+   initialisation), dst's rows >= r->K are zero (weights, biases) and 1 (gains) */
+void ref_remap(const ref *r, const float *src, int K, float *dst);
+size_t ref_np(int K);                                   /* the parameter count of a K-row head */
 void ref_close(ref *);
 int ref_tap(const ref *, int level);                     /* the conv whose output is the tap of level 0..5 (0: d_0, read only) */
 int ref_segs(const ref *, opt_seg *seg);                 /* the optimiser segments (45); seg may be nullptr */
@@ -65,7 +78,7 @@ void ref_sync(ref *);                                    /* F64: pd = p */
 /* forward (and with set: the loss; with grad: the backward, gradient into g, overwritten). Windows: sides multiples of 32 */
 double ref_grad(ref *, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3], uint64_t step);
 double ref_eval(ref *, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3]);   /* forward + loss */
-void ref_infer(ref *, const uint8_t *ct, const int n[3], uint8_t *prob);  /* K planes round(255 p_k); all-zero ct: zero */
+void ref_infer(ref *, const uint8_t *ct, const int n[3], uint8_t *prob);  /* the ink group's 3 planes round(255 p_k), any K; all-zero ct: zero */
 
 /* ---- primitives on MX4 tensors (FP4 semantics), bit for bit what the net does ---- */
 static inline size_t ref_mxbytes(int C, size_t V) { return (size_t)C / 32 * V * 17; }

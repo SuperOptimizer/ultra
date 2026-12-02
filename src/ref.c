@@ -223,7 +223,7 @@ static void table(ref *r)
         cv[b + 1] = (refcv){2 * WL[l], WL[l], WL[l], l, RK_DA, l, b, 1};
         cv[b + 2] = (refcv){WL[l], WL[l], WL[l], l, RK_DB, l, b + 1, 1};
     }
-    cv[REF_HEAD] = (refcv){32, 32, REF_K, 0, RK_HEAD, 0, 42, 1};
+    cv[REF_HEAD] = (refcv){32, 32, r->K, 0, RK_HEAD, 0, 42, 1};
     size_t o = 0, wo = 0;
     for (int i = 0; i < REF_NCONV; i++) { cv[i].w = o; o += (size_t)cv[i].co * cv[i].ci * 27; cv[i].wo = wo; wo += 27 * (size_t)cv[i].ci * cv[i].co; }
     r->nw = o;
@@ -233,9 +233,12 @@ static void table(ref *r)
     r->np = o + 8;
 }
 
-ref *ref_open(int mode, uint64_t seed, int threads)
+ref *ref_open(int mode, uint64_t seed, int threads) { return ref_open_k(mode, seed, threads, REF_K); }
+ref *ref_open_k(int mode, uint64_t seed, int threads, int K)
 {
+    if (!ref_rows_ok(K)) { fprintf(stderr, "ref: %d head rows: a run takes whole row groups, 3 (ink), 19 (+ grey), 21 (+ surface) or 24 (+ fibre)\n", K); exit(2); }
     ref *r = calloc(1, sizeof *r);
+    r->K = K;
     r->mode = mode;
     r->threads = nthreads(threads);
     r->run = (uint32_t)(seed ^ seed >> 32);
@@ -266,6 +269,25 @@ ref *ref_open(int mode, uint64_t seed, int threads)
     return r;
 }
 void ref_sync(ref *r) { for (size_t i = 0; i < r->np; i++) r->pd[i] = r->p[i]; }
+size_t ref_np(int K)
+{
+    ref r = {.K = K};
+    table(&r);
+    return r.np;
+}
+void ref_remap(const ref *r, const float *src, int K, float *dst)
+{
+    const refcv *h = &r->cv[REF_HEAD];
+    const int m = K < r->K ? K : r->K;
+    const size_t N = 27 * (size_t)h->ci;
+    memcpy(dst, src, h->w * 4);                                        /* the weights of convs 0 .. 42 */
+    memcpy(dst + h->w, src + h->w, (size_t)m * N * 4);                 /* the head's rows both have */
+    memset(dst + h->w + (size_t)r->K * N, 0, (size_t)(h->co - r->K) * N * 4);
+    memcpy(dst + r->nw, src + r->nw, (h->b - r->nw) * 4);              /* biases and gains of convs 0 .. 42 */
+    memcpy(dst + h->b, src + h->b, (size_t)m * 4);                     /* the head's: b [K], g [K] in the source */
+    memcpy(dst + h->g, src + h->b + K, (size_t)m * 4);
+    memcpy(dst + r->soff, src + h->b + 2 * (size_t)K, 8 * 4);          /* s[8] */
+}
 static void bufs_free(ref *r)
 {
     if (!r->n[0]) return;
@@ -326,7 +348,7 @@ static void bufs(ref *r, const int n[3])
     }
     for (int l = 0; l < 5; l++) t_alloc(&r->gc[l], 2 * WL[l], nl[l], es, q);
     for (int l = 1; l < 6; l++) t_alloc(&r->gf[l], 8 * WL[l - 1], nl[l], es, q);
-    r->logit = zalloc((size_t)REF_K * r->x.V * 4);
+    r->logit = zalloc((size_t)r->K * r->x.V * 4);
     for (int l = 0; l < 6; l++) r->mk[l] = zalloc(r->x.V >> 3 * l);
     r->wm = zalloc(r->x.V);
     /* scratch: in, res, gy operand, 3 x operands (mx each); wgrad partials, G, 2 x the parameter-gradient rows (mg each) */
@@ -789,7 +811,7 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
         const ref_t tl = t_view(32, r->x.n, sizeof(T), tmp, nullptr);
         t_mzero(i < REF_HEAD ? &r->a[i] : &tl, r->mk[c->lev]);
     }
-    for (int k = 0; k < REF_K; k++)
+    for (int k = 0; k < r->K; k++)
         for (size_t v = 0; v < V; v++) r->logit[k * V + v] = (float)tmp[v * 32 + k];
     if (!set) return 0;
     const double loss = F(loss)(tmp, set, wt, V, r->gz.f);

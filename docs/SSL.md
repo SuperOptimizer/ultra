@@ -45,7 +45,7 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 | fp32 heads, unit length, prototypes, centring / Sinkhorn | these ARE DINO's normalisation; raw logits collapse |
 | Gradient accumulation over arenas, then one apply | two views do not fit one 16 GB arena; batch too small |
 | Device EMA teacher (0.994) separate from the 0.999 inference EMA | no target |
-| Row groups in the head (NK 3 -> grouped softmax over the 32 rows: grey 16, ink 2, surface 2, fibre 3) | one softmax over all rows mixes tasks |
+| Row groups in the head (grouped softmax, each group its own: ink 3 = void, papyrus, ink; grey 16; surface 2; fibre 3; K rows per run) | one softmax over all rows mixes tasks |
 | Regression head on d_1 (64 -> 4, L2, fp32) | lasagna grids are 19.2 / 38.4 um, not classes |
 
 **Backbone normalisation: confirmed, none.** Weight standardisation already fixes activation scale; everything DINO normalises lives after the taps. The fp4 risk is teacher noise in d_3 (16 levels a channel); the 128 -> 2048 fp32 projection and Sinkhorn absorb it, M by teacher-student agreement. If agreement stalls, the first remedy is fp32 for the two tapped tensors only, not norm layers.
@@ -72,7 +72,7 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 **Held locally:** Paris4 ink fullsup, Paris4 surfaces (m7, recto), fit-fields. Not local: other scrolls' surface / lasagna / fibre stores, mesh ink segments, AFV files.
 
 **Ours: per-voxel heads instead of contrastive pairs** (dense predictions exist and a conv decoder predicts them directly; U's contrastive form is the later ablation).
-- Ink: 2 rows, soft cross-entropy (soft's path).
+- Ink: 3 rows {void, papyrus, ink}, NETSPEC 4's class-set loss, soft targets drawn into sets (soft's path). In SSL runs the same loss runs through `ssl_rows_ce` (fp32 planes, balancer slot `SSL_INK` = 3), called with MGM by `ssl_head_rows` and packed by `ssl_gz_pack`; at K = 3 with the balancer off it is the plain step (setloss's MX4 gradient bytes, dL/dP identical).
 - Surface: 2 rows.
 - Fibre V/H: 3 rows, from the fibre stores or rasterised AFV.
 - Lasagna cos, grad_mag, nx, ny: L2 on d_1.
@@ -107,7 +107,7 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 - About 900 lines, 6 days.
 - Built 2026-12-02 (`src/ssl_head.h` is the interface, NETSPEC "self-distillation heads" the formulas; tests `sslgrad sslsk sslq sslbal sslrun sslckpt`, device `gssl gsslrun gsslfull`). As built, where section 1 left a choice:
   - Taps are the stored pre-activation tensors; tap gradients come back already balanced.
-  - KoLeo shares DINO's balancer slot (both enter at the bottleneck) and keeps U's 0.1 inside it; the slots are global tap, dense tap, MGM rows, plus five for the target losses.
+  - KoLeo shares DINO's balancer slot (both enter at the bottleneck) and keeps U's 0.1 inside it; the slots are global tap, dense tap, MGM rows, ink rows (`SSL_INK`), plus four for further target losses.
   - Balancer = RMS over every element of the entry tensor, EMA 0.99 with bias correction. The entry tensors sit at different depths (bottleneck, d_3, logits), so "common RMS" is equal at entry, not equal at any shared tensor; equalising there would need one backward pass per loss.
   - Usage entropy is counted on the raw teacher argmax (after Sinkhorn it is log K by construction), against log min(K, samples): 2-16 global tokens a step give 200-1,600 samples per 100 steps for 4,096 global prototypes, so the global figure can never reach log K, and the D rule (prototypes <= half the targets per step) fails for the global head by a factor of 500-4,000. 4,096 stays the default; a smaller global K (256-1,024) is the first thing to measure.
   - Sinkhorn, 3 iterations: every token sums to 1 always; prototype masses within 3e-5 of N / K at 16,384 x 8,192 from the initialisation, but 55 % off on a hard small case (40 tokens, peaked teacher; 40 iterations: 1e-4). U's 3 is kept.
@@ -196,7 +196,7 @@ The user's priority is ink. This replaces the ordering in parts 1-2; the method 
 5. (d) reduced to `ultra feat` plus the ink probe and the crop-scan transfer script.
 
 **Deferred, must not block R1:** lasagna L2 head on d_1, surface and fibre row groups, .afv rasteriser, surface / lasagna probes, attention pooling, sparse-skip masking. Only their interfaces are fixed now:
-- Head rows reserved: grey 0-15, ink 16-17, surface 18-19, fibre 20-22, free 23-31.
+- Head rows: ink 0-2 (void, papyrus, ink; NETSPEC 4 unchanged), grey 3-18, surface 19-20, fibre 21-23, free 24-31. K is a run setting (cfg `rows`, default 3) stored in the checkpoint (tensor `K`; none = 3); a run takes a prefix of whole groups: K = 3 (targets-only baseline), 19 (R1: + grey), 21 (+ surface), 24 (+ fibre); any other K is refused. Reason: the fp32 logits [K][V] at 512^3 cost 1.6 GB at K = 3, 10.2 GB at 19, 17.2 GB at 32 (10^9 bytes). Measured training arena (`gnet_bytes`, GiB): 256^3 2.25 at K = 3, 3.43 at K = 19; 512^3 15.99 / 25.49, so K = 19 at 512^3 needs the PRO 6000 and desk runs use 256^3 arenas. Inference computes the ink rows only, whatever K (512^3: 13.96 GiB either way). A checkpoint with K rows loads into K' rows exactly (the groups are separate softmaxes): every other parameter and the head's rows below min(K, K') are copied, the rest keep the new net's initialisation; the optimiser state is not carried across a change of K (it starts afresh, and `net_load` says so). An SSL checkpoint therefore runs inference at K' = 3 at today's cost.
 - The descriptor's `kind` field already enumerates ink, surface, fibre and lasagna.
 - The d_1 tap is the same `gnet_tap` call at another level, so adding lasagna later costs no device work.
 

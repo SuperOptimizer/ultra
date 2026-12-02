@@ -103,7 +103,10 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
     TAKE(g->s[0], sl);
     TAKE(g->s[1], sl);
     g->a[0] = g->uu[0] = g->s[0];   /* level 0: see above */
-    g->logit = (float *)g->s[1];    /* the second slot is free from the forward until the loss has read the logits (12 of its 17 bytes per voxel) */
+    /* the logits [K][V]: the second slot is free from the forward until the loss has read them (K = 3: 12 of its 17 bytes per voxel);
+       more rows than the slot holds get their own buffer */
+    if ((size_t)r->K * V * 4 <= sl) g->logit = (float *)g->s[1];
+    else TAKE(g->logit, (size_t)r->K * V * 4);
     TAKE(g->s[2], mxb(192, n, 5));   /* the third slot only serves r_ka (dL/dm_{k-1} while dL/dm_k and dL/da are live) */
     TAKE(g->ws, ws);
     for (int l = 1; l < 6; l++) {   /* the tap gradients a caller may hand in (gnet_taps) */
@@ -260,7 +263,7 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
 {
     const refcv *c = &g->r->cv[i];
     conv_p p = {.x = x, .w = (bwd ? g->wb : g->w) + wpack_woff(g->r, i), .bias = bwd ? nullptr : g->bias + wpack_boff(g->r, i), .res = res,
-                .mask = mask, .y = y, .ci = bwd ? c->co : c->ci, .co = bwd ? c->ci : c->co, .K = !bwd && i == REF_HEAD ? REF_K : 0,
+                .mask = mask, .y = y, .ci = bwd ? c->co : c->ci, .co = bwd ? c->ci : c->co, .K = !bwd && i == REF_HEAD ? (g->train ? g->r->K : REF_K) : 0,   /* inference: the ink rows */
                 .relu = bwd ? 0 : c->relu, .seed = seed, .tskip = g->hm[c->lev][0] ? g->tsk[c->lev] : nullptr, .tl = g->tl[c->lev], .nt = g->nt[c->lev]};
     grid(g->n, c->lev, p.n);
     if (bwd) { p.mask1 = x1; p.mh = xh / 32; p.y1 = y1; p.yh = y1 ? xh / 32 : 0; }

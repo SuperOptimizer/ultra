@@ -789,3 +789,67 @@ static int gbench(int argc, char **argv)
     return 0;
 }
 ULTRA_CMD(gbench, gbench, "GPU net timing and memory: optimiser kinds (host, device), training step at 128^3, 192^3, 256^3 and the largest cube that fits, inference at 288^3: gbench [--gpu G] [--host 1: the host path]");
+
+/* Head row groups on the device (ref.h): K = 19 (ink + grey) against K = 3, same seed, the ink loss alone. Loss and ink logits
+   identical, no gradient beyond the ink rows, the shared gradient within one step's SR noise (netrows says why it is not
+   identical); the grey logits are the CPU reference's; arena bytes of a training window at 256^3 and 512^3 */
+static int test_grows(void)
+{
+    GPU_TEST_DEV(dev);
+    const int n[3] = {64, 32, 96};
+    const size_t V = vol(n);
+    uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V);
+    window(n, 16, ct, set, wt);
+    ref *Q[2] = {ref_open_k(REF_FP4, 5, 0, 3), ref_open_k(REF_FP4, 5, 0, 19)};
+    float *lg[2];
+    double l[2], *G[2], *G5 = malloc(Q[0]->np * 8);
+    for (int k = 0; k < 2; k++) {
+        const int K = Q[k]->K;
+        lg[k] = malloc((size_t)K * V * 4);
+        lgc L = {lg[k], (size_t)K * V * 4};
+        gnet *g = gnet_open(Q[k], dev);
+        g->tap = lgtap;
+        g->tctx = &L;
+        if (!k) { gnet_grad(g, Q[0]->p, ct, set, wt, n, 8); memcpy(G5, Q[0]->g, Q[0]->np * 8); }   /* the noise reference */
+        l[k] = gnet_grad(g, Q[k]->p, ct, set, wt, n, 3);
+        G[k] = malloc(Q[k]->np * 8);
+        memcpy(G[k], Q[k]->g, Q[k]->np * 8);
+        gnet_close(g);
+    }
+    const refcv *h0 = &Q[0]->cv[REF_HEAD], *h1 = &Q[1]->cv[REF_HEAD];
+    const size_t N = 27 * (size_t)h0->ci;
+    double dk = 0, ds = 0, gg = 0;
+    size_t gzero = 0;
+    for (size_t i = 0; i < Q[0]->np; i++) {
+        size_t j = i;
+        if (i >= h0->w + 3 * N && i < h0->w + 32 * N) continue;   /* the 3-row head's padding rows */
+        if (i >= h0->g && i < h0->g + 3) j = h1->g + (i - h0->g);
+        else if (i >= Q[0]->soff) j = Q[1]->soff + (i - Q[0]->soff);
+        dk += (G[0][i] - G[1][j]) * (G[0][i] - G[1][j]); ds += (G[0][i] - G5[i]) * (G[0][i] - G5[i]); gg += G[0][i] * G[0][i];
+    }
+    for (size_t j = h1->w + 3 * N; j < h1->w + 32 * N; j++) gzero += G[1][j] != 0;
+    for (int k = 3; k < 19; k++) gzero += (G[1][h1->b + k] != 0) + (G[1][h1->g + k] != 0);
+    const int lsame = !memcmp(lg[0], lg[1], 3 * V * 4);
+    /* the grey logits against the CPU reference, measured as the ink logits are */
+    ref *R = ref_open_k(REF_FP4, 5, 0, 19);
+    ref_grad(R, ct, set, wt, n, 3);
+    double di = 0, dg = 0, mi = 0, mg = 0;
+    for (size_t i = 0; i < 19 * V; i++) {
+        const double d = fabs((double)lg[1][i] - R->logit[i]), m = fabs((double)R->logit[i]);
+        if (i < 3 * V) { di = fmax(di, d); mi = fmax(mi, m); } else { dg = fmax(dg, d); mg = fmax(mg, m); }
+    }
+    const int s2[3] = {256, 256, 256}, s5[3] = {512, 512, 512};
+    const double b2[2] = {(double)gnet_bytes(Q[0], s2, 1) / 1073741824.0, (double)gnet_bytes(Q[1], s2, 1) / 1073741824.0};
+    const double b5[2] = {(double)gnet_bytes(Q[0], s5, 1) / 1073741824.0, (double)gnet_bytes(Q[1], s5, 1) / 1073741824.0};
+    const double bi = (double)gnet_bytes(Q[1], s5, 0) / 1073741824.0, bi3 = (double)gnet_bytes(Q[0], s5, 0) / 1073741824.0;
+    printf("  GPU %d, %dx%dx%d, K = 19 against K = 3: loss %.17g / %.17g; ink logits %s; %zu non-zero gradients beyond the ink rows; "
+           "|g19 - g3| / |g3| %.2e against one step's SR noise %.2e\n", dev, n[0], n[1], n[2], l[1], l[0], lsame ? "identical" : "DIFFER", gzero, sqrt(dk / gg), sqrt(ds / gg));
+    printf("  logits against the CPU reference (K = 19): ink max |diff| %.3g of max |z| %.3g, grey %.3g of %.3g\n", di, mi, dg, mg);
+    printf("  training arena: 256^3 %.2f GB (K = 3) / %.2f GB (K = 19); 512^3 %.2f / %.2f GB; inference 512^3 %.2f / %.2f GB (the ink rows only)\n",
+           b2[0], b2[1], b5[0], b5[1], bi3, bi);
+    const int bad = !fp_le(fabs(l[0] - l[1]), 1e-12 * l[0]) || !lsame || gzero || !fp_le(dk, ds) || !fp_le(dg, fmax(di, 1e-6 * mg)) || bi != bi3;
+    ref_close(R); ref_close(Q[0]); ref_close(Q[1]);
+    free(lg[0]); free(lg[1]); free(G[0]); free(G[1]); free(G5); free(ct); free(set); free(wt);
+    return bad;
+}
+ULTRA_TEST(grows);

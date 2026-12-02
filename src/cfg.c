@@ -1,6 +1,7 @@
 #include "ultra.h"
 #include "http.h"
 #include "fp.h"
+#include "ref.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,9 +28,9 @@ static int line(cfg *c, char **t, int nt)
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
         return nt == 2 && *t[1] >= '0' && *t[1] <= '9' && !*e ? 0 : -1;
     }
-    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas"};
-    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas};
-    for (int i = 0; i < 7; i++) {
+    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows"};
+    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows};
+    for (int i = 0; i < 8; i++) {
         double v;
         if (strcmp(t[0], keys[i])) continue;
         /* strtod also reads "nan" and "inf": finite and in range before the cast, which is undefined otherwise */
@@ -43,7 +44,7 @@ static int line(cfg *c, char **t, int nt)
 cfg *cfg_parse(const char *text)
 {
     cfg *c = calloc(1, sizeof *c);
-    *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1};
+    *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1, .rows = 3};
     char *buf = strdup(text), *save = nullptr;
     int ln = 0;
     for (char *l = strtok_r(buf, "\n", &save); l; l = strtok_r(nullptr, "\n", &save)) {
@@ -54,7 +55,7 @@ cfg *cfg_parse(const char *text)
             if (nt < 8) t[nt++] = w;
         if (!nt) continue;
         const int r = line(c, t, nt);
-        if (r || c->opt > 2) {
+        if (r || c->opt > 2 || !ref_rows_ok(c->rows)) {
             fprintf(stderr, "cfg: line %d: %s '%s'\n", ln, r == -2 ? "unknown key" : "bad value for", t[0]);
             free(buf);
             cfg_free(c);
@@ -89,18 +90,18 @@ void cfg_free(cfg *c)
 
 int test_cfg(void)
 {
-    const char *t = "# run\nseed 18446744073709551615\nsteps 7\nopt 0\nloaders 3\nlog_every 2\neval_every 4\nckpt_every 5\nsample /a/b train\nsample /c test\n";
+    const char *t = "# run\nseed 18446744073709551615\nsteps 7\nopt 0\nloaders 3\nlog_every 2\neval_every 4\nckpt_every 5\nsample /a/b train\nsample /c test\nrows 19\n";
     cfg *c = cfg_parse(t);
     int bad = !c || strcmp(c->text, t) || c->seed != UINT64_MAX || c->steps != 7 || c->opt != 0 || c->loaders != 3 || c->log_every != 2 ||
               c->eval_every != 4 || c->ckpt_every != 5 || c->nsamples != 2 || strcmp(c->samples[0].path, "/a/b") || c->samples[0].test ||
-              !c->samples[1].test;
+              !c->samples[1].test || c->rows != 19;
     cfg_free(c);
     c = cfg_parse("sample /x\n");
-    bad |= !c || c->opt != 2 || c->seed != 1 || c->loaders != 2 || c->samples[0].test;
+    bad |= !c || c->opt != 2 || c->seed != 1 || c->loaders != 2 || c->samples[0].test || c->rows != 3;
     cfg_free(c);
     /* typos, bad values and every removed architecture / optimiser / sampler key are refused */
     const char *e[] = {"stpes 5\n", "steps abc\n", "steps 0\n", "opt 3\n", "seed -1\n", "sample /x val\n", "channels 32\n", "lr 1e-3\n",
-                       "warmup 10\n", "precision fp4\n", "dilations 1 2\n", "size 8 8 8 1\n", "batch 1\n", "holdout 0.1\n", "threads 4\n"};
+                       "warmup 10\n", "precision fp4\n", "dilations 1 2\n", "size 8 8 8 1\n", "batch 1\n", "holdout 0.1\n", "threads 4\n", "rows 4\n", "rows 32\n"};
     for (int i = 0; i < (int)(sizeof e / sizeof *e); i++) { c = cfg_parse(e[i]); bad |= c != nullptr; cfg_free(c); }
     return bad;
 }

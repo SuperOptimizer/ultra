@@ -1,10 +1,13 @@
 /* Tests of the self-distillation heads (ssl_head.h). CPU reference: sslgrad (every loss against a float64 numerical gradient),
-   sslsk (Sinkhorn's sums), sslq (the dense Sinkhorn queue), sslbal (the balancer), sslrun (a small synthetic run: two views converge, the monitors stay healthy; a
-   collapsed configuration is flagged), sslckpt. Device: gssl (parity with the reference), gsslfull (the spec's sizes: memory, time). */
+   sslsk (Sinkhorn's sums), sslq (the dense Sinkhorn queue), sslrce (the class-set row-group loss), sslrows (the head's row groups in an SSL run), sslbal (the balancer), sslrun (a small synthetic run: two views converge, the monitors stay healthy; a
+   collapsed configuration is flagged), sslckpt. Device: gssl (parity with the reference), gsslrce, gsslrows (through gnet's own forward and backward), gsslfull (the spec's sizes: memory, time). */
 #include "ssl_head_k.h"
 #include "ultra.h"
 #include "fp.h"
 #include "ref.h"
+#include "elem.h"
+#include "net_gpu.h"
+#include "mx.h"
 #include <cuda_runtime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -360,6 +363,121 @@ static int test_sslbal(void)
 }
 ULTRA_TEST(sslbal);
 
+/* ---- ssl_rows_ce: the class-set loss of a row group (NETSPEC 4) on fp32 planes. A window of nr rows: logits N(0, 3) with a few
+   far out, sets every non-empty subset (the full set included), weights 0 .. 255 (a quarter 0) ---- */
+static void rce_scene(int nr, size_t V, uint64_t seed, float *lg, uint8_t *set, uint8_t *wt)
+{
+    rs = seed;
+    for (size_t i = 0; i < (size_t)nr * V; i++) lg[i] = (float)(3 * gr() + (i % 97 == 0 ? 25 * gr() : 0));
+    for (size_t v = 0; v < V; v++) {
+        set[v] = (uint8_t)(1 + (unsigned)((ur() + 0.5) * ((1 << nr) - 1)) % ((1u << nr) - 1));
+        if (v % 11 == 0) set[v] = (uint8_t)((1 << nr) - 1);
+        wt[v] = v % 4 ? (uint8_t)(1 + (unsigned)((ur() + 0.5) * 254)) : 0;
+    }
+}
+typedef struct { ssl *s; float *lg, *g; uint8_t *set, *wt; int nr; size_t V; } rctx;
+static double f_rce(void *c) { rctx *r = c; return ssl_rows_ce(r->s, 3, r->lg, r->nr, r->set, r->wt, r->V, r->g, nullptr); }
+static int test_sslrce(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();   /* balance 0: scale 1 */
+    ssl *s = ssl_open(&c, -1, 1);
+    enum { V = 300 };
+    static float lg[8 * V], g[8 * V], g2[8 * V];
+    static uint8_t set[V], wt[V];
+    for (int nr = 3; nr <= 8; nr += 5) {
+        rce_scene(nr, V, 77 + nr, lg, set, wt);
+        const double L = ssl_rows_ce(s, 3, lg, nr, set, wt, V, g, nullptr);
+        /* the loss from its definition: -log of the probability of the set, weighted */
+        double ld = 0, sw = 0;
+        for (size_t v = 0; v < V; v++) {
+            if (!wt[v]) continue;
+            double m = -DBL_MAX, Z = 0, ZS = 0;
+            for (int k = 0; k < nr; k++) m = fmax(m, (double)lg[k * V + v]);
+            for (int k = 0; k < nr; k++) { const double e = exp((double)lg[k * V + v] - m); Z += e; if (set[v] >> k & 1) ZS += e; }
+            ld += wt[v] * -log(ZS / Z); sw += wt[v];
+        }
+        ld /= sw;
+        /* float64 central differences at 60 logits, among them the far ones */
+        size_t idx[60];
+        float ana[60];
+        for (int j = 0; j < 60; j++) { idx[j] = (size_t)j * 97 % ((size_t)nr * V); if (j % 3 == 1) idx[j] = ((size_t)j * 31 + 5) % ((size_t)nr * V); ana[j] = g[idx[j]]; }
+        rctx r = {s, lg, g2, set, wt, nr, V};
+        double gmax = 0;
+        const double e = numgrad(f_rce, &r, lg, ana, idx, 60, 1e-9, &gmax);
+        double zw = 0;   /* weight 0 and full sets: gradient exactly 0 */
+        for (size_t v = 0; v < V; v++) if (!wt[v] || set[v] == (1 << nr) - 1) for (int k = 0; k < nr; k++) zw = fmax(zw, fabs((double)g[k * V + v]));
+        /* in place (g = lg) */
+        memcpy(g2, lg, (size_t)nr * V * 4);
+        const double Li = ssl_rows_ce(s, 3, g2, nr, set, wt, V, g2, nullptr);
+        const int same = Li == L && !memcmp(g2, g, (size_t)nr * V * 4);
+        printf("  %d rows, %d voxels: loss %.6f (by its definition %.6f); fp64 central differences: worst relative error %.1e (largest |g| %.1e); weight 0 or every row allowed: |g| <= %.0e; in place %s\n",
+               nr, (int)V, L, ld, e, gmax, zw, same ? "identical" : "DIFFERS");
+        CHECK(fp_lt(fabs(L - ld), 1e-9 * ld) && fp_lt(e, 2e-4) && zw == 0 && same, "ssl_rows_ce off (%d rows)", nr);
+    }
+    rce_scene(3, V, 80, lg, set, wt);
+    set[5] = 0; wt[5] = 9;   /* one weighted voxel with an empty set: refused */
+    const double Lr = ssl_rows_ce(s, 3, lg, 3, set, wt, V, g, nullptr);
+    printf("  a weighted voxel with an empty set: loss %s, its gradient %g\n", fp_isfinite(Lr) ? "FINITE" : "refused (infinite)", (double)g[5]);
+    CHECK(!fp_isfinite(Lr) && g[5] == 0, "an empty set was not refused");
+    ssl_close(s);
+    return bad;
+}
+ULTRA_TEST(sslrce);
+
+/* ---- ssl_head_rows on the CPU: K = 19, ink + MGM, balancer on. The ink and grey planes are each group's own loss's gradient times its
+   balancer scale, rows 19 .. 31 of gz and skipped voxels are zero, and the two slots SSL_INK and SSL_MGM report their raw RMS ---- */
+static int test_sslrows(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();
+    c.balance = 1;
+    ssl_cfg c0 = small();
+    ssl *s = ssl_open(&c, -1, 1), *s0 = ssl_open(&c0, -1, 1);
+    enum { V = 512, K = 19 };
+    static float lg[K * V], a[K * V], dec[V * 32];
+    static uint8_t set[V], wt[V], tg[V], mk[V], skip[V], gz[V * 17];
+    rce_scene(3, V, 31, lg, set, wt);
+    for (size_t i = 3 * V; i < (size_t)K * V; i++) lg[i] = (float)(2 * gr());
+    for (size_t v = 0; v < V; v++) { tg[v] = (uint8_t)(v * 37 % 256); mk[v] = v % 3 == 0; skip[v] = v % 50 == 7; if (skip[v]) wt[v] = 0; }
+    memcpy(a, lg, sizeof a);
+    double L[2];
+    ssl_head_rows(s, a, K, set, wt, tg, mk, skip, V, 0x1234u, gz, L);
+    ref_mxdec(gz, 32, V, dec);
+    /* the unscaled gradients from the two losses alone */
+    static float gi[3 * V], gm[16 * V];
+    const double li = ssl_rows_ce(s0, SSL_INK, lg, 3, set, wt, V, gi, nullptr), lm = ssl_mgm(s0, lg + 3 * V, tg, mk, V, gm, nullptr);
+    ssl_mon m;
+    ssl_monitor(s, &m);
+    /* each group's decoded gradient against its loss's own times one scale (fitted): MX4 rounding is the only difference */
+    double err[2] = {0, 0}, nrm[2] = {0, 0}, beyond = 0, atskip = 0, f[2];
+    for (int grp = 0; grp < 2; grp++) {
+        const int k0 = grp ? 3 : 0, k1 = grp ? 19 : 3;
+        const float *ref = grp ? gm : gi;
+        double xy = 0, yy = 0;
+        for (int k = k0; k < k1; k++) for (size_t v = 0; v < V; v++) { const double y = ref[(k - k0) * V + v] * !skip[v]; xy += dec[v * 32 + k] * y; yy += y * y; }
+        f[grp] = xy / yy;
+        for (int k = k0; k < k1; k++)
+            for (size_t v = 0; v < V; v++) {
+                const double y = f[grp] * ref[(k - k0) * V + v] * !skip[v], d = dec[v * 32 + k] - y;
+                err[grp] += d * d; nrm[grp] += y * y;
+            }
+    }
+    for (size_t v = 0; v < V; v++) {
+        for (int k = K; k < 32; k++) beyond = fmax(beyond, fabs(dec[v * 32 + k]));
+        if (skip[v]) for (int k = 0; k < K; k++) atskip = fmax(atskip, fabs(dec[v * 32 + k]));
+    }
+    const double ri = m.rms[SSL_INK], rm = m.rms[SSL_MGM];
+    printf("  K = 19, %d voxels: losses ink %.6f (alone %.6f), MGM %.6f (alone %.6f); balancer scales ink %.3g (1 / raw RMS %.3g), grey %.3g (%.3g); "
+           "decoded gz against scale x own gradient: ink %.3f, grey %.3f (MX4 rounding); rows 19-31 max %g, skipped voxels max %g\n",
+           (int)V, L[0], li, L[1], lm, f[0], 1 / ri, f[1], 1 / rm, sqrt(err[0] / nrm[0]), sqrt(err[1] / nrm[1]), beyond, atskip);
+    CHECK(L[0] == li && L[1] == lm && fp_lt(fabs(f[0] * ri - 1), 0.05) && fp_lt(fabs(f[1] * rm - 1), 0.05) && fp_lt(sqrt(err[0] / nrm[0]), 0.3) &&
+          fp_lt(sqrt(err[1] / nrm[1]), 0.3) && beyond == 0 && atskip == 0, "ssl_head_rows off");
+    ssl_close(s); ssl_close(s0);
+    return bad;
+}
+ULTRA_TEST(sslrows);
+
 /* ---- a small synthetic run. The "backbone" is two linear maps (trained here by Adam on the tap gradients the heads return, its
    teacher their EMA): a place has a content vector (its global token) and NC cell contents, a view adds its own nuisance vector
    ("look") of the same power to every input. Two views of a place share content only, so the objective is met by embeddings that
@@ -690,6 +808,142 @@ static int test_gsslrun(void)
     return bad;
 }
 ULTRA_TEST(gsslrun);
+
+/* ssl_rows_ce on the device: against the reference, and on the ink group {void, papyrus, ink} against setloss (elem.h), the
+   baseline's kernel: the same loss, and its fp32 planes packed by ssl_gz_pack give setloss's MX4 bytes (same seed and key) */
+static int test_gsslrce(void)
+{
+    GPU_TEST_DEV(dev);
+    int bad = 0;
+    gpu_open(dev, (size_t)1 << 24);   /* setloss's scratch */
+    ssl_cfg c = small();
+    ssl *h = ssl_open(&c, -1, 1), *g = ssl_open(&c, dev, 1);
+    enum { V = 1 << 18 };
+    float *lg = malloc(8 * (size_t)V * 4), *gh = malloc(8 * (size_t)V * 4), *gg = malloc(8 * (size_t)V * 4);
+    uint8_t *set = malloc(V), *wt = malloc(V);
+    float *dlg = dnew(8 * (size_t)V * 4), *dg = dnew(8 * (size_t)V * 4);
+    uint8_t *dset = dnew(V), *dwt = dnew(V);
+    double worst = 0, wl = 0;
+    for (int nr = 3; nr <= 8; nr += 5) {
+        rce_scene(nr, V, 5 + nr, lg, set, wt);
+        gpu_up(dlg, lg, (size_t)nr * V * 4); gpu_up(dset, set, V); gpu_up(dwt, wt, V);
+        const double Lh = ssl_rows_ce(h, 3, lg, nr, set, wt, V, gh, nullptr), Lg = ssl_rows_ce(g, 3, dlg, nr, dset, dwt, V, dg, nullptr);
+        gpu_down(gg, dg, (size_t)nr * V * 4);
+        const double e = rel(gg, gh, (size_t)nr * V), el = fabs(Lg - Lh) / Lh;
+        printf("  %d rows, %d voxels: loss device %.7f, host %.7f; gradient |dev - host| / |host| %.1e\n", nr, (int)V, Lg, Lh, e);
+        worst = fmax(worst, e); wl = fmax(wl, el);
+    }
+    CHECK(fp_lt(worst, 1e-5) && fp_lt(wl, 1e-5), "the device is off the reference (gradient %.1e, loss %.1e)", worst, wl);
+    /* the ink group against setloss */
+    rce_scene(3, V, 99, lg, set, wt);
+    gpu_up(dlg, lg, 3 * (size_t)V * 4); gpu_up(dset, set, V); gpu_up(dwt, wt, V);
+    uint8_t *gz1 = dnew(V * 17), *gz2 = dnew(V * 17), *h1 = malloc(V * 17), *h2 = malloc(V * 17);
+    const double Ls = setloss(dlg, dset, dwt, V, 0xabcdu, gz1);
+    float sc[3];
+    const double Lr = ssl_rows_ce(g, 3, dlg, 3, dset, dwt, V, dg, sc);
+    const float one[3] = {1, 1, 1};
+    ssl_gz_pack(g, dg, 3, one, V, 0xabcdu, gz2);
+    gpu_down(h1, gz1, V * 17); gpu_down(h2, gz2, V * 17);
+    size_t nd = 0;
+    for (size_t i = 0; i < (size_t)V * 17; i++) nd += h1[i] != h2[i];
+    printf("  ink group against setloss, %d voxels: loss %.7f / %.7f; MX4 gradient bytes differing %zu of %zu\n", (int)V, Lr, Ls, nd, (size_t)V * 17);
+    CHECK(fp_lt(fabs(Lr - Ls), 1e-5 * Ls) && nd <= (size_t)V * 17 / 10000, "ssl_rows_ce is not setloss on the ink group");
+    GPU_CK(cudaFree(dlg)); GPU_CK(cudaFree(dg)); GPU_CK(cudaFree(dset)); GPU_CK(cudaFree(dwt)); GPU_CK(cudaFree(gz1)); GPU_CK(cudaFree(gz2));
+    free(lg); free(gh); free(gg); free(set); free(wt); free(h1); free(h2);
+    ssl_close(h); ssl_close(g);
+    gpu_close();
+    return bad;
+}
+ULTRA_TEST(gsslrce);
+
+/* ssl_head_rows on the device, through gnet's own forward and backward (gnet_fwd, gnet_logits, gnet_gz, gnet_bwd):
+   K = 3 with the ink loss alone and the balancer off is the plain step (setloss inside gnet_bwd): the same loss, dL/dP within 1e-6;
+   K = 19 with MGM: the packed gz against the CPU reference's on the same logits, and the step completes with gradient in the grey rows */
+static int test_gsslrows(void)
+{
+    GPU_TEST_DEV(dev);
+    int bad = 0;
+    const int n[3] = {64, 64, 64};
+    const size_t V = (size_t)n[0] * n[1] * n[2];
+    uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V), *tg = malloc(V), *mk = malloc(V);
+    uint64_t r = 9;
+    for (size_t v = 0; v < V; v++) {
+        const size_t z = v / ((size_t)n[1] * n[2]), y = v / n[2] % n[1], x = v % n[2];
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        const int air = z < 8 && y < 16 && x < 16;   /* a skipped corner */
+        ct[v] = air ? 0 : (uint8_t)(60 + (r >> 33) % 150 + 30 * sin(0.2 * (double)z));
+        set[v] = (uint8_t)(1 + (r >> 20) % 7);
+        wt[v] = (r >> 40) % 4 ? (uint8_t)((r >> 48) % 256) : 0;
+        tg[v] = ct[v];
+        mk[v] = (z / 8 + y / 8 + x / 8) % 3 == 0;
+    }
+    const uint64_t step = 3;
+    ssl_cfg c = small();
+    ssl *sd = ssl_open(&c, dev, 1), *sh = ssl_open(&c, -1, 1);
+    /* K = 3 */
+    ref *Q = ref_open_k(REF_FP4, 5, 0, 3);
+    gnet *g = gnet_open(Q, dev);
+    const double lp = gnet_grad(g, Q->p, ct, set, wt, n, step);
+    double *gp = malloc(Q->np * 8);
+    memcpy(gp, Q->g, Q->np * 8);
+    uint8_t *dskip = dnew(V), *dtg = dput(tg, V), *dmk = dput(mk, V);
+    gnet_fwd(g, Q->p, ct, set, wt, n, step, -1);
+    gnet_tap_mask(g, 0, dskip);
+    double L[2];
+    ssl_head_rows(sd, gnet_logits(g), 3, g->set, g->wt, nullptr, nullptr, dskip, V, mx_seed(Q->run, step, REF_NCONV, 1), gnet_gz(g), L);
+    const double lb = gnet_bwd(g);
+    double e = 0, nn = 0;
+    for (size_t i = 0; i < Q->np; i++) { e += (Q->g[i] - gp[i]) * (Q->g[i] - gp[i]); nn += gp[i] * gp[i]; }
+    printf("  K = 3, %dx%dx%d, ink only, balancer off: loss %.9f (plain step %.9f), gnet_bwd %g; dL/dP against the plain step rel %.2e\n",
+           n[0], n[1], n[2], L[0], lp, lb, sqrt(e / nn));
+    CHECK(fp_lt(fabs(L[0] - lp), 1e-6 * lp) && lb == 0 && fp_le(sqrt(e / nn), 1e-6) && !Q->bad, "the SSL head path is not the plain step at K = 3");
+    gnet_close(g);
+    ref_close(Q);
+    free(gp);
+    /* K = 19, ink + MGM */
+    Q = ref_open_k(REF_FP4, 5, 0, 19);
+    g = gnet_open(Q, dev);
+    gnet_fwd(g, Q->p, ct, set, wt, n, step, -1);
+    gnet_tap_mask(g, 0, dskip);
+    const size_t K = 19;
+    float *hl = malloc(K * V * 4);
+    uint8_t *hs = malloc(V), *hset = malloc(V), *hwt = malloc(V), *gzh = malloc(V * 17), *gzd = malloc(V * 17);
+    float *lgd = gnet_logits(g);
+    gpu_down(hl, lgd, K * V * 4); gpu_down(hs, dskip, V); gpu_down(hset, g->set, V); gpu_down(hwt, g->wt, V);
+    double Lh[2];
+    const uint32_t seed = mx_seed(Q->run, step, REF_NCONV, 1);
+    ssl_head_rows(sh, hl, (int)K, hset, hwt, tg, mk, hs, V, seed, gzh, Lh);
+    ssl_head_rows(sd, lgd, (int)K, g->set, g->wt, dtg, dmk, dskip, V, seed, gnet_gz(g), L);
+    gpu_down(gzd, g->gz, V * 17);
+    float *a = malloc(V * 32 * 4), *b = malloc(V * 32 * 4);
+    ref_mxdec(gzd, 32, V, a); ref_mxdec(gzh, 32, V, b);
+    double d2[2] = {0, 0}, b2[2] = {0, 0};
+    size_t nsk = 0;
+    for (size_t i = 0; i < V * 32; i++) {
+        const int k = (int)(i % 32), grp = k >= 3;
+        d2[grp] += ((double)a[i] - b[i]) * ((double)a[i] - b[i]); b2[grp] += (double)b[i] * b[i];
+    }
+    for (size_t v = 0; v < V; v++) nsk += hs[v] != 0;
+    gnet_bwd(g);
+    const refcv *h = &Q->cv[REF_HEAD];
+    double gg = 0;
+    for (size_t j = h->w + 3 * 27 * (size_t)h->ci; j < h->w + 19 * 27 * (size_t)h->ci; j++) gg += Q->g[j] * Q->g[j];
+    int fin = 1;
+    for (size_t i = 0; i < Q->np; i++) fin &= fp_isfinite(Q->g[i]);
+    printf("  K = 19, ink + MGM (%zu skipped voxels): losses device %.7f / %.7f, host %.7f / %.7f; decoded gz device against host: ink rel %.1e, grey rel %.1e; "
+           "the step: grey head rows' |dL/dW| %.3g, every gradient finite: %s\n",
+           nsk, L[0], L[1], Lh[0], Lh[1], sqrt(d2[0] / b2[0]), sqrt(d2[1] / b2[1]), sqrt(gg), fin ? "yes" : "NO");
+    CHECK(fp_lt(fabs(L[0] - Lh[0]), 1e-5 * Lh[0]) && fp_lt(fabs(L[1] - Lh[1]), 1e-5 * Lh[1]) && fp_lt(sqrt(d2[0] / b2[0]), 1e-2) &&
+          fp_lt(sqrt(d2[1] / b2[1]), 1e-2) && fp_lt(0, gg) && fin && nsk > 0, "the device head rows are off the reference at K = 19");
+    gnet_close(g);
+    ref_close(Q);
+    GPU_CK(cudaFree(dskip)); GPU_CK(cudaFree(dtg)); GPU_CK(cudaFree(dmk));
+    free(hl); free(hs); free(hset); free(hwt); free(gzh); free(gzd); free(a); free(b);
+    free(ct); free(set); free(wt); free(tg); free(mk);
+    ssl_close(sd); ssl_close(sh);
+    return bad;
+}
+ULTRA_TEST(gsslrows);
 
 /* the spec's sizes on the device (192 / 128 -> 2048 -> 2048 -> 256, 4096 / 8192 prototypes, 16,384 dense tokens of one 256^3 arena's
    d_3 grid, one 224^3 crop's global token, MGM over 256^3): device memory and time per call, the losses near log K at the

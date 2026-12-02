@@ -38,7 +38,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     data *d = data_open(c, n);
     if (!d) return 1;
     const double topen = now() - t00;
-    net *m = net_open(gpu, c->seed);
+    net *m = net_open_k(gpu, c->seed, c->rows);
     if (!m) { data_close(d); return 1; }
     net_opt(m, c->opt);
     int step = 0;

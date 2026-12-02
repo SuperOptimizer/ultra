@@ -363,6 +363,51 @@ __global__ void __launch_bounds__(256) ssl_mgm_k(const float *lg, const uint8_t 
 
 /* thread per (voxel, half of the 32 channels): planes g [K][V] times sc[k] -> one MX4 block per voxel (elem.cu's add_k: the two
    lanes of a voxel share the block's scale) */
+/* ssl_rows_ce: per voxel ref.c's class-set loss in fp32 with setloss's (elem.cu) forms; acc[0] = sum of weights (ssl_wsum_k),
+   acc[1] += the loss sum, acc[2] += the gradient's sum of squares, acc[3] += the voxels refused */
+__global__ void __launch_bounds__(256) ssl_wsum_k(const uint8_t *__restrict__ wt, size_t V, double *out)
+{
+    const size_t v = TID;
+    bsum(v < V ? (double)wt[v] : 0.0, out);
+}
+__global__ void __launch_bounds__(256) ssl_rce_k(const float *lg, const uint8_t *__restrict__ set, const uint8_t *__restrict__ wt, size_t V, int nr,
+                                             float *g, double *acc)
+{
+    const size_t v = TID;
+    float loss = 0.f, ss = 0.f, bad = 0.f;
+    if (v < V) {
+        const unsigned all = (1u << nr) - 1, S = set[v] & all, w = wt[v];
+        float z[8], e[8], es[8], m = -3.4028235e38f, ms = -3.4028235e38f, Z = 0.f, ZS = 0.f, ZN = 0.f;
+        for (int k = 0; k < nr; k++) { z[k] = lg[k * V + v]; m = fmaxf(m, z[k]); if (S >> k & 1) ms = fmaxf(ms, z[k]); }
+        if (w && !S) bad = 1.f;
+        if (w && S) {
+            const float wn = (float)w * (float)(1.0 / fmax(acc[0], 1.0));
+            for (int k = 0; k < nr; k++) {
+                Z += (e[k] = expf(z[k] - m));
+                ZS += (es[k] = S >> k & 1 ? expf(z[k] - ms) : 0.f);
+                if (!(S >> k & 1)) ZN += e[k];
+            }
+            const float iz = 1.f / Z, pn = ZN * iz, ps = pn / ZS;
+            loss = (float)w * (pn < 0.5f ? -log1pf(-pn) : (m - ms) + (logf(Z) - logf(ZS)));
+            for (int k = 0; k < nr; k++) {
+                const float d = S == all ? 0.f : S >> k & 1 ? -(wn * es[k] * ps) : wn * e[k] * iz;
+                g[k * V + v] = d;
+                ss += d * d;
+            }
+        } else
+            for (int k = 0; k < nr; k++) g[k * V + v] = 0.f;
+    }
+    bsum(loss, acc + 1);
+    bsum(ss, acc + 2);
+    bsum(bad, acc + 3);
+}
+__global__ void __launch_bounds__(256) ssl_rclear_k(float *g, int K, size_t V, const uint8_t *__restrict__ skip, unsigned live)
+{
+    const size_t v = TID;
+    if (v >= V) return;
+    const int sk = skip && skip[v];
+    for (int k = 0; k < K; k++) if (sk || !(live >> k & 1)) g[k * V + v] = 0.f;
+}
 __global__ void ssl_gzpack_k(const float *__restrict__ g, int K, const float *__restrict__ sc, size_t V, uint32_t seed, uint8_t *__restrict__ gz)
 {
     const size_t i = TID, v = i >> 1;
@@ -683,6 +728,26 @@ ULTRA_C double sslg_mgm(ssl *s, const float *lg, const uint8_t *target, const ui
     else if (f != 1.f) ssl_scal_k<<<nblk(SSL_BINS * V), 256>>>(g, SSL_BINS * V, f);
     return acc[0] > 0 ? acc[1] / acc[0] : 0;
 }
+ULTRA_C double sslg_rows_ce(ssl *s, int slot, const float *lg, int nr, const uint8_t *set, const uint8_t *wt, size_t V, float *g, float *scale)
+{
+    sslg *d = s->d;
+    double acc[4];
+    GPU_CK(cudaMemsetAsync(d->sc, 0, NSC * 8, 0));
+    ssl_wsum_k<<<nblk(V), 256>>>(wt, V, d->sc);
+    ssl_rce_k<<<nblk(V), 256>>>(lg, set, wt, V, nr, g, d->sc);
+    gpu_down(acc, d->sc, 32);
+    const float f = ssl_balance(s, slot, acc[2], (size_t)nr * V);
+    if (scale) *scale = f;
+    else if (f != 1.f) ssl_scal_k<<<nblk((size_t)nr * V), 256>>>(g, (size_t)nr * V, f);
+    if (acc[3] > 0) {
+        fprintf(stderr, "ssl_rows_ce: loss refused: %.0f weighted voxels have a class set with none of the %d rows in it\n", acc[3], nr);
+        const unsigned long long b = 0x7ff0000000000000ull;
+        double r;
+        memcpy(&r, &b, 8);
+        return r;
+    }
+    return acc[1] / fmax(acc[0], 1.0);
+}
 ULTRA_C int sslg_apply(ssl *s)
 {
     sslg *d = s->d;
@@ -701,6 +766,10 @@ ULTRA_C void sslg_embed(ssl *s, int head, int teacher, const float *x, int n, fl
         fwd(d, head, teacher ? d->T : d->P, d->X, m16, nullptr);
         gpu_down(z + (size_t)i0 * E, d->Z, (size_t)m * E * 4);
     }
+}
+ULTRA_C void sslg_rows_clear(float *g, int K, size_t V, const uint8_t *skip, unsigned live)
+{
+    if (skip || live != (K < 32 ? (1u << K) - 1 : ~0u)) ssl_rclear_k<<<nblk(V), 256>>>(g, K, V, skip, live);
 }
 ULTRA_C void sslg_gz_pack(ssl *s, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz)
 {

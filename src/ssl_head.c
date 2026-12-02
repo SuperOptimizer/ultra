@@ -569,6 +569,43 @@ double ssl_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *ma
     s->loss[3] += loss;
     return loss;
 }
+static double inf64(void) { const uint64_t b = 0x7ff0000000000000ull; double r; memcpy(&r, &b, 8); return r; }   /* by its bits: fast math */
+double ssl_rows_ce(ssl *s, int slot, const float *lg, int nr, const uint8_t *set, const uint8_t *wt, size_t V, float *g, float *scale)
+{
+    if (nr < 1 || nr > 8 || slot < 3 || slot >= SSL_NL) { fprintf(stderr, "ssl_rows_ce: %d rows (1 .. 8), slot %d (3 .. %d)\n", nr, slot, SSL_NL - 1); exit(2); }
+    if (s->d) return sslg_rows_ce(s, slot, lg, nr, set, wt, V, g, scale);
+    const unsigned all = (1u << nr) - 1;
+    double sw = 0, loss = 0, ss = 0;
+    size_t none = 0;
+    for (size_t v = 0; v < V; v++) sw += wt[v];
+    const double nrm = 1 / fmax(sw, 1);
+    for (size_t v = 0; v < V; v++) {
+        double z[8], e[8], es[8], m = -DBL_MAX, ms = -DBL_MAX, Z = 0, ZS = 0, zn = 0;
+        const unsigned S = set[v] & all;
+        for (int k = 0; k < nr; k++) z[k] = (double)lg[k * V + v];
+        for (int k = 0; k < nr; k++) g[k * V + v] = 0;
+        if (!wt[v]) continue;
+        if (!S) { none++; continue; }
+        for (int k = 0; k < nr; k++) { m = fmax(m, z[k]); if (S >> k & 1) ms = fmax(ms, z[k]); }
+        for (int k = 0; k < nr; k++) {
+            Z += (e[k] = exp(z[k] - m));
+            ZS += (es[k] = S >> k & 1 ? exp(z[k] - ms) : 0);
+            if (!(S >> k & 1)) zn += e[k];
+        }
+        loss += wt[v] * ((m + log(Z)) - (ms + log(ZS)));
+        const double ps = zn / Z / ZS;   /* dL/dz_k: p_k outside S, -p(k | S) P inside (ref.c's form, no cancellation); 0 when S is all */
+        for (int k = 0; k < nr; k++) {
+            const double d = wt[v] * (S == all ? 0 : S >> k & 1 ? -(es[k] * ps) : e[k] / Z) * nrm;
+            g[k * V + v] = (float)d;
+            ss += d * d;
+        }
+    }
+    const float f = ssl_balance(s, slot, ss, (size_t)nr * V);
+    if (scale) *scale = f;
+    else if (f != 1.f) for (size_t i = 0; i < (size_t)nr * V; i++) g[i] *= f;
+    if (none) { fprintf(stderr, "ssl_rows_ce: loss refused: %zu weighted voxels have a class set with none of the %d rows in it\n", none, nr); return inf64(); }
+    return loss * nrm;
+}
 void ssl_gz_pack(ssl *s, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz)
 {
     if (K < 1 || K > 32) { fprintf(stderr, "ssl_gz_pack: %d rows (1 .. 32)\n", K); exit(2); }
@@ -578,6 +615,31 @@ void ssl_gz_pack(ssl *s, const float *g, int K, const float *scale, size_t V, ui
         for (size_t v = 0; v < V; v++) x[v * 32 + k] = g[k * V + v] * scale[k];
     ref_mxenc(x, 32, V, seed, gz);
     free(x);
+}
+static_assert(REF_ROW_SURF - REF_ROW_GREY == SSL_BINS && REF_ROW_GREY - REF_ROW_INK == 3, "ref.h's row groups are ssl_head's");
+void ssl_head_rows(ssl *s, float *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
+                   const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2])
+{
+    if (!ref_rows_ok(K) || (target && K <= REF_ROW_GREY)) {
+        fprintf(stderr, "ssl_head_rows: %d head rows%s\n", K, ref_rows_ok(K) ? ": MGM needs the grey rows (K >= 19)" : ", not a prefix of whole row groups");
+        exit(2);
+    }
+    float sc[REF_KMAX] = {0}, f;
+    unsigned live = 0;
+    loss[0] = loss[1] = 0;
+    if (set) {
+        loss[0] = ssl_rows_ce(s, SSL_INK, lg + (size_t)REF_ROW_INK * V, REF_ROW_GREY - REF_ROW_INK, set, wt, V, lg + (size_t)REF_ROW_INK * V, &f);
+        for (int k = REF_ROW_INK; k < REF_ROW_GREY; k++) sc[k] = f, live |= 1u << k;
+    }
+    if (target) {
+        loss[1] = ssl_mgm(s, lg + (size_t)REF_ROW_GREY * V, target, mask, V, lg + (size_t)REF_ROW_GREY * V, &f);
+        for (int k = REF_ROW_GREY; k < REF_ROW_SURF; k++) sc[k] = f, live |= 1u << k;
+    }
+    if (s->d) sslg_rows_clear(lg, K, V, skip, live);
+    else
+        for (int k = 0; k < K; k++)
+            for (size_t v = 0; v < V; v++) if (!(live >> k & 1) || (skip && skip[v])) lg[k * V + v] = 0;
+    ssl_gz_pack(s, lg, K, sc, V, seed, gz);
 }
 int ssl_apply(ssl *s)
 {

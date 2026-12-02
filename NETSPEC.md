@@ -117,7 +117,10 @@ Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zer
   `S = {ink}` or `{papyrus}`; other material `S = {papyrus, ink}`; unlabelled voxels within `R_void` of a face and
   mask voxels (value 0) `w = 0`. Class weights are inverse class frequency among supervised voxels.
 - The first training run has the ink task only. Later tasks add head rows; regressions are multiplied by
-  `1 − p_void`, have zero loss weight in void, and are weighted by a learned log-variance per task.
+  `1 − p_void`, have zero loss weight in void, and each loss is scaled by the gradient-RMS balancer of docs/SSL.md 3 (no learned log-variance).
+- Further tasks occupy further row groups, each its own softmax: grey 3-18 (16 bins, masked grey model), surface 19-20, fibre
+  21-23, free 24-31. K (rows in use: 3, 19, 21 or 24) is a run setting recorded in the checkpoint and always ends on a group
+  boundary; ink keeps rows 0-2 and this section's loss for every K.
 
 ## 5. Windows, data, hardware
 
@@ -378,7 +381,16 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 - `setloss` and `probs` compute in fp32 (ref.c in double); the window's loss is summed per 256 voxels in fp32 and across blocks
   by a double atomic. The loss equals ref.c's within 1e-7 relative (measured 6e-9); dL/dlogits is ref.c's bytes except where an
   fp32 value sits on a rounding boundary (measured: none in 1.7 MB), and a `probs` byte moves one step in about 1 of 10^5.
-  K = 3 is `NK` in `src/elem.h`.
+  K = 3 was `NK` in `src/elem.h`. With row groups, `REF_K` = `NK` = 3 is the ink group: setloss, probs and ref_loss cover rows 0-2
+  for every K. The head's rows in use are `r->K` (`ref_open_k`, `net_open_k`, cfg `rows`; row offsets `REF_ROW_INK` 0, `REF_ROW_GREY` 3,
+  `REF_ROW_SURF` 19, `REF_ROW_FIBRE` 21, `REF_ROW_FREE` 24, `REF_KMAX` 32 in `src/ref.h`). `ssl_mgm` covers the grey rows (planes from
+  row 3), `ssl_rows_ce` any class-set group of up to 8 rows; `ssl_head_rows` runs both on `gnet_logits`, zeroes skipped voxels and
+  rows without a loss, and packs into `gnet_gz`. The head's matrix keeps 32 rows (rows >= K zero); only b, g of the head grow with K.
+  In training the logits take the second gradient slot while K = 3 fits (12 of 17 bytes a voxel) and their own buffer beyond.
+  fp4 consequence: the head's backward-data reads its weights in MX4 blocks of 32 OUTPUT rows, so with K > 3 the live rows of other
+  groups share a scale with the ink rows and the ink loss's backbone gradient is not bit-identical to K = 3; measured
+  |g19 - g3| / |g3| 0.185 (CPU) / 0.123 (GPU), below one step's SR noise 0.254 / 0.170. Forward, ink logits, loss and inference
+  are identical.
 
 ## Details fixed by the code (self-distillation heads, `src/ssl_head.h`, `src/ssl_head.c`, `src/ssl_head.cu`; docs/SSL.md 4c)
 
@@ -401,7 +413,7 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   or among the call's tokens of other places, mean over the step's global crops, weight 0.1 inside the global slot; iBOT =
   `−Σ_k Q[row]_k log p_k` per dense token, over the step's rows; MGM = cross-entropy of 16 grey bins (`target >> 4`) at SSL-masked
   voxels with data, mean over them, gradient as fp32 planes `[16][V]` (in place over the logit rows if wanted).
-- Balancer: slot per entry point (global tap, dense tap, MGM rows; five more for target losses). A gradient leaves multiplied by
+- Balancer: slot per entry point (global tap, dense tap, MGM rows, ink rows `SSL_INK`; four more for target losses). A gradient leaves multiplied by
   `1 / sqrt(v̂)`, `v̂` the bias-corrected EMA (0.99, Adam's beta2) of its mean square over all elements of its entry tensor: RMS 1 for
   a steady gradient, exactly 1 on the first step. The heads' own parameter gradient is not rescaled.
 - Heads' optimiser: an own `opt.h` / `gopt.h` instance, kind 0 (Adam, no decay, step 1e-3), one segment. Not adaptive Muon: its

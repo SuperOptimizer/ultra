@@ -11,6 +11,7 @@ typedef struct cfg {
     int steps, log_every, eval_every, ckpt_every, loaders;
     int arenas;                                               /* windows per optimiser step, their gradients summed (net_accum; default 1) */
     int opt;                                                  /* 0 AdamW, 1 NorMuon, 2 adaptive Muon (the paired first run): net_opt */
+    int rows;                                                 /* head rows K (ref.h's row groups): 3 (ink), 19, 21, 24 */
     int nsamples;
     struct { char *path; int test; } samples[CFG_SAMPLES];   /* sample PATH [train|test] */
 } cfg;

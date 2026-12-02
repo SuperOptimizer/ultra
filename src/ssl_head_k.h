@@ -83,6 +83,7 @@ double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const 
 double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const int32_t *cell, const int32_t *row, int n, float *gtap3);
 double sslg_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale);
 int    sslg_apply(ssl *s);
+double sslg_rows_ce(ssl *s, int slot, const float *lg, int nr, const uint8_t *set, const uint8_t *wt, size_t V, float *g, float *scale);
 void   sslg_down(ssl *s);        /* device masters, teacher, gradient -> s->p, s->t, s->g */
 void   sslg_up(ssl *s);
 int    sslg_targets(ssl *s, float *q);
@@ -92,6 +93,7 @@ void   sslg_usage(ssl *s);
 void   sslg_dqcopy(ssl *s, int to, int from, int n);   /* device ring rows to .. to + n - 1 = this step's teacher rows from .. */
 void   sslg_dqdown(ssl *s);      /* device ring -> s->dqz */
 void   sslg_gz_pack(ssl *s, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz);
+void   sslg_rows_clear(float *g, int K, size_t V, const uint8_t *skip, unsigned live);   /* ssl_head_rows: rows not in live zeroed, live rows at skipped voxels */
 void   sslg_embed(ssl *s, int head, int teacher, const float *x, int n, float *z);       /* the dense usage counts of the device added to s->hd, the device's cleared */
 #ifdef __cplusplus
 }

@@ -2,7 +2,7 @@
    Optimiser: opt.h kind 2 (adaptive Muon, NETSPEC 6) over ref.h's segments unless net_opt sets another; EMA weights for inference.
    On the GPU the masters, the EMA, the gradient and the optimiser are the device's (net_gpu.h gnet_opt, gopt.h): r->p and ema here
    are then only the copies of the last net_save / net_load, and there is no host optimiser.
-   Checkpoint tensors: "p" and "ema" [np] (ref.h's layout), "opt" (opt_state bytes), "seed" (the u64's 8 bytes). */
+   Checkpoint tensors: "p" and "ema" [np] (ref.h's layout), "opt" (opt_state bytes), "seed" (the u64's 8 bytes), "K" (head rows). */
 #include "ultra.h"
 #include "ref.h"
 #include "opt.h"
@@ -10,17 +10,21 @@
 #include "gopt.h"
 #include "gpu.h"
 #include <cuda_runtime_api.h>
+#include "fp.h"
+#include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 struct net { ref *r; opt *o; float *ema, *g; uint64_t seed; gnet *gn; double *acc; float *dtap; size_t ntap; };   /* gn: the GPU net (gpu >= 0), on r's parameters; dtap: net_feat's device buffer of ntap bytes */
 
-net *net_open(int gpu, uint64_t seed)
+net *net_open(int gpu, uint64_t seed) { return net_open_k(gpu, seed, REF_K); }
+net *net_open_k(int gpu, uint64_t seed, int K)
 {
     net *n = calloc(1, sizeof *n);
     n->seed = seed;
-    n->r = ref_open(REF_FP4, seed, 0);
+    n->r = ref_open_k(REF_FP4, seed, 0, K);
     opt_seg seg[REF_NCONV + 1];
     n->ema = malloc(n->r->np * 4);
     n->g = malloc(n->r->np * 4);
@@ -70,8 +74,9 @@ void net_save(const net *n, ckpt *c)
     put(c, "ema", n->ema, n->r->np * 4);
     put(c, "opt", s, ns);
     put(c, "seed", &n->seed, 8);
-    const float ver = NET_VERSION;
+    const float ver = NET_VERSION, K = (float)n->r->K;
     put(c, "net", &ver, 4);
+    put(c, "K", &K, 4);
     free(s);
 }
 void net_load(net *n, const ckpt *c)
@@ -82,16 +87,31 @@ void net_load(net *n, const ckpt *c)
                 "its weights were trained for another function\n", v && v->n == 1 ? (int)v->d[0] : 1, NET_VERSION);
         exit(2);
     }
+    const ckpt_t *kt = ckpt_get(c, "K");
+    const int K = kt && kt->n == 1 ? (int)kt->d[0] : REF_K;   /* checkpoints before row groups: the ink group alone */
+    if (!ref_rows_ok(K)) { fprintf(stderr, "net_load: the checkpoint's head has %d rows, not a prefix of whole row groups\n", K); exit(2); }
     const size_t ns = n->gn ? gopt_state(n->gn->go, nullptr) : opt_state(n->o, nullptr);
     void *s = malloc(ns);
-    get(c, "p", n->r->p, n->r->np * 4);
-    get(c, "ema", n->ema, n->r->np * 4);
-    get(c, "opt", s, ns);
+    if (K == n->r->K) {
+        get(c, "p", n->r->p, n->r->np * 4);
+        get(c, "ema", n->ema, n->r->np * 4);
+        get(c, "opt", s, ns);
+    } else {   /* another row count: the rows both have, exactly; the rest stays this net's */
+        const size_t np = ref_np(K);
+        float *t = malloc(np * 4);
+        get(c, "p", t, np * 4);
+        ref_remap(n->r, t, K, n->r->p);
+        get(c, "ema", t, np * 4);
+        ref_remap(n->r, t, K, n->ema);
+        free(t);
+        fprintf(stderr, "net_load: the checkpoint's head has %d rows, this net %d: rows 0-%d and every other parameter loaded, the rest initialised; "
+                "the optimiser starts afresh\n", K, n->r->K, (K < n->r->K ? K : n->r->K) - 1);
+    }
     get(c, "seed", &n->seed, 8);
     if (n->gn) {
         gnet_up(n->gn, n->r->p, n->ema);
-        gopt_restore(n->gn->go, s, ns);
-    } else opt_restore(n->o, s, ns);
+        if (K == n->r->K) gopt_restore(n->gn->go, s, ns);
+    } else if (K == n->r->K) opt_restore(n->o, s, ns);
     n->r->run = (uint32_t)(n->seed ^ n->seed >> 32);
     free(s);
 }
@@ -214,3 +234,86 @@ static int test_naccum(void)
     return !same || moved < np / 2;
 }
 ULTRA_TEST(naccum);
+/* Head row groups (ref.h): a K = 19 head (ink + grey) against today's K = 3 on the CPU net. The same seed gives the same parameters
+   on the rows both have; with the ink loss alone the loss, the ink logits and inference are identical, the grey rows' gradient is
+   zero and their logits are live. The backbone's gradient is not bit-identical: the head's backward-data reads its weights in MX4
+   blocks of 32 OUTPUT rows (NETSPEC 3), and live grey rows change the scale the ink rows share. It must differ by no more than
+   the stochastic rounding of one step does (the 3-row net's gradient under another step's seeds). Checkpoints: 3 -> 19 keeps the ink rows and the 19-row net's own grey
+   initialisation, 19 -> 3 gives back the 3-row net exactly, and the loaded 19-row net continues as the 3-row one */
+static size_t rmap(const ref *a, const ref *b, size_t i)   /* index i of a's layout (K = 3) in b's; SIZE_MAX: a's padding rows */
+{
+    const refcv *h = &a->cv[REF_HEAD];
+    if (i >= h->w + (size_t)a->K * 27 * h->ci && i < h->w + (size_t)h->co * 27 * h->ci) return SIZE_MAX;
+    if (i < h->b) return i;
+    if (i < h->b + (size_t)a->K) return i;                                       /* head biases */
+    if (i < h->b + 2 * (size_t)a->K) return b->cv[REF_HEAD].g + (i - h->g);       /* head gains */
+    return b->soff + (i - a->soff);                                              /* s */
+}
+static int test_netrows(void)
+{
+    const int s[3] = {32, 32, 32};
+    enum { V = 32 * 32 * 32 };
+    static uint8_t ct[V], set[V], wt[V], pa[3 * V], pb[3 * V];
+    for (size_t v = 0; v < V; v++) { ct[v] = (uint8_t)(v * 2654435761u >> 24); set[v] = (uint8_t)(1 + v % 7); wt[v] = (uint8_t)(v % 5 * 60); }
+    int bad = 0;
+    net *a = net_open_k(-1, 7, 3), *b = net_open_k(-1, 7, 19);
+    const ref *ra = a->r, *rb = b->r;
+    const refcv *hb = &rb->cv[REF_HEAD];
+    const size_t N = 27 * (size_t)hb->ci;
+    size_t pdiff = 0, gdiff = 0, gzero = 0;
+    for (size_t i = 0; i < ra->np; i++) if (rmap(ra, rb, i) != SIZE_MAX) pdiff += memcmp(ra->p + i, rb->p + rmap(ra, rb, i), 4) != 0;
+    double grey = 0;   /* the grey rows: initialised (He normal), not zero */
+    for (size_t j = 3 * N; j < 19 * N; j++) grey = fmax(grey, fabs((double)rb->p[hb->w + j]));
+    net_grad(a, ct, set, wt, s, 5);   /* the noise reference: another step's SR seeds */
+    double *g5 = malloc(ra->np * 8);
+    memcpy(g5, ra->g, ra->np * 8);
+    const double la = net_grad(a, ct, set, wt, s, 0), lb = net_grad(b, ct, set, wt, s, 0);
+    double dk = 0, ds = 0, gg = 0;
+    for (size_t i = 0; i < ra->np; i++) {
+        const size_t j = rmap(ra, rb, i);
+        if (j == SIZE_MAX) continue;
+        gdiff += ra->g[i] != rb->g[j];
+        dk += (ra->g[i] - rb->g[j]) * (ra->g[i] - rb->g[j]); ds += (ra->g[i] - g5[i]) * (ra->g[i] - g5[i]); gg += ra->g[i] * ra->g[i];
+    }
+    free(g5);
+    for (size_t j = 3 * N; j < 32 * N; j++) gzero += rb->g[hb->w + j] != 0;
+    for (int k = 3; k < 19; k++) gzero += (rb->g[hb->b + k] != 0) + (rb->g[hb->g + k] != 0);
+    const int lsame = !memcmp(ra->logit, rb->logit, 3 * (size_t)V * 4);
+    double lgrey = 0;
+    for (size_t i = 3 * (size_t)V; i < 19 * (size_t)V; i++) lgrey = fmax(lgrey, fabs((double)rb->logit[i]));
+    net_infer(a, ct, s, pa); net_infer(b, ct, s, pb);
+    const int isame = !memcmp(pa, pb, sizeof pa);
+    printf("  K = 19 against K = 3, same seed: %zu of %zu shared parameters differ (grey rows max |w| %.3f); loss %.17g / %.17g; ink logits %s, "
+           "grey logits max |z| %.3f; inference %s; %zu non-zero gradients beyond the ink rows; shared gradients: %zu differ, |g19 - g3| / |g3| %.2e "
+           "against one step's SR noise |g3(seed 5) - g3| / |g3| %.2e\n",
+           pdiff, ra->np, grey, lb, la, lsame ? "identical" : "DIFFER", lgrey, isame ? "identical" : "DIFFERS", gzero, gdiff, sqrt(dk / gg), sqrt(ds / gg));
+    bad |= pdiff || !(grey > 0) || la != lb || !lsame || !(lgrey > 0) || gzero || !isame || !fp_le(dk, ds);
+    /* checkpoints across row counts */
+    net_apply(a);
+    ckpt *c = ckpt_new();
+    net_save(a, c);
+    net *b2 = net_open_k(-1, 99, 19);
+    float *own = malloc(b2->r->np * 4);
+    memcpy(own, b2->r->p, b2->r->np * 4);
+    net_load(b2, c);
+    ckpt_free(c);
+    size_t d1 = 0, d2 = 0;
+    for (size_t i = 0; i < ra->np; i++)
+        if (rmap(ra, b2->r, i) != SIZE_MAX) d1 += memcmp(ra->p + i, b2->r->p + rmap(ra, b2->r, i), 4) != 0 || memcmp(a->ema + i, b2->ema + rmap(ra, b2->r, i), 4) != 0;
+    d2 += memcmp(b2->r->p + hb->w + 3 * N, own + hb->w + 3 * N, 16 * N * 4) != 0;
+    for (int k = 3; k < 19; k++) d2 += b2->r->p[hb->b + k] != own[hb->b + k] || b2->r->p[hb->g + k] != own[hb->g + k];
+    const double l2a = net_grad(a, ct, set, wt, s, 1), l2b = net_grad(b2, ct, set, wt, s, 1);
+    c = ckpt_new();
+    net_save(b2, c);
+    net *a2 = net_open_k(-1, 5, 3);
+    net_load(a2, c);
+    ckpt_free(c);
+    const int back = !memcmp(a2->r->p, ra->p, ra->np * 4) && !memcmp(a2->ema, a->ema, ra->np * 4) && a2->seed == a->seed;
+    printf("  checkpoint K = 3 -> 19: %zu shared values differ, %zu grey values not the 19-row net's own; next loss %.17g / %.17g; 19 -> 3: %s\n",
+           d1, d2, l2b, l2a, back ? "the 3-row net exactly" : "DIFFERS");
+    bad |= d1 || d2 || l2a != l2b || !back;
+    free(own);
+    net_close(a); net_close(b); net_close(b2); net_close(a2);
+    return bad;
+}
+ULTRA_TEST(netrows);

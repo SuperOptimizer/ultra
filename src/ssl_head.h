@@ -40,7 +40,7 @@
 extern "C" {
 #endif
 
-enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_NL = 8 };   /* balancer slots; 3 .. 7 are free for the target losses */
+enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_INK, SSL_NL = 8 };   /* balancer slots; 4 .. 7 are free for the further target losses */
 enum { SSL_BINS = 16 };                                /* grey bins of the MGM row group */
 
 /* "U" upstream's value, "D" derived, "M" to be measured (docs/SSL.md): the M values are the spec's starting values */
@@ -95,10 +95,26 @@ double ssl_student_dense(ssl *, const float *tap3, size_t V3, const int32_t *cel
    else g is left unscaled and *scale is that scale (for a caller that packs several row groups in one pass). Needs no head and no
    teacher: it works with every other loss switched off */
 double ssl_mgm(ssl *, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale);
+/* a class-set row group of the head (NETSPEC 4's loss on nr <= 8 rows; the ink group {void, papyrus, ink} is one): lg = its nr fp32
+   logit planes [nr][V] (the head's planes from its first row on), set bit k = row k allowed, wt the u8 weight (0: no loss),
+   loss = sum w (-log sum_{k in S} p_k) / max(sum w, 1), the softmax over the group's rows only. With the loader's soft-target draw
+   (a band voxel's set drawn ink with probability p, else papyrus) its expectation is the weighted soft cross-entropy. g [nr][V] =
+   dL/dlg (may be lg itself); slot: the loss's balancer slot (3 .. 7; ink 3); scale as ssl_mgm's. A weighted voxel whose set holds
+   none of the rows is a labelling error: the loss is refused (returned infinite by its bits), that voxel's gradient 0, as setloss */
+double ssl_rows_ce(ssl *, int slot, const float *lg, int nr, const uint8_t *set, const uint8_t *wt, size_t V, float *g, float *scale);
 /* fp32 gradient planes g [K][V] of the head's first K <= 32 rows, row k times scale[k] (the row groups' balancer scales), -> the MX4
    logit gradient gz (32 channels, rows >= K zero; ref.h's layout), exact stochastic rounding with seed, key v 4 + word: what
    elem.h's setloss writes for the class-set loss, for a head whose losses come as fp32 planes (MGM, the target row groups) */
 void   ssl_gz_pack(ssl *, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz);
+/* The head's losses in an SSL run, on the logits of a whole training forward (gnet_logits: fp32 planes [K][V], K the run's head rows,
+   ref.h's row groups): the ink group (rows 0-2) by ssl_rows_ce in balancer slot SSL_INK, with K >= 19 the grey group (rows 3-18) by
+   ssl_mgm (slot SSL_MGM); rows of later groups (surface, fibre) get a zero gradient until their losses exist. The planes are
+   overwritten by the gradient, zeroed at skipped voxels (skip: the level-0 skip mask, non-zero = skipped, gnet_tap_mask; nullptr:
+   none) and packed with each group's balancer scale by ssl_gz_pack into gz (gnet_gz) with seed (gnet_bwd's own: mx_seed(run, step,
+   44, 1)). set / wt: ink class sets and weights (gnet's g->set, g->wt; nullptr: no ink loss in this arena); target / mask: ssl_mgm's
+   (nullptr: no MGM). loss[0] ink, loss[1] MGM (0 when off). With K = 3, ink only and the balancer off, gz is setloss's */
+void   ssl_head_rows(ssl *, float *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
+                     const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2]);
 int    ssl_apply(ssl *);                                    /* 0: a non-finite head gradient, nothing changed */
 
 /* the balancer's scale of loss `slot` for a gradient of sum of squares sumsq over nelem elements (updates its EMA); also for the
