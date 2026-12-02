@@ -1,0 +1,783 @@
+/* Learning-quality metrics of the self-distillation run (ssl_watch.h has what and why). */
+#include "ssl_watch.h"
+#include "ssl_head.h"
+#include "ssl_head_k.h"
+#include "ssl_data.h"
+#include "net_gpu.h"
+#include "probe.h"
+#include "feat.h"
+#include "zarr.h"
+#include "fill.h"
+#include "gpu.h"
+#include "mon.h"
+#include "fp.h"
+#include "ultra.h"
+#include <cuda_runtime_api.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+enum { DENSE_PER_CROP = 16, MAXB = 256 };
+static const double WALL_SHARE = 0.05;   /* the lead's budget for the probe: at most 5 % of wall time */
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static uint64_t mix(uint64_t z)
+{
+    z += 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+typedef struct {                 /* one probe box set on one scan */
+    int nb, side;
+    int64_t (*lo)[3];
+    uint8_t **ct, **tg;          /* side^3 each, read once */
+    int *np;                     /* voxels drawn per box */
+    int (*pt)[3];                /* [nb * per_box] */
+    float *X, *t, *e;            /* rows [sum np][PROBE_NC], ink targets, edge targets */
+    int *blk;
+    size_t N;
+} pset;
+
+struct sslw {
+    int every, draws, w_sd;
+    gnet *g;
+    ssl *s;
+    ssld_src *S;
+    mon *m;
+    /* held set: global teacher inputs, their volume and scroll class */
+    int nh, *hn, *hvol, *hcls, *hgrp, ncls;
+    uint8_t **hct;
+    /* device scratch */
+    float *dtap;
+    uint8_t *dmk;
+    size_t ntap, nmk;
+    float *htap, *htap3;
+    uint8_t *hmk, *prob;
+    /* the probe */
+    int probe, per_box, margin;
+    pset fit, test, x137;
+    float *ftap[NET_FEATS];
+    int last_probe, N;           /* step of the last probe; probe every N steps (0: not measured yet) */
+    double t_probe, pv[11];
+    int pstep;                   /* the step of a probe computed but not yet written (-1: none) */
+    int last_step, last_q;
+    double last_wall;
+    /* per source: sums and counts per volume and kind */
+    int nvol;
+    double *ss[SSLW_NK], *sn[SSLW_NK];
+};
+/* ---------------- RankMe ---------------- */
+/* eigenvalues of the symmetric d x d matrix A (destroyed) by cyclic Jacobi */
+static void jacobi(double *A, int d, double *ev)
+{
+    for (int sweep = 0; sweep < 64; sweep++) {
+        double off = 0, tot = 0;
+        for (int i = 0; i < d; i++)
+            for (int j = 0; j < d; j++) {
+                const double a2 = A[(size_t)i * d + j] * A[(size_t)i * d + j];
+                if (i == j) tot += a2;
+                else off += a2;
+            }
+        if (off <= 1e-22 * (tot + off)) break;
+        for (int p = 0; p < d - 1; p++)
+            for (int q = p + 1; q < d; q++) {
+                const double apq = A[(size_t)p * d + q];
+                if (fabs(apq) < 1e-300) continue;
+                const double th = (A[(size_t)q * d + q] - A[(size_t)p * d + p]) / (2 * apq);
+                const double t = (th >= 0 ? 1 : -1) / (fabs(th) + sqrt(th * th + 1)), c = 1 / sqrt(t * t + 1), s = t * c;
+                for (int k = 0; k < d; k++) {   /* columns p, q */
+                    const double akp = A[(size_t)k * d + p], akq = A[(size_t)k * d + q];
+                    A[(size_t)k * d + p] = c * akp - s * akq, A[(size_t)k * d + q] = s * akp + c * akq;
+                }
+                for (int k = 0; k < d; k++) {   /* rows p, q */
+                    const double apk = A[(size_t)p * d + k], aqk = A[(size_t)q * d + k];
+                    A[(size_t)p * d + k] = c * apk - s * aqk, A[(size_t)q * d + k] = s * apk + c * aqk;
+                }
+            }
+    }
+    for (int i = 0; i < d; i++) ev[i] = A[(size_t)i * d + i];
+}
+double sslw_rankme(const float *z, int n, int d)
+{
+    if (n < 1 || d < 1) return NAN;
+    /* the singular values of Z [n][d] are the square roots of the eigenvalues of the smaller Gram matrix */
+    const int m = n < d ? n : d;
+    double *A = calloc((size_t)m * m, 8), *ev = malloc((size_t)m * 8);
+    if (n >= d) {
+        for (int i = 0; i < n; i++)
+            for (int a = 0; a < d; a++) {
+                const double za = z[(size_t)i * d + a];
+                for (int b = a; b < d; b++) A[(size_t)a * d + b] += za * z[(size_t)i * d + b];
+            }
+    } else
+        for (int i = 0; i < n; i++)
+            for (int j = i; j < n; j++) {
+                double s = 0;
+                for (int a = 0; a < d; a++) s += (double)z[(size_t)i * d + a] * z[(size_t)j * d + a];
+                A[(size_t)i * m + j] = s;
+            }
+    for (int a = 0; a < m; a++) for (int b = 0; b < a; b++) A[(size_t)a * m + b] = A[(size_t)b * m + a];
+    jacobi(A, m, ev);
+    double S = 0, H = 0;
+    for (int k = 0; k < m; k++) S += (ev[k] = sqrt(ev[k] > 0 ? ev[k] : 0));
+    if (!(S > 0)) { free(A); free(ev); return NAN; }
+    for (int k = 0; k < m; k++) {
+        const double p = ev[k] / S + 1e-7;   /* Garrido et al.'s epsilon */
+        H -= p * log(p);
+    }
+    free(A); free(ev);
+    return exp(H);
+}
+
+/* ---------------- device scratch ---------------- */
+static void need(sslw *w, size_t tapb, size_t mkb)
+{
+    if (tapb > w->ntap) {
+        if (w->dtap) GPU_CK(cudaFree(w->dtap));
+        GPU_CK(cudaMalloc((void **)&w->dtap, tapb));
+        free(w->htap);
+        w->htap = malloc(tapb);
+        w->ntap = tapb;
+    }
+    if (mkb > w->nmk) {
+        if (w->dmk) GPU_CK(cudaFree(w->dmk));
+        GPU_CK(cudaMalloc((void **)&w->dmk, mkb));
+        free(w->hmk);
+        w->hmk = malloc(mkb);
+        w->nmk = mkb;
+    }
+}
+static void grid(const int n[3], int l, int m[3]) { for (int a = 0; a < 3; a++) m[a] = n[a] >> l; }
+static size_t vol(const int m[3]) { return (size_t)m[0] * m[1] * m[2]; }
+
+/* ---------------- the probe's boxes ---------------- */
+static int kv(const char *spec, const char *key, char *val, size_t n)
+{
+    FILE *f = fopen(spec, "r");
+    if (!f) return -1;
+    char line[4096];
+    int found = 0;
+    const size_t kl = strlen(key);
+    while (!found && fgets(line, sizeof line, f)) {
+        if (strncmp(line, key, kl) || (line[kl] != ' ' && line[kl] != '\t')) continue;
+        char *v = line + kl;
+        while (*v == ' ' || *v == '\t') v++;
+        v[strcspn(v, "\r\n")] = 0;
+        snprintf(val, n, "%s", v);
+        found = 1;
+    }
+    fclose(f);
+    return found ? 0 : -1;
+}
+static int kvi(const char *spec, const char *key, int def)
+{
+    char v[64];
+    return kv(spec, key, v, sizeof v) ? def : atoi(v);
+}
+/* box origins of an ultra probe box file; *side from its header */
+static int read_boxes(const char *path, int64_t (*lo)[3], int max, int *side)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); return -1; }
+    char line[4096];
+    int n = 0;
+    *side = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#') {
+            const char *s = strstr(line, "side ");
+            if (s) *side = atoi(s + 5);
+            continue;
+        }
+        long long z, y, x;
+        if (sscanf(line, "%lld %lld %lld", &z, &y, &x) == 3 && n < max) lo[n][0] = z, lo[n][1] = y, lo[n][2] = x, n++;
+    }
+    fclose(f);
+    return n;
+}
+/* the boxes of a set read once, and their voxels drawn once: per_box material voxels (ct >= tvoid) at least margin from the faces,
+   by a hash of the box origin and seed */
+static int pset_open(pset *p, const char *ctp, const char *tgp, const char *boxes, int tvoid, int per_box, int margin, uint64_t seed)
+{
+    memset(p, 0, sizeof *p);
+    p->lo = malloc(sizeof *p->lo * MAXB);
+    p->nb = read_boxes(boxes, p->lo, MAXB, &p->side);
+    if (p->nb <= 0 || p->side < 64 || p->side % 32 || 2 * margin >= p->side) { fprintf(stderr, "sslw: %s: no boxes or a bad side\n", boxes); return -1; }
+    zarr *zc = zarr_open(ctp, nullptr, 0), *zt = zarr_open(tgp, nullptr, 0);
+    if (!zc || !zt) { fprintf(stderr, "sslw: cannot open %s or %s\n", ctp, tgp); if (zc) zarr_close(zc); if (zt) zarr_close(zt); return -1; }
+    const int w = p->side, n3[3] = {w, w, w};
+    const int64_t nn[3] = {w, w, w};
+    const size_t V = (size_t)w * w * w;
+    p->ct = calloc((size_t)p->nb, sizeof *p->ct), p->tg = calloc((size_t)p->nb, sizeof *p->tg), p->np = calloc((size_t)p->nb, sizeof *p->np);
+    p->pt = malloc(sizeof *p->pt * (size_t)p->nb * per_box);
+    p->X = malloc(sizeof(float) * PROBE_NC * (size_t)p->nb * per_box);
+    p->t = malloc(sizeof(float) * (size_t)p->nb * per_box);
+    p->e = malloc(sizeof(float) * (size_t)p->nb * per_box);
+    p->blk = malloc(sizeof(int) * (size_t)p->nb * per_box);
+    int bad = 0;
+    for (int b = 0; b < p->nb && !bad; b++) {
+        p->ct[b] = calloc(V, 1), p->tg[b] = calloc(V, 1);
+        const int64_t *sh = zarr_shape(zc);
+        int inside = 1;
+        for (int a = 0; a < 3; a++) inside &= p->lo[b][a] >= 0 && p->lo[b][a] + w <= sh[a];
+        if (!inside) continue;   /* a box carried off the crop scan: no voxels (its jackknife block stays empty) */
+        if (zarr_read(zc, p->lo[b], nn, p->ct[b]) || zarr_read(zt, p->lo[b], nn, p->tg[b])) { fprintf(stderr, "sslw: read error in %s box %d\n", ctp, b); bad = 1; break; }
+        zfill(p->ct[b], n3);
+        uint64_t h = mix(mix(mix(mix(seed + 77) ^ (uint64_t)p->lo[b][0]) ^ (uint64_t)p->lo[b][1]) ^ (uint64_t)p->lo[b][2]);
+        const int span = w - 2 * margin;
+        for (int tries = 0; p->np[b] < per_box && tries < 16 * per_box; tries++) {
+            const uint64_t r = mix(h += 0x9e3779b97f4a7c15ull);
+            const int z = margin + (int)((r & 0xfffff) * (uint64_t)span >> 20), y = margin + (int)((r >> 20 & 0xfffff) * (uint64_t)span >> 20),
+                      x = margin + (int)((r >> 40 & 0xfffff) * (uint64_t)span >> 20);
+            const uint8_t c = p->ct[b][((size_t)z * w + y) * w + x];
+            if (!c || c < tvoid) continue;
+            int *q = p->pt[(size_t)b * per_box + p->np[b]++];
+            q[0] = z, q[1] = y, q[2] = x;
+        }
+    }
+    zarr_close(zc);
+    zarr_close(zt);
+    return bad ? -1 : 0;
+}
+static void pset_close(pset *p)
+{
+    for (int b = 0; b < p->nb; b++) { if (p->ct) free(p->ct[b]); if (p->tg) free(p->tg[b]); }
+    free(p->ct); free(p->tg); free(p->np); free(p->pt); free(p->X); free(p->t); free(p->e); free(p->blk); free(p->lo);
+    memset(p, 0, sizeof *p);
+}
+/* the inference EMA's forward of a window of side w, then the three taps into w->ftap (host) */
+static void taps(sslw *w, const uint8_t *ct, int side)
+{
+    const int n[3] = {side, side, side};
+    const size_t V = vol(n);
+    gnet_infer(w->g, nullptr, ct, n, w->prob);
+    for (int k = 0; k < NET_FEATS; k++) {
+        const size_t b = feat_bytes(k, n);
+        gnet_tap(w->g, net_feat_lev[k], w->dtap);
+        gpu_down(w->ftap[k], w->dtap, b);
+    }
+    (void)V;
+}
+/* the position target of ultra probe --target @edge: 1 in the outer half (by volume) of the scored cube [margin, w - margin)^3 */
+static float edge(int w, int margin, const int *q)
+{
+    const int thr = margin + (int)lrint(0.5 * (w - 2 * margin) * (1 - cbrt(0.5)));
+    int d = w;
+    for (int a = 0; a < 3; a++) { const int e = q[a] < w - 1 - q[a] ? q[a] : w - 1 - q[a]; d = e < d ? e : d; }
+    return d < thr ? 1.f : 0.f;
+}
+static void pset_rows(sslw *w, pset *p, int per_box)
+{
+    p->N = 0;
+    for (int b = 0; b < p->nb; b++) {
+        if (!p->np[b]) continue;
+        taps(w, p->ct[b], p->side);
+        for (int j = 0; j < p->np[b]; j++) {
+            const int *q = p->pt[(size_t)b * per_box + j];
+            probe_row(p->ct[b], p->side, (const float *const *)w->ftap, q[0], q[1], q[2], p->X + p->N * PROBE_NC);
+            p->t[p->N] = p->tg[b][((size_t)q[0] * p->side + q[1]) * p->side + q[2]] / 255.f;
+            p->e[p->N] = edge(p->side, w->margin, q);
+            p->blk[p->N++] = b;
+        }
+    }
+}
+
+
+/* ---------------- the scroll-ID probe ---------------- */
+double sslw_ncm(const float *x, int n, int d, const int *cls, const int *grp, double *chance, double *se)
+{
+    *chance = *se = NAN;
+    int nc = 0, ng = 0;
+    for (int i = 0; i < n; i++) nc = cls[i] + 1 > nc ? cls[i] + 1 : nc, ng = grp[i] + 1 > ng ? grp[i] + 1 : ng;
+    int *cc = calloc((size_t)nc + 1, sizeof *cc), big = 0, distinct = 0;
+    for (int i = 0; i < n; i++) cc[cls[i]]++;
+    for (int k = 0; k < nc; k++) big = cc[k] > big ? cc[k] : big, distinct += cc[k] > 0;
+    free(cc);
+    if (distinct < 2 || ng < 2) return NAN;
+    *chance = (double)big / n;
+    double *mu = malloc(sizeof(double) * (size_t)nc * d), *sd = malloc(sizeof(double) * (size_t)d), *ga = calloc((size_t)ng, 8), *gn = calloc((size_t)ng, 8);
+    int *cn = malloc(sizeof(int) * (size_t)nc);
+    for (int g = 0; g < ng; g++) {
+        /* class means and the pooled within-class SD of every dimension without group g */
+        memset(mu, 0, sizeof(double) * (size_t)nc * d), memset(sd, 0, sizeof(double) * (size_t)d), memset(cn, 0, sizeof(int) * (size_t)nc);
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            if (grp[i] == g) continue;
+            cn[cls[i]]++, m++;
+            for (int j = 0; j < d; j++) mu[(size_t)cls[i] * d + j] += x[(size_t)i * d + j];
+        }
+        for (int k = 0; k < nc; k++) for (int j = 0; j < d; j++) if (cn[k]) mu[(size_t)k * d + j] /= cn[k];
+        for (int i = 0; i < n; i++) {
+            if (grp[i] == g) continue;
+            for (int j = 0; j < d; j++) { const double e = x[(size_t)i * d + j] - mu[(size_t)cls[i] * d + j]; sd[j] += e * e; }
+        }
+        for (int j = 0; j < d; j++) sd[j] = m > 1 && sd[j] > 0 ? 1 / sqrt(sd[j] / (m - 1)) : 0;
+        for (int i = 0; i < n; i++) {
+            if (grp[i] != g) continue;
+            int best = -1;
+            double bd = INFINITY;
+            for (int k = 0; k < nc; k++) {
+                if (!cn[k]) continue;
+                double dd = 0;
+                for (int j = 0; j < d; j++) { const double e = (x[(size_t)i * d + j] - mu[(size_t)k * d + j]) * sd[j]; dd += e * e; }
+                if (dd < bd) bd = dd, best = k;
+            }
+            ga[g] += best == cls[i], gn[g] += 1;
+        }
+    }
+    double acc = 0, s2 = 0;
+    for (int g = 0; g < ng; g++) acc += ga[g];
+    acc /= n;
+    int G = 0;
+    for (int g = 0; g < ng; g++) if (gn[g]) { const double a = ga[g] / gn[g] - acc; s2 += a * a; G++; }
+    *se = G > 1 ? sqrt(s2 / (G - 1) / G) : NAN;
+    free(mu); free(sd); free(ga); free(gn); free(cn);
+    return acc;
+}
+/* the scroll of a volume path: the directory above "volumes", or the zarr's own directory */
+static void scroll_of(const char *path, char *out, size_t n)
+{
+    char b[1024];
+    snprintf(b, sizeof b, "%s", path ? path : "?");
+    char *e = strrchr(b, '/');
+    if (e) *e = 0;
+    e = strrchr(b, '/');
+    if (e && !strcmp(e + 1, "volumes")) { *e = 0; e = strrchr(b, '/'); }
+    snprintf(out, n, "%s", e ? e + 1 : b);
+}
+/* "scroll.scanid" of a volume path (the scan id: the zarr name up to its first '-'), lower case, [a-z0-9_.] only (mon.h keys) */
+static void source_of(const char *path, char *out, size_t n)
+{
+    char sc[256], id[256];
+    scroll_of(path, sc, sizeof sc);
+    const char *z = path ? strrchr(path, '/') : nullptr;
+    snprintf(id, sizeof id, "%s", z ? z + 1 : "?");
+    id[strcspn(id, "-.")] = 0;
+    snprintf(out, n, "%s.%s", sc, id);
+    for (char *c = out; *c; c++) {
+        *c = (char)(*c >= 'A' && *c <= 'Z' ? *c - 'A' + 'a' : *c);
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '.' || *c == '_')) *c = '_';
+    }
+}
+
+/* ---------------- the held set ---------------- */
+/* the cache: "sslw-held 1", draws, then per crop: n, vol, the draw's plan (o and n of both globals) and n^3 bytes */
+static int held_load(sslw *w, const char *path, const uint64_t *idx, int nd)
+{
+    FILE *f = path ? fopen(path, "rb") : nullptr;
+    if (!f) return -1;
+    char magic[16] = {0};
+    int ok = fread(magic, 1, 12, f) == 12 && !memcmp(magic, "sslw-held 1\n", 12), n = 0;
+    ok = ok && fread(&n, 4, 1, f) == 1 && n == 2 * nd;
+    for (int i = 0; ok && i < n; i++) {
+        int hd[2];
+        int64_t o[3];
+        ok = fread(hd, 4, 2, f) == 2 && fread(o, 8, 3, f) == 3 && hd[0] > 0 && hd[0] <= 256;
+        if (!ok) break;
+        ssld_sample sm = {};   /* the draw's plan (no voxel read) must be what the cache holds */
+        ok = !ssld_plan(w->S, idx[i / 2], &sm) && sm.vol == hd[1] && sm.v[i % 2].n == hd[0] && !memcmp(sm.v[i % 2].o, o, sizeof o);
+        ssld_free(&sm);
+        const size_t V = (size_t)hd[0] * hd[0] * hd[0];
+        w->hct[i] = ok ? malloc(V) : nullptr;
+        ok = ok && fread(w->hct[i], 1, V, f) == V;
+        w->hn[i] = hd[0], w->hvol[i] = hd[1];
+        if (ok) w->nh = i + 1;
+    }
+    fclose(f);
+    if (!ok) { for (int i = 0; i < 2 * nd; i++) free(w->hct[i]), w->hct[i] = nullptr; w->nh = 0; }
+    return ok ? 0 : -1;
+}
+static void held_save(const sslw *w, const char *path, const uint64_t *idx)
+{
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { perror(tmp); return; }
+    fwrite("sslw-held 1\n", 1, 12, f);
+    fwrite(&w->nh, 4, 1, f);
+    int bad = 0;
+    for (int i = 0; i < w->nh; i++) {
+        ssld_sample sm = {};
+        bad |= ssld_plan(w->S, idx[i / 2], &sm) != 0;
+        const int hd[2] = {w->hn[i], w->hvol[i]};
+        fwrite(hd, 4, 2, f), fwrite(sm.v[i % 2].o, 8, 3, f);
+        ssld_free(&sm);
+        fwrite(w->hct[i], 1, (size_t)hd[0] * hd[0] * hd[0], f);
+    }
+    if (fclose(f) || bad) { fprintf(stderr, "sslw: %s not written\n", tmp); remove(tmp); return; }
+    if (rename(tmp, path)) perror(path);
+}
+static void held_open(sslw *w, const char *cache)
+{
+    /* draws far from the trainer's (2^62 + k), standard ones only (their globals are what DINO sees): the first `draws` that plan */
+    const uint64_t base = (uint64_t)1 << 62;
+    uint64_t *idx = calloc((size_t)w->draws, 8);
+    int nd = 0;
+    for (uint64_t k = 0; nd < w->draws && k < (uint64_t)8 * w->draws; k++) {
+        ssld_sample sm = {};
+        if (!ssld_plan(w->S, base + k, &sm) && sm.ng >= 2 && sm.v[0].n <= 256 && sm.v[1].n <= 256) idx[nd++] = base + k;
+        ssld_free(&sm);
+    }
+    w->hct = calloc((size_t)2 * nd + 1, sizeof *w->hct), w->hn = calloc((size_t)2 * nd + 1, sizeof *w->hn), w->hvol = calloc((size_t)2 * nd + 1, sizeof *w->hvol);
+    w->hcls = calloc((size_t)2 * nd + 1, sizeof *w->hcls), w->hgrp = calloc((size_t)2 * nd + 1, sizeof *w->hgrp);
+    const double t0 = now();
+    const int cached = !held_load(w, cache, idx, nd);
+    for (int d = 0; !cached && d < nd; d++) {
+        ssld_sample sm = {};
+        if (ssld_draw(w->S, idx[d], &sm) || !sm.v[0].tch || !sm.v[1].tch) { ssld_free(&sm); continue; }   /* unreadable: its pair is left out */
+        for (int a = 0; a < 2; a++) {
+            const size_t V = (size_t)sm.v[a].n * sm.v[a].n * sm.v[a].n;
+            w->hct[w->nh] = malloc(V);
+            memcpy(w->hct[w->nh], sm.v[a].tch, V);
+            w->hn[w->nh] = sm.v[a].n, w->hvol[w->nh] = sm.vol;
+            w->nh++;
+        }
+        ssld_free(&sm);
+    }
+    if (!cached && cache && w->nh == 2 * nd) held_save(w, cache, idx);
+    /* scroll classes and draw groups */
+    char (*names)[256] = calloc((size_t)w->nh + 1, 256);
+    for (int i = 0; i < w->nh; i++) {
+        char sc[256];
+        scroll_of(ssld_vol(w->S, w->hvol[i], nullptr, nullptr, nullptr, nullptr, nullptr), sc, sizeof sc);
+        int k = 0;
+        while (k < w->ncls && strcmp(names[k], sc)) k++;
+        if (k == w->ncls) snprintf(names[w->ncls++], 256, "%s", sc);
+        w->hcls[i] = k, w->hgrp[i] = i / 2;
+    }
+    free(names);
+    fprintf(stderr, "sslw: %d held global crops from %d draws of %d scrolls (%s, %.1f s)\n", w->nh, w->nh / 2, w->ncls, cached ? "cache" : "read", now() - t0);
+    free(idx);
+}
+
+/* ---------------- open / close ---------------- */
+static void prec(sslw *, int step);
+static const char *const QKEYS[][3] = {   /* kind q: key, unit, what */
+    {"q.erank_global", "1", "RankMe of the teacher's global-head unit embeddings on the held set"},
+    {"q.erank_global_max", "1", "min(n, d) of q.erank_global"},
+    {"q.erank_dense", "1", "RankMe of the teacher's dense-head unit embeddings of fixed d_3 cells of the held set"},
+    {"q.erank_dense_max", "1", "min(n, d) of q.erank_dense"},
+    {"q.erank_bb", "1", "RankMe of the teacher's pooled bottleneck (192-d) on the held set: the backbone before any head"},
+    {"q.erank_bb_max", "1", "min(n, d) of q.erank_bb"},
+    {"q.scroll_id_acc", "1", "scroll identity from the pooled bottleneck, nearest class mean, leave-one-draw-out accuracy"},
+    {"q.scroll_id_chance", "1", "the largest scroll's share of the held set"},
+    {"q.scroll_id_se", "1", "binomial SE of q.scroll_id_acc over the held draws"},
+};
+static const char *const PKEYS[][3] = {   /* kind probe */
+    {"q.ink_auc", "1", "Paris4 ink, frozen inference-EMA features, arm all, 78 keV test boxes: AUC over all pairs"},
+    {"q.ink_auc_se", "1", "box-jackknife SE of q.ink_auc"},
+    {"q.ink_aucw", "1", "the same within a box (pairs of one box)"},
+    {"q.ink_aucw_se", "1", "box-jackknife SE of q.ink_aucw"},
+    {"q.x137_auc", "1", "the same probe, no refit, on the test boxes carried to the 137 keV crop scan"},
+    {"q.x137_auc_se", "1", "box-jackknife SE of q.x137_auc"},
+    {"q.drop", "1", "q.ink_auc - q.x137_auc: the transfer drop"},
+    {"q.drop_se", "1", "paired box-jackknife SE of q.drop"},
+    {"q.edge_auc", "1", "position leak (SSL.md 2): outer half of the scored cube from the features, within-box AUC, chance 0.5"},
+    {"q.edge_auc_se", "1", "box-jackknife SE of q.edge_auc"},
+    {"q.watch_s", "s", "seconds the probe record took"},
+};
+sslw *sslw_open(int every, int draws, const char *spec, int w_sd, gnet *g, ssl *s, ssld_src *S, mon *m, int step0)
+{
+    if (every <= 0) return nullptr;
+    sslw *w = calloc(1, sizeof *w);
+    w->every = every, w->draws = draws > 0 ? draws : 64, w->w_sd = w_sd, w->g = g, w->s = s, w->S = S, w->m = m;
+    w->last_probe = -1, w->last_step = -1, w->last_q = -1, w->pstep = -1;
+    char cache[1024] = "";
+    if (spec) kv(spec, "held_cache", cache, sizeof cache);
+    if (w_sd) held_open(w, cache[0] ? cache : nullptr);
+    int side = 0;
+    for (int i = 0; i < w->nh; i++) side = w->hn[i] > side ? w->hn[i] : side;
+    /* the probe */
+    w->per_box = 1024, w->margin = 16;
+    if (spec) {
+        char ct[1024], tg[1024], bx[1024];
+        w->per_box = kvi(spec, "per_box", 1024), w->margin = kvi(spec, "margin", 16);
+        const uint64_t seed = (uint64_t)kvi(spec, "seed", 1);
+        if (kv(spec, "ct78", ct, sizeof ct) || kv(spec, "tg78", tg, sizeof tg) || kv(spec, "fit78", bx, sizeof bx) ||
+            pset_open(&w->fit, ct, tg, bx, kvi(spec, "tvoid78", 1), w->per_box, w->margin, seed) || kv(spec, "test78", bx, sizeof bx) ||
+            pset_open(&w->test, ct, tg, bx, kvi(spec, "tvoid78", 1), w->per_box, w->margin, seed)) {
+            fprintf(stderr, "sslw: the probe spec %s is incomplete or unreadable\n", spec);
+            sslw_close(w);
+            return nullptr;
+        }
+        if (!kv(spec, "ct137", ct, sizeof ct) && !kv(spec, "tg137", tg, sizeof tg) && !kv(spec, "test137", bx, sizeof bx) &&
+            pset_open(&w->x137, ct, tg, bx, kvi(spec, "tvoid137", 1), w->per_box, w->margin, seed)) {
+            fprintf(stderr, "sslw: the 137 keV boxes of %s are unreadable\n", spec);
+            sslw_close(w);
+            return nullptr;
+        }
+        if (w->x137.nb && w->x137.nb != w->test.nb) fprintf(stderr, "sslw: %d test boxes at 78 keV, %d at 137 keV: the drop is not paired\n", w->test.nb, w->x137.nb);
+        w->probe = 1;
+        const int ps[3] = {w->fit.side, w->test.side, w->x137.side};
+        for (int k = 0; k < 3; k++) side = ps[k] > side ? ps[k] : side;
+    }
+    /* device and host buffers for the largest window: d_0 fp32 is the largest tap (32 channels a voxel) */
+    const int n3[3] = {side, side, side};
+    if (side) {
+        need(w, feat_bytes(2, n3), vol(n3));
+        w->prob = malloc(vol(n3) * REF_K);
+        for (int k = 0; k < NET_FEATS; k++) w->ftap[k] = w->probe ? malloc(feat_bytes(k, n3)) : nullptr;
+        w->htap3 = malloc(vol(n3) / 512 * 128 * 4);
+    }
+    w->nvol = ssld_nvol(S);
+    for (int k = 0; k < SSLW_NK; k++) w->ss[k] = calloc((size_t)w->nvol + 1, 8), w->sn[k] = calloc((size_t)w->nvol + 1, 8);
+    /* the stream's declarations */
+    if (m) {
+        const char *naq = !w_sd ? "no teacher with w_sd = 0" : nullptr, *nap = !w->probe ? "no probe spec (cfg watch)" : nullptr;
+        for (size_t i = 0; i < sizeof QKEYS / sizeof *QKEYS; i++) mon_def(m, "q", QKEYS[i][0], QKEYS[i][1], QKEYS[i][2], naq ? naq : i >= 6 && w->ncls < 2 ? "the held set has one scroll" : nullptr);
+        for (size_t i = 0; i < sizeof PKEYS / sizeof *PKEYS; i++)
+            mon_def(m, "probe", PKEYS[i][0], PKEYS[i][1], PKEYS[i][2], nap ? nap : i >= 4 && i < 8 && !w->x137.nb ? "no 137 keV boxes in the probe spec" : nullptr);
+    }
+    /* the baseline: the probe of the net as it starts (untrained, or the resumed one), written with the first records */
+    if (w->probe) { prec(w, step0); w->last_probe = step0; }
+    fprintf(stderr, "sslw: q every %d steps; probe %s (%d fit, %d test, %d 137 keV boxes of %d^3, %d voxels each)\n", every, w->probe ? "on" : "off", w->fit.nb,
+            w->test.nb, w->x137.nb, w->fit.side, w->per_box);
+    return w;
+}
+void sslw_close(sslw *w)
+{
+    if (!w) return;
+    for (int i = 0; i < w->nh; i++) free(w->hct[i]);
+    free(w->hct); free(w->hn); free(w->hvol); free(w->hcls); free(w->hgrp);
+    pset_close(&w->fit); pset_close(&w->test); pset_close(&w->x137);
+    if (w->dtap) GPU_CK(cudaFree(w->dtap));
+    if (w->dmk) GPU_CK(cudaFree(w->dmk));
+    free(w->htap); free(w->htap3); free(w->hmk); free(w->prob);
+    for (int k = 0; k < NET_FEATS; k++) free(w->ftap[k]);
+    for (int k = 0; k < SSLW_NK; k++) free(w->ss[k]), free(w->sn[k]);
+    free(w);
+}
+
+/* ---------------- the records ---------------- */
+/* kind q: RankMe of the teacher's global, dense and pooled-bottleneck features, and the scroll-ID probe, on the held set */
+static void qrec(sslw *w, int step)
+{
+    if (!w->g->dT || !w->nh) return;
+    const ssl_cfg *c = &w->s->c;
+    const int C5 = c->cg, C3 = c->cd, E = c->emb;
+    float *xg = malloc(sizeof(float) * (size_t)w->nh * C5), *xd = malloc(sizeof(float) * (size_t)w->nh * DENSE_PER_CROP * C3);
+    int nd = 0;
+    for (int i = 0; i < w->nh; i++) {
+        const int n[3] = {w->hn[i], w->hn[i], w->hn[i]};
+        int m5[3], m3[3];
+        grid(n, 5, m5), grid(n, 3, m3);
+        gteacher_fwd(w->g, w->hct[i], n, 3);
+        gnet_tap(w->g, 5, w->dtap);
+        gnet_tap_mask(w->g, 5, w->dmk);
+        gpu_down(w->htap, w->dtap, vol(m5) * C5 * 4);
+        gpu_down(w->hmk, w->dmk, vol(m5));
+        double acc[512] = {0};
+        int cnt = 0;
+        for (size_t v = 0; v < vol(m5); v++) {
+            if (w->hmk[v]) continue;
+            for (int k = 0; k < C5; k++) acc[k] += w->htap[v * C5 + k];
+            cnt++;
+        }
+        for (int k = 0; k < C5; k++) xg[(size_t)i * C5 + k] = cnt ? (float)(acc[k] / cnt) : 0.f;
+        gnet_tap(w->g, 3, w->dtap);
+        gnet_tap_mask(w->g, 3, w->dmk);
+        gpu_down(w->htap3, w->dtap, vol(m3) * C3 * 4);
+        gpu_down(w->hmk, w->dmk, vol(m3));
+        /* fixed cells at least 4 cells (32 voxels, SSLD_EDGE) from the faces, not masked */
+        uint64_t h = mix(0x5eedull + (uint64_t)i);
+        const int span = m3[0] - 8;
+        for (int j = 0, tries = 0; j < DENSE_PER_CROP && span > 0 && tries < 64 * DENSE_PER_CROP; tries++) {
+            const uint64_t q = mix(h += 0x9e3779b97f4a7c15ull);
+            const int z = 4 + (int)(q % (uint64_t)span), y = 4 + (int)(q / 1024 % (uint64_t)span), x = 4 + (int)(q / 1048576 % (uint64_t)span);
+            const size_t v = ((size_t)z * m3[1] + y) * m3[2] + x;
+            if (w->hmk[v]) continue;
+            memcpy(xd + (size_t)nd * C3, w->htap3 + v * C3, sizeof(float) * C3);
+            nd++, j++;
+        }
+    }
+    float *zg = malloc(sizeof(float) * (size_t)w->nh * E), *zd = malloc(sizeof(float) * (size_t)(nd ? nd : 1) * E);
+    ssl_embed(w->s, 0, 1, xg, w->nh, zg);
+    if (nd) ssl_embed(w->s, 1, 1, xd, nd, zd);
+    double ch, se;
+    const double acc = sslw_ncm(xg, w->nh, C5, w->hcls, w->hgrp, &ch, &se);
+    if (w->m) {
+        mon *m = w->m;
+        mon_put(m, "q", "q.erank_global", sslw_rankme(zg, w->nh, E)), mon_put(m, "q", "q.erank_global_max", w->nh < E ? w->nh : E);
+        mon_put(m, "q", "q.erank_dense", nd ? sslw_rankme(zd, nd, E) : NAN), mon_put(m, "q", "q.erank_dense_max", nd < E ? nd : E);
+        mon_put(m, "q", "q.erank_bb", sslw_rankme(xg, w->nh, C5)), mon_put(m, "q", "q.erank_bb_max", w->nh < C5 ? w->nh : C5);
+        if (!mon_na(m, "q.scroll_id_acc")) mon_put(m, "q", "q.scroll_id_acc", acc), mon_put(m, "q", "q.scroll_id_chance", ch), mon_put(m, "q", "q.scroll_id_se", se);
+        mon_row(m, "q", step);
+    }
+    free(xg); free(xd); free(zg); free(zd);
+}
+/* kind probe: fit on the fit boxes (ink and edge), score the 78 keV test boxes and, without refit, the 137 keV ones */
+static void prec(sslw *w, int step)
+{
+    const double t0 = now();
+    pset_rows(w, &w->fit, w->per_box);
+    pset_rows(w, &w->test, w->per_box);
+    if (w->x137.nb) pset_rows(w, &w->x137, w->per_box);
+    const int th = ultra_threads() < 8 ? ultra_threads() : 8;
+    double *l78 = calloc((size_t)w->test.nb + 1, 8), *l137 = calloc((size_t)w->x137.nb + 1, 8);
+    probe_test T[2] = {{w->test.X, w->test.t, w->test.blk, w->test.N, w->test.nb, {0}, l78}, {w->x137.X, w->x137.t, w->x137.blk, w->x137.N, w->x137.nb, {0}, l137}};
+    probe_quick(w->fit.X, w->fit.t, w->fit.N, PROBE_ALL, th, T, w->x137.nb ? 2 : 1);
+    probe_test E = {w->test.X, w->test.e, w->test.blk, w->test.N, w->test.nb, {0}, nullptr};
+    probe_quick(w->fit.X, w->fit.e, w->fit.N, PROBE_ALL, th, &E, 1);
+    double drop = NAN, dse = NAN;
+    if (w->x137.nb) {
+        drop = T[0].out[0] - T[1].out[0];
+        if (w->x137.nb == w->test.nb && w->test.nb > 1) {   /* paired delete-one-box jackknife of the difference */
+            const int G = w->test.nb;
+            double mu = 0, s = 0;
+            for (int g = 0; g < G; g++) mu += (l78[g] - l137[g]) / G;
+            for (int g = 0; g < G; g++) s += (l78[g] - l137[g] - mu) * (l78[g] - l137[g] - mu);
+            dse = sqrt((G - 1.0) / G * s);
+        }
+    }
+    free(l78); free(l137);
+    w->t_probe = now() - t0;
+    double *o = w->pv;
+    o[0] = T[0].out[0], o[1] = T[0].out[1], o[2] = T[0].out[2], o[3] = T[0].out[3], o[4] = T[1].out[0], o[5] = T[1].out[1], o[6] = drop, o[7] = dse;
+    o[8] = E.out[2], o[9] = E.out[3], o[10] = w->t_probe;
+    w->pstep = step;
+    fprintf(stderr, "sslw: step %d: ink AUC %.4f +- %.4f, 137 keV %.4f +- %.4f, drop %.4f +- %.4f, edge %.4f +- %.4f (%.1f s)\n", step, o[0], o[1], o[4], o[5], o[6],
+            o[7], o[8], o[9], o[10]);
+}
+/* the probe record of the last prec */
+static void pemit(sslw *w)
+{
+    const double *o = w->pv;
+    if (w->m && w->pstep >= 0) {
+        mon *m = w->m;
+        mon_put(m, "probe", "q.ink_auc", o[0]), mon_put(m, "probe", "q.ink_auc_se", o[1]);
+        mon_put(m, "probe", "q.ink_aucw", o[2]), mon_put(m, "probe", "q.ink_aucw_se", o[3]);
+        if (w->x137.nb) {
+            mon_put(m, "probe", "q.x137_auc", o[4]), mon_put(m, "probe", "q.x137_auc_se", o[5]);
+            mon_put(m, "probe", "q.drop", o[6]), mon_put(m, "probe", "q.drop_se", o[7]);
+        }
+        mon_put(m, "probe", "q.edge_auc", o[8]), mon_put(m, "probe", "q.edge_auc_se", o[9]);
+        mon_put(m, "probe", "q.watch_s", o[10]);
+        mon_row(m, "probe", w->pstep);
+    }
+    w->pstep = -1;
+}
+/* kind src: the interval's sources (arrays), then the sums restart */
+static void srec(sslw *w, int step)
+{
+    int n = 0;
+    for (int v = 0; v < w->nvol; v++) {
+        int any = 0;
+        for (int k = 0; k < SSLW_NK; k++) any |= w->sn[k][v] > 0;
+        n += any;
+    }
+    if (n && w->m) {
+        char (*nm)[128] = calloc((size_t)n, 128);
+        const char **names = calloc((size_t)n, sizeof *names);
+        double *val = calloc((size_t)n, 8);
+        int *ix = calloc((size_t)n, sizeof *ix), j = 0;
+        for (int v = 0; v < w->nvol; v++) {
+            int any = 0;
+            for (int k = 0; k < SSLW_NK; k++) any |= w->sn[k][v] > 0;
+            if (!any) continue;
+            source_of(ssld_vol(w->S, v, nullptr, nullptr, nullptr, nullptr, nullptr), nm[j], 128);
+            names[j] = nm[j], ix[j++] = v;
+        }
+        static const char *const F[SSLW_NK] = {"dino", "koleo", "ibot", "mgm"}, *const FN[SSLW_NK] = {"n_dino", "n_koleo", "n_ibot", "n_mgm"};
+        mon_arr_begin(w->m, "src", names, n);
+        for (int k = 0; k < SSLW_NK; k++) {
+            for (int i = 0; i < n; i++) val[i] = w->sn[k][ix[i]] > 0 ? w->ss[k][ix[i]] / w->sn[k][ix[i]] : 0;
+            mon_arr(w->m, "src", F[k], val, n);
+            for (int i = 0; i < n; i++) val[i] = w->sn[k][ix[i]];
+            mon_arr(w->m, "src", FN[k], val, n);
+        }
+        mon_row(w->m, "src", step);
+        free(nm); free(names); free(val); free(ix);
+    }
+    for (int k = 0; k < SSLW_NK; k++) memset(w->ss[k], 0, sizeof(double) * (size_t)w->nvol), memset(w->sn[k], 0, sizeof(double) * (size_t)w->nvol);
+}
+void sslw_add(sslw *w, int kind, int vol, double sum, double n)
+{
+    if (!w || kind < 0 || kind >= SSLW_NK || vol < 0 || vol >= w->nvol || !(n > 0)) return;
+    w->ss[kind][vol] += sum, w->sn[kind][vol] += n;
+}
+void sslw_monitor(sslw *w, int step)
+{
+    if (!w) return;
+    const double t0 = now();
+    double t_step = NAN;   /* the steps' time since the last call ended */
+    if (w->last_step >= 0 && step > w->last_step) t_step = (t0 - w->last_wall) / (double)(step - w->last_step);
+    srec(w, step);
+    const int due = w->last_q < 0 || step / w->every != w->last_q / w->every;
+    if (due) { qrec(w, step); w->last_q = step; }
+    if (w->probe) {
+        if (!w->N && fp_isfinite(t_step) && t_step > 0) {   /* N from the first probe's cost and the steps' time */
+            const double k = ceil(w->t_probe / (WALL_SHARE * t_step * w->every));
+            w->N = w->every * (int)(k < 1 ? 1 : k);
+            fprintf(stderr, "sslw: the probe costs %.1f s, a step %.2f s: probe every %d steps\n", w->t_probe, t_step, w->N);
+        }
+        pemit(w);   /* the baseline of sslw_open, if not written yet */
+        if (w->last_probe < 0 || (w->N && step - w->last_probe >= w->N)) { prec(w, step); w->last_probe = step; pemit(w); }
+    }
+    w->last_step = step;
+    w->last_wall = now();
+}
+
+/* ---------------- tests ---------------- */
+/* RankMe: an isotropic Gaussian sample has a rank near its dimension, a rank-r one near r, a constant one 1 */
+static double gauss(uint64_t *s)
+{
+    const uint64_t q = mix((*s)++), r = mix(q);
+    const double u1 = ((q >> 11) + 0.5) / 9007199254740992.0, u2 = (r >> 11) / 9007199254740992.0;
+    return sqrt(-2 * log(u1)) * cos(6.283185307179586 * u2);
+}
+static int test_rankme(void)
+{
+    enum { N = 512, D = 64 };
+    float *z = malloc(sizeof(float) * N * D);
+    uint64_t s = 3;
+    const int ranks[3] = {D, 8, 1};
+    double got[3];
+    for (int k = 0; k < 3; k++) {
+        for (int i = 0; i < N; i++)
+            for (int b = 0; b < D; b++) z[(size_t)i * D + b] = b < ranks[k] ? (float)(k == 2 ? 1.0 : gauss(&s)) : 0.f;
+        got[k] = sslw_rankme(z, N, D);
+    }
+    const double small = sslw_rankme(z, 16, D);   /* n < d: the Gram matrix of the rows */
+    printf("  RankMe: isotropic %d-d %.2f, rank 8 %.2f, constant %.2f, constant (n 16 < d) %.2f\n", D, got[0], got[1], got[2], small);
+    free(z);
+    return !(got[0] > 0.8 * D && got[0] <= D) || !(got[1] > 6 && got[1] < 8.5) || !(got[2] < 1.01) || !(small < 1.01);
+}
+ULTRA_TEST(rankme);
+
+/* the scroll-ID probe: classes with shifted means are found (accuracy well above chance), classes of one distribution are not
+   (accuracy at chance within a few SE); a pair of rows of one group leaves together, so a duplicated row cannot give itself away */
+static int test_ncm(void)
+{
+    enum { G = 60, N = 2 * G, D = 16 };
+    float *x = malloc(sizeof(float) * N * D);
+    int cls[N], grp[N];
+    uint64_t s = 9;
+    double acc[2], ch[2], se[2];
+    for (int k = 0; k < 2; k++) {
+        for (int g = 0; g < G; g++)
+            for (int a = 0; a < 2; a++) {
+                const int i = 2 * g + a;
+                cls[i] = g % 3, grp[i] = g;
+                for (int j = 0; j < D; j++) x[(size_t)i * D + j] = (float)(gauss(&s) + (k == 0 && j == cls[i] ? 2.0 : 0.0));
+                if (a) memcpy(x + (size_t)i * D, x + (size_t)(i - 1) * D, sizeof(float) * D);   /* the second crop a copy of the first */
+            }
+        acc[k] = sslw_ncm(x, N, D, cls, grp, &ch[k], &se[k]);
+    }
+    printf("  nearest class mean, 3 classes, %d draws: separable %.3f (chance %.3f, se %.3f), one distribution %.3f (se %.3f)\n", G, acc[0], ch[0], se[0], acc[1], se[1]);
+    free(x);
+    return !(acc[0] > ch[0] + 5 * se[0]) || !(fabs(acc[1] - ch[1]) < 4 * se[1] + 0.05) || !fp_isfinite(se[1]);
+}
+ULTRA_TEST(ncm);
+
+/* source names: scroll and scan id, lower case, key characters only */
+static int test_srcname(void)
+{
+    char a[128], b[128];
+    source_of("/vesuvius/nas/volcomp/PHerc0841/volumes/20250821151531-9.366um-1.2m-113keV-masked.zarr", a, sizeof a);
+    source_of("/vesuvius/ufsm/v2/ct/PHercParis4/20260411134726-2.400um-0.2m-78keV-masked.zarr", b, sizeof b);
+    printf("  %s, %s\n", a, b);
+    return strcmp(a, "pherc0841.20250821151531") || strcmp(b, "phercparis4.20260411134726");
+}
+ULTRA_TEST(srcname);

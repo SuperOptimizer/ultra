@@ -1,0 +1,48 @@
+#pragma once
+/* Learning-quality metrics of the self-distillation run (docs/SSL.md 6; the stream is mon.h, the checks `ultra health`):
+     kind "q", every `every` steps, on a fixed held set of draws (the teacher's forward of their two global crops):
+       q.erank_global, q.erank_dense, q.erank_bb: RankMe (exp of the entropy of the normalised singular values, Garrido et al. 2023)
+         of the teacher head's unit embeddings of the global tokens and of fixed d_3 cells, and of the pooled bottleneck itself (the
+         backbone before any head); q.erank_*_max = min(n, d), what each can reach;
+       q.scroll_id_acc, q.scroll_id_chance, q.scroll_id_se: a scroll-identity shortcut probe on the pooled bottleneck: nearest class
+         mean on standardised features, leave-one-draw-out (both crops of a draw out together); chance = the largest class's share;
+         SE binomial over the draws;
+     kind "probe", at sslw_open (the baseline: the net as the run starts, step0; written with the first monitor row) and then every N steps (N the smallest multiple of `every` that keeps it at or below 5 % of
+       wall time, from the measured costs): the inference EMA's frozen features on fixed Paris4 boxes, arm "all" of `ultra probe`
+       (probe.h) fit on the fit boxes:
+       q.ink_auc, q.ink_auc_se, q.ink_aucw, q.ink_aucw_se: the 78 keV test boxes, AUC over all pairs and within a box, box jackknife;
+       q.x137_auc, q.x137_auc_se, q.drop, q.drop_se: the same probe without refit on the test boxes carried to the 137 keV crop scan;
+         drop = ink_auc - x137_auc with the paired box jackknife;
+       q.edge_auc, q.edge_auc_se: the position-leak probe of SSL.md 2: target 1 in the outer half (by volume) of each box's scored
+         cube, within-box AUC (chance 0.5), box jackknife;
+       q.watch_s: seconds this call took;
+     kind "src", every monitor row: per source volume of the interval's draws (arrays, names = scroll/scan id): dino, koleo, ibot,
+       mgm (means of the per-token / per-voxel losses, ssl_tok_losses / ssl_mgm_id_sums) and their counts n_dino, n_koleo, n_ibot,
+       n_mgm. */
+#include "cfg.h"
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct sslw sslw;
+struct gnet;
+struct ssl;
+struct ssld_src;
+struct mon;
+/* every: steps between "q" records (0: off, nullptr returned); draws: held draws (2 global crops each); spec: the probe's file
+   (nullptr: no probe), lines "key value": ct78 ARRAY, tg78 ARRAY, fit78 BOXES, test78 BOXES, tvoid78 T, and optionally ct137, tg137,
+   test137 (ultra xmap of test78, same order), tvoid137; per_box (1024), margin (16), seed (1); held_cache FILE (the held set's
+   voxels, checked against the draws' plans and rewritten when stale). BOXES: an ultra probe --write-boxes / --write-fit-boxes file.
+   w_sd: the run has a teacher (q.erank_* and the scroll-ID probe need it). Declares its metrics on m (mon_def), so call it before
+   the run's first record; and before the trainer measures its arena budget (device buffers). nullptr on error (message) */
+sslw *sslw_open(int every, int draws, const char *spec, int w_sd, struct gnet *, struct ssl *, struct ssld_src *, struct mon *, int step0);
+void sslw_close(sslw *);
+/* the records due at monitor step `step`; between the trainer's steps (no forward held) */
+void sslw_monitor(sslw *, int step);
+/* losses of the step, per source volume (ssld_sample.vol): kind 0 DINO, 1 KoLeo, 2 iBOT, 3 MGM; sum of the losses and their count */
+enum { SSLW_DINO, SSLW_KOLEO, SSLW_IBOT, SSLW_MGM, SSLW_NK };
+void sslw_add(sslw *, int kind, int vol, double sum, double n);
+/* RankMe of n rows of dimension d (row-major) */
+double sslw_rankme(const float *z, int n, int d);
+/* nearest-class-mean accuracy, leave-one-group-out: n rows x [d], class cls[i], group grp[i] (rows of one group leave together);
+   *chance = the largest class's share; *se = binomial SE over the groups. NaN with fewer than 2 classes */
+double sslw_ncm(const float *x, int n, int d, const int *cls, const int *grp, double *chance, double *se);

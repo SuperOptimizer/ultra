@@ -35,6 +35,7 @@
    through the existing class-set loss), then copies the masters into the EMA (the 0.999 EMA lags a short run) and adds the arm
    p_ink, the net's own output, to every table; --save-ckpt keeps the tuned net (for --ckpt of a later --load run). */
 #include "feat.h"
+#include "probe.h"
 #include "ref.h"
 #include "zarr.h"
 #include "fill.h"
@@ -48,7 +49,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { NC = 2 + 192 + 128 + 32, NBIN = 4096, MAXH = 4, MAXR = 32, CEN = 16 /* half side of the occlusion curve's centre cube */, SHELL = 16 };
+enum { NC = PROBE_NC, NBIN = 4096, MAXH = 4, MAXR = 32, CEN = 16 /* half side of the occlusion curve's centre cube */, SHELL = 16 };
 typedef struct { const char *name; int c0, c1; } arm_t;
 static const arm_t ARM[] = {{"prior", 0, 0}, {"ct", 0, 1}, {"ct+mean5", 0, 2}, {"bottleneck", 2, 194}, {"d3", 194, 322}, {"d0", 322, 354}, {"all", 2, 354}, {"p_ink", 0, 0}};
 enum { NARM = 7, A_NET = 3, A_PINK = 7, NA = 8 };
@@ -283,6 +284,29 @@ static double score(const probe *P, int a, const float *x)
     for (int j = ARM[a].c0; j < ARM[a].c1; j++) s += P->w[a][j] * (double)x[j];
     return s;
 }
+int probe_quick(const float *Xf, const float *tf, size_t Nf, int a, int threads, probe_test *T, int nt)
+{
+    for (int k = 0; k < nt; k++) for (int m = 0; m < 6; m++) T[k].out[m] = NAN;
+    if (a < 0 || a >= NARM || !Nf) return -1;
+    probe *P = calloc(1, sizeof *P);
+    fit_arm(Xf, tf, Nf, a, P, threads, nullptr);
+    for (int k = 0; k < nt; k++) {
+        const int G = T[k].G;
+        if (G < 1 || !T[k].N) continue;
+        mblk *b = calloc((size_t)G, sizeof *b);
+        for (size_t i = 0; i < T[k].N; i++)
+            if (T[k].blk[i] >= 0 && T[k].blk[i] < G) m_add(&b[T[k].blk[i]], score(P, a, T[k].X + i * NC), T[k].t[i]);
+        mres r;
+        double se[NMET], *loo = malloc(sizeof(double) * NMET * (size_t)G);
+        m_jack(b, G, &r, se, loo);
+        double *o = T[k].out;
+        o[0] = r.auc, o[1] = se[M_AUC], o[2] = r.aucw, o[3] = se[M_AUCW], o[4] = r.ce, o[5] = se[M_CE];
+        if (T[k].loo) memcpy(T[k].loo, loo + (size_t)M_AUC * G, sizeof(double) * (size_t)G);
+        free(loo); free(b);
+    }
+    free(P);
+    return 0;
+}
 static int probe_save(const probe *P, const char *path, const char *note)
 {
     FILE *f = fopen(path, "w");
@@ -381,18 +405,22 @@ static void forward(pctx *c, const uint8_t *ct)
     net_feat(c->m, ct, n, c->q);
     if (c->pink) net_infer(c->m, ct, n, c->prob);
 }
-static void row(const pctx *c, const uint8_t *ct, pt p, float *X)
+void probe_row(const uint8_t *ct, int w, const float *const f[NET_FEATS], int z0, int y0, int x0, float *X)
 {
-    const int w = c->win, n[3] = {w, w, w};
-    X[0] = ct[((size_t)p.z * w + p.y) * w + p.x] / 255.f;
+    const int n[3] = {w, w, w};
+    X[0] = ct[((size_t)z0 * w + y0) * w + x0] / 255.f;
     int s = 0, k = 0;
-    for (int z = p.z - 2; z <= p.z + 2; z++)
-        for (int y = p.y - 2; y <= p.y + 2; y++)
-            for (int x = p.x - 2; x <= p.x + 2; x++)
+    for (int z = z0 - 2; z <= z0 + 2; z++)
+        for (int y = y0 - 2; y <= y0 + 2; y++)
+            for (int x = x0 - 2; x <= x0 + 2; x++)
                 if (z >= 0 && y >= 0 && x >= 0 && z < w && y < w && x < w) s += ct[((size_t)z * w + y) * w + x], k++;
     X[1] = (float)s / (255.f * (float)k);
-    if (c->m) for (int f = 0; f < NET_FEATS; f++) feat_at(c->q[f], f, n, p.z, p.y, p.x, X + FCOL[f]);
+    if (f) for (int i = 0; i < NET_FEATS; i++) feat_at(f[i], i, n, z0, y0, x0, X + FCOL[i]);
     else memset(X + 2, 0, (NC - 2) * sizeof *X);
+}
+static void row(const pctx *c, const uint8_t *ct, pt p, float *X)
+{
+    probe_row(ct, c->win, c->m ? (const float *const *)c->q : nullptr, p.z, p.y, p.x, X);
 }
 /* the logit of the net's own p_ink at p (the probability byte b as (b + 0.5) / 256) */
 static double pink(const pctx *c, pt p)
@@ -450,7 +478,7 @@ static uint64_t box_seed(const pctx *c, const int64_t lo[3]) { return mix(mix(mi
 
 /* ---------------- the run ---------------- */
 typedef struct {
-    const char *ct, *target, *ckpt, *load, *save, *out, *boxes, *wboxes, *save_ckpt;
+    const char *ct, *target, *ckpt, *load, *save, *out, *boxes, *wboxes, *wfboxes, *save_ckpt;
     int gpu, raw, win, margin, S, tenc, tvoid, nfit, ntest, nh, holes[MAXH], nocc, finetune, threads, quiet;
     double live;
     uint64_t seed, net_seed;
@@ -553,6 +581,8 @@ static int probe_run(prun *o)
             finetune(&c, o, fct, ftg, ncache);
         }
         double st1 = 0;
+        FILE *wf = o->wfboxes ? fopen(o->wfboxes, "w") : nullptr;
+        if (wf) fprintf(wf, "# fit boxes of ultra probe: origin z y x in voxels of %s, side %d\n", o->ct, w);
         for (size_t i = 0; i < nc && o->nfit_got < o->nfit; i++) {
             if (box_peek(&c, cand[i].lo) < o->live) continue;
             const double lv = box_load(&c, cand[i].lo, ct, tg);
@@ -570,10 +600,12 @@ static int probe_run(prun *o)
             zerot += s == 0;
             N += (size_t)k;
             o->nfit_got++;
+            if (wf) fprintf(wf, "%lld %lld %lld\n", (long long)cand[i].lo[0], (long long)cand[i].lo[1], (long long)cand[i].lo[2]);
             if (!o->quiet) printf("probe: fit box %d at z %lld y %lld x %lld: %.2f live, %d voxels, mean target %.4f (%.0f s)\n", o->nfit_got, (long long)cand[i].lo[0],
                                   (long long)cand[i].lo[1], (long long)cand[i].lo[2], lv, k, k ? s / k : 0, now() - t0), fflush(stdout);
         }
         free(cand);
+        if (wf) fclose(wf);
         for (int i = 0; i < ncache; i++) free(fct[i]), free(ftg[i]);
         free(fct); free(ftg);
         if (bad || N < 16) { fprintf(stderr, "probe: %s\n", bad ? "read error in a fit box" : "fewer than 16 fit voxels: nothing to fit (check --test-z, --live)"); return 1; }
@@ -873,6 +905,7 @@ static int cmd_probe(int argc, char **argv)
         else if (!strcmp(k, "--out")) o->out = v;
         else if (!strcmp(k, "--boxes")) o->boxes = v;
         else if (!strcmp(k, "--write-boxes")) o->wboxes = v;
+        else if (!strcmp(k, "--write-fit-boxes")) o->wfboxes = v;
         else if (!strcmp(k, "--occl")) o->nocc = atoi(v);
         else if (!strcmp(k, "--finetune")) o->finetune = atoi(v);
         else if (!strcmp(k, "--test-z")) { if (sscanf(v, "%lld,%lld", &r[0], &r[1]) != 2) goto usage; o->zt[0] = r[0], o->zt[1] = r[1]; }
@@ -891,7 +924,7 @@ static int cmd_probe(int argc, char **argv)
 usage:
     fprintf(stderr, "usage: ultra probe --ct ARRAY --target ARRAY|@edge --test-z Z0,Z1 [--ckpt CKPT | --seed S | --raw 1] [--gpu G]\n"
                     "         [--win 256] [--margin 32] [--per-box 4096] [--nfit 64] [--ntest 64] [--live 0.5] [--tenc 0|1] [--tvoid T] [--box-seed 1] [--threads T]\n"
-                    "         [--region z0,z1,y0,y1,x0,x1 (test boxes)] [--fit-region ... (fit boxes)] [--boxes FILE (test box origins)] [--write-boxes FILE]\n"
+                    "         [--region z0,z1,y0,y1,x0,x1 (test boxes)] [--fit-region ... (fit boxes)] [--boxes FILE (test box origins)] [--write-boxes FILE] [--write-fit-boxes FILE]\n"
                     "         [--holes 64,128] [--occl N] [--finetune STEPS [--save-ckpt CKPT]] [--save PROBE] [--load PROBE (no fit)] [--out TSV]\n"
                     "       ultra probe --compare A.tsv:arm[:variant] B.tsv:arm[:variant]\n"
                     "  coordinates are voxels of the arrays given (z, y, x); src/probe.c's header has the definitions\n");
@@ -1103,3 +1136,28 @@ static int test_probe(void)
     return bad;
 }
 ULTRA_TEST(probe);
+
+/* probe_quick against the same fit scored by hand: arm ct on rows whose target rises with column 0, two test sets, the second the
+   first with column 0 negated (AUC 1 - a), paired delete-one values returned */
+static int test_probe_quick(void)
+{
+    enum { NF = 4000, NT = 2000, G = 20 };
+    float *Xf = calloc((size_t)NF * NC, 4), *tf = malloc(NF * 4), *Xt = calloc((size_t)NT * NC, 4), *Xn = calloc((size_t)NT * NC, 4), *tt = malloc(NT * 4);
+    int *blk = malloc(NT * sizeof *blk);
+    uint64_t s = 5;
+    for (int i = 0; i < NF + NT; i++) {
+        const double x = gauss(&s), p = sigm(1.5 * x);
+        const float t = (float)((rng(&s) >> 11) / 9007199254740992.0 < p);
+        if (i < NF) Xf[(size_t)i * NC] = (float)x, tf[i] = t;
+        else { const int j = i - NF; Xt[(size_t)j * NC] = (float)x, Xn[(size_t)j * NC] = (float)-x, tt[j] = t, blk[j] = j % G; }
+    }
+    double l0[G], l1[G];
+    probe_test T[2] = {{Xt, tt, blk, NT, G, {0}, l0}, {Xn, tt, blk, NT, G, {0}, l1}};
+    const int r = probe_quick(Xf, tf, NF, PROBE_CT, 2, T, 2);
+    printf("  probe_quick: AUC %.4f +- %.4f, negated %.4f +- %.4f, within-box %.4f\n", T[0].out[0], T[0].out[1], T[1].out[0], T[1].out[1], T[0].out[2]);
+    int bad = r || !(T[0].out[0] > 0.75) || !fp_le(fabs(T[0].out[0] + T[1].out[0] - 1), 1e-3) || !(T[0].out[1] > 0 && T[0].out[1] < 0.05);
+    for (int g = 0; g < G; g++) bad |= !fp_le(fabs(l0[g] + l1[g] - 1), 1e-3);
+    free(Xf); free(tf); free(Xt); free(Xn); free(tt); free(blk);
+    return bad;
+}
+ULTRA_TEST(probe_quick);
