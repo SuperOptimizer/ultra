@@ -312,8 +312,39 @@ voxels, from distance-transform ties), `sgeoloss` (numerical gradient), `gsgeo` 
 19 -> 32, the hook).
 
 **Memory.** Training arena (`gnet_bytes`, GiB) at K = 32: 256^3 4.25, 512^3 31.99 (K = 19: 3.43 / 25.49). On top: targets and weights,
-48 B per voxel (0.81 GB at 256^3, 6.4 GB at 512^3), and the device work of `sgeo_targets` (`sgeo_bytes`, BENCH_BYTES). At 512^3
+48 B per voxel (0.81 GB at 256^3, 6.4 GB at 512^3), and the device work of `sgeo_targets` (`sgeo_bytes`: 83 B per voxel, measured 0.93 GB at 224^3 and 1.39 GB at 256^3; 11.1 GB at 512^3 by
+the same formula). Time per view (`gsgeobench`, PRO 6000 MIG 1g.24gb): 158 ms at 224^3, 235 ms at 256^3, after moving the per-voxel
+face, distance and cell-pitch kernels to fp32 (FP64 runs at 1/64 rate on these cards; 512 / 772 ms before). `SGEO_PROF=1` prints the
+per-stage times. At 512^3
 K = 32 needs the PRO 6000; desk runs use 256^3 arenas.
 
 **Open.** Loader wiring: `sgeo_look` per view needs the scan's blur (not stored in `svol` today), sigma_c (the corpus maximum), air and
 papyrus levels after equalisation (`svol.lev`); `ssl_data` is ssl-b-2's.
+
+# Relative position (B)
+
+Status: design approved 2026-12-02; head, pools and tests built (`src/ssl_rel.{h,c,cu}`, `ssl_rel_test.c`); off in real runs until
+the DINO collapse is fixed; not yet wired into the trainer.
+
+**What.** Two crops of one arena (one forward), each pooled to a token over its interior cells of the bottleneck tap. A head on
+[x_A, x_B] (2 cg -> 256 -> 256 -> 4, gelu, host fp32, Adam) predicts the offset of B's centre from A's (in units of the box side) and
+log2(1 + sheets crossed on the segment between the centres). Sheets crossed = sign changes of the row-29 SDF target along the segment,
+halved (`srel_crossings`); a segment through no-data scores the offset only. Each term is normalised by the EMA of its target variance
+(reads 1 - R^2, as the geometry rows). The token gradient is spread evenly over the pooled cells and added to the global tap's gradient
+under balancer slot `SSL_REL` = 8.
+
+**Against trivial cues.** Zero padding gives position away (ssl-d's edge probe: AUC 0.878 on a random-init net, bottleneck 0.840).
+So: both crops lie in one arena and are pooled over INTERIOR cells only. The margin is the smallest at which the edge probe on the
+pooled cells reads AUC <= 0.55. That is to be measured: a sweep at margins 16-64 voxels did not fit in a 30-minute card hold (probe
+boxes read from the NAS at about 5 s each). Crop placement in the arena is drawn independently of the offset. Controls, all of which
+must stay at chance:
+- offset R^2 from a random-init net;
+- a shuffled partner (`srel_eval(.., shuffle 1)`);
+- tokens of per-crop grey statistics.
+
+**Tests.**
+- `srelgrad`: numerical gradient of the head and of the tap through the pools.
+- `srelfit`: tokens that carry position reach held-out 1 - R^2 0.006 (offset) and 0.008 (crossings); a shuffled partner gives 3.1 and
+  1.8; noise tokens give 1.9 and 0.93.
+- `srelcross`: 200 segments through planar sheets, all counts exact.
+- `gsrel`: device pools and spread against the reference (tokens identical, tap gradient 6e-8 of 0.55).

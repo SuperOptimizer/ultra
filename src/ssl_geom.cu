@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define TID ((size_t)blockIdx.x * blockDim.x + threadIdx.x)
 static unsigned nblk(size_t n) { return (unsigned)((n + 255) / 256); }
@@ -135,32 +136,6 @@ __global__ void sg_nn_k(const float *__restrict__ J, const uint8_t *__restrict__
     wt[v] = sh;
 }
 /* per cell: tensor at the centre (mean of the 8 central voxels), sheet-ness, pitch (double, as the reference) */
-__global__ void sg_cell_k(const float *__restrict__ vs, const uint8_t *__restrict__ D, const float *__restrict__ J, int n0, int n1, int n2, int L, double off,
-                          double *cp, double *cw)
-{
-    const int c0 = n0 / SGEO_CELL, c1 = n1 / SGEO_CELL, c2 = n2 / SGEO_CELL;
-    const size_t ci = TID, V = (size_t)n0 * n1 * n2;
-    if (ci >= (size_t)c0 * c1 * c2) return;
-    const int i = (int)(ci / ((size_t)c1 * c2)), j = (int)(ci / c2 % c1), l = (int)(ci % c2);
-    cp[ci] = 0, cw[ci] = 0;
-    double A[6] = {0, 0, 0, 0, 0, 0}, cv = 0;
-    int ok = 1;
-    for (int q = 0; q < 8; q++) {
-        const size_t v = ((size_t)(i * SGEO_CELL + 3 + (q >> 2 & 1)) * n1 + j * SGEO_CELL + 3 + (q >> 1 & 1)) * n2 + l * SGEO_CELL + 3 + (q & 1);
-        ok &= D[v] != 0;
-        for (int m = 0; m < 6; m++) A[m] += J[m * V + v] / 8.0;
-        cv += J[6 * V + v] / 8.0;
-    }
-    if (!ok) return;
-    double w[3], e[3][3];
-    sgeo_eig3(A, w, e);
-    const double tr = w[0] + w[1] + w[2], sh = tr > 0 ? cv * fmax(w[0] - w[1], 0.0) / tr : 0;
-    const int n[3] = {n0, n1, n2};
-    const double c[3] = {i * SGEO_CELL + 3.5, j * SGEO_CELL + 3.5, l * SGEO_CELL + 3.5};
-    double p, pk;
-    if (!(sh > 0) || !sgeo_pitch_at(vs, D, n, c, e[0], L, off, &p, &pk)) return;
-    cp[ci] = p, cw[ci] = sh * pk;
-}
 /* pitch per voxel: trilinear between cell centres of (w log2 p, w); lp, cw: per cell, float */
 __global__ void sg_pvox_k(const float *__restrict__ lp, const float *__restrict__ cw, const uint8_t *__restrict__ D, int n0, int n1, int n2, float *tgt, float *wt)
 {
@@ -242,41 +217,193 @@ __global__ void sg_edt_k(float *Dd, int32_t *site, const int32_t *__restrict__ s
         site[v] = first ? (int32_t)src : s2[src];
     }
 }
+/* fp32 copies of ssl_geom_f.h's sgeo_tri, sgeo_frame, sgeo_face and sgeo_face_d2 (same formulas; FP64 runs at 1/64 rate on these
+   cards, and these two kernels were 590 of 771 ms at 256^3) */
+__device__ int trif(const float *__restrict__ vs, const uint8_t *__restrict__ D, const int n[3], const float p[3], float *out)
+{
+    int i0[3];
+    float f[3];
+    for (int a = 0; a < 3; a++) {
+        const float fl = floorf(p[a]);
+        if (fl < 0 || fl + 1 > n[a] - 1) return 0;
+        i0[a] = (int)fl, f[a] = p[a] - fl;
+    }
+    float s = 0;
+    for (int c = 0; c < 8; c++) {
+        const size_t v = ((size_t)(i0[0] + (c >> 2 & 1)) * n[1] + i0[1] + (c >> 1 & 1)) * n[2] + i0[2] + (c & 1);
+        if (!D[v]) return 0;
+        s += (c >> 2 & 1 ? f[0] : 1 - f[0]) * (c >> 1 & 1 ? f[1] : 1 - f[1]) * (c & 1 ? f[2] : 1 - f[2]) * vs[v];
+    }
+    *out = s;
+    return 1;
+}
+__device__ void framef(const float nv[3], float u[3], float w[3])
+{
+    int k = 0;
+    for (int a = 1; a < 3; a++) if (fabsf(nv[a]) < fabsf(nv[k])) k = a;
+    float l = 0;
+    for (int a = 0; a < 3; a++) l += (u[a] = (a == k) - nv[k] * nv[a]) * u[a];
+    l = sqrtf(l);
+    for (int a = 0; a < 3; a++) u[a] /= l;
+    w[0] = nv[1] * u[2] - nv[2] * u[1], w[1] = nv[2] * u[0] - nv[0] * u[2], w[2] = nv[0] * u[1] - nv[1] * u[0];
+}
+__device__ void facef(const float *__restrict__ vs, const uint8_t *__restrict__ D, const int n[3], int z, int y, int x, float gz, float gy, float gx, int gm,
+                      float iso, const float *u, float *f)
+{
+    float p[3] = {(float)z, (float)y, (float)x}, w[3] = {0, 0, 0};
+    const size_t v = ((size_t)z * n[1] + y) * n[2] + x;
+    const float gl = sqrtf(gz * gz + gy * gy + gx * gx);
+    if (gm && gl > 0) {
+        float m0 = vs[v], sl = 0;
+        if (u) {
+            const float d = gz * u[0] + gy * u[1] + gx * u[2], sg = d < 0 ? -1.f : 1.f;
+            w[0] = sg * u[0], w[1] = sg * u[1], w[2] = sg * u[2];
+            float a[3], b[3], s0 = 0, s1 = 0;
+            int k = 0;
+            framef(w, a, b);
+            for (int i = -1; i <= 1; i++)
+                for (int j = -1; j <= 1; j++) {
+                    float q[3], o[3];
+                    int ok = 1;
+                    for (int t = -1; t <= 1 && ok; t++) {
+                        for (int c = 0; c < 3; c++) q[c] = p[c] + i * a[c] + j * b[c] + t * w[c];
+                        ok = trif(vs, D, n, q, &o[t + 1]);
+                    }
+                    if (ok) s0 += o[1], s1 += 0.5f * (o[2] - o[0]), k++;
+                }
+            if (k) m0 = s0 / k, sl = s1 / k;
+            else sl = gz * w[0] + gy * w[1] + gx * w[2];
+        } else
+            w[0] = gz / gl, w[1] = gy / gl, w[2] = gx / gl, sl = gl;
+        float ph = sl > 0 ? (m0 - iso) / sl : 0;
+        ph = ph > 1 ? 1 : ph < -1 ? -1 : ph;
+        for (int a = 0; a < 3; a++) p[a] -= ph * w[a];
+    }
+    for (int a = 0; a < 3; a++) f[a] = p[a], f[3 + a] = w[a];
+}
+__device__ __forceinline__ float face_d2f(const float *f, float z, float y, float x)
+{
+    const float e0 = z - f[0], e1 = y - f[1], e2 = x - f[2], e2s = e0 * e0 + e1 * e1 + e2 * e2;
+    if (f[3] == 0 && f[4] == 0 && f[5] == 0) return e2s;
+    const float a = e0 * f[3] + e1 * f[4] + e2 * f[5], t = sqrtf(fmaxf(e2s - a * a, 0.f)), tt = t > 1 ? t - 1 : 0;
+    return a * a + tt * tt;
+}
+/* fp32 copy of sgeo_pitch_at (same formulas) */
+__device__ int pitchf(const float *__restrict__ vs, const uint8_t *__restrict__ D, const int n[3], const float c[3], const float nv[3], int L, float off, float *pitch, float *peak)
+{
+    float u[3], w[3], prof[2 * SGEO_LMAX + 1], R[SGEO_LMAX + 1];
+    unsigned char cnt[2 * SGEO_LMAX + 1];
+    if (L < 2 || L > SGEO_LMAX) return 0;
+    framef(nv, u, w);
+    for (int t = 0; t <= 2 * L; t++) prof[t] = 0, cnt[t] = 0;
+    for (int a = -1; a <= 1; a++)
+        for (int b = -1; b <= 1; b++)
+            for (int t = -L; t <= L; t++) {
+                float p[3], x;
+                for (int k = 0; k < 3; k++) p[k] = c[k] + t * nv[k] + off * (a * u[k] + b * w[k]);
+                if (trif(vs, D, n, p, &x)) prof[t + L] += x, cnt[t + L]++;
+            }
+    float mean = 0;
+    int nv_ = 0;
+    for (int t = 0; t <= 2 * L; t++) if (cnt[t]) prof[t] /= cnt[t], mean += prof[t], nv_++;
+    if (nv_ < L + 1) return 0;
+    mean /= nv_;
+    for (int t = 0; t <= 2 * L; t++) if (cnt[t]) prof[t] -= mean;
+    for (int tau = 0; tau <= L; tau++) {
+        float sxy = 0, sxx = 0, syy = 0;
+        for (int t = 0; t + tau <= 2 * L; t++)
+            if (cnt[t] && cnt[t + tau]) sxy += prof[t] * prof[t + tau], sxx += prof[t] * prof[t], syy += prof[t + tau] * prof[t + tau];
+        R[tau] = sxx > 0 && syy > 0 ? sxy / sqrtf(sxx * syy) : 0;
+    }
+    int t0 = 1;
+    while (t0 <= L && R[t0] >= 0) t0++;
+    if (t0 > L) return 0;
+    int best = -1;
+    for (int tau = t0 + 1; tau < L && best < 0; tau++) if (R[tau] > 0 && R[tau] >= R[tau - 1] && R[tau] >= R[tau + 1]) best = tau;
+    if (best < 0) return 0;
+    const float den = R[best - 1] - 2 * R[best] + R[best + 1];
+    const float d = den < 0 ? 0.5f * (R[best - 1] - R[best + 1]) / den : 0;
+    *pitch = best + (d > 0.5f ? 0.5f : d < -0.5f ? -0.5f : d);
+    *peak = fminf(R[best] - 0.25f * (R[best - 1] - R[best + 1]) * d, 1.f);
+    return 1;
+}
+/* per cell: tensor at the centre (mean of the 8 central voxels), sheet-ness, pitch (fp32 copies of the reference's double formulas) */
+__global__ void sg_cell_k(const float *__restrict__ vs, const uint8_t *__restrict__ D, const float *__restrict__ J, int n0, int n1, int n2, int L, double off,
+                          double *cp, double *cw)
+{
+    const int c0 = n0 / SGEO_CELL, c1 = n1 / SGEO_CELL, c2 = n2 / SGEO_CELL;
+    const size_t ci = TID, V = (size_t)n0 * n1 * n2;
+    if (ci >= (size_t)c0 * c1 * c2) return;
+    const int i = (int)(ci / ((size_t)c1 * c2)), j = (int)(ci / c2 % c1), l = (int)(ci % c2);
+    cp[ci] = 0, cw[ci] = 0;
+    float A[6] = {0, 0, 0, 0, 0, 0}, cv = 0;
+    int ok = 1;
+    for (int q = 0; q < 8; q++) {
+        const size_t v = ((size_t)(i * SGEO_CELL + 3 + (q >> 2 & 1)) * n1 + j * SGEO_CELL + 3 + (q >> 1 & 1)) * n2 + l * SGEO_CELL + 3 + (q & 1);
+        ok &= D[v] != 0;
+        for (int m = 0; m < 6; m++) A[m] += J[m * V + v] * 0.125f;
+        cv += J[6 * V + v] * 0.125f;
+    }
+    if (!ok) return;
+    float w[3], e[3][3];
+    eig3f(A, w, e);
+    const float tr = w[0] + w[1] + w[2], sh = tr > 0 ? cv * fmaxf(w[0] - w[1], 0.f) / tr : 0;
+    const int n[3] = {n0, n1, n2};
+    const float c[3] = {i * SGEO_CELL + 3.5f, j * SGEO_CELL + 3.5f, l * SGEO_CELL + 3.5f};
+    float p, pk;
+    if (!(sh > 0) || !pitchf(vs, D, n, c, e[0], L, (float)off, &p, &pk)) return;
+    cp[ci] = p, cw[ci] = (double)sh * pk;
+}
 /* the seeds' faces (the reference's face points) into F [6][V]; F may be J (each thread reads J at its own voxel only, before writing) */
 __global__ void sg_face_k(const float *J, float *F, const uint8_t *__restrict__ bd, const float *__restrict__ g, const uint8_t *__restrict__ gm,
                           const float *__restrict__ vs, const uint8_t *__restrict__ D, float iso, int n0, int n1, int n2, size_t V)
 {
     const size_t v = TID;
     if (v >= V || !bd[v]) return;
-    double A[6], w[3], e[3][3];
+    float A[6], w[3], e[3][3];
     for (int m = 0; m < 6; m++) A[m] = J[m * V + v];
-    sgeo_eig3(A, w, e);
-    const double t = w[0] + w[1] + w[2], sh = t > 0 ? J[6 * V + v] * fmax(w[0] - w[1], 0.0) / t : 0;
+    eig3f(A, w, e);
+    const float t = w[0] + w[1] + w[2], sh = t > 0 ? J[6 * V + v] * fmaxf(w[0] - w[1], 0.f) / t : 0;
     float f[6];
     const int n[3] = {n0, n1, n2};
-    sgeo_face(vs, D, n, v / ((size_t)n1 * n2), v / n2 % n1, v % n2, g[v], g[V + v], g[2 * V + v], gm[v], iso, sh > 0 ? e[0] : nullptr, f);
+    facef(vs, D, n, (int)(v / ((size_t)n1 * n2)), (int)(v / n2 % n1), (int)(v % n2), g[v], g[V + v], g[2 * V + v], gm[v], iso, sh > 0 ? e[0] : nullptr, f);
     for (int k = 0; k < 6; k++) F[k * V + v] = f[k];
 }
-__global__ void sg_sdf_k(const int32_t *__restrict__ site, const float *__restrict__ F, const float *__restrict__ vs, const uint8_t *__restrict__ D, const float *__restrict__ mx, const float *__restrict__ mn, float iso, float P, float con,
-                         int n0, int n1, int n2, float *tgt, float *wt)
+/* the nearest face among the sites of the 5^3 neighbourhood. Blocks of 8^3 voxels read their sites with a halo of 2 into shared memory
+   once */
+enum { TB = 8, TH = TB + 4 };
+__global__ void __launch_bounds__(512) sg_sdf_k(const int32_t *__restrict__ site, const float *__restrict__ F, const float *__restrict__ vs, const uint8_t *__restrict__ D,
+                         const float *__restrict__ mx, const float *__restrict__ mn, float iso, float P, float con, int n0, int n1, int n2, float *tgt, float *wt)
 {
-    const size_t V = (size_t)n0 * n1 * n2, v = TID;
-    if (v >= V) return;
-    const int z = (int)(v / ((size_t)n1 * n2)), y = (int)(v / n2 % n1), x = (int)(v % n2);
+    __shared__ int32_t ts[TH * TH * TH];
+    const int bz = blockIdx.z * TB, by = blockIdx.y * TB, bx = blockIdx.x * TB;
+    const int tid = (threadIdx.z * TB + threadIdx.y) * TB + threadIdx.x;
+    for (int k = tid; k < TH * TH * TH; k += TB * TB * TB) {
+        const int uz = bz + k / (TH * TH) - 2, uy = by + k / TH % TH - 2, ux = bx + k % TH - 2;
+        ts[k] = uz < 0 || uy < 0 || ux < 0 || uz >= n0 || uy >= n1 || ux >= n2 ? -1 : site[((size_t)uz * n1 + uy) * n2 + ux];
+    }
+    __syncthreads();
+    const int z = bz + threadIdx.z, y = by + threadIdx.y, x = bx + threadIdx.x;
+    if (z >= n0 || y >= n1 || x >= n2) return;
+    const size_t V = (size_t)n0 * n1 * n2, v = ((size_t)z * n1 + y) * n2 + x;
     float t = 0, w = 0;
     if (D[v] && P > 0 && con > 0) {
-        double d2 = 1e300;
-        for (int q = 0; q < 125; q++) {
-            const int uz = z + q / 25 - 2, uy = y + q / 5 % 5 - 2, ux = x + q % 5 - 2;
-            if (uz < 0 || uy < 0 || ux < 0 || uz >= n0 || uy >= n1 || ux >= n2) continue;
-            const int32_t s = site[((size_t)uz * n1 + uy) * n2 + ux];
-            if (s < 0) continue;
-            float f[6];
-            for (int k = 0; k < 6; k++) f[k] = F[k * V + s];
-            d2 = fmin(d2, sgeo_face_d2(f, z, y, x));
-        }
-        const double sd = (vs[v] > iso ? 1 : -1) * sqrt(d2) / P;
-        t = (float)(sd > 0.5 ? 0.5 : sd < -0.5 ? -0.5 : sd);
+        float d2 = FLT_MAX;
+        int32_t last = -1;
+        for (int dz = 0; dz < 5; dz++)
+            for (int dy = 0; dy < 5; dy++) {
+                const int32_t *row = ts + ((threadIdx.z + dz) * TH + threadIdx.y + dy) * TH + threadIdx.x;
+                for (int dx = 0; dx < 5; dx++) {
+                    const int32_t s = row[dx];
+                    if (s < 0 || s == last) continue;   /* a repeat costs one face evaluation; a full dedup list cost more than it saved */
+                    last = s;
+                    float f[6];
+                    for (int k = 0; k < 6; k++) f[k] = F[k * V + s];
+                    d2 = fminf(d2, face_d2f(f, (float)z, (float)y, (float)x));
+                }
+            }
+        const float sd = (vs[v] > iso ? 1.f : -1.f) * sqrtf(d2) / P;
+        t = sd > 0.5f ? 0.5f : sd < -0.5f ? -0.5f : sd;
         w = (mx[v] - mn[v]) / con;
         w = w > 1 ? 1 : w < 0 ? 0 : w;
     }
@@ -360,10 +487,11 @@ static void smooth_d(sg_ws *w, float *a, int nc, const int n[3], double s)
     if (!r) return;
     gpu_up(w->taps, tf, (size_t)(2 * r + 1) * 4);
     const size_t V = (size_t)n[0] * n[1] * n[2];
-    for (int ax = 0; ax < 3; ax++) {
-        sg_conv_k<<<nblk((size_t)nc * V), 256>>>(a, w->T, nc, n[0], n[1], n[2], ax, w->taps, r);
-        GPU_CK(cudaMemcpyAsync(a, w->T, (size_t)nc * V * 4, cudaMemcpyDeviceToDevice, 0));
-    }
+    /* z: a -> T, y: T -> a, x: a -> T, one copy back */
+    sg_conv_k<<<nblk((size_t)nc * V), 256>>>(a, w->T, nc, n[0], n[1], n[2], 0, w->taps, r);
+    sg_conv_k<<<nblk((size_t)nc * V), 256>>>(w->T, a, nc, n[0], n[1], n[2], 1, w->taps, r);
+    sg_conv_k<<<nblk((size_t)nc * V), 256>>>(a, w->T, nc, n[0], n[1], n[2], 2, w->taps, r);
+    GPU_CK(cudaMemcpyAsync(a, w->T, (size_t)nc * V * 4, cudaMemcpyDeviceToDevice, 0));
 }
 typedef struct { double key, w; } kw;
 static int kwcmp(const void *a, const void *b) { const double x = ((const kw *)a)->key, y = ((const kw *)b)->key; return (x > y) - (x < y); }
@@ -396,8 +524,23 @@ static void tensor_d(sg_ws *w, const int n[3], double rho)
     sg_jnorm_k<<<nblk(V), 256>>>(w->J, V);
 }
 
+/* SGEO_PROF set: per-stage device time of sgeog_targets on stderr (synchronises; off by default) */
+static int prof_on = -1;
+static double prof_t0;
+static void prof(const char *what)
+{
+    if (prof_on < 0) prof_on = getenv("SGEO_PROF") != nullptr;
+    if (!prof_on) return;
+    GPU_CK(cudaDeviceSynchronize());
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const double now = t.tv_sec + 1e-9 * t.tv_nsec;
+    if (what) fprintf(stderr, "sgeo prof %-12s %7.1f ms\n", what, 1e3 * (now - prof_t0));
+    prof_t0 = now;
+}
 int sgeog_targets(const uint8_t *ref, const int n[3], const sgeo_look *lk, float *tgt, float *wt, sgeo_info *info)
 {
+    prof(nullptr);
     const size_t V = (size_t)n[0] * n[1] * n[2], NC = V / (SGEO_CELL * SGEO_CELL * SGEO_CELL);
     if (n[0] > EMAX || n[1] > EMAX || n[2] > EMAX) { fprintf(stderr, "sgeog_targets: side above %d\n", EMAX); exit(2); }
     sg_ws *w = ws_get(V, NC);
@@ -409,13 +552,17 @@ int sgeog_targets(const uint8_t *ref, const int n[3], const sgeo_look *lk, float
     smooth_d(w, w->dn, 1, n, sg);
     sg_div_k<<<nblk(V), 256>>>(w->D, w->dn, V, w->vs);
     sg_grad_k<<<nblk(V), 256>>>(w->D, w->vs, n[0], n[1], n[2], w->gm, w->g);
+    prof("smooth+grad");
     const int nmin = n[0] < n[1] ? (n[0] < n[2] ? n[0] : n[2]) : (n[1] < n[2] ? n[1] : n[2]);
     const double rho0 = 3 * lk->sigma_c;
     int L = nmin / 4 < SGEO_LMAX ? nmin / 4 : SGEO_LMAX, ncell = 0;
     tensor_d(w, n, rho0);
+    prof("tensor1");
     const double P = cells_d(w, n, L, L / 8.0, &ncell, hcp, hcw);
+    prof("cells1");
     const double rho = P > 0 ? P / 2 : rho0;
     tensor_d(w, n, rho);
+    prof("tensor2");
     if (P > 0) {
         L = (int)ceil(2 * P);
         if (L > nmin / 4) L = nmin / 4;
@@ -427,10 +574,12 @@ int sgeog_targets(const uint8_t *ref, const int n[3], const sgeo_look *lk, float
     for (size_t c = 0; c < NC; c++) hlp[c] = hcw[c] > 0 ? (float)log2(hcp[c]) : 0, hcwf[c] = (float)hcw[c];
     gpu_up(w->clp, hlp, NC * 4);
     gpu_up(w->ccw, hcwf, NC * 4);
+    prof("cells2");
     sg_nn_k<<<nblk(V), 256>>>(w->J, w->D, V, tgt, wt);
     sg_pvox_k<<<nblk(V), 256>>>(w->clp, w->ccw, w->D, n[0], n[1], n[2], tgt, wt);
     /* SDF: seeds, the distance transform (T holds the distances and the previous pass's sites), the local range, the distances */
     const float iso = (float)(0.5 * (lk->air + lk->pap));
+    prof("nn+pitch");
     sg_seed_k<<<nblk(V), 256>>>(w->D, w->gm, w->vs, iso, n[0], n[1], n[2], w->bd);
     float *Dd = w->T;
     int32_t *s2 = (int32_t *)(w->T + V);
@@ -439,6 +588,7 @@ int sgeog_targets(const uint8_t *ref, const int n[3], const sgeo_look *lk, float
         if (!first) GPU_CK(cudaMemcpyAsync(s2, w->site, V * 4, cudaMemcpyDeviceToDevice, 0));
         sg_edt_k<<<nblkt((size_t)n[a1] * n[a2], 64), 64>>>(Dd, w->site, s2, n[0], n[1], n[2], ax, first, w->bd);
     }
+    prof("seed+edt");
     const int h = P > 0 ? (int)ceil(P / 2) : 0;
     float *ma = w->T + 2 * V, *mb = w->T + 3 * V, *oa = w->T + 4 * V, *ob = w->T + 5 * V;
     sg_mmi_k<<<nblk(V), 256>>>(w->D, w->vs, V, ma, mb);
@@ -447,8 +597,11 @@ int sgeog_targets(const uint8_t *ref, const int n[3], const sgeo_look *lk, float
         float *t = ma; ma = oa, oa = t;
         t = mb, mb = ob, ob = t;
     }
+    prof("minmax");
     sg_face_k<<<nblkt(V, 128), 128>>>(w->J, w->J, w->bd, w->g, w->gm, w->vs, w->D, iso, n[0], n[1], n[2], V);
-    sg_sdf_k<<<nblk(V), 256>>>(w->site, w->J, w->vs, w->D, ma, mb, iso, (float)P, (float)(lk->pap - lk->air), n[0], n[1], n[2], tgt, wt);
+    prof("face");
+    sg_sdf_k<<<dim3((n[2] + TB - 1) / TB, (n[1] + TB - 1) / TB, (n[0] + TB - 1) / TB), dim3(TB, TB, TB)>>>(w->site, w->J, w->vs, w->D, ma, mb, iso, (float)P, (float)(lk->pap - lk->air), n[0], n[1], n[2], tgt, wt);
+    prof("sdf");
     if (info) {
         double s[3];
         GPU_CK(cudaMemsetAsync(w->sums, 0, 3 * 8, 0));
