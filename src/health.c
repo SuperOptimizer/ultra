@@ -47,7 +47,8 @@ const hrule health_rules[] = {
                   "head is held; fail after SSL_UN_READS held reads when the least-squares slope of that share over the held reads is not "
                   "negative, or reaching the release threshold at that slope would take longer than the reads left in the run (a stuck "
                   "hold: it can deadlock at a run's start). Measured in sslhold: a recovering hold falls 0.9994 -> 0.9558 in 8 reads, a "
-                  "stuck one stays at 1.0000"},
+                  "stuck one stays at 1.0000. A single free read after SSL_UN_READS held reads (the guard's release probe) followed by "
+                  "held reads again is the same hold"},
     {"balancer", "each ON loss's raw gradient RMS is non-zero, and with the balancer's scale logged its gradient after the balancer "
                  "(raw x scale; 1 by design) is within [0.5, 2] after 200 steps: otherwise the loss is on but contributes (almost) nothing, "
                  "or dominates"},
@@ -506,12 +507,20 @@ static void r_hold(const mrun *r, hcheck *c)
         if (!hd) continue;
         if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "no head held");
         double sh[64];
-        int nh = 0, first = -1, last = -1, ever = 0, failed = 0;
+        int nh = 0, first = -1, last = -1, ever = 0, failed = 0, probes = 0;
         double sl = NAN, now = NAN, need = INFINITY, left = 0;
         const double every = hd->n >= 2 ? (double)(hd->step[hd->n - 1] - hd->step[0]) / (hd->n - 1) : 100;   /* the stream's own read cadence */
         for (int i = 0; i < hd->n; i++) {
             if (hd->st[i] != MS_VAL) continue;
-            if (hd->v[i] <= 0) { nh = 0; continue; }
+            if (hd->v[i] <= 0) {
+                /* the guard's release probe: after SSL_UN_READS held reads a head gets one free read; a single free read between held
+                   reads is still the same hold (its share is not part of the trend: the head moved that read) */
+                int j = i + 1;
+                while (j < hd->n && hd->st[j] != MS_VAL) j++;
+                if (nh >= SSL_UN_READS && (j >= hd->n || hd->v[j] > 0)) { probes++; continue; }   /* the last read: a probe whose outcome is not in yet */
+                nh = 0;
+                continue;
+            }
             ever++;
             double T = NAN, K = NAN;
             for (int j = 0; t && j < t->n; j++) if (t->step[j] == hd->step[i] && t->st[j] == MS_VAL) T = t->v[j];
@@ -533,6 +542,7 @@ static void r_hold(const mrun *r, hcheck *c)
             }
         }
         if (!nh) { if (ever) ev(c, "%s head held in %d earlier reads, released; ", key[h][3], ever); continue; }
+        if (probes) ev(c, "%s: %d release-probe reads inside the hold; ", key[h][3], probes);
         ev(c, "%s held %d reads since step %d, targets %.4f of log K, slope %.4f a read, release at %.3f in ~%.0f reads (%.0f left); ", key[h][3], nh, first, now, sl, thr, need, left);
         if (!failed) set(c, H_WARN, first, "the hold's trend: the targets' share must fall toward the release threshold", "%s head held for %d read%s (targets %.4f of log K, release at %.3f)", key[h][3], nh,
                          nh > 1 ? "s" : "", now, thr);
@@ -976,7 +986,8 @@ typedef struct {
     int diverge, flat, chance;   /* loss.mgm rises / never falls / stays at log 16 */
     int upto;              /* the stream stops at this step (a live run), the cfg still saying steps; 0: steps */
     int hold;              /* the guard holds the global head: 1 recovering (sslhold: 0.9994 falling 0.0055 a read, reads 2-9 of a 3,000-step
-                              run), 2 stuck at 1.0000 from read 2 */
+                              run), 2 stuck at 1.0000 from read 2; 3 / 4: 2 / 1 with the guard's release probe (one free read after every
+                              SSL_UN_READS held reads), which must count as one hold */
     int teach;             /* targets teach nothing: 1 collapsed teacher (counters and trip bit logged), 2 only the last two reads, 3 no counters;
                               4 the learnable real-size case (targets 0.876, loss 1.002 of log K), 5 targets 0.90 (pins the 0.936 threshold of
                               SSL_UN_T 0.064; it failed under the old 0.11): neither may fire */
@@ -1068,9 +1079,11 @@ static void synth_run(const char *dir, const synth *x)
             un = bad ? un + 1 : 0;
             const double kg = 4096, kd = 8192;
             mon_put(m, "mon", "mon.k_g", kg), mon_put(m, "mon", "mon.k_d", kd);
-            const int held = (x->hold == 1 && rd >= 2 && rd <= 9) || (x->hold == 2 && rd >= 2);
+            /* hold 3 / 4: the guard's release probe, one free read after every SSL_UN_READS held reads (reads 2-4 held, 5 free, 6-8 held, ...) */
+            const int probe = (x->hold == 3 || x->hold == 4) && rd >= 2 && (rd - 2) % (SSL_UN_READS + 1) == SSL_UN_READS;
+            const int held = ((x->hold == 1 || x->hold == 4) && rd >= 2 && rd <= 9 && !probe) || ((x->hold == 2 || x->hold == 3) && rd >= 2 && !probe);
             mon_put(m, "mon", "mon.held_g", held ? 100 : 0), mon_put(m, "mon", "mon.held_d", 0);
-            if (held) mon_put(m, "mon", "mon.tent_g", (x->hold == 1 ? 0.9994 - 0.0055 * (rd - 2) : 1.0) * log(kg));
+            if (held || probe) mon_put(m, "mon", "mon.tent_g", (x->hold == 1 || x->hold == 4 ? 0.9994 - 0.0055 * (rd - 2) : 1.0) * log(kg));
             else mon_put(m, "mon", "mon.tent_g", (bad ? 0.9975 : x->teach == 4 ? 0.876 : x->teach == 5 ? 0.90 : 0.75 + 0.01 * hn(&z)) * log(kg)), mon_put(m, "mon", "mon.tent_d", (0.7 + 0.01 * hn(&z)) * log(kd));
             if (x->teach != 3) mon_put(m, "mon", "mon.un_g", un), mon_put(m, "mon", "mon.un_d", 0);
             mon_put(m, "mon", "mon.agree", x->agree ? 0.97 : 0.2 + 0.3 * u + 0.01 * hn(&z)), mon_put(m, "mon", "mon.koleo_nn", 0.5 + 0.01 * hn(&z));
@@ -1186,7 +1199,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1195,9 +1208,10 @@ static int test_health(void)
     };
     enum { NC = sizeof cs / sizeof *cs };
     cs[0].x.end = 1, cs[1].x.end = 2, cs[2].x.end = 3, cs[3].x.nan_at = 500, cs[4].x.gap = 1, cs[5].x.mgm0 = 1, cs[6].x.mgm0 = 1, cs[7].x.dino3 = 1;
-    cs[8].x.diverge = 1, cs[9].x.flat = 1, cs[10].x.chance = 1, cs[11].x.emb = 1, cs[12].x.emb = 2, cs[13].x.ent = 1, cs[14].x.ent = 2, cs[15].x.ent = 3, cs[16].x.teach = 1, cs[17].x.teach = 2, cs[18].x.teach = 3, cs[19].x.teach = 4, cs[20].x.teach = 5, cs[21].x.hold = 1, cs[21].x.steps = 3000, cs[21].x.upto = 900, cs[21].x.end = 4, cs[22].x.hold = 2, cs[23].x.hold = 1, cs[23].x.steps = 3000, cs[24].x.agree = 1, cs[25].x.trip = 1;
-    cs[26].x.raw0 = 1, cs[27].x.wait = 0.4, cs[28].x.wait = 0.7, cs[29].x.bad = 1, cs[30].x.slow = 2, cs[31].x.slow = 4, cs[32].x.mem = 0.4, cs[33].x.mem = 0.1;
-    cs[34].x.fp4 = 1, cs[35].x.fp4 = 2, cs[36].x.fp4 = 3, cs[37].x.fp4 = 4, cs[38].x.fp4 = 5, cs[39].x.eval = 1, cs[40].x.eval = 2, cs[41].x.sid_z = 4, cs[42].x.sid_z = 6, cs[43].x.erank = 1;
+    cs[8].x.diverge = 1, cs[9].x.flat = 1, cs[10].x.chance = 1, cs[11].x.emb = 1, cs[12].x.emb = 2, cs[13].x.ent = 1, cs[14].x.ent = 2, cs[15].x.ent = 3, cs[16].x.teach = 1, cs[17].x.teach = 2, cs[18].x.teach = 3, cs[19].x.teach = 4, cs[20].x.teach = 5, cs[21].x.hold = 1, cs[21].x.steps = 3000, cs[21].x.upto = 900, cs[21].x.end = 4, cs[22].x.hold = 2, cs[23].x.hold = 1, cs[23].x.steps = 3000, cs[24].x.hold = 3, cs[25].x.hold = 4, cs[25].x.steps = 3000, cs[25].x.upto = 800, cs[25].x.end = 4;
+    cs[26].x.hold = 4, cs[26].x.steps = 3000, cs[26].x.upto = 900, cs[26].x.end = 4, cs[27].x.agree = 1, cs[28].x.trip = 1;
+    cs[29].x.raw0 = 1, cs[30].x.wait = 0.4, cs[31].x.wait = 0.7, cs[32].x.bad = 1, cs[33].x.slow = 2, cs[34].x.slow = 4, cs[35].x.mem = 0.4, cs[36].x.mem = 0.1;
+    cs[37].x.fp4 = 1, cs[38].x.fp4 = 2, cs[39].x.fp4 = 3, cs[40].x.fp4 = 4, cs[41].x.fp4 = 5, cs[42].x.eval = 1, cs[43].x.eval = 2, cs[44].x.sid_z = 4, cs[45].x.sid_z = 6, cs[46].x.erank = 1;
     int fired = 0;
     for (int i = 0; i < NC; i++) {
         synth_eval(root, cs[i].name, &cs[i].x, c);
@@ -1207,6 +1221,16 @@ static int test_health(void)
         if (!good || getenv("ULTRA_TEST_VERBOSE")) printf("  %-9s: %s is %s at %d (want %s%s%d): %s\n", cs[i].name, cs[i].rule, h ? health_vname(h->v) : "?", h ? h->first : -1, health_vname(cs[i].v),
                           cs[i].first >= 0 ? " at " : "", cs[i].first, h ? h->msg : "");
         bad |= !good;
+    }
+    /* the probe pattern must read as one hold: 'holdprobewarn' (reads 2-4, probe 5, 6-8) counts 6 held reads and one probe */
+    {
+        synth hp = ok;
+        hp.hold = 4, hp.steps = 3000, hp.upto = 800, hp.end = 4;
+        synth_eval(root, "holdprobe1", &hp, c);
+        const hcheck *h = cof(c, "head_hold");
+        const int one = h && strstr(h->msg, "held for 6 reads") && strstr(h->ev, "1 release-probe");
+        printf("  release probe inside a hold: %s (%s; %s)\n", one ? "one hold of 6 held reads" : "SPLIT OR MISCOUNTED", h ? h->msg : "", h ? h->ev : "");
+        bad |= !one;
     }
     printf("  %d of %d failure streams fired their rule with the expected verdict (and first step where fixed)\n", fired, NC);
     /* the fp4 rule at a first record: zero gradient there is the residual scales' start, not a fault, unless the record is past step 1 */
