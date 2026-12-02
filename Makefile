@@ -39,6 +39,12 @@ $(B)/%.cu.o: src/%.cu | $(B)
 	$(MCC) $(CUFLAGS) -c $< -o $@
 $(B):
 	mkdir -p $(B)
+# the tree's commit in each run's manifest (mon.c): mon.o is rebuilt when `git describe --dirty` changes
+ULTRA_GIT := $(shell git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
+$(shell mkdir -p $(B); echo '$(ULTRA_GIT)' | cmp -s - $(B)/gitrev || echo '$(ULTRA_GIT)' > $(B)/gitrev)
+$(B)/mon.o: CFLAGS += -DULTRA_GIT='"$(ULTRA_GIT)"'
+$(B)/mon.o: $(B)/gitrev
+
 check: $(B)/ultra
 	$(B)/ultra test
 clean:

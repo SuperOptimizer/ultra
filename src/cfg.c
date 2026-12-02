@@ -28,13 +28,13 @@ static int line(cfg *c, char **t, int nt)
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
         return nt == 2 && *t[1] >= '0' && *t[1] <= '9' && !*e ? 0 : -1;
     }
-    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows"};
-    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows};
-    for (int i = 0; i < 8; i++) {
+    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every"};
+    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every};
+    for (int i = 0; i < 9; i++) {
         double v;
         if (strcmp(t[0], keys[i])) continue;
         /* strtod also reads "nan" and "inf": finite and in range before the cast, which is undefined otherwise */
-        if (nt != 2 || !num(t[1], &v) || !fp_isfinite(v) || v < (i == 5 ? 0 : 1) || v > 0x7fffffff || v != (int)v) return -1;
+        if (nt != 2 || !num(t[1], &v) || !fp_isfinite(v) || v < (i == 5 || i == 8 ? 0 : 1) || v > 0x7fffffff || v != (int)v) return -1;
         *dst[i] = (int)v;
         return 0;
     }
@@ -44,7 +44,7 @@ static int line(cfg *c, char **t, int nt)
 cfg *cfg_parse(const char *text)
 {
     cfg *c = calloc(1, sizeof *c);
-    *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1, .rows = 3};
+    *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1, .rows = 3, .intro_every = 500};
     char *buf = strdup(text), *save = nullptr;
     int ln = 0;
     for (char *l = strtok_r(buf, "\n", &save); l; l = strtok_r(nullptr, "\n", &save)) {

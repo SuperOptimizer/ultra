@@ -5,6 +5,8 @@
 #include "fp.h"
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/file.h>
@@ -136,6 +138,56 @@ static int manifest(const char *path)
     return 0;
 }
 
+/* the card's lock: a blocking flock, so a run queues behind the other users of the card as flock(1) does, instead of exiting. When
+   an ancestor process has the lock file open, it is flock(1) holding it for us (flock(1) runs its command only once it holds the
+   lock): then no second lock is taken, which would wait on our own parent for ever. Returns the descriptor (kept open: the lock
+   lasts as long as the process), the ancestor's case 0, -1 on error */
+static int ancestor_holds(const char *path)
+{
+    char want[4096], p[64], l[4096];
+    if (!realpath(path, want)) return 0;
+    pid_t pid = getppid();
+    for (int up = 0; up < 16 && pid > 1; up++) {
+        snprintf(p, sizeof p, "/proc/%d/fd", (int)pid);
+        DIR *d = opendir(p);
+        for (struct dirent *e; d && (e = readdir(d));) {
+            char f[320];
+            snprintf(f, sizeof f, "%s/%s", p, e->d_name);
+            const ssize_t n = readlink(f, l, sizeof l - 1);
+            if (n > 0 && (l[n] = 0, !strcmp(l, want))) { closedir(d); return (int)pid; }
+        }
+        if (d) closedir(d);
+        snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);   /* "pid (comm) state ppid ...": the comm may hold spaces and parentheses */
+        FILE *f = fopen(p, "r");
+        char b[512] = "";
+        if (!f || !fgets(b, sizeof b, f)) { if (f) fclose(f); break; }
+        fclose(f);
+        const char *q = strrchr(b, ')');
+        int pp = 0;
+        if (!q || sscanf(q + 1, " %*c %d", &pp) != 1) break;
+        pid = pp;
+    }
+    return 0;
+}
+static int train_lock(const char *path)
+{
+    const int lf = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (lf < 0) { fprintf(stderr, "train: cannot open %s\n", path); return -1; }
+    if (!flock(lf, LOCK_EX | LOCK_NB)) return lf;
+    const int a = ancestor_holds(path);
+    if (a) {
+        fprintf(stderr, "train: %s is held by process %d, an ancestor of this one (flock(1)): running under its lock\n", path, a);
+        close(lf);
+        return 0;
+    }
+    fprintf(stderr, "train: %s is held (another job on this device); waiting for it\n", path);
+    const time_t t0 = time(nullptr);
+    while (flock(lf, LOCK_EX))
+        if (errno != EINTR) { fprintf(stderr, "train: flock %s failed\n", path); close(lf); return -1; }
+    fprintf(stderr, "train: got %s after %.0f s\n", path, difftime(time(nullptr), t0));
+    return lf;
+}
+
 static int cmd_train(int argc, char **argv)
 {
     const char *cfgp = nullptr, *out = nullptr, *resume = nullptr, *man = nullptr;
@@ -153,14 +205,10 @@ static int cmd_train(int argc, char **argv)
     }
     if (man) return manifest(man);
     if (!cfgp || !out || win < 64 || win % 32) goto usage;
-    /* one training process per device on this machine (one more on the CPU): a second one exits here instead of doubling the memory */
+    /* one GPU job per device on this machine (one more on the CPU): the card's lock, the one the desk's flock(1) users take */
     char lock[64];
     snprintf(lock, sizeof lock, "/tmp/ultra-train.%d.lock", gpu < 0 ? -1 : gpu);
-    const int lf = open(lock, O_CREAT | O_RDWR, 0666);
-    if (lf < 0 || flock(lf, LOCK_EX | LOCK_NB)) {
-        fprintf(stderr, "train: another ultra train already holds %s (one training run per device)\n", lock);
-        return 1;
-    }
+    if (train_lock(lock) < 0) return 1;
     cfg *c = cfg_load(cfgp);
     if (!c) return 1;
     const int r = train_run(c, (int[3]){win, win, win}, out, resume, gpu);
@@ -262,3 +310,49 @@ static int test_train(void)
     return 0;
 }
 ULTRA_TEST(train);
+
+/* trainlock: train_lock waits for a holder (a child with the lock for 1.5 s) instead of failing, and under a holding ancestor runs at once */
+#include <sys/wait.h>
+static int test_trainlock(void)
+{
+    char p[128];
+    snprintf(p, sizeof p, "/tmp/ultra_test_trainlock.%d", (int)getpid());
+    int go[2];
+    if (pipe(go)) return 1;
+    const pid_t ch = fork();
+    if (!ch) {   /* the other job: holds the lock 1.5 s */
+        const int f = open(p, O_CREAT | O_RDWR, 0666);
+        flock(f, LOCK_EX);
+        if (write(go[1], "x", 1) != 1) _exit(1);
+        usleep(1500000);
+        _exit(0);
+    }
+    char x;
+    if (read(go[0], &x, 1) != 1) return 1;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    const int lf = train_lock(p);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    const double w = (double)(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) * 1e-9;
+    waitpid(ch, nullptr, 0);
+    printf("  waited %.2f s for a holder of 1.5 s, then held it (fd %d)\n", w, lf);
+    int bad = lf <= 0 || w < 1.0 || w > 10;
+    /* under an ancestor that holds it: a child process (whose parent, this test, has the file open and locked) returns at once */
+    const pid_t c2 = fork();
+    if (!c2) {
+        struct timespec u, v;
+        clock_gettime(CLOCK_MONOTONIC, &u);
+        const int r = train_lock(p);
+        clock_gettime(CLOCK_MONOTONIC, &v);
+        _exit(r == 0 && (double)(v.tv_sec - u.tv_sec) < 1 ? 0 : 1);
+    }
+    int st = 0;
+    waitpid(c2, &st, 0);
+    printf("  a child under its lock-holding parent: %s\n", WIFEXITED(st) && !WEXITSTATUS(st) ? "runs at once" : "WAITED OR FAILED");
+    bad |= !WIFEXITED(st) || WEXITSTATUS(st);
+    close(lf);
+    close(go[0]), close(go[1]);
+    remove(p);
+    return bad;
+}
+ULTRA_TEST(trainlock);
