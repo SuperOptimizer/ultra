@@ -56,6 +56,8 @@ struct ssl {
     /* monitors */
     double *hg, *hd;             /* prototype usage counts since the last ssl_monitor (argmax of the raw teacher logits) */
     double *hgt, *hdt;           /* the same of the targets: argmax of the centred global logits, of Q after Sinkhorn */
+    double th_g, th_d;           /* the sum of the targets' per-row entropies since the last read (rows: ng, nd) */
+    int un_g, un_d;              /* consecutive reads whose targets and student loss both sat near log K (the uninformative trip) */
     long ng, nd, agree_n, nn_n, xagree_n;
     double agree_s, nn_s, xagree_s, loss[6];
     int slot_g, slot_d;          /* the balancer slots of the student calls (ssl_student_slots): SSL_GLOBAL, SSL_DENSE or the cross-scan pair */

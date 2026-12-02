@@ -45,7 +45,15 @@ extern "C" {
    9 .. 15 free */
 enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_INK, SSL_VOID, SSL_GEOM, SSL_XDENSE, SSL_XGLOBAL, SSL_REL, SSL_NL = 16 };
 enum { SSL_BINS = 16 };                                /* grey bins of the MGM row group */
-enum { SSL_MAXID = 256 };                              /* crop ids of ssl_mgm_ids: a u8 plane */
+enum { SSL_MAXID = 256 };
+/* the uninformative-target trip (ssl_mon un_g / un_d): margins as fractions of log K, and the reads in a row. From sslunin (a
+   healthy run against a collapsed teacher, 6 reads each): target entropy / log K at most 0.785 healthy, at least 0.9967 collapsed
+   after its first read; student loss / log K at most 0.860 healthy, at least 1.000 collapsed. Each threshold is the middle of its
+   gap (0.891, 0.930); the collapsed teacher crosses within 2 reads, so 3 in a row trip it by the fourth read while one odd read
+   does not. sslunin checks that the thresholds stay inside the measured gaps */
+#define SSL_UN_T 0.11
+#define SSL_UN_L 0.07
+enum { SSL_UN_READS = 3 };                              /* crop ids of ssl_mgm_ids: a u8 plane */
 
 /* "U" upstream's value, "D" derived, "M" to be measured (docs/SSL.md): the M values are the spec's starting values */
 typedef struct {
@@ -155,6 +163,10 @@ typedef struct {
     double ent_g_max, ent_d_max;   /* log min(K, samples): what the entropy can reach */
     double ent_g_t, ent_d_t;       /* the usage entropy of the TARGETS (argmax of the centred global logits, of Q after Sinkhorn):
                                       what centring and Sinkhorn spread; the trip bits 1 / 2 read these */
+    double tent_g, tent_d;         /* the targets' mean per-row entropy since the last read (global softmax after centring, dense Q
+                                      after Sinkhorn), in nats; log K is uniform targets, which teach nothing */
+    int    un_g, un_d;             /* consecutive reads with the targets within SSL_UN_T of log K AND the head's student loss (last
+                                      step's DINO / iBOT) within SSL_UN_L of log K: trip bits 4 / 5 at SSL_UN_READS */
     double ent_g_v, ent_d_v;       /* variance of the surprisal under the empirical usage, sum p (log p)^2 - H^2: the plug-in
                                       entropy's standard error is about sqrt(v / n) (delta method) */
     long   n_g, n_d;
@@ -165,7 +177,8 @@ typedef struct {
                               has had no gradient yet; 1 with the balancer off) */
     double loss[6];        /* the last step's DINO, KoLeo, iBOT, MGM, cross-scan DINO (global over the overlap), cross-scan iBOT */
     double agree_x;        /* student argmax = target argmax on the cross-scan dense tokens since the last read */
-    int    trip;           /* bit 0: emb_std < 0.1; 1 / 2: ent_g_t / ent_d_t (the targets' usage) below half the maximum; 3: agreement above 0.95 (fingerprints) */
+    int    trip;           /* bit 0: emb_std < 0.1; 1 / 2: ent_g_t / ent_d_t (the targets' usage) below half the maximum; 3: agreement above 0.95 (fingerprints);
+                              4 / 5: global / dense targets teach nothing (un_g / un_d) */
 } ssl_mon;
 void   ssl_monitor(ssl *, ssl_mon *);
 

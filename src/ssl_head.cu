@@ -247,6 +247,16 @@ __global__ void __launch_bounds__(256) ssl_qarg_k(const float *__restrict__ Q, i
     blk_max(m, &am, sh, si);
     if (!threadIdx.x && am < K) atomicAdd(hist + am, 1);
 }
+/* block per step row of Q after Sinkhorn: out += its entropy, log S - sum q log q / S (S its sum) */
+__global__ void __launch_bounds__(256) ssl_qent_k(const float *__restrict__ Q, int K, double *__restrict__ out)
+{
+    __shared__ float sh[8];
+    const float *q = Q + (size_t)blockIdx.x * K;
+    float a = 0.f, b = 0.f;
+    for (int k = threadIdx.x; k < K; k += 256) { const float x = q[k]; a += x; if (x > 0.f) b += x * logf(x); }
+    const float S = blk_sum(a, sh), T = blk_sum(b, sh);
+    if (!threadIdx.x && S > 0.f) atomicAdd(out, (double)(logf(S) - T / S));
+}
 /* out[k] += sum over the block's rows of u_i E[i][k]; grid (columns / 256, rows / RS) */
 enum { RS = 64 };
 __global__ void ssl_colsum_k(const float *__restrict__ Eq, const float *__restrict__ u, int N, int K, double *__restrict__ out)
@@ -473,6 +483,7 @@ struct sslg {
     float *TL;                       /* the last dense call's per-token iBOT [NR] (ssl_tok_losses) */
     double *MID;                     /* MGM's per-id loss sums and counts [2 SSL_MAXID] (ssl_mgm_ids) */
     double *cs, *sc;
+    double *TH;                      /* the dense targets' per-row entropy, summed until ssl_monitor reads it */
     int *hist, *histt, *idx, *box, *cnt;   /* histt: the dense targets' argmax usage */
     float *hf;                       /* host scratch (floats): the global head's logits / gradients, the embeddings */
     double *hd;
@@ -509,7 +520,7 @@ static size_t plan(sslg *d, char *base)
     TAKE(d->DQ, float, (size_t)c->dq * E); TAKE(d->DQP, float, c->dq ? (size_t)d->NQ * E : 0);
     TAKE(d->cs, double, KM); TAKE(d->sc, double, NSC);
     TAKE(d->TL, float, NR); TAKE(d->MID, double, 2 * SSL_MAXID);
-    TAKE(d->hist, int, c->kd); TAKE(d->histt, int, c->kd); TAKE(d->idx, int, 2 * NR); TAKE(d->box, int, 6 * (size_t)nrg); TAKE(d->cnt, int, nrg);
+    TAKE(d->TH, double, 1); TAKE(d->hist, int, c->kd); TAKE(d->histt, int, c->kd); TAKE(d->idx, int, 2 * NR); TAKE(d->box, int, 6 * (size_t)nrg); TAKE(d->cnt, int, nrg);
 #undef TAKE
     return at;
 }
@@ -574,6 +585,10 @@ ULTRA_C void sslg_usage(ssl *s)
     gpu_down(h, d->hist, (size_t)K * sizeof(int));
     GPU_CK(cudaMemset(d->hist, 0, (size_t)K * sizeof(int)));
     for (int k = 0; k < K; k++) s->hd[k] += h[k];
+    double th;
+    gpu_down(&th, d->TH, 8);
+    GPU_CK(cudaMemset(d->TH, 0, 8));
+    s->th_d += th;
     gpu_down(h, d->histt, (size_t)K * sizeof(int));
     GPU_CK(cudaMemset(d->histt, 0, (size_t)K * sizeof(int)));
     for (int k = 0; k < K; k++) s->hdt[k] += h[k];
@@ -685,6 +700,7 @@ ULTRA_C void sslg_teacher_end(ssl *s)
     if (!s->c.sk_iters) ssl_rowu_k<<<N, 256>>>(d->Q, nullptr, N, K, d->U);
     ssl_qfin_k<<<nblk((size_t)N * K), 256>>>(d->Q, d->U, s->c.sk_iters ? d->VV : nullptr, N, s->c.sk_iters ? Nt : N, K);
     ssl_qarg_k<<<N, 256>>>(d->Q, K, d->histt);
+    ssl_qent_k<<<N, 256>>>(d->Q, K, d->TH);
 }
 ULTRA_C int sslg_targets(ssl *s, float *q)
 {

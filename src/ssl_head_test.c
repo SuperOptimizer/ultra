@@ -618,7 +618,11 @@ static void converge(ssl *s, const lbb *b, int h, const float *e5, const float *
     *same = a / (double)na; *other = o / (double)no;
     free(x); free(zs); free(zt);
 }
-/* gpu < 0: the CPU reference. healthy 0: no centring, no Sinkhorn, no KoLeo. Returns the monitors' trip bits of the last read */
+/* gpu < 0: the CPU reference. healthy 0: no centring, no Sinkhorn, no KoLeo. Returns the monitors' trip bits of the last read.
+   synth_tconst: the teacher sees one constant input (a collapsed teacher: its targets carry nothing); synth_un: the per-read
+   targets' entropy and student loss over log K, into synth_un[read][4] (global target, global loss, dense target, dense loss) */
+static int synth_tconst;
+static double (*synth_un)[4];
 static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
 {
     ssl_cfg c = ssl_defaults();
@@ -648,11 +652,13 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
     for (int t = 0; t < steps; t++) {
         for (int p = 0; p < PB; p++) place(r5 + p * 2 * RD, r3 + p * 2 * NC * RD);
         ssl_begin(s, (uint64_t)t, 2 * PB, 2 * PB);
+        static float cst[NC * RD];
+        for (int i = 0; i < NC * RD; i++) cst[i] = synth_tconst ? 0.5f : 0.f;
         for (int a = 0; a < 2 * PB; a++) {
-            lbb_fwd(&b, 0, 1, r5 + a * RD, 1, t5);
+            lbb_fwd(&b, 0, 1, synth_tconst ? cst : r5 + a * RD, 1, t5);
             if (gpu >= 0) gpu_up(d5, t5, c.cg * 4);
             ssl_teacher_global(s, d5, nullptr, n5, box, 1, a);
-            lbb_fwd(&b, 1, 1, r3 + a * NC * RD, NC, t3);
+            lbb_fwd(&b, 1, 1, synth_tconst ? cst : r3 + a * NC * RD, NC, t3);
             if (gpu >= 0) gpu_up(d3, t3, NC * c.cd * 4);
             ssl_teacher_dense(s, d3, id, NC, a * NC);
         }
@@ -677,6 +683,11 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
         if ((t + 1) % 100 == 0) {
             ssl_monitor(s, &m);
             trip = m.trip;
+            if (synth_un) {
+                const double lg = log((double)c.kg), ld = log((double)c.kd);
+                double *u = synth_un[(t + 1) / 100 - 1];
+                u[0] = m.tent_g / lg; u[1] = m.loss[0] / lg; u[2] = m.tent_d / ld; u[3] = m.loss[2] / ld;
+            }
             anytrip |= m.trip;
             double sg, og, sd, od;
             converge(s, &b, 0, e5, e3, &sg, &og);
@@ -694,6 +705,35 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
     ssl_close(s);
     return trip;
 }
+/* ---- the uninformative-target trip: per-row target entropy and student loss over log K at each read (every 100 steps), for a
+   healthy run and for a collapsed teacher (one constant input), 600 steps each. The margins SSL_UN_T / SSL_UN_L and SSL_UN_READS
+   come from these numbers; the trip must fire on the collapsed teacher and never on the healthy run ---- */
+static int test_sslunin(void)
+{
+    int bad = 0;
+    double h[6][4], u[6][4], r[6];
+    synth_un = h; synth_tconst = 0;
+    const int th = synth_run(-1, 1, 600, 1, r);
+    synth_un = u; synth_tconst = 1;
+    const int tu = synth_run(-1, 1, 600, 1, r);
+    synth_un = nullptr; synth_tconst = 0;
+    printf("  read   healthy: global target / loss, dense target / loss (over log K)   collapsed teacher: the same\n");
+    for (int i = 0; i < 6; i++)
+        printf("  %4d   %.4f / %.4f, %.4f / %.4f                              %.4f / %.4f, %.4f / %.4f\n", (i + 1) * 100, h[i][0], h[i][1], h[i][2], h[i][3], u[i][0], u[i][1], u[i][2], u[i][3]);
+    printf("  trip bits: healthy %d, collapsed teacher %d (16 / 32: global / dense targets teach nothing; margins %.3f / %.3f of log K, %d reads)\n",
+           th, tu, SSL_UN_T, SSL_UN_L, (int)SSL_UN_READS);
+    double hm[4] = {0}, um[4] = {2, 2, 2, 2};   /* the healthy maxima, the collapsed minima after the first read */
+    for (int i = 0; i < 6; i++) for (int k = 0; k < 4; k++) { hm[k] = fmax(hm[k], h[i][k]); if (i) um[k] = fmin(um[k], u[i][k]); }
+    const double gt = fmax(hm[0], hm[2]), ct = fmin(um[0], um[2]), gl = fmax(hm[1], hm[3]), cl = fmin(um[1], um[3]);
+    printf("  gaps over log K: targets %.4f (healthy max) .. %.4f (collapsed min), threshold %.3f; loss %.4f .. %.4f, threshold %.3f\n",
+           gt, ct, 1 - SSL_UN_T, gl, cl, 1 - SSL_UN_L);
+    CHECK(gt < 1 - SSL_UN_T && 1 - SSL_UN_T < ct && gl < 1 - SSL_UN_L && 1 - SSL_UN_L < cl, "a threshold lies outside its measured gap");
+    CHECK(!(th & 48), "the uninformative trip fired on the healthy run (bits %d)", th);
+    CHECK((tu & 48) == 48, "the uninformative trip did not fire on the collapsed teacher (bits %d)", tu);
+    return bad;
+}
+ULTRA_TEST(sslunin);
+
 static int test_sslrun(void)
 {
     int bad = 0;
@@ -956,12 +996,12 @@ static int test_gssl(void)
     const double ez = rel(zg, zh, (size_t)NR * c.emb);
     ssl_mon mh_, mg_;
     ssl_monitor(h, &mh_); ssl_monitor(g, &mg_);
-    printf("  after 3 steps: masters %.1e, teacher %.1e, embeddings %.1e; monitors device / host: emb std %.4f / %.4f, usage entropy dense %.4f / %.4f (targets %.4f / %.4f), global %.4f / %.4f (targets %.4f / %.4f), agreement %.3f / %.3f, nn %.4f / %.4f\n",
-           ep, et, ez, mg_.emb_std, mh_.emb_std, mg_.ent_d, mh_.ent_d, mg_.ent_d_t, mh_.ent_d_t, mg_.ent_g, mh_.ent_g, mg_.ent_g_t, mh_.ent_g_t, mg_.agree, mh_.agree, mg_.koleo_nn, mh_.koleo_nn);
+    printf("  after 3 steps: masters %.1e, teacher %.1e, embeddings %.1e; monitors device / host: emb std %.4f / %.4f, usage entropy dense %.4f / %.4f (targets %.4f / %.4f, per-row target entropy %.4f / %.4f), global %.4f / %.4f (targets %.4f / %.4f, per-row %.4f / %.4f), agreement %.3f / %.3f, nn %.4f / %.4f\n",
+           ep, et, ez, mg_.emb_std, mh_.emb_std, mg_.ent_d, mh_.ent_d, mg_.ent_d_t, mh_.ent_d_t, mg_.tent_d, mh_.tent_d, mg_.ent_g, mh_.ent_g, mg_.ent_g_t, mh_.ent_g_t, mg_.tent_g, mh_.tent_g, mg_.agree, mh_.agree, mg_.koleo_nn, mh_.koleo_nn);
     /* fp16 operands in the products: about 1e-3 of a gradient (as the device optimiser's Newton-Schulz, gopt.h) */
     CHECK(fp_lt(worst, 1e-2) && fp_lt(wl, 1e-3), "the device is off the reference (worst tensor %.1e, worst loss %.1e)", worst, wl);
     CHECK(fp_lt(ep, 2e-2) && fp_lt(et, 1e-3) && fp_lt(ez, 5e-3), "after three steps the device's heads are off the reference's (masters %.1e, teacher %.1e, embeddings %.1e)", ep, et, ez);
-    CHECK(fabs(mg_.emb_std - mh_.emb_std) < 1e-3 && fabs(mg_.ent_d - mh_.ent_d) < 0.05 && fabs(mg_.ent_d_t - mh_.ent_d_t) < 0.05 && fabs(mg_.ent_g_t - mh_.ent_g_t) < 0.05 && fabs(mg_.koleo_nn - mh_.koleo_nn) < 1e-3 && mg_.n_d == mh_.n_d, "the monitors differ");
+    CHECK(fabs(mg_.emb_std - mh_.emb_std) < 1e-3 && fabs(mg_.ent_d - mh_.ent_d) < 0.05 && fabs(mg_.ent_d_t - mh_.ent_d_t) < 0.05 && fabs(mg_.tent_d - mh_.tent_d) < 1e-3 * mh_.tent_d && fabs(mg_.tent_g - mh_.tent_g) < 1e-3 * (mh_.tent_g + 1e-9) && fabs(mg_.ent_g_t - mh_.ent_g_t) < 0.05 && fabs(mg_.koleo_nn - mh_.koleo_nn) < 1e-3 && mg_.n_d == mh_.n_d, "the monitors differ");
     ckpt *ck = ckpt_new();
     ssl_save(g, ck);
     ssl *h2 = ssl_open(&c, -1, 99);

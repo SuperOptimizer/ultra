@@ -146,7 +146,9 @@ void ssl_gtargets(ssl *s)
             if (q[k] > mx) mx = q[k], at = k;
         }
         for (int k = 0; k < K; k++) Z += (q[k] = exp(q[k] - mx));
-        for (int k = 0; k < K; k++) q[k] /= Z;
+        double hq = 0;
+        for (int k = 0; k < K; k++) { q[k] /= Z; if (q[k] > 0) hq -= q[k] * log(q[k]); }
+        s->th_g += hq;
         s->hg[am] += 1; s->hgt[at] += 1; s->ng++; s->cn++;
     }
 }
@@ -472,7 +474,10 @@ void ssl_teacher_end(ssl *s)
             Eq[(size_t)(N + j) * K + k] = exp((a - 1) / s->tt);
         }
     sinkhorn(Eq, N + M, K, s->c.sk_iters);
-    for (int i = 0; i < N; i++) {   /* the targets' usage: argmax of the step's rows of Q */
+    for (int i = 0; i < N; i++) {   /* the targets' usage (argmax) and per-row entropy, of the step's rows of Q */
+        double S = 0, T = 0;
+        for (int k = 0; k < K; k++) { const double q = Eq[(size_t)i * K + k]; S += q; if (q > 0) T += q * log(q); }
+        if (S > 0) s->th_d += log(S) - T / S;
         int at = 0;
         for (int k = 1; k < K; k++) if (Eq[(size_t)i * K + k] > Eq[(size_t)i * K + at]) at = k;
         s->hdt[at] += 1;
@@ -756,6 +761,20 @@ void ssl_monitor(ssl *s, ssl_mon *m)
         if (s->nd >= 16 && !fp_le(0.5 * m->ent_d_max, m->ent_d_t)) m->trip |= 4;
     }
     if (s->xagree_n) m->agree_x = s->xagree_s / (double)s->xagree_n;
+    /* targets that teach nothing: near-uniform targets and a student loss that stays near log K, for SSL_UN_READS reads */
+    {
+        const double lg = log((double)s->c.kg), ld = log((double)s->c.kd);
+        m->tent_g = s->ng ? s->th_g / (double)s->ng : 0;
+        m->tent_d = s->nd ? s->th_d / (double)s->nd : 0;
+        const int ug = s->ng && m->tent_g > (1 - SSL_UN_T) * lg && s->loss[0] > (1 - SSL_UN_L) * lg;
+        const int ud = s->nd && m->tent_d > (1 - SSL_UN_T) * ld && s->loss[2] > (1 - SSL_UN_L) * ld;
+        s->un_g = ug ? s->un_g + 1 : 0;
+        s->un_d = ud ? s->un_d + 1 : 0;
+        m->un_g = s->un_g; m->un_d = s->un_d;
+        if (s->un_g >= SSL_UN_READS) m->trip |= 16;
+        if (s->un_d >= SSL_UN_READS) m->trip |= 32;
+        s->th_g = s->th_d = 0;
+    }
     if (s->agree_n) {
         m->agree = s->agree_s / (double)s->agree_n;
         if (!fp_le(m->agree, 0.95)) m->trip |= 8;
