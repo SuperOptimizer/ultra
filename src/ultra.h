@@ -12,7 +12,7 @@
 #include "ckpt.h"
 typedef struct net net;                          /* NETSPEC 7 */
 net   *net_open(int gpu, uint64_t seed);         /* gpu < 0: CPU reference; 3 head rows (the ink group) */
-net   *net_open_k(int gpu, uint64_t seed, int K);   /* K head rows (ref.h: 3, 19, 21, 24; cfg "rows") */
+net   *net_open_k(int gpu, uint64_t seed, int K);   /* K head rows (ref.h: 3, 19, 21, 24, 32; cfg "rows") */
 void   net_close(net *);
 /* a checkpoint of another head row count (tensor "K"; none: 3) loads exactly into the rows both have (the row groups are separate
    softmaxes): ref_remap of "p" and "ema", the other rows keep this net's initialisation; its optimiser state (laid out for its own

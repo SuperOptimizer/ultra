@@ -236,7 +236,7 @@ static void table(ref *r)
 ref *ref_open(int mode, uint64_t seed, int threads) { return ref_open_k(mode, seed, threads, REF_K); }
 ref *ref_open_k(int mode, uint64_t seed, int threads, int K)
 {
-    if (!ref_rows_ok(K)) { fprintf(stderr, "ref: %d head rows: a run takes whole row groups, 3 (ink), 19 (+ grey), 21 (+ surface) or 24 (+ fibre)\n", K); exit(2); }
+    if (!ref_rows_ok(K)) { fprintf(stderr, "ref: %d head rows: a run takes whole row groups, 3 (ink), 19 (+ grey), 21 (+ surface), 24 (+ fibre) or 32 (+ geometry)\n", K); exit(2); }
     ref *r = calloc(1, sizeof *r);
     r->K = K;
     r->mode = mode;

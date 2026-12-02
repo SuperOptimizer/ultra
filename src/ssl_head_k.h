@@ -63,6 +63,8 @@ struct ssl {
     int ntokg, ntokd;
     const uint8_t *mid;
     double msum[2 * SSL_MAXID];
+    struct sgeo *geo;            /* the geometry rows' loss state and this arena's targets (ssl_head_geom) */
+    const float *geo_t, *geo_w;
     /* CPU reference only */
     double *xt, *q;              /* the teacher's dense features [max_row][cd]; the dense targets [max_row][kd] */
 };

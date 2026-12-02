@@ -26,10 +26,10 @@ enum { REF_F64, REF_F32, REF_FP4 };
 enum { REF_NCONV = 44, REF_K = 3, REF_HEAD = 43 };
 /* Head rows (NETSPEC 4): row groups, each its own softmax. REF_K = 3 is the ink group {void, papyrus, ink} at rows 0-2 and the class-set
    loss's (ref_loss, setloss, probs: rows 0-2 for every K). A run uses the first K rows (r->K), a prefix of whole groups: 3 (ink),
-   19 (+ grey: masked grey model, 16 bins), 21 (+ surface), 24 (+ fibre); rows 24-31 are free. The MX4 logit gradient is 32 channels
-   whatever K */
-enum { REF_KMAX = 32, REF_ROW_INK = 0, REF_ROW_GREY = 3, REF_ROW_SURF = 19, REF_ROW_FIBRE = 21, REF_ROW_FREE = 24 };
-static inline int ref_rows_ok(int K) { return K == REF_ROW_GREY || K == REF_ROW_SURF || K == REF_ROW_FIBRE || K == REF_ROW_FREE; }
+   19 (+ grey: masked grey model, 16 bins), 21 (+ surface), 24 (+ fibre), 32 (+ geometry: rows 24-31, regression rows, ssl_geom.h).
+   The MX4 logit gradient is 32 channels whatever K */
+enum { REF_KMAX = 32, REF_ROW_INK = 0, REF_ROW_GREY = 3, REF_ROW_SURF = 19, REF_ROW_FIBRE = 21, REF_ROW_FREE = 24, REF_ROW_GEOM = 24 };
+static inline int ref_rows_ok(int K) { return K == REF_ROW_GREY || K == REF_ROW_SURF || K == REF_ROW_FIBRE || K == REF_ROW_FREE || K == REF_KMAX; }
 enum { RK_EA, RK_EB, RK_RA, RK_RB, RK_U, RK_DA, RK_DB, RK_HEAD };
 /* conv i: input / output channels (co of the head padded to 32; rows = its K real rows), level of its grid, kind, its l (or
    residual block k = 1..8), the conv whose output it reads (-1: x), relu on read; parameter offsets */

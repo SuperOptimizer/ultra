@@ -18,6 +18,7 @@
    scaling-vector form: u = 1; iters x { v_k = 1 / (K sum_i u_i E_ik); u_i = 1 / (N sum_k E_ik v_k) }; Q_ik = N u_i E_ik v_k, so
    every row of Q sums to 1 and every prototype's column to about N / K. */
 #include "ssl_head_k.h"
+#include "ssl_geom.h"
 #include "ultra.h"
 #include "fp.h"
 #include "opt_k.h"
@@ -591,6 +592,7 @@ int ssl_tok_losses(ssl *s, int head, double *out)
     return s->ntokd;
 }
 void ssl_mgm_ids(ssl *s, const uint8_t *id) { s->mid = id; }
+void ssl_head_geom(ssl *s, struct sgeo *q, const float *tgt, const float *wt) { s->geo = q, s->geo_t = tgt, s->geo_w = wt; }
 void ssl_mgm_id_sums(ssl *s, double *sum, double *cnt)
 {
     if (s->d && s->mid) sslg_mids(s);
@@ -661,6 +663,10 @@ void ssl_head_rows(ssl *s, float *lg, int K, const uint8_t *set, const uint8_t *
     if (target) {
         loss[1] = ssl_mgm(s, lg + (size_t)REF_ROW_GREY * V, target, mask, V, lg + (size_t)REF_ROW_GREY * V, &f);
         for (int k = REF_ROW_GREY; k < REF_ROW_SURF; k++) sc[k] = f, live |= 1u << k;
+    }
+    if (K == REF_KMAX && s->geo && s->geo_t) {
+        sgeo_loss(s->geo, s, lg + (size_t)REF_ROW_GEOM * V, s->geo_t, s->geo_w, mask, V, lg + (size_t)REF_ROW_GEOM * V, &f);
+        for (int k = REF_ROW_GEOM; k < REF_KMAX; k++) sc[k] = f, live |= 1u << k;
     }
     if (s->d) sslg_rows_clear(lg, K, V, skip, live);
     else

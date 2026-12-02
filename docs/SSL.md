@@ -196,7 +196,7 @@ The user's priority is ink. This replaces the ordering in parts 1-2; the method 
 5. (d) reduced to `ultra feat` plus the ink probe and the crop-scan transfer script.
 
 **Deferred, must not block R1:** lasagna L2 head on d_1, surface and fibre row groups, .afv rasteriser, surface / lasagna probes, attention pooling, sparse-skip masking. Only their interfaces are fixed now:
-- Head rows: ink 0-2 (void, papyrus, ink; NETSPEC 4 unchanged), grey 3-18, surface 19-20, fibre 21-23, free 24-31. K is a run setting (cfg `rows`, default 3) stored in the checkpoint (tensor `K`; none = 3); a run takes a prefix of whole groups: K = 3 (targets-only baseline), 19 (R1: + grey), 21 (+ surface), 24 (+ fibre); any other K is refused. Reason: the fp32 logits [K][V] at 512^3 cost 1.6 GB at K = 3, 10.2 GB at 19, 17.2 GB at 32 (10^9 bytes). Measured training arena (`gnet_bytes`, GiB): 256^3 2.25 at K = 3, 3.43 at K = 19; 512^3 15.99 / 25.49, so K = 19 at 512^3 needs the PRO 6000 and desk runs use 256^3 arenas. Inference computes the ink rows only, whatever K (512^3: 13.96 GiB either way). A checkpoint with K rows loads into K' rows exactly (the groups are separate softmaxes): every other parameter and the head's rows below min(K, K') are copied, the rest keep the new net's initialisation; the optimiser state is not carried across a change of K (it starts afresh, and `net_load` says so). An SSL checkpoint therefore runs inference at K' = 3 at today's cost.
+- Head rows: ink 0-2 (void, papyrus, ink; NETSPEC 4 unchanged), grey 3-18, surface 19-20, fibre 21-23, free 24-31 (now the geometry group, below). K is a run setting (cfg `rows`, default 3) stored in the checkpoint (tensor `K`; none = 3); a run takes a prefix of whole groups: K = 3 (targets-only baseline), 19 (R1: + grey), 21 (+ surface), 24 (+ fibre), 32 (+ geometry); any other K is refused. Reason: the fp32 logits [K][V] at 512^3 cost 1.6 GB at K = 3, 10.2 GB at 19, 17.2 GB at 32 (10^9 bytes). Measured training arena (`gnet_bytes`, GiB): 256^3 2.25 at K = 3, 3.43 at K = 19; 512^3 15.99 / 25.49, so K = 19 at 512^3 needs the PRO 6000 and desk runs use 256^3 arenas. Inference computes the ink rows only, whatever K (512^3: 13.96 GiB either way). A checkpoint with K rows loads into K' rows exactly (the groups are separate softmaxes): every other parameter and the head's rows below min(K, K') are copied, the rest keep the new net's initialisation; the optimiser state is not carried across a change of K (it starts afresh, and `net_load` says so). An SSL checkpoint therefore runs inference at K' = 3 at today's cost.
 - The descriptor's `kind` field already enumerates ink, surface, fibre and lasagna.
 - The d_1 tap is the same `gnet_tap` call at another level, so adding lasagna later costs no device work.
 
@@ -269,3 +269,51 @@ Status: design accepted 2026-12-02, not built. The user wants it "eventually", a
 - The band: p_void against signed distance to the Otsu surface. Its 50 % point should sit at the blur edge, with the same curve across the four looks and across z slabs; a curve that moves with z means the head copies the drift.
 - The no-valley scans: the share confident under the rule against the share the head assigns.
 - The hand check: accuracy of the learned head against the iso cutoff.
+
+# Geometric targets (rows 24-31)
+
+Status: design approved 2026-12-02; CPU reference, device path and the head hook built; loader wiring not yet done (it needs the
+look values from `ssl_data`, below). Code: `src/ssl_geom.h` (API and every formula), `ssl_geom.c` (reference and loss),
+`ssl_geom.cu` (device), `ssl_geom_test.c`.
+
+**What.** Targets derived from the CT alone, on every corpus window, computed on a student global's undegraded view (`ssld_view.ref`:
+symmetry applied, look/shift/noise not), so they turn with the view and the degradation is learnt away. They are regression rows
+(L2), not a softmax group. K = 32.
+
+| row | term | target | weight |
+|---|---|---|---|
+| 24-28 | normal | traceless n n^T in an orthonormal basis (sign-free) | sheet-ness c (l1 - l2) / tr J |
+| 29 | SDF | signed distance to the papyrus faces / P, clipped to +-1/2 | local contrast (max - min within P/2) / (papyrus - air) |
+| 30 | fibre layer | reserved, weight 0 (feasibility below) | 0 |
+| 31 | pitch | log2 of the local sheet pitch in voxels | sheet-ness x autocorrelation peak |
+
+**Scales, none hand-set.** Analysis blur sigma_c = the corpus' largest measured blur; each view is smoothed by
+sqrt(sigma_c^2 - blur^2) (normalised convolution over data; CT 0 and outside are unknown). Structure tensor at rho = P/2, where P, the
+window's pitch, is the weighted median of the 8^3 cells' pitches from a first pass at rho0 = 3 sigma_c (a change from the design
+note: P is measured per window, not per scan through `ultra norm`). Cell pitch: the first positive maximum of the profile's
+autocorrelation after it falls below 0. SDF iso = midpoint of air and papyrus; each face is placed at the iso crossing along the
+structure tensor's normal, averaged over a 3 x 3 bundle of lines one voxel apart (one voxel's value put faces 0.3 voxel off on an
+unsmoothed noisy look); exact EDT, then the nearest face plane among the sites within 2 voxels.
+
+**Loss.** Per term, weighted squared error over (EMA of the weighted target variance): each term reads 1 - R^2, the mean scores 1.
+SSL-masked voxels weigh 1, visible voxels r = f / (1 - f) (at most 1), f the measured masked share, so masked and visible carry
+equal weight; `sgeo_monitor` gives each term's loss at masked and visible voxels separately. One balancer slot, `SSL_GEOM` = 5, for
+the group (4 is the planned void head). Hook: `ssl_head_geom(s, q, tgt, wt)` before `ssl_head_rows` at K = 32.
+
+**Fibre layer (row 30) feasibility, measured.** Half-vs-half fibre-axis agreement in depth along the normal: PHerc0343P 2.2 um shows
+two crossed layers in 1 of 4 regions (in-layer 0.77-0.91 against front-back 0.14-0.25, held at 4.4 and 8.9 um pooling; per-voxel AUC
+0.64-0.66 against a block axis); the other three regions weak or none. Native 8.64 and 9.36 um scans: no reproducible axis (AUC 0.50,
+0.52). Paris4 78 keV 2.4-9.6 um: the axis estimate fails (coherence 0.02-0.11). Row 30 stays empty; it may return with
+cross-resolution distillation from fine scans.
+
+**Tests (all on synthetic sheets).** `sgeoplane` (pitch 10/14/20, three looks: normal median 0.35-0.83 deg, pitch 0.09-0.26 %, SDF
+median 0.07-0.21 voxels), `sgeocyl` (0.52 deg), `sgeosym` (48 symmetries: normal 8.6e-8, pitch 2.1e-7; SDF max 0.036 P at 0.65 % of
+voxels, from distance-transform ties), `sgeoloss` (numerical gradient), `gsgeo` (device against reference), `gsgeobench`, `sgeorows` (K = 32 against 19, checkpoint
+19 -> 32, the hook).
+
+**Memory.** Training arena (`gnet_bytes`, GiB) at K = 32: 256^3 4.25, 512^3 31.99 (K = 19: 3.43 / 25.49). On top: targets and weights,
+48 B per voxel (0.81 GB at 256^3, 6.4 GB at 512^3), and the device work of `sgeo_targets` (`sgeo_bytes`, BENCH_BYTES). At 512^3
+K = 32 needs the PRO 6000; desk runs use 256^3 arenas.
+
+**Open.** Loader wiring: `sgeo_look` per view needs the scan's blur (not stored in `svol` today), sigma_c (the corpus maximum), air and
+papyrus levels after equalisation (`svol.lev`); `ssl_data` is ssl-b-2's.

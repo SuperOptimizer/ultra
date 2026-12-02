@@ -119,7 +119,7 @@ Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zer
 - The first training run has the ink task only. Later tasks add head rows; regressions are multiplied by
   `1 − p_void`, have zero loss weight in void, and each loss is scaled by the gradient-RMS balancer of docs/SSL.md 3 (no learned log-variance).
 - Further tasks occupy further row groups, each its own softmax: grey 3-18 (16 bins, masked grey model), surface 19-20, fibre
-  21-23, free 24-31. K (rows in use: 3, 19, 21 or 24) is a run setting recorded in the checkpoint and always ends on a group
+  21-23, geometry 24-31 (regression rows, docs/SSL.md). K (rows in use: 3, 19, 21, 24 or 32) is a run setting recorded in the checkpoint and always ends on a group
   boundary; ink keeps rows 0-2 and this section's loss for every K.
 
 ## 5. Windows, data, hardware

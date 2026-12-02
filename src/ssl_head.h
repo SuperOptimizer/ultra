@@ -115,7 +115,9 @@ void   ssl_gz_pack(ssl *, const float *g, int K, const float *scale, size_t V, u
    overwritten by the gradient, zeroed at skipped voxels (skip: the level-0 skip mask, non-zero = skipped, gnet_tap_mask; nullptr:
    none) and packed with each group's balancer scale by ssl_gz_pack into gz (gnet_gz) with seed (gnet_bwd's own: mx_seed(run, step,
    44, 1)). set / wt: ink class sets and weights (gnet's g->set, g->wt; nullptr: no ink loss in this arena); target / mask: ssl_mgm's
-   (nullptr: no MGM). loss[0] ink, loss[1] MGM (0 when off). With K = 3, ink only and the balancer off, gz is setloss's */
+   (nullptr: no MGM). loss[0] ink, loss[1] MGM (0 when off). With K = 3, ink only and the balancer off, gz is setloss's.
+   With K = 32 and geometry targets set by ssl_head_geom, rows 24-31 take sgeo_loss (balancer slot SSL_GEOM; mask: the same SSL mask,
+   which weights the visible voxels; its loss in sgeo_monitor) */
 void   ssl_head_rows(ssl *, float *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
                      const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2]);
 /* Per-token losses of the last student call, for the per-source breakdown (docs/SSL.md monitors; scan-identity shortcut). head 0:
@@ -124,6 +126,10 @@ void   ssl_head_rows(ssl *, float *lg, int K, const uint8_t *set, const uint8_t 
    iBOT of token i of the last ssl_student_dense call (not divided by the step's rows). Host array; returns the token count
    (0 before any call). The step's losses are these sums over the step's calls divided as the call's own return value says */
 int    ssl_tok_losses(ssl *, int head, double *out);
+/* the geometry rows' targets for the following ssl_head_rows calls (ssl_geom.h): q the loss state, tgt [8][V] and wt [4][V] of
+   sgeo_targets for the arena (device pointers on a device ssl); tgt nullptr: none. The arrays must live until the call that reads them */
+struct sgeo;
+void   ssl_head_geom(ssl *, struct sgeo *q, const float *tgt, const float *wt);
 /* MGM by crop: id (a u8 plane [V] like ssl_mgm's mask, on the device for a device ssl; nullptr: off) is read by the following
    ssl_mgm calls, which then keep per id the sum of their voxels' -log p and their count (zeroed at each call). ssl_mgm_id_sums
    gives those of the last call: sum[SSL_MAXID], cnt[SSL_MAXID] (host). The id plane must live until the call that reads it */
