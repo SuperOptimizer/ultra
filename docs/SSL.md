@@ -105,6 +105,15 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 - Pooling, the two MLP heads, prototypes, centring, Sinkhorn (3 iterations), DINO / iBOT / KoLeo with queue, MGM row group, gradient-RMS balancer.
 - Tests: CPU reference against a float64 numerical gradient; device parity within tolerance; Sinkhorn column sums; balancer gives equal RMS.
 - About 900 lines, 6 days.
+- Built 2026-12-02 (`src/ssl_head.h` is the interface, NETSPEC "self-distillation heads" the formulas; tests `sslgrad sslsk sslq sslbal sslrun sslckpt`, device `gssl gsslrun gsslfull`). As built, where section 1 left a choice:
+  - Taps are the stored pre-activation tensors; tap gradients come back already balanced.
+  - KoLeo shares DINO's balancer slot (both enter at the bottleneck) and keeps U's 0.1 inside it; the slots are global tap, dense tap, MGM rows, plus five for the target losses.
+  - Balancer = RMS over every element of the entry tensor, EMA 0.99 with bias correction. The entry tensors sit at different depths (bottleneck, d_3, logits), so "common RMS" is equal at entry, not equal at any shared tensor; equalising there would need one backward pass per loss.
+  - Usage entropy is counted on the raw teacher argmax (after Sinkhorn it is log K by construction), against log min(K, samples): 2-16 global tokens a step give 200-1,600 samples per 100 steps for 4,096 global prototypes, so the global figure can never reach log K, and the D rule (prototypes <= half the targets per step) fails for the global head by a factor of 500-4,000. 4,096 stays the default; a smaller global K (256-1,024) is the first thing to measure.
+  - Sinkhorn, 3 iterations: every token sums to 1 always; prototype masses within 3e-5 of N / K at 16,384 x 8,192 from the initialisation, but 55 % off on a hard small case (40 tokens, peaked teacher; 40 iterations: 1e-4). U's 3 is kept.
+  - Device products use fp16 operands with fp32 accumulation (the optimiser's kernel): 1e-3 of a gradient against the fp64 reference. Heads cost 3.21 GB and 95 ms per step (dense queue included) at the spec's sizes on a 5060 Ti, so nothing in section 1 has to shrink for 16 GB.
+  - Heads' optimiser: own Adam instance (reasons in `ssl_head.c`).
+  - Dense Sinkhorn queue (changes 1) built as `dq` / `dq_from`; test `sslq`: unused until full and step 5,000 (targets bit-identical to no queue), and a queue of copies of the step's own rows leaves the targets unchanged (6e-8), as Sinkhorn requires.
 
 **(c') Target losses = soft's volume-pair path, extended.** Files: soft's functions in data.c / train.c, plus row groups in the head loss.
 - Soft cross-entropy per row group (ink, surface, fibre); L2 head on d_1 for lasagna; fibre rasteriser for .afv (polyline -> V/H probability and direction at 9 um) as a separate tool.

@@ -359,3 +359,41 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   by a double atomic. The loss equals ref.c's within 1e-7 relative (measured 6e-9); dL/dlogits is ref.c's bytes except where an
   fp32 value sits on a rounding boundary (measured: none in 1.7 MB), and a `probs` byte moves one step in about 1 of 10^5.
   K = 3 is `NK` in `src/elem.h`.
+
+## Details fixed by the code (self-distillation heads, `src/ssl_head.h`, `src/ssl_head.c`, `src/ssl_head.cu`; docs/SSL.md 4c)
+
+- Not part of the backbone and not in its checkpoint tensors: two fp32 MLP heads (global: 192 -> 2048 -> 2048 -> 256, 4,096 prototypes;
+  dense: 128 -> 2048 -> 2048 -> 256, 8,192 prototypes; 13.25M parameters), their teacher copies (EMA 0.994), their own optimiser, the
+  centre, the KoLeo and dense queues and the balancer. Checkpoint tensors `ssl_p`, `ssl_t`, `ssl_opt`, `ssl_state`; CPU and device checkpoints
+  are interchangeable.
+- Taps: fp32, channels-last `[V_l][C]`, the decoded stored (pre-activation) tensor: level 5 = conv 27's output (the bottleneck `m`),
+  level 3 = conv 33's output (`d_3`). A tap gradient has the tap's shape, is the gradient of the stored value, already balanced.
+- Head: `a1 = W1 x + b1`, `h1 = gelu(a1)`, `a2 = W2 h1 + b2`, `h2 = gelu(a2)`, `y = W3 h2 + b3`, `z = y / sqrt(|y|² + 1e-24)`,
+  `l_k = z · V_k / sqrt(|V_k|² + 1e-24)` (weight-normed prototypes, gain 1). `gelu` is the exact one (erf). Initialisation: truncated
+  normal 0.02 (cut at 2 sigma), biases 0, prototypes normal. Global token: mean of the bottleneck over the non-masked cells of a crop.
+- Teacher targets: global `softmax((l − centre) / tt)`, `centre <- 0.9 centre + 0.1 mean(l)` after the step; dense `E = exp((l − 1) / tt)`
+  then Sinkhorn-Knopp, 3 iterations, as scaling vectors (`v_k = 1 / (K Σ_i u_i E_ik)`, `u_i = 1 / (N Σ_k E_ik v_k)`, `Q = N u E v`).
+  `tt` = 0.04 -> 0.07 linearly over 37,500 steps; student temperature 0.1. Dense queue (`dq` 16,384, from step `dq_from` 5,000 and
+  only once full): the teacher unit embeddings of earlier steps' dense rows, scored against the current teacher prototypes, join
+  Sinkhorn as further rows (N = step rows + queue rows); targets are kept for the step's rows only; pushed FIFO by `ssl_apply`.
+- Losses: DINO = Σ over (student token, teacher slot) pairs of `−Σ_k q_k log p_k`, over the step's pairs; KoLeo = `−log(d + 1e-8)`,
+  `d` the distance of a global crop's `z` to its nearest neighbour in the queue (the last 256 embeddings of earlier steps, detached)
+  or among the call's tokens of other places, mean over the step's global crops, weight 0.1 inside the global slot; iBOT =
+  `−Σ_k Q[row]_k log p_k` per dense token, over the step's rows; MGM = cross-entropy of 16 grey bins (`target >> 4`) at SSL-masked
+  voxels with data, mean over them, gradient as fp32 planes `[16][V]` (in place over the logit rows if wanted).
+- Balancer: slot per entry point (global tap, dense tap, MGM rows; five more for target losses). A gradient leaves multiplied by
+  `1 / sqrt(v̂)`, `v̂` the bias-corrected EMA (0.99, Adam's beta2) of its mean square over all elements of its entry tensor: RMS 1 for
+  a steady gradient, exactly 1 on the first step. The heads' own parameter gradient is not rescaled.
+- Heads' optimiser: an own `opt.h` / `gopt.h` instance, kind 0 (Adam, no decay, step 1e-3), one segment. Not adaptive Muon: its
+  relative row step presumes weight-standardised rows, two of the four matrices per head are taller than wide, and DoG / autocool
+  presume a fixed objective (the teacher moves every step).
+- Device: every product through `gopt_mm` (fp16 operands, fp32 accumulation), gradients kept transposed `[C][rows]` so no large
+  transpose exists, rows padded to 16; the backward runs at per-token magnitude and is normalised at the end. The global head's
+  losses (a handful of tokens) run on the host in double, the same code as the reference; Sinkhorn, the dense loss and MGM are
+  kernels. Device against reference (`ultra test gssl`): losses within 1e-4, targets, tap and head gradients within 3e-3 (the fp16
+  operands), MGM 6e-8. At the spec's sizes on a 5060 Ti (`gsslfull`, queue on): 3.21 GB, 95 ms per step (teacher 37 incl.
+  Sinkhorn over 16,384 + 16,384 queued rows, student dense 44, student global 1, MGM over 256^3 10, apply 2); MGM-only 0.34 GB.
+- Monitors (`ssl_monitor`): per-dimension standard deviation of the queue's unit embeddings times sqrt(256) (trip below 0.1);
+  entropy of the prototype usage, counted from the argmax of the RAW teacher logits (after Sinkhorn every prototype has equal mass
+  by construction), trip below half of log min(K, samples); student / target argmax agreement on dense tokens (trip above 0.95);
+  KoLeo's nearest-neighbour distance; each loss's raw gradient RMS.
