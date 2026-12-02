@@ -47,8 +47,8 @@ const hrule health_rules[] = {
                   "head is held; fail after SSL_UN_READS held reads when the least-squares slope of that share over the held reads is not "
                   "negative, or reaching the release threshold at that slope would take longer than the reads left in the run (a stuck "
                   "hold: it can deadlock at a run's start). Measured in sslhold: a recovering hold falls 0.9994 -> 0.9558 in 8 reads, a "
-                  "stuck one stays at 1.0000. A single free read after SSL_UN_READS held reads (the guard's release probe) followed by "
-                  "held reads again is the same hold"},
+                  "stuck one stays at 1.0000. The guard's release probe (mon.probe_* = 1 opens it; the probe read logs held 0) followed by "
+                  "held reads again is the same hold, as is a probe that is the stream's last read"},
     {"balancer", "each ON loss's raw gradient RMS is non-zero, and with the balancer's scale logged its gradient after the balancer "
                  "(raw x scale; 1 by design) is within [0.5, 2] after 200 steps: otherwise the loss is on but contributes (almost) nothing, "
                  "or dominates"},
@@ -500,10 +500,10 @@ static void r_hold(const mrun *r, hcheck *c)
     if (!r->w_sd) { c->v = H_NA; snprintf(c->msg, sizeof c->msg, "w_sd = 0: no heads"); return; }
     c->v = H_NA;
     snprintf(c->msg, sizeof c->msg, "no hold counters (mon.held_*): an ssl_head without the guard");
-    static const char *const key[2][4] = {{"mon.held_g", "mon.tent_g", "mon.k_g", "global"}, {"mon.held_d", "mon.tent_d", "mon.k_d", "dense"}};
+    static const char *const key[2][5] = {{"mon.held_g", "mon.tent_g", "mon.k_g", "global", "mon.probe_g"}, {"mon.held_d", "mon.tent_d", "mon.k_d", "dense", "mon.probe_d"}};
     const double thr = 1 - SSL_UN_T;
     for (int h = 0; h < 2; h++) {
-        const mseries *hd = on(r, key[h][0]), *t = on(r, key[h][1]), *k = on(r, key[h][2]);
+        const mseries *hd = on(r, key[h][0]), *t = on(r, key[h][1]), *k = on(r, key[h][2]), *pr = on(r, key[h][4]);
         if (!hd) continue;
         if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "no head held");
         double sh[64];
@@ -517,7 +517,14 @@ static void r_hold(const mrun *r, hcheck *c)
                    reads is still the same hold (its share is not part of the trend: the head moved that read) */
                 int j = i + 1;
                 while (j < hd->n && hd->st[j] != MS_VAL) j++;
-                if (nh >= SSL_UN_READS && (j >= hd->n || hd->v[j] > 0)) { probes++; continue; }   /* the last read: a probe whose outcome is not in yet */
+                /* a probe read: the previous read opened it (probe_* = 1, ssl_head's flag), or, in streams without the flag, it follows
+                   SSL_UN_READS held reads. It continues the hold when held reads follow, or when it is the last read (outcome pending) */
+                int opened = nh >= SSL_UN_READS;
+                if (pr) {
+                    opened = 0;
+                    for (int q = 0; q < pr->n; q++) if (i > 0 && pr->step[q] == hd->step[i - 1] && pr->st[q] == MS_VAL) opened = pr->v[q] > 0;
+                }
+                if (nh > 0 && opened && (j >= hd->n || hd->v[j] > 0)) { probes++; continue; }
                 nh = 0;
                 continue;
             }
@@ -1082,7 +1089,9 @@ static void synth_run(const char *dir, const synth *x)
             /* hold 3 / 4: the guard's release probe, one free read after every SSL_UN_READS held reads (reads 2-4 held, 5 free, 6-8 held, ...) */
             const int probe = (x->hold == 3 || x->hold == 4) && rd >= 2 && (rd - 2) % (SSL_UN_READS + 1) == SSL_UN_READS;
             const int held = ((x->hold == 1 || x->hold == 4) && rd >= 2 && rd <= 9 && !probe) || ((x->hold == 2 || x->hold == 3) && rd >= 2 && !probe);
+            const int opens = (x->hold == 3 || x->hold == 4) && rd >= 2 && (rd - 2) % (SSL_UN_READS + 1) == SSL_UN_READS - 1;   /* the read before the probe */
             mon_put(m, "mon", "mon.held_g", held ? 100 : 0), mon_put(m, "mon", "mon.held_d", 0);
+            mon_put(m, "mon", "mon.probe_g", opens), mon_put(m, "mon", "mon.probe_d", 0);
             if (held || probe) mon_put(m, "mon", "mon.tent_g", (x->hold == 1 || x->hold == 4 ? 0.9994 - 0.0055 * (rd - 2) : 1.0) * log(kg));
             else mon_put(m, "mon", "mon.tent_g", (bad ? 0.9975 : x->teach == 4 ? 0.876 : x->teach == 5 ? 0.90 : 0.75 + 0.01 * hn(&z)) * log(kg)), mon_put(m, "mon", "mon.tent_d", (0.7 + 0.01 * hn(&z)) * log(kd));
             if (x->teach != 3) mon_put(m, "mon", "mon.un_g", un), mon_put(m, "mon", "mon.un_d", 0);
@@ -1199,7 +1208,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1209,9 +1218,10 @@ static int test_health(void)
     enum { NC = sizeof cs / sizeof *cs };
     cs[0].x.end = 1, cs[1].x.end = 2, cs[2].x.end = 3, cs[3].x.nan_at = 500, cs[4].x.gap = 1, cs[5].x.mgm0 = 1, cs[6].x.mgm0 = 1, cs[7].x.dino3 = 1;
     cs[8].x.diverge = 1, cs[9].x.flat = 1, cs[10].x.chance = 1, cs[11].x.emb = 1, cs[12].x.emb = 2, cs[13].x.ent = 1, cs[14].x.ent = 2, cs[15].x.ent = 3, cs[16].x.teach = 1, cs[17].x.teach = 2, cs[18].x.teach = 3, cs[19].x.teach = 4, cs[20].x.teach = 5, cs[21].x.hold = 1, cs[21].x.steps = 3000, cs[21].x.upto = 900, cs[21].x.end = 4, cs[22].x.hold = 2, cs[23].x.hold = 1, cs[23].x.steps = 3000, cs[24].x.hold = 3, cs[25].x.hold = 4, cs[25].x.steps = 3000, cs[25].x.upto = 800, cs[25].x.end = 4;
-    cs[26].x.hold = 4, cs[26].x.steps = 3000, cs[26].x.upto = 900, cs[26].x.end = 4, cs[27].x.agree = 1, cs[28].x.trip = 1;
-    cs[29].x.raw0 = 1, cs[30].x.wait = 0.4, cs[31].x.wait = 0.7, cs[32].x.bad = 1, cs[33].x.slow = 2, cs[34].x.slow = 4, cs[35].x.mem = 0.4, cs[36].x.mem = 0.1;
-    cs[37].x.fp4 = 1, cs[38].x.fp4 = 2, cs[39].x.fp4 = 3, cs[40].x.fp4 = 4, cs[41].x.fp4 = 5, cs[42].x.eval = 1, cs[43].x.eval = 2, cs[44].x.sid_z = 4, cs[45].x.sid_z = 6, cs[46].x.erank = 1;
+    cs[26].x.hold = 4, cs[26].x.steps = 3000, cs[26].x.upto = 900, cs[26].x.end = 4, cs[27].x.hold = 4, cs[27].x.steps = 3000;
+    cs[28].x.agree = 1, cs[29].x.trip = 1;
+    cs[30].x.raw0 = 1, cs[31].x.wait = 0.4, cs[32].x.wait = 0.7, cs[33].x.bad = 1, cs[34].x.slow = 2, cs[35].x.slow = 4, cs[36].x.mem = 0.4, cs[37].x.mem = 0.1;
+    cs[38].x.fp4 = 1, cs[39].x.fp4 = 2, cs[40].x.fp4 = 3, cs[41].x.fp4 = 4, cs[42].x.fp4 = 5, cs[43].x.eval = 1, cs[44].x.eval = 2, cs[45].x.sid_z = 4, cs[46].x.sid_z = 6, cs[47].x.erank = 1;
     int fired = 0;
     for (int i = 0; i < NC; i++) {
         synth_eval(root, cs[i].name, &cs[i].x, c);
