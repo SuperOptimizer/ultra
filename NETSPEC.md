@@ -430,4 +430,5 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   by construction), trip below half of log min(K, samples); student / target argmax agreement on dense tokens (trip above 0.95);
   KoLeo's nearest-neighbour distance; each loss's raw gradient RMS.
 - Per-token read-out (`ssl_tok_losses`): DINO and KoLeo per global token, iBOT per dense token of the last call, undivided; MGM
-  sums per u8 crop id (`ssl_mgm_ids`); for the per-source table.
+  sums per u8 crop id (`ssl_mgm_ids`); for the per-source table. The tokens rebuild each call's return within 1e-12; device
+  against host per token (`gssl`): global 1e-3, dense 3e-4, MGM per id 7e-8 (limit 3e-3, the fp16 operands).
