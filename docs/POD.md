@@ -27,9 +27,9 @@ script that logs in to that pod):
    refuses a price above `--max-price` (default $1.00/h). The API key is read from `~/runpod2` and handed to curl on its
    standard input, never on a command line.
 2. waits for the public ssh port (`runtime.ports`, privatePort 22) and a login; records `gpuinfo`, the cgroup CPU count, disk.
-3. `tar czf - Makefile src cmake third_party NETSPEC.md docs | ssh ... tar xzf -` into `/root/ultra` (the container disk:
+3. `tar czf - Makefile src third_party NETSPEC.md docs | ssh ... tar xzf -` into `/root/ultra` (the container disk:
    `/workspace` is a network FS on most hosts), then `make -j<cgroup CPUs> MCC=/usr/mcc B=/root/build` (no compiler pin: ultra builds with the latest microc).
-   The Makefile finds mcudahw at `/usr/cuda` and, as `/usr` has no glibc mode, links statically.
+   The Makefile finds mcudahw at `/usr/cuda` (beside `/usr/mcc`) and links statically, as on the desk.
 4. `ultra threads`, `ultra test` (every test; GPU tests SKIP only without a GPU), `ultra gbench --gpu 0`.
 5. `podTerminate` (pods are disposable), unless `--keep` or `--pod`.
 
@@ -38,18 +38,26 @@ the user), `--volume GB` (a `/workspace` volume), `--pod ID`, `--keep`, `--no-te
 
 ## Updating (image and desk compiler stay at microc origin/main)
 
-No compiler pin: ultra builds with the latest microc, and what breaks is fixed in microc. **Image**: in a microc clone at
-origin/main with the third-party sources under build/ext (`sh libc/ext/fetch.sh`; Dropbear's tarball as README "ssh" says),
-`make hostfs SSH=1 THREADS=8` (about 15 min from clean, mostly mcc's stage 0 and libcurl / git), then `sh tests/hostfs.sh build/hostfs`
-with `X64_SSH="sh -c" X64_DIR=<new dir> GPU=1` (66 checks), `podman build -t ghcr.io/superoptimizer/ufsm-hostfs:vN -t
-ghcr.io/superoptimizer/ufsm-hostfs:current --label org.opencontainers.image.revision=<rev> build/hostfs` and `podman push` of both
-tags (login: `gh auth token | podman login ghcr.io -u SuperOptimizer --password-stdin` into a temporary REGISTRY_AUTH_FILE that is
-deleted afterwards). Pods and the `mcc-hostfs` template follow `:current` at once; roll back by pointing `:current` at an
-older vN (`podman tag ...:vN ...:current && podman push ...:current`), never by deleting tags. Then one
-`scripts/pod_setup.sh` run on a fresh pod. **Desk compiler**: `MICROC_REV=<rev> bash ~/ufsm/scripts/toolchain/install_mcc.sh
-~/.local/mcc-<rev>` (stage 0 by the system cc, `mklxlibc.sh x86_64`, `mkcuda.sh ... hw`; about 6 min), build ultra against it
-(`make MCC=~/.local/mcc-<rev>/mcc B=<new dir>`) and run its tests; only then `mv` the old `~/.local/mcc` to a new
-`~/.local/mcc-<oldrev>...` name and `ln -s ~/.local/mcc-<rev> ~/.local/mcc`.
+No compiler pin: ultra builds with the latest microc, and what breaks is fixed in microc. There is no glibc anywhere. ultra and
+its libraries are built on microc's own C library, and NVIDIA's driver libraries load through microc's glibc imitation layer
+(`libc/linux/src/glibctab.c`, `dl.c`). That layer is tested by microc's `tests/hostfs/gpu.sh`: dlcheck (every import
+resolved), cuinit, gpuinfo, a kernel, cublasLt bit-exactness against the CPU, and `poison.c`, the driver's paths run with
+0xA5-filled stack and heap.
+**Image**: in a microc clone at origin/main with the third-party sources under build/ext (`sh libc/ext/fetch.sh`; Dropbear's
+tarball as README "ssh" says), run `make hostfs SSH=1 THREADS=8` (about 15 min from clean). It is dynamic by default since M6
+(programs on `/usr/lib/libc.so`, `/usr/bin/mbox.static` as the rescue); `STATIC=1` gives the all-static tree. Test with
+`sh tests/hostfs.sh build/hostfs` and `X64_SSH="sh -c" X64_DIR=<new dir> GPU=1 GPU_ONLY=<a free card>`. Then
+`podman build -t ghcr.io/superoptimizer/ufsm-hostfs:vN --label org.opencontainers.image.revision=<rev> build/hostfs` and push
+that tag (login: `gh auth token | podman login ghcr.io -u SuperOptimizer --password-stdin` into a temporary
+REGISTRY_AUTH_FILE that is deleted afterwards). Verify `:vN` on a fresh MIG pod (`scripts/pod_setup.sh --image ...:vN`).
+Only then move `:current` (`podman tag ...:vN ...:current && podman push ...:current`); the pods and the `mcc-hostfs`
+template follow it at once. Roll back the same way; never delete tags. In the image, ultra builds with
+`make MCC=/usr/mcc` (static), or `make MCC=/usr/mcc LIBC=` (the compiler's default there: dynamic).
+**Desk compiler**: `make desk-install DEST=~/.local/mcc-<rev>` in the microc clone. DEST must be a new directory; the target
+makes a static mcc and installs linux-x64 (libc, ext), cuda/ and VERSION, the same layout as the image's `/usr`. Build ultra
+against it in a new directory (`make MCC=~/.local/mcc-<rev>/mcc B=<new dir>`) and run `ultra test`: the CPU tests without
+a GPU lock, the GPU tests with `--gpu N` under `/tmp/ultra-train.N.lock`. Only then `ln -sfn ~/.local/mcc-<rev> ~/.local/mcc`.
+Keep the old directories. A glibc-layout install (`cudahw/`, `glibc/`) no longer builds ultra; the Makefile says so.
 
 ## Cards (2026-12-01)
 

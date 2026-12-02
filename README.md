@@ -1,12 +1,14 @@
 # ultra
 
 Minimal C23 + CUDA C ink detector for the Vesuvius Challenge, built with microc `mcc` (always the
-latest microc origin/main, no pin; expected at `~/.local/mcc`; CUDA runtime `mcudahw` in `~/.local/mcc/cudahw`).
+latest microc origin/main, no pin), statically on microc's own C library: no glibc anywhere. The compiler is expected at
+`~/.local/mcc` (`make desk-install` in microc: mcc, `linux-x64/` with the third-party libraries, the CUDA runtime `mcudahw`
+in `cuda/`, VERSION; docs/POD.md "Updating"). NVIDIA's driver libraries load through microc's glibc imitation layer.
 The network contract is `NETSPEC.md`. One executable, `ultra <subcommand> [--key value ...]`.
 
-    cmake -S . -B build -G Ninja && ninja -C build     # sources are globbed: src/*.c, src/*.cu
-    build/ultra test [name]                            # all tests, or one; PASS/FAIL each, nonzero exit on failure
-    ninja -C build check                               # same as `ultra test`
+    make                                               # microc's make; sources are globbed: src/*.c, src/*.cu
+    build/ultra test [name] [--gpu N]                  # all tests, or one; PASS/FAIL each, nonzero exit on failure
+    make check                                         # same as `ultra test`
 
 Add a test: in any src/*.c or src/*.cu write `int test_foo(void)` (0 = pass; `ULTRA_C` before it in a .cu)
 and register it below with `ULTRA_TEST(foo);`. No central table; the linker collects the entries.

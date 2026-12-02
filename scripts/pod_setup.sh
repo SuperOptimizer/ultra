@@ -95,7 +95,7 @@ case $CPU in *"EPYC 7352"*|*"EPYC 7"[0-9][0-9]2*)
 esac
 # --- 3. source + build ---
 t=$(date +%s)
-tar -C "$SRC" --exclude='build*' -czf - Makefile src cmake third_party NETSPEC.md docs | "${S[@]}" 'rm -rf /root/ultra.new && mkdir -p /root/ultra.new && tar -xzf - -C /root/ultra.new && rm -rf /root/ultra && mv /root/ultra.new /root/ultra' ||
+tar -C "$SRC" --exclude='build*' -czf - Makefile src third_party NETSPEC.md docs | "${S[@]}" 'rm -rf /root/ultra.new && mkdir -p /root/ultra.new && tar -xzf - -C /root/ultra.new && rm -rf /root/ultra && mv /root/ultra.new /root/ultra' ||
   die "upload"
 say "source uploaded ($(( $(date +%s) - t )) s)"
 t=$(date +%s)
