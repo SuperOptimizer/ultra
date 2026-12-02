@@ -45,15 +45,17 @@ extern "C" {
    9 .. 15 free */
 enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_INK, SSL_VOID, SSL_GEOM, SSL_XDENSE, SSL_XGLOBAL, SSL_REL, SSL_NL = 16 };
 enum { SSL_BINS = 16 };                                /* grey bins of the MGM row group */
-enum { SSL_MAXID = 256 };
+enum { SSL_MAXID = 256 };                              /* crop ids of ssl_mgm_ids: a u8 plane */
 /* the uninformative-target trip (ssl_mon un_g / un_d): margins as fractions of log K, and the reads in a row. From sslunin (a
    healthy run against a collapsed teacher, 6 reads each): target entropy / log K at most 0.785 healthy, at least 0.9967 collapsed
    after its first read; student loss / log K at most 0.860 healthy, at least 1.000 collapsed. Each threshold is the middle of its
-   gap (0.891, 0.930); the collapsed teacher crosses within 2 reads, so 3 in a row trip it by the fourth read while one odd read
-   does not. sslunin checks that the thresholds stay inside the measured gaps */
-#define SSL_UN_T 0.11
+   gap (0.891, 0.930). At the real size the learnable side sits higher: ssl-a-2's ibotfit (frozen diverse teacher) gives targets
+   7.89 of log 8192 = 9.01 (0.876) at 1,024 x 8,192 and 5.19 of 6.24 (0.832) at 256 x 512, its student loss 0.845. The target
+   threshold is the middle between 0.876 and the collapsed 0.9967: 0.936. The collapsed teacher crosses within 2 reads, so 3 in a
+   row trip it by the fourth read while one odd read does not. sslunin checks that the thresholds stay inside its measured gaps */
+#define SSL_UN_T 0.064
 #define SSL_UN_L 0.07
-enum { SSL_UN_READS = 3 };                              /* crop ids of ssl_mgm_ids: a u8 plane */
+enum { SSL_UN_READS = 3 };
 
 /* "U" upstream's value, "D" derived, "M" to be measured (docs/SSL.md): the M values are the spec's starting values */
 typedef struct {
