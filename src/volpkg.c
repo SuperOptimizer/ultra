@@ -241,13 +241,17 @@ static int cmd_resample(int argc, char **argv)
     if (levels) printf(" (air %.2f -> %.2f, papyrus %.2f -> %.2f; target: median of %d evaluation scans)", sa, ta, sp, tp, nev);
     if (anchor) printf(" (anchors %.2f -> %.2f, %.2f -> %.2f; evaluation scans used for the first: %d)", sa, ta, sp, tp, nev);
     printf("\n");
-    char at[8192];
-    FILE *af = fmemopen(at, sizeof at, "w");
+    /* the attributes as text: open_memstream, not fmemopen into a caller's buffer (microc's fmemopen writes to a file of its own and never
+       back into the buffer, so the group got whatever the stack held and refused it: "cannot create group") */
+    char *at = nullptr;
+    size_t atn = 0;
+    FILE *af = open_memstream(&at, &atn);
+    if (!af) return fprintf(stderr, "resample: no memory\n"), 1;
     json_fprintf(af, "{\"tool\": \"ultra resample\", \"source\": \"%s\", \"source_voxel_size_um\": %.9g, \"voxel_size_um\": %.9g, \"factor\": [%d, %d], \"zero\": \"%s\", \"energy_kev\": \"%s\", "
                      "\"level_map\": {\"gain\": %.9g, \"offset\": %.9g, \"source_air\": %.4f, \"source_papyrus\": %.4f, \"target_air\": %.4f, \"target_papyrus\": %.4f, "
                      "\"levels\": \"%s\", \"target\": \"%s\"}, \"note\": \"%s\"}", p, um0, um, num, den, zreal ? "real" : "mask", kev, j.ga, j.gb, sa, sp, ta, tp, levels ? levels : anchor ? anchor : "", target ? target : "", note);
-    fclose(af);
-    if (zarr_group_create(out, 0, at)) return 1;
+    if (fclose(af) || !at) return fprintf(stderr, "resample: no memory\n"), 1;
+    if (zarr_group_create(out, 0, at)) return free(at), 1;
     snprintf(p, sizeof p, "%s/0", out);
     j.out = zarr_create(p, 0, j.oo, (const int[3]){CH, CH, CH}, 1, um, nullptr);
     if (!j.out) return 1;
@@ -284,6 +288,7 @@ static int cmd_resample(int argc, char **argv)
             levels || anchor ? "the source's under the linear level map in resample.json" : "the source's, unmapped");
     fclose(f);
     printf("wrote %s (levels 0-5, resample.json, metadata.json)\n", out);
+    free(at);
     return 0;
 }
 ULTRA_CMD(resample, cmd_resample, "u8 CT store to a coarser voxel size by the box average, optional air/papyrus level map (DLS scans): resample --in STORE --num N --den D --zero mask|real --out GROUP [--levels JSON --target NORM_DIR]");
@@ -868,3 +873,50 @@ int test_dls_volpkg(void)
     return bad;
 }
 ULTRA_TEST(dls_volpkg);
+
+/* ultra resample end to end on a small store: without a level map, with --anchor 0:0,255:255 (identity) and with --anchor 0:10,200:110: the
+   group is written (it was refused, "cannot create group", when the attributes went through fmemopen), its resample.json parses and names the
+   map, level 0 has half the shape and the source's values under the map (a constant 100 -> 100, 100 -> 60) */
+#include <ftw.h>
+static int rs_rm(const char *p, const struct stat *, int, struct FTW *) { return remove(p); }
+int test_resample_cmd(void)
+{
+    char d[96], g[160], p[200], o[160];
+    snprintf(d, sizeof d, "/tmp/ultra_resample_cmd.%d", (int)getpid());
+    snprintf(g, sizeof g, "%s/src.zarr", d);
+    mkdir(d, 0700);
+    int bad = zarr_group_create(g, 0, nullptr);
+    snprintf(p, sizeof p, "%s/0", g);
+    const int64_t sh[3] = {32, 32, 32};
+    zarr *z = bad ? nullptr : zarr_create(p, 0, sh, (const int[3]){16, 16, 16}, 0, 8.64, nullptr);
+    uint8_t *v = malloc(32 * 32 * 32), *w = malloc(16 * 16 * 16);
+    memset(v, 100, 32 * 32 * 32);
+    bad = bad || !z || zarr_write(z, (const int64_t[3]){0, 0, 0}, sh, v);
+    if (z) zarr_close(z);
+    static const char *anchor[3] = {nullptr, "0:0,255:255", "0:10,200:110"};
+    static const int want[3] = {100, 100, 60};
+    int ok[3] = {};
+    for (int k = 0; k < 3 && !bad; k++) {
+        snprintf(o, sizeof o, "%s/out%d.zarr", d, k);
+        char *argv[13] = {(char *)"resample", (char *)"--in", g, (char *)"--num", (char *)"2", (char *)"--den", (char *)"1", (char *)"--zero",
+                          (char *)"mask", (char *)"--out", o, (char *)"--anchor", (char *)anchor[k]};
+        const int rc = cmd_resample(anchor[k] ? 13 : 11, argv);
+        snprintf(p, sizeof p, "%s/resample.json", o);
+        FILE *f = fopen(p, "r");
+        char t[8192] = "";
+        if (f) t[fread(t, 1, sizeof t - 1, f)] = 0, fclose(f);
+        json *j = json_parse(t, strlen(t));
+        snprintf(p, sizeof p, "%s/0", o);
+        zarr *r = rc ? nullptr : zarr_open(p, nullptr, 0);
+        const int shape_ok = r && zarr_shape(r)[0] == 16 && zarr_shape(r)[2] == 16 && fabs(zarr_voxel_um(r) - 17.28) < 1e-9;
+        const int val_ok = r && !zarr_read(r, (const int64_t[3]){0, 0, 0}, (const int64_t[3]){16, 16, 16}, w) && w[0] == want[k] && w[16 * 16 * 16 - 1] == want[k];
+        if (r) zarr_close(r);
+        ok[k] = !rc && j && !strcmp(json_str(json_get(j, "tool"), ""), "ultra resample") && shape_ok && val_ok;
+        json_free(j);
+    }
+    printf("resample_cmd: no level map %d, identity anchors %d, anchors 0:10,200:110 %d\n", ok[0], ok[1], ok[2]);
+    nftw(d, rs_rm, 16, FTW_DEPTH | FTW_PHYS);
+    free(v), free(w);
+    return bad || !ok[0] || !ok[1] || !ok[2];
+}
+ULTRA_TEST(resample_cmd);
