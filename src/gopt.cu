@@ -68,7 +68,9 @@ __global__ void nscale_k(float *__restrict__ x, size_t n, const double *ss)
    grid.z cuts K into slices of ks: with more than one, every slice adds into C by atomics (C zero before the launch). sym (M = N,
    L R and D symmetric): only the tiles on and above the diagonal are computed and the others written as their mirror.
    fp16 operands move the orthogonalised update by about 1e-3 of itself against opt.c's fp32 products (ultra test gopt). M, N, K
-   multiples of 16 (opt.h's matrices) and the arrays 16-byte aligned: a load never straddles an edge. */
+   multiples of 16 (opt.h's matrices) and the arrays 16-byte aligned: a load never straddles an edge.
+   Element indices are 32-bit unsigned (U below): every array has fewer than 2^32 elements, M, N, K <= 65535 (mm refuses
+   more); in size_t the kernel was a fifth larger (64-bit products at every guarded store and staged load). */
 __device__ __forceinline__ unsigned short f2h(float x)
 {
     unsigned short r;
@@ -85,6 +87,7 @@ __global__ void __launch_bounds__(256) mm_k(const float *__restrict__ L, const f
                                              int M, int N, int K, int ks, int tr, int sym, float al, float be)
 {
     enum { TS = 128, NT = 256 };
+    const unsigned Nu = (unsigned)N, Ku = (unsigned)K;
     __shared__ __align__(16) unsigned short sL[TS * HS], sR[TS * HS];
     const int i0 = blockIdx.y * TS, j0 = blockIdx.x * TS;
     if (sym && j0 < i0) return;
@@ -102,18 +105,18 @@ __global__ void __launch_bounds__(256) mm_k(const float *__restrict__ L, const f
 #pragma unroll
         for (int e = threadIdx.x; e < TS * HK / 4; e += NT) {   /* four k of one row */
             const int r = e / (HK / 4), kk = e % (HK / 4) * 4;
-            const float4 f = i0 + r < M && k + kk < k1 ? __ldg((const float4 *)(L + (size_t)(i0 + r) * K + k + kk)) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 f = i0 + r < M && k + kk < k1 ? __ldg((const float4 *)(L + ((unsigned)(i0 + r) * Ku + (unsigned)(k + kk)))) : make_float4(0.f, 0.f, 0.f, 0.f);
             *(uint2 *)(sL + r * HS + kk) = make_uint2(f2h(f.x) | (unsigned)f2h(f.y) << 16, f2h(f.z) | (unsigned)f2h(f.w) << 16);
         }
 #pragma unroll
         for (int e = threadIdx.x; e < TS * HK / 4; e += NT) {
             if (tr) {
                 const int c = e / (HK / 4), kk = e % (HK / 4) * 4;
-                const float4 f = j0 + c < N && k + kk < k1 ? __ldg((const float4 *)(R + (size_t)(j0 + c) * K + k + kk)) : make_float4(0.f, 0.f, 0.f, 0.f);
+                const float4 f = j0 + c < N && k + kk < k1 ? __ldg((const float4 *)(R + ((unsigned)(j0 + c) * Ku + (unsigned)(k + kk)))) : make_float4(0.f, 0.f, 0.f, 0.f);
                 *(uint2 *)(sR + c * HS + kk) = make_uint2(f2h(f.x) | (unsigned)f2h(f.y) << 16, f2h(f.z) | (unsigned)f2h(f.w) << 16);
             } else {   /* four columns of one k */
                 const int kk = e / (TS / 4), c = e % (TS / 4) * 4;
-                const float4 f = j0 + c < N && k + kk < k1 ? __ldg((const float4 *)(R + (size_t)(k + kk) * N + j0 + c)) : make_float4(0.f, 0.f, 0.f, 0.f);
+                const float4 f = j0 + c < N && k + kk < k1 ? __ldg((const float4 *)(R + ((unsigned)(k + kk) * Nu + (unsigned)(j0 + c)))) : make_float4(0.f, 0.f, 0.f, 0.f);
                 sR[c * HS + kk] = f2h(f.x); sR[(c + 1) * HS + kk] = f2h(f.y); sR[(c + 2) * HS + kk] = f2h(f.z); sR[(c + 3) * HS + kk] = f2h(f.w);
             }
         }
@@ -150,14 +153,18 @@ __global__ void __launch_bounds__(256) mm_k(const float *__restrict__ L, const f
                 const int r = i0 + wi + a * 16 + g + 8 * (q >> 1), c = j0 + wj + b * 8 + 2 * t + (q & 1);
                 if (r >= M || c >= N) continue;
                 float v = al * acc[a][b][q];
-                if (D && !blockIdx.z) v += be * __ldg(D + (size_t)r * N + c);
-                if (at) atomicAdd(C + (size_t)r * N + c, v); else C[(size_t)r * N + c] = v;
-                if (mir) { if (at) atomicAdd(C + (size_t)c * N + r, v); else C[(size_t)c * N + r] = v; }
+                if (D && !blockIdx.z) v += be * __ldg(D + ((unsigned)r * Nu + (unsigned)c));
+                if (at) atomicAdd(C + ((unsigned)r * Nu + (unsigned)c), v); else C[(unsigned)r * Nu + (unsigned)c] = v;
+                if (mir) { if (at) atomicAdd(C + ((unsigned)c * Nu + (unsigned)r), v); else C[(unsigned)c * Nu + (unsigned)r] = v; }
             }
 }
 enum { MM_BLOCKS = 256, MM_KMIN = 64 };   /* cut K until a product has about this many blocks, slices no shorter than KMIN */
 static void mm(const float *L, const float *R, const float *D, float *C, int M, int N, int K, int tr, int sym, float al, float be)
 {
+    if (M <= 0 || N <= 0 || K <= 0 || M > 65535 || N > 65535 || K > 65535) {   /* mm_k's 32-bit element indices */
+        fprintf(stderr, "gopt: mm: a matrix of %d x %d x %d is outside mm_k's 32-bit indices (each side 1 .. 65535)\n", M, N, K);
+        abort();
+    }
     const int ny = (M + 127) / 128, nx = (N + 127) / 128, nt = sym ? nx * (nx + 1) / 2 : nx * ny;
     int nz = (MM_BLOCKS + nt - 1) / nt;
     if (nz > K / MM_KMIN) nz = K / MM_KMIN;
