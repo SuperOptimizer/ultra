@@ -8,44 +8,46 @@ u8 value -> reconstructed value: `f = win_lo + (u8/255)*(win_hi - win_lo)`. Ever
 | scroll | date | um | keV | detector distance mm | optics | scintillator | filters | win_lo | win_hi | hist 0.2% | hist 99.8% | z crop |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | PHerc0009B | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
-| PHerc0009B | 20250820 | 2.401 | 77 | 350 | Fixed_X2 | GAGG_50um_refl | Mo 1.3 sapphire 5 SiO2 25 | -0.03 | 0.145 | -0.009806 | 0.1127 | 0..29111 |
-| PHerc0125 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01174 | 0.101 | 760..20839 |
-| PHerc0139 | 20250728 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01716 | 0.109 | - |
+| PHerc0009B | 20250820 | 2.401 | 77 | 350 | Fixed_X2 | GAGG_50um_refl | sapphire 1.0mm, Au 0.10mm, Ag 0.10mm, G-carbon block 20mm | -0.03 | 0.145 | -0.009806 | 0.1127 | 0..29111 |
+| PHerc0125 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01174 | 0.101 | 760..20839 |
+| PHerc0139 | 20250728 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01716 | 0.109 | - |
 | PHerc0139 | 20260102 | 2.399 | 78 | 220 | Fixed_X2 | GAGG_50um_refl | sapphire 2.5 Ag 0.2 | -0.03 | 0.21 | -0.01369 | 0.1398 | 3068..76952 |
 | PHerc0175A | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
 | PHerc0175B | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
-| PHerc0191 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01476 | 0.1037 | 760..18976 |
-| PHerc0211 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01298 | 0.1033 | 632..19415 |
-| PHerc0257 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01241 | 0.1004 | 760..18871 |
+| PHerc0191 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01476 | 0.1037 | 760..18976 |
+| PHerc0211 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01298 | 0.1033 | 632..19415 |
+| PHerc0257 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01241 | 0.1004 | 760..18871 |
 | PHerc0268 | 20251110 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.008716 | 0.09871 | 216..14832 |
 | PHerc0306B | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
 | PHerc0343P | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
 | PHerc0343 | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
-| PHerc0358 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.02015 | 0.1026 | 376..14743 |
+| PHerc0358 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.02015 | 0.1026 | 376..14743 |
 | PHerc0483A | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
 | PHerc0483B | 20251124 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | 888..11879 |
 | PHerc0490A | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
 | PHerc0490B | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
-| PHerc0500P2 | 20250526 | 2.215 | 111 | 400 | Fixed_X2 | GAGG_50um_refl | sapphire 5 silver 0.2 molybdenum 0.23 molybdenum 0.44 SiO2_block 40 | -0.03 | 0.145 | - | - | - |
-| PHerc0500P2 | 20250820 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01498 | 0.1715 | 1528..7056 |
+| PHerc0500P2 | 20250526 | 2.215 | 111 | 400 | Fixed_X2 | GAGG_50um_refl | Mo 1.3mm, sapphire 2mm, Sapphire 2.5mm | -0.03 | 0.145 | - | - | - |
+| PHerc0500P2 | 20250820 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01498 | 0.1715 | 1528..7056 |
 | PHerc0800 | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
-| PHerc0813 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01409 | 0.1031 | 1480..16992 |
-| PHerc0814 | 20250804 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01878 | 0.1101 | 822..19389 |
+| PHerc0813 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01409 | 0.1031 | 1480..16992 |
+| PHerc0814 | 20250804 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01878 | 0.1101 | 822..19389 |
 | PHerc0814 | 20260309 | 2.399 | 78 | 220 | Fixed_X2 | GAGG_50um_refl | sapphire 2.5 Ag 0.2 | -0.03 | 0.22 | -0.01762 | 0.16 | 2424..74567 |
-| PHerc0826 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01468 | 0.1024 | 0..16919 |
-| PHerc0841 | 20250821 | 9.366 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01789 | 0.09751 | 0..19399 |
-| PHerc0841 | 20260319 | 2.403 | 77 | 220 | Fixed_X2 | GAGG_50um_refl | Mo 1.3 Ag 0.1 | -0.03 | 0.19 | -0.01585 | 0.1258 | 24..15120 |
-| PHerc0846A | 20250728 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01328 | 0.1034 | - |
-| PHerc0846B | 20250804 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.0162 | 0.1015 | 586..13925 |
-| PHerc1203 | 20250820 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01248 | 0.1057 | 760..18976 |
+| PHerc0826 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01468 | 0.1024 | 0..16919 |
+| PHerc0841 | 20250821 | 9.366 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01789 | 0.09751 | 0..19399 |
+| PHerc0841 | 20260319 | 2.403 | 77 | 220 | Fixed_X2 | GAGG_50um_refl | sapphire 1.0mm, Au 0.10mm, Ag 0.10mm, G-carbon block 10mm | -0.03 | 0.19 | -0.01585 | 0.1258 | 24..15120 |
+| PHerc0846A | 20250728 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01328 | 0.1034 | - |
+| PHerc0846B | 20250804 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.0162 | 0.1015 | 586..13925 |
+| PHerc1203 | 20250820 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01248 | 0.1057 | 760..18976 |
 | PHerc1218 | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
 | PHerc1299 | 20260309 | 2.399 | 78 | 220 | Fixed_X2 | GAGG_50um_refl | sapphire 2.5 Ag 0.2 | -0.03 | 0.19 | -0.01616 | 0.1257 | 1896..49232 |
 | PHerc1447 | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
 | PHerc1451 | 20250521 | 8.64 | 116 | 1200 | Fixed_X1 | GAGG_100_reflective | molybdenum 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | - | - | - |
-| PHerc1545 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.3 sapphire 5 SiO2_block 25 | -0.03 | 0.145 | -0.01429 | 0.1034 | 760..20960 |
+| PHerc1545 | 20250821 | 9.362 | 113 | 1200 | Fixed_X1 | GAGG_100um_reflective | Mo 1.30mm, Ag 0.10mm | -0.03 | 0.145 | -0.01429 | 0.1034 | 760..20960 |
 | PHerc1667 | 20251217 | 2.399 | 78 | 220 | Fixed_X2 | GAGG_50um_refl | sapphire 2.5 Ag 0.2 | -0.03 | 0.21 | -0.02366 | 0.1447 | 1404..37075 |
 | PHercMAN5 | 20260311 | 2.399 | 78 | 220 | Fixed_X2 | GAGG_50um_refl | sapphire 2.5 Ag 0.2 | -0.03 | 0.21 | -0.01992 | 0.2015 | 2472..31639 |
 | PHercParis4 | 20260411 | 2.4 | 78 | 220 | Fixed_X2 | GAGG_50um_refl | sapphire 5 Au 0.1 sapphire 15 | -0.04 | 0.22 | -0.01707 | 0.1307 | 1528..75783 |
+
+Filters (2026-12-01, agent proj): the filter column is the scan-time `comment` of each scan's bucket metadata, not the index attenuator table. The table was wrong for 18 rows here (every 9.362 um 113 keV scan: Mo 1.30 mm + Ag 0.10 mm, no sapphire or SiO2 block; the attenuator motor positions agree with the comment). Rows not listed there keep the earlier text. Full comparison: proj's scans_filters.md.
 
 ## How the published u8 volumes were made (upstream post-processing)
 
