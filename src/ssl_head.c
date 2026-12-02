@@ -746,10 +746,12 @@ void ssl_monitor(ssl *s, ssl_mon *m)
         if (!fp_le(0.1, m->emb_std)) m->trip |= 1;   /* fp_le: a NaN trips too */
     }
     m->n_g = s->ng; m->n_d = s->nd;
+    m->k_g = s->c.kg; m->k_d = s->c.kd;
     if (s->ng) {
         double vt;
         m->ent_g = entropy(s->hg, s->c.kg, s->ng, &m->ent_g_v);
         m->ent_g_t = entropy(s->hgt, s->c.kg, s->ng, &vt);
+        m->ent_g_tv = vt;
         m->ent_g_max = log((double)(s->ng < s->c.kg ? s->ng : s->c.kg));
         if (s->ng >= 16 && !fp_le(0.5 * m->ent_g_max, m->ent_g_t)) m->trip |= 2;
     }
@@ -757,6 +759,7 @@ void ssl_monitor(ssl *s, ssl_mon *m)
         double vt;
         m->ent_d = entropy(s->hd, s->c.kd, s->nd, &m->ent_d_v);
         m->ent_d_t = entropy(s->hdt, s->c.kd, s->nd, &vt);
+        m->ent_d_tv = vt;
         m->ent_d_max = log((double)(s->nd < s->c.kd ? s->nd : s->c.kd));
         if (s->nd >= 16 && !fp_le(0.5 * m->ent_d_max, m->ent_d_t)) m->trip |= 4;
     }

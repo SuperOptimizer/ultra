@@ -389,7 +389,7 @@ static int test_sslent(void)
     const double want = 0.25 * 0.75 * pow(log(0.25) - log(0.75), 2);
     printf("  uniform over %d prototypes: entropy %.6f (log K %.6f), surprisal variance %.1e; 1/4 : 3/4: variance %.9f (closed form %.9f)\n",
            c.kd, uh, log((double)c.kd), u, m.ent_d_v, want);
-    CHECK(fp_lt(fabs(u), 1e-12) && fp_lt(fabs(m.ent_d_v - want), 1e-12), "the surprisal variance is off");
+    CHECK(fp_lt(fabs(u), 1e-12) && fp_lt(fabs(m.ent_d_v - want), 1e-12) && m.k_d == c.kd && m.k_g == c.kg, "the surprisal variance is off");
     /* raw against target usage: dense teacher rows that are one embedding plus a little noise. The raw argmax is one prototype for
        nearly every row; Sinkhorn spreads the targets over the prototypes, which the target usage shows */
     {

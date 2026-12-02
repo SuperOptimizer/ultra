@@ -169,6 +169,8 @@ typedef struct {
                                       after Sinkhorn), in nats; log K is uniform targets, which teach nothing */
     int    un_g, un_d;             /* consecutive reads with the targets within SSL_UN_T of log K AND the head's student loss (last
                                       step's DINO / iBOT) within SSL_UN_L of log K: trip bits 4 / 5 at SSL_UN_READS */
+    double ent_g_tv, ent_d_tv;     /* the same variance (below) of the targets' usage, for ent_g_t / ent_d_t */
+    int    k_g, k_d;               /* the prototypes K of the two heads (log K: uniform targets) */
     double ent_g_v, ent_d_v;       /* variance of the surprisal under the empirical usage, sum p (log p)^2 - H^2: the plug-in
                                       entropy's standard error is about sqrt(v / n) (delta method) */
     long   n_g, n_d;
