@@ -34,8 +34,8 @@ const hrule health_rules[] = {
                  "last 5 monitor rows' linear trend reaches a trip within 10 rows, or emb_std < 0.2 (twice the trip margin: hand-set lead), "
                  "or KoLeo NN distance below a quarter of its first value"},
     {"usage_entropy", "w_sd: prototype usage entropy H (global, dense) against SSL.md 6's trip at half its maximum log min(K, N), judged "
-                      "only where the N samples support it: |H - thr| >= 3 SE, SE = sqrt(Var(-log p)/N) (delta method) when the monitor "
-                      "logs the surprisal variance (mon.ent_g_v / ent_d_v), else the distribution-free bound log N / sqrt N (Antos and "
+                      "only where the N samples support it: |H - thr| >= 3 SE, SE = sqrt(Var(-log p)/N) (delta method) + (e^H - 1)/2N "
+                      "(the plug-in bias, Miller 1955) when the monitor logs the surprisal variance (mon.ent_g_v / ent_d_v), else the distribution-free bound log N / sqrt N (Antos and "
                       "Kontoyiannis 2001). Below by 3 SE: fail; within 3 SE: n/a with the samples it would need; above: ok"},
     {"balancer", "each ON loss's raw gradient RMS is non-zero, and with the balancer's scale logged its gradient after the balancer "
                  "(raw x scale; 1 by design) is within [0.5, 2] after 200 steps: otherwise the loss is on but contributes (almost) nothing, "
@@ -240,6 +240,7 @@ static int must_vary(const char *k)
 {
     static const char *const p[] = {"loss.", "mon.loss.", "grad.raw.", "count.", "thru.", "mon.emb_std", "mon.ent_g", "mon.ent_d", "mon.agree", "mon.koleo_nn", "eval.auc"};
     if (!strcmp(k, "mon.ent_g_max") || !strcmp(k, "mon.ent_d_max")) return 0;
+    if (!strcmp(k, "mon.ent_g_v") || !strcmp(k, "mon.ent_d_v")) return 0;   /* 0 throughout is legitimate: usage uniform over a subset */
     for (size_t i = 0; i < sizeof p / sizeof *p; i++) if (!strncmp(k, p[i], strlen(p[i]))) return 1;
     return 0;
 }
@@ -401,8 +402,10 @@ static void r_usage(const mrun *r, hcheck *c)
             const double H = a->v[k], thr = 0.5 * b->v[k], N = samples(r, ent[g][2], b, k);
             double var = NAN;
             for (int i = 0; vv && i < vv->n; i++) if (vv->step[i] == a->step[k] && vv->st[i] == MS_VAL) var = vv->v[i];
-            const int delta = fp_isfinite(var) && var >= 0;
-            const double se = delta ? sqrt(var / N) : log(N) / sqrt(N), z = (H - thr) / se;
+            const int delta = fp_isfinite(var) && var >= 0 && N > 0;
+            /* delta method plus the plug-in estimator's bias, (m - 1) / 2N with m = exp(H) effective prototypes (Miller 1955), as an
+               additive margin: the delta SE alone is 0 for usage uniform over a subset */
+            const double se = delta ? sqrt(var / N) + (exp(H) - 1) / (2 * N) : log(N) / sqrt(N), z = (H - thr) / se;
             const int last = k == a->n - 1;
             if (z <= -3) {
                 judged++;
@@ -911,7 +914,6 @@ static void synth_run(const char *dir, const synth *x)
     mon_def_train(m, x->w_sd, x->w_mgm, x->w_tgt, x->gpu);
     static const char *const q[] = {"scroll_id_acc", "scroll_id_chance", "scroll_id_se", "erank_global"};
     mon_defn(m, "q", "q.", q, 4, "1", "ssl-d's probes (test)", nullptr);
-    if (x->ent == 3) mon_def(m, "mon", "mon.ent_g_v", "nats^2", "variance of the surprisal -log p of the global usage (test)", nullptr);
     mon_schema(m);
     uint64_t z = 42;
     const char *nm[4] = {"e0a", "e5a", "r1a", "head"};
@@ -951,7 +953,8 @@ static void synth_run(const char *dir, const synth *x)
             mon_put(m, "mon", "grad.raw.mgm", x->raw0 && s == 200 ? 0 : 5e-4 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "mon.loss.dino", (x->dino3 ? 3 : 1) * dino), mon_put(m, "mon", "mon.loss.koleo", -1 + 0.01 * hn(&z)), mon_put(m, "mon", "mon.loss.ibot", ibot);
             mon_put(m, "mon", "mon.loss.mgm", x->mgm0 ? 0 : mgm), mon_put(m, "mon", "mon.trip", 0), mon_put(m, "mon", "mon.trip_raw", 0);
-            if (x->ent == 3) mon_put(m, "mon", "mon.ent_g_v", 1.2);   /* undeclared in the catalog: health reads it when present */
+            if (x->ent != 2) mon_put(m, "mon", "mon.ent_g_v", x->ent == 3 ? 1.2 : 0.8);   /* 'entfew': not logged (an older ssl_head): the bound */
+            mon_put(m, "mon", "mon.ent_d_v", 1.0);
             mon_row(m, "mon", s);
             if (x->trip && s == x->steps / 2) mon_event(m, s, "trip", "collapse monitor bits 0x1");
             /* introspection: 4 convs */

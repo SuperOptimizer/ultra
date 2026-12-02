@@ -354,6 +354,8 @@ const mon_metric mon_train[] = {
     {"mon", "mon.ent_d_max", "nats", "log min(K, samples) for ent_d", MN_SD},
     {"mon", "mon.n_g", "count", "samples (teacher global tokens) behind ent_g", MN_SD},
     {"mon", "mon.n_d", "count", "samples (teacher dense rows) behind ent_d", MN_SD},
+    {"mon", "mon.ent_g_v", "nats^2", "variance of the surprisal -log p under the global usage: the entropy's delta-method SE is sqrt(v / n_g)", MN_SD},
+    {"mon", "mon.ent_d_v", "nats^2", "the same for the dense usage", MN_SD},
     {"mon", "mon.agree", "1", "teacher-student argmax agreement on masked dense tokens since the last row (rise, plateau below 1; near 1 early = fingerprints)", MN_SD},
     {"mon", "mon.koleo_nn", "1", "mean nearest-neighbour distance of the KoLeo tokens since the last row", MN_SD},
     {"mon", "grad.raw.global", "1", "gradient RMS of DINO + KoLeo at the bottleneck tap, before the balancer", MN_SD},
