@@ -33,7 +33,7 @@ enum { NG_ELEM, NG_FWD, NG_LOSS, NG_WPREP, NG_WMM, NG_BWD, NG_UP, NG_DOWN, NG_PA
 enum { NH_PACK, NH_WSB, NH_N };   /* host: standardise + pack the weights; the gradient through the standardisation (busy time, overlapped) */
 typedef struct gnet {
     ref *r;
-    int dev, n[3], train, wok;      /* layout of window n (train or inference); wok: the device holds gnet_infer's packed weights */
+    int dev, n[3], train, wok;      /* layout of window n (train or inference); wok: the packed weights the device holds: 1 gnet_infer's, 2 the teacher's, 0 neither */
     size_t cap, used;               /* arena bytes; of them the current layout */
     uint8_t *hw, *hwb;              /* host packed weights (forward, backward-data), biases after hw */
     float *hb;
@@ -44,6 +44,14 @@ typedef struct gnet {
     double *gb;
     struct gopt *go;                /* gnet_opt: the device optimiser, masters, EMA, flat gradient, row statistics of the last pack */
     float *dP, *dE, *dg;
+    float *dA, *dT;                 /* the gradient summed over a step's arenas (gnet_grad_accum); the teacher's masters (gteacher_*); each its own allocation, made on first use */
+    int acc, nacc;                  /* between GA_BEGIN and GA_END; arenas added */
+    int tapm, tgon[6];              /* gnet_taps; tap gradients handed in since the forward */
+    uint8_t *tg[6];                 /* training layout: the tap gradient of level l (MX4, the channels of d_l) */
+    int gzon;                       /* gnet_gz: the caller wrote dL/dlogits, gnet_bwd computes no head loss */
+    int fst, last, flev;            /* the forward held: 0 none, 1 gnet_fwd's (gnet_bwd follows), 2 the teacher's; its last conv; the level it stopped at (0: none) */
+    const float *fP;                /* gnet_fwd's P and step, for gnet_bwd */
+    uint64_t fstep;
     double *wst;
     uint8_t *mk[6], *tsk[6];    /* the skip mask per level (a byte per cell) and per tile of tl (NETSPEC 5) */
     void *wm[6];                /* training: the mask as the weight gradient reads it (wgrad_mask) */
@@ -76,3 +84,46 @@ int gnet_apply(gnet *);                       /* the optimiser's step on the gra
 void gnet_up(gnet *, const float *p, const float *ema);   /* masters and EMA from / to the host (checkpoints) */
 void gnet_down(gnet *, float *p, float *ema);
 gpack_cv gnet_pcv(const ref *r, int i);      /* conv i for gpack.h */
+
+/* ---- the step in parts: several arenas per optimiser step, features out and gradients in, a teacher (docs/SSL.md 4a) ----
+   gnet_grad is gnet_fwd(lev -1) then gnet_bwd. Between the two the stored tensors of the forward are held and the taps can be read
+   and their gradients handed in. Every buffer of the tap calls is a DEVICE pointer of the caller (outside the arena).
+   A tap: the feature of level l is d_l (d_5 = m, the bottleneck after the 8 residual blocks; d_3 the decoder at 1/8; d_0 the
+   head's input, read only), ref_tap(r, l) its conv, gnet_tap_ch its channels w_l. Layout fp32 [cell][w_l], cell = (z H + y) W + x on
+   the grid n >> l of the whole arena: a crop packed at voxel origin o (arena.h) owns the cells o >> l .. (o + side) >> l. The values
+   are the stored ones: fp4, decoded, PRE-activation (the convs read relu of them), exactly 0 in skipped cells (NETSPEC 5).
+   gnet_tap_grad hands in dL/d(those values) in the same layout: it is rounded once to MX4 (exact SR, seed (run, step, 44 + l, 1))
+   and added as the residual of the backward-data conv that writes dL/dd_l, so it meets the net's own gradient before that
+   rounding; in skipped cells it is dropped. Levels that take gradients are named once with gnet_taps (bits 1..5; their buffers
+   cost 17 w_l / 32 / 8^l bytes per voxel of the training layout, beyond gnet_bytes).
+   lev of gnet_fwd: -1 the whole net and the head loss; 1..5: the forward stops at d_lev (set and wt are not read, no head loss),
+   and the backward starts from that level's tap gradient: convs after d_lev get a zero gradient (a local crop that only feeds
+   the global token costs the encoder alone). */
+void gnet_taps(gnet *, int levels);
+void gnet_fwd(gnet *, const float *P, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int lev);
+void gnet_tap(gnet *, int level, float *buf);            /* after gnet_fwd, gteacher_fwd or gnet_infer (the inference EMA's features) */
+void gnet_tap_mask(gnet *, int level, uint8_t *buf);     /* a byte per cell of the level, non-zero = skipped */
+void gnet_tap_grad(gnet *, int level, const float *buf); /* after gnet_fwd, before gnet_bwd; at most once per level */
+int gnet_tap_ch(const gnet *, int level);
+/* a head loss of the caller's instead of setloss (row groups, docs/SSL.md 2): after a whole gnet_fwd the logits, device fp32
+   [K][V] (they sit in a gradient slot: gone after gnet_bwd), and gnet_gz: the buffer of dL/dlogits the caller then fills before
+   gnet_bwd, MX4 32 channels on the window's grid (rows >= K zero, zero blocks at skipped voxels, rounded by SR with
+   mx_seed(run, step, 44, 1)); gnet_bwd then skips setloss and returns 0. The set and weight of gnet_fwd are on the device
+   (g->set, g->wt, the weight zeroed in the skip mask) */
+float *gnet_logits(gnet *);
+uint8_t *gnet_gz(gnet *);
+double gnet_bwd(gnet *);                                 /* the head loss (0 after a stopped forward) */
+/* Gradients summed over arenas (device path, gnet_opt): GA_BEGIN zeroes the sum, GA_ADD adds the gradient of the last gnet_grad /
+   gnet_bwd (P = nullptr), GA_END makes the sum the gradient gnet_apply steps on. A plain sum, no weights: the optimiser's step
+   does not depend on the gradient's scale, so only the ratio between arenas matters, and that is each loss's own normalisation.
+   A non-finite arena makes the sum non-finite and gnet_apply skips the step */
+enum { GA_BEGIN, GA_ADD, GA_END };
+void gnet_grad_accum(gnet *, int op);
+/* The teacher: a third set of masters on the device, T = rate T + (1 - rate) P after each step (opt_k.h TEMA; the first call, or
+   rate <= 0, copies P). It is not the inference EMA (dE, 0.999, gnet_apply's). gteacher_fwd: the teacher's forward of one arena in
+   the inference layout, convs up to d_lev only (lev 3: decoder levels 2..0 and the head are not run), weights packed once per
+   teacher update; then gnet_tap / gnet_tap_mask. Nothing of the student is touched except the arena (a held gnet_fwd is lost) */
+void gteacher_update(gnet *, float rate);
+void gteacher_fwd(gnet *, const uint8_t *ct, const int n[3], int lev);
+void gteacher_up(gnet *, const float *t);                /* checkpoints */
+void gteacher_down(gnet *, float *t);

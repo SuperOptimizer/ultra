@@ -1,4 +1,5 @@
-/* The training loop (NETSPEC 7): one window per step, net_grad then net_apply; the step size is the optimiser's (no schedule here). */
+/* The training loop (NETSPEC 7): a step is net_grad on one window, or on cfg `arenas` windows with their gradients summed
+   (net_accum), then net_apply; the step size is the optimiser's (no schedule here). */
 #include "data.h"
 #include <math.h>
 #include "fp.h"
@@ -58,18 +59,25 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         fprintf(log, "# step\tloss\ts/step\tMvox/s\tloader_wait_%%\tnon-finite\n");
         fprintf(ev, "# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\n");
     }
-    loader *l = loader_open(d, (uint64_t)step, c->loaders, c->loaders + 1);   /* one window ahead per loader: host RAM (data_open's estimate) */
+    const int na = c->arenas;   /* windows per step: window s na + k is arena k of step s */
+    loader *l = loader_open(d, (uint64_t)step * na, c->loaders, c->loaders + 1);   /* one window ahead per loader: host RAM (data_open's estimate) */
     double t0 = now(), w0 = 0, lsum = 0, vox = 0;
     int nl = 0, bad = 0, ns = 0;
     for (int s = step; s < c->steps; s++) {
-        win w = {};
-        loader_next(l, &w);
-        if (s == step) fprintf(stderr, "train: data open %.1f s, first window %.1f s after the start\n", topen, now() - t00);
-        const double loss = net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s);
-        if (fp_isfinite(loss)) lsum += loss, nl++;
-        else bad++;
-        vox += (double)w.n[0] * w.n[1] * w.n[2];
-        win_free(&w);
+        if (na > 1) net_accum(m, 0);
+        for (int k = 0; k < na; k++) {
+            win w = {};
+            loader_next(l, &w);
+            if (s == step && !k) fprintf(stderr, "train: data open %.1f s, first window %.1f s after the start\n", topen, now() - t00);
+            /* the rounding draws of an arena: its own stream of the step (arena 0: the step's, as with one window) */
+            const double loss = net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40);
+            if (fp_isfinite(loss)) lsum += loss, nl++;
+            else bad++;
+            vox += (double)w.n[0] * w.n[1] * w.n[2];
+            win_free(&w);
+            if (na > 1) net_accum(m, 1);
+        }
+        if (na > 1) net_accum(m, 2);
         net_apply(m);
         const int done = s + 1;
         ns++;
@@ -231,6 +239,25 @@ static int test_train(void)
     printf("  opt 0: checkpoint optimiser state %zu floats (AdamW %zu, adaptive Muon %zu, %zu parameters)\n", ckpt_get(a, "opt")->n, n0, n2, np);
     CHECK(a && atoi(ckpt_key(a, "step")) == 3 && atoi(ckpt_key(a, "opt")) == 0 && ckpt_get(a, "opt")->n == n0 && n0 != n2);
     ckpt_free(a), ckpt_free(s0), ckpt_free(s2), net_close(k0), net_close(k2), cfg_free(c);
+    /* two windows per step (cfg arenas): 2 steps read windows 0..3, one log row and one checkpoint per step */
+    rmrf(r2);
+    snprintf(t, sizeof t, "sample %s train\nseed 3\nsteps 2\narenas 2\nlog_every 1\neval_every 100\nckpt_every 2\nloaders 2\n", syn);
+    c = cfg_parse(t);
+    CHECK(c && c->arenas == 2 && !train_run(c, n, r2, nullptr, -1));
+    snprintf(p1, sizeof p1, "%s/log.tsv", r2);
+    f = fopen(p1, "r");
+    CHECK(f);
+    rows = 0;
+    while (fgets(l, sizeof l, f)) {
+        int st;
+        double loss;
+        if (sscanf(l, "%d %lf", &st, &loss) == 2) rows += fp_isfinite(loss);
+    }
+    fclose(f);
+    a = ckpt_read(p);
+    printf("  arenas 2: %d finite log rows, checkpoint at step %d\n", rows, a ? atoi(ckpt_key(a, "step")) : -1);
+    CHECK(rows == 2 && a && atoi(ckpt_key(a, "step")) == 2);
+    ckpt_free(a), cfg_free(c);
     rmrf(syn), rmrf(r1), rmrf(r2);
     return 0;
 }

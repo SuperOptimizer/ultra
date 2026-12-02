@@ -204,6 +204,51 @@ ULTRA_C void add(const uint8_t *a, const uint8_t *b, int C, size_t V, uint32_t s
     add_k<<<nblk(2 * n), 256>>>(a, b, n, n * 16, seed, y);
 }
 
+/* MX4 (C channels, V cells) <-> fp32 [V][C] (cell-major, ref.h's tensors): thread per (block, cell, half of 16 channels) */
+__global__ void mxdec_k(const uint8_t *__restrict__ q, size_t V, int nb, float *__restrict__ f)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, row = i >> 1;
+    if (row >= V * nb) return;
+    const int h = (int)(i & 1);
+    const size_t b = row / V, v = row - b * V;
+    float t[16];
+    dec16(q, q[V * nb * 16 + row], h, row, t);
+    float *o = f + (v * nb + b) * 32 + 16 * h;
+#pragma unroll
+    for (int j = 0; j < 16; j++) o[j] = t[j];
+}
+ULTRA_C void mxdec_f(const uint8_t *q, int C, size_t V, float *f) { mxdec_k<<<nblk(2 * V * (C / 32)), 256>>>(q, V, C / 32, f); }
+__global__ void mxenc_k(const float *__restrict__ f, size_t V, int nb, uint32_t seed, const uint8_t *__restrict__ mk, uint8_t *__restrict__ q)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, row = i >> 1;
+    const int h = (int)(i & 1);
+    const bool ok = row < V * nb;
+    float va[16];
+    unsigned am = 0;
+    if (ok) {
+        const size_t b = row / V, v = row - b * V;
+        const float *s = f + (v * nb + b) * 32 + 16 * h;
+        const bool live = !mk || !mk[v];
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            va[j] = live ? s[j] : 0.f;
+            if (fabsf(va[j]) < 1.17549435e-38f) va[j] = copysignf(0.f, va[j]);   /* mx_amax's flush, as the host */
+            am = amax_u(am, va[j]);
+        }
+    }
+    am = max(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    if (!ok) return;
+    const int e = mx_exp(__uint_as_float(am));
+    unsigned w[2];
+    mx4_enc16(va, exp2i(-e), seed, row * 4 + 2 * h, w);
+    *(uint2 *)(q + row * 16 + 8 * h) = make_uint2(w[0], w[1]);
+    if (!h) q[V * nb * 16 + row] = (uint8_t)(e + 127);
+}
+ULTRA_C void mxenc_f(const float *f, int C, size_t V, uint32_t seed, const uint8_t *mk, uint8_t *q)
+{
+    mxenc_k<<<nblk(2 * V * (C / 32)), 256>>>(f, V, C / 32, seed, mk, q);
+}
+
 __global__ void wsum_k(const uint8_t *w, size_t V, unsigned long long *sum)
 {
     __shared__ unsigned r[256];

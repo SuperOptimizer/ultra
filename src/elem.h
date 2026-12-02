@@ -32,6 +32,10 @@ void concat(const uint8_t *a, const uint8_t *b, int C, size_t V, uint8_t *y);   
 void split(const uint8_t *y, int C, size_t V, uint8_t *a, uint8_t *b);
 /* y = round(a + b) (fp32 sum of the decoded values), C channels; seed 0 RN, else exact SR keyed (blk V + v) 4 + word */
 void add(const uint8_t *a, const uint8_t *b, int C, size_t V, uint32_t seed, uint8_t *y);
+/* an MX4 tensor (C channels, V cells) decoded to fp32 f[V][C] (cell-major: ref.h's layout), and back: seed 0 RN, else exact SR
+   keyed (blk V + v) 4 + word (ref.c's t_quant); mk (a byte per cell, or nullptr): zero blocks where it is non-zero. Device pointers */
+void mxdec_f(const uint8_t *q, int C, size_t V, float *f);
+void mxenc_f(const float *f, int C, size_t V, uint32_t seed, const uint8_t *mk, uint8_t *q);
 enum { NK = 3 };   /* classes of the ink task (NETSPEC 4) */
 /* class-set softmax loss (NETSPEC 4) of fp32 logits [NK][V]: returns the loss (double per voxel as ref.c; per 256 voxels
    a double partial in a fixed tree order, the partials summed in order on the host); g = dL/dlogits, MX4 32 channels (rows >= NK

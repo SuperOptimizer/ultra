@@ -274,6 +274,13 @@ __global__ void apply_k(float *__restrict__ p, const float *__restrict__ u, floa
     bsum(s, dist);
 }
 
+/* y = a y + b x: the sum of the gradients of a step's arenas (a = b = 1), the teacher's EMA of the masters (a = rate, b = 1 - rate) */
+__global__ void axpby_k(float *__restrict__ y, const float *__restrict__ x, size_t n, float a, float b)
+{
+    EACH(i, n) y[i] = a * y[i] + b * x[i];
+}
+ULTRA_C void gopt_axpby(float *y, const float *x, size_t n, float a, float b) { axpby_k<<<nbe(n), 256>>>(y, x, n, a, b); }
+
 /* device scalars: |u|^2, the six probe statistics, |p - x0|^2, the flag, then |x|^2 per segment, then |g|^2 per segment */
 enum { SV2, SST, SDIST = SST + 6, SBAD, SSS };
 struct gopt {

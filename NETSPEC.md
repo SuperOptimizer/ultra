@@ -259,6 +259,26 @@ them to a tolerance (section 3), not to the bit.
 - Tests: `ultra test gopt` (kinds x layer shapes against `opt.c`), `gpack` (against `wpack.c`), `gfull` (whole net, host path
   against device path). `gnet_grad(P != nullptr)` without `gnet_opt` is still the host path (`gparity`).
 
+### The step in parts: arenas, taps, teacher (`src/net_gpu.h`, `src/arena.h`; docs/SSL.md 4a)
+
+- **Arenas.** A step may sum the gradients of several windows ("arenas") before one optimiser step: `net_accum` (begin, add,
+  end; cfg `arenas N` in `ultra train`), on the device `gnet_grad_accum` with one more fp32 array of the parameters. A plain sum:
+  the optimiser's step does not depend on the gradient's scale. Arena `k` of step `s` draws its rounding from step index
+  `s | k << 40`. An arena may hold several crops (`arena_pack`): one size per arena, on the grid of crops with the smallest
+  volume, 32 zero voxels apart. 32 is one cell of the coarsest grid, so the separator is skipped at every level and a packed
+  crop computes what the crop alone computes; the loss is normalised once over the arena.
+- **Taps.** The feature of level `l` is `d_l` (`d_5 = m`), stored fp4, pre-activation, zero in skipped cells. `gnet_fwd` /
+  `gnet_bwd` are `gnet_grad` in two calls; between them `gnet_tap` decodes a tap to fp32 `[cell][w_l]` and `gnet_tap_grad` hands
+  in `dL/dd_l` of a loss computed outside the net (levels 1..5). The tap gradient is rounded once (exact SR, seed layer `44 + l`),
+  zeroed in skipped cells and added as the residual of `u_{l-1}`'s backward-data, the conv that writes `dL/dd_l`; in `ref.c`:
+  `ref.tg[l]`. A forward may stop at `d_l` (no head, no head loss): the backward then starts from that tap gradient and the convs
+  after `d_l` get a zero gradient.
+- **Teacher.** A third set of masters on the device, `T = rate·T + (1 − rate)·P` after a step (`gteacher_update`; `TEMA` 0.994,
+  upstream's value, in `opt_k.h`), first a copy of `P`. Not the inference EMA. `gteacher_fwd` runs it forward only, in the
+  inference layout, up to the level asked for; its packed weights are kept until the next update.
+- Tests: `arena`, `naccum`, `reftap` (fp64 numerical derivative of the reference's tap gradient), `gaccum`, `gtile`, `gtap`,
+  `gteacher`; `ultra sbench` times the parts against a plain step.
+
 ## 8. Acceptance tests on a trained checkpoint
 
 - Effective field (`ultra erf`): a corner voxel's output responds to the input at the opposite corner of the 512^3

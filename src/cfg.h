@@ -9,6 +9,7 @@ typedef struct cfg {
     char *text;
     uint64_t seed;
     int steps, log_every, eval_every, ckpt_every, loaders;
+    int arenas;                                               /* windows per optimiser step, their gradients summed (net_accum; default 1) */
     int opt;                                                  /* 0 AdamW, 1 NorMuon, 2 adaptive Muon (the paired first run): net_opt */
     int nsamples;
     struct { char *path; int test; } samples[CFG_SAMPLES];   /* sample PATH [train|test] */

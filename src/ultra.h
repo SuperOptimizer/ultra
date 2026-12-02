@@ -20,6 +20,8 @@ void   net_save(const net *, ckpt *);
 /* forward + backward for one window; leaves the gradient in the net; returns the loss */
 double net_grad(net *, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3], uint64_t step);
 void   net_apply(net *);                         /* optimiser step + EMA on the stored gradient */
+/* several windows per step: op 0 begin, 1 add the gradient of the last net_grad to the sum, 2 end (net_apply then steps on the sum) */
+void   net_accum(net *, int op);
 void   net_infer(net *, const uint8_t *ct, const int n[3], uint8_t *prob);   /* K planes, round(255 p_k), EMA weights */
 /* feature taps (docs/SSL.md 4d, src/feat.c): the forward of net_infer, then tensor k (0 bottleneck: 192 channels on the 1/32 grid;
    1 d_3: 128 on 1/8; 2 d_0: 32 on 1/1) as its stored MX4 bytes (ref.h layout, ref_mxbytes(C, V_l)) into q[k]; a nullptr q[k] is skipped */

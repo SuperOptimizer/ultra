@@ -49,12 +49,17 @@ typedef struct ref {
     float *logit;               /* [K][V] */
     uint8_t *mk[6], *wm;        /* the skip mask per level (non-zero = masked; level 0: ct == 0), the loss weights outside it */
     int want_gx, bad;           /* bad: a non-finite loss or gradient in the last ref_grad */
+    /* taps (docs/SSL.md): the feature of level l = 1..5 is d_l (d_5 = m), a[ref_tap(l)], stored pre-activation. tg[l]: dL/dd_l of
+       losses computed outside the net, fp32 [V][C] on the level's grid (or nullptr); ref_grad adds it to the gradient of that
+       tensor as the residual of u_{l-1}'s backward-data. FP4: rounded once (SR, mx_seed(run, step, 44 + l, 1)) before it is added */
+    const float *tg[6];
     void *sc;                   /* scratch: 6 scn + 4 scg values */
     size_t scn, scg;
 } ref;
 
 ref *ref_open(int mode, uint64_t seed, int threads);    /* threads <= 0: every core; parameters initialised per NETSPEC 2 */
 void ref_close(ref *);
+int ref_tap(const ref *, int level);                     /* the conv whose output is the tap of level 0..5 (0: d_0, read only) */
 int ref_segs(const ref *, opt_seg *seg);                 /* the optimiser segments (45); seg may be nullptr */
 void ref_sync(ref *);                                    /* F64: pd = p */
 /* forward (and with set: the loss; with grad: the backward, gradient into g, overwritten). Windows: sides multiples of 32 */

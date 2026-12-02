@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct net { ref *r; opt *o; float *ema, *g; uint64_t seed; gnet *gn; };   /* gn: the GPU net (gpu >= 0), on r's parameters */
+struct net { ref *r; opt *o; float *ema, *g; uint64_t seed; gnet *gn; double *acc; };   /* gn: the GPU net (gpu >= 0), on r's parameters */
 
 net *net_open(int gpu, uint64_t seed)
 {
@@ -40,7 +40,7 @@ void net_close(net *n)
 {
     if (!n) return;
     gnet_close(n->gn);
-    ref_close(n->r); opt_close(n->o); free(n->ema); free(n->g); free(n);
+    ref_close(n->r); opt_close(n->o); free(n->ema); free(n->g); free(n->acc); free(n);
 }
 static void put(ckpt *c, const char *name, const void *d, size_t bytes)
 {
@@ -95,6 +95,16 @@ void net_load(net *n, const ckpt *c)
 double net_grad(net *n, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int s[3], uint64_t step)
 {
     return n->gn ? gnet_grad(n->gn, nullptr, ct, set, weight, s, step) : ref_grad(n->r, ct, set, weight, s, step);
+}
+void net_accum(net *n, int op)
+{
+    if (n->gn) { gnet_grad_accum(n->gn, op); return; }
+    const size_t np = n->r->np;
+    if (op == GA_BEGIN) {
+        if (!n->acc) n->acc = malloc(np * 8);
+        memset(n->acc, 0, np * 8);
+    } else if (op == GA_ADD) for (size_t i = 0; i < np; i++) n->acc[i] += n->r->g[i];
+    else memcpy(n->r->g, n->acc, np * 8);
 }
 void net_apply(net *n)
 {
@@ -161,3 +171,36 @@ static int test_net(void)
     return bad || sum;
 }
 ULTRA_TEST(net);
+
+/* net_accum on the CPU net: the gradient of two windows accumulated is the sum of the two (the same doubles), and net_apply steps on it */
+static int test_naccum(void)
+{
+    const int s[3] = {32, 32, 32};
+    enum { V = 32 * 32 * 32 };
+    static uint8_t ct[2][V], set[V], wt[V];
+    for (size_t v = 0; v < V; v++) { ct[0][v] = (uint8_t)(v * 2654435761u >> 24); ct[1][v] = (uint8_t)(v * 40503u >> 8); set[v] = (uint8_t)(1 + v % 7); wt[v] = (uint8_t)(v % 5 * 60); }
+    net *a = net_open(-1, 7);
+    const size_t np = a->r->np;
+    double *sum = calloc(np, 8), l[2], m[2];
+    for (int k = 0; k < 2; k++) {
+        l[k] = net_grad(a, ct[k], set, wt, s, (uint64_t)k << 40);
+        for (size_t i = 0; i < np; i++) sum[i] += a->r->g[i];
+    }
+    net_accum(a, GA_BEGIN);
+    for (int k = 0; k < 2; k++) {
+        m[k] = net_grad(a, ct[k], set, wt, s, (uint64_t)k << 40);
+        net_accum(a, GA_ADD);
+    }
+    net_accum(a, GA_END);
+    const int same = !memcmp(sum, a->r->g, np * 8) && !memcmp(l, m, sizeof l);
+    float *p0 = malloc(np * 4);
+    memcpy(p0, a->r->p, np * 4);
+    net_apply(a);
+    size_t moved = 0;
+    for (size_t i = 0; i < np; i++) moved += p0[i] != a->r->p[i];
+    printf("  CPU net, two 32^3 windows: losses %.6f %.6f; accumulated gradient %s the sum of the two; the step moved %zu of %zu parameters\n", l[0], l[1], same ? "is" : "IS NOT", moved, np);
+    free(sum); free(p0);
+    net_close(a);
+    return !same || moved < np / 2;
+}
+ULTRA_TEST(naccum);

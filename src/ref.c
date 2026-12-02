@@ -284,6 +284,13 @@ void ref_close(ref *r)
     free(r->p); free(r->pd); free(r->g); free(r->weff); free(r->w); free(r->wb);
     free(r);
 }
+int ref_tap(const ref *r, int level)
+{
+    if (!level) return REF_HEAD - 1;
+    for (int i = 0; i < REF_NCONV; i++)
+        if (r->cv[i].kind == RK_U && r->cv[i].l == level - 1) return r->cv[i].src;   /* d_level is what u_{level-1} reads */
+    return -1;
+}
 int ref_segs(const ref *r, opt_seg *seg)
 {
     if (seg) {
@@ -813,6 +820,14 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
             const ref_t *gc = &r->gc[c->l - 1];
             const ref_t tv = t_view(o->C, o->n, sizeof(T), tmp, nullptr);
             t_fold(&tv, gc, gc->C / 64, gc->C / 2, 0);
+            res = tmp;
+        }
+        if (c->kind == RK_U && r->tg[c->l + 1]) {   /* the tap gradient of d_{l+1}, the tensor this conv reads (ref.h) */
+            const float *tg = r->tg[c->l + 1];
+            for (size_t k = 0; k < o->V * o->C; k++) tmp[k] = (T)tg[k];
+            if (sizeof(T) == 4 && q4)
+                for (size_t v = 0; v < o->V; v++)
+                    for (int b = 0; b < o->C / 32; b++) mx4_qdq((float *)tmp + v * o->C + 32 * b, mx_seed(r->run, step, REF_NCONV + c->l + 1, 1), ((uint64_t)b * o->V + v) * 4, 1);
             res = tmp;
         }
         F(conv)(th, gy, c->co, o->f, c->ci, nl, (const T *)r->wb + c->wo, nullptr, res, i ? u : nullptr, zero);

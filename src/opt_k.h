@@ -4,6 +4,9 @@
 #include "fpbits.h"
 enum { PS = 64 };                 /* probe stride (ufsm's default when --muon-probe is unset) */
 static const float B1 = 0.9f, B2 = 0.99f, EPS = 1e-8f, EMA = 0.999f, MOM = 0.95f, NMB = 0.95f;
+/* the self-distillation teacher's EMA of the masters (docs/SSL.md 1): upstream's constant 0.994 (villa dinovol), not tuned; its own
+   array, apart from the inference EMA above. A parameter of gteacher_update (net_gpu.h): the agreement curve may move it */
+static const float TEMA = 0.994f;
 static const float NSA = 3.4445f, NSB = -4.7750f, NSC = 2.0315f;   /* the quintic x -> a x + b x^3 + c x^5 (modded-nanogpt) */
 /* 0 < x <= DBL_MAX by its bits: NaN, inf, 0 and negatives are not (the build is fast-math: no comparison catches a NaN) */
 #define ad_pos fp_pos64   /* finite and > 0, by its bits (fpbits.h) */

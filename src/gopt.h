@@ -23,6 +23,8 @@ long   gopt_ctl(const gopt *, double *eta, double *kappa, double *cool);
 /* gopt.cu's tensor-core product for other device code: C (M x N) = al L R + be D (D nullptr: none), L M x K row-major, R K x N, or
    with tr N x K (C = L R^T). M, N, K multiples of 16 up to 65535, arrays 16-byte aligned; fp16 operands, fp32 accumulation */
 void   gopt_mm(const float *L, const float *R, const float *D, float *C, int M, int N, int K, int tr, float al, float be);
+/* y = a y + b x over n floats (device arrays, asynchronous): gradient accumulation and the teacher's EMA (net_gpu.h) */
+void   gopt_axpby(float *y, const float *x, size_t n, float a, float b);
 #ifdef __cplusplus
 }
 #endif
