@@ -3,6 +3,7 @@
    stride): each tile keeps its central WIN - 64 voxels per axis, so every kept voxel has at least 32 voxels of context, except where the
    box meets the array's edge or the scan's mask (read as 0, the skip value, as in training). The window gets zfill like every other
    window (NETSPEC 5). Not the evaluation's tiling: eval scores 256^3 crops with no context beyond them (data_eval); this is for looking. */
+#include "data.h"
 #include "feat.h"
 #include "fill.h"
 #include "zarr.h"
@@ -30,7 +31,7 @@ static int ptiles(int64_t n, int W, int64_t *w, int64_t *k0, int64_t *k1)
     return t;
 }
 
-static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, uint8_t *out)
+static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, double ipi, uint8_t *out)
 {
     int64_t w[3][512], k0[3][512], k1[3][512];
     int nt[3];
@@ -48,6 +49,7 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
                 if (zarr_read(z, o, wv, ct)) { free(ct), free(prob); return -1; }
                 zfill(ct, wn);
                 net_infer(m, ct, wn, prob);
+                ink_prior_fix(prob, V, ipi);   /* p_ink on the training zone's ink prior (data.h) */
                 const uint8_t *pi = prob + 2 * V;
                 for (int64_t zz = k0[0][i]; zz < k1[0][i]; zz++)
                     for (int64_t yy = k0[1][j]; yy < k1[1][j]; yy++) {
@@ -85,10 +87,13 @@ static int cmd_predict(int argc, char **argv)
     if (!m) return 1;
     uint8_t *o = calloc((size_t)n[0] * n[1] * n[2], 1);
     const double t0 = pnow();
-    if (predict_box(m, z, lo, n, W, o)) { fprintf(stderr, "predict: cannot read %s\n", ctp); return 1; }
+    const double ipi = ckpt_ink_prior(ck);
+    if (!(ipi > 0 && ipi < 1)) fprintf(stderr, "predict: %s has no ink prior (ink_prior or class_weight line): p_ink is not prior-corrected\n", ck);
+    if (predict_box(m, z, lo, n, W, ipi, o)) { fprintf(stderr, "predict: cannot read %s\n", ctp); return 1; }
     char at[8192];
     snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"ckpt\": \"%s\", \"ct\": \"%s\", \"box_zyx\": [%lld, %lld, %lld], \"size_zyx\": [%lld, %lld, %lld],"
-             " \"win\": %d, \"margin\": %d, \"values\": \"round(255 p_ink), inference EMA\"}", ck, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, PMARGIN);
+             " \"win\": %d, \"margin\": %d, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink), inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", ck, ctp,
+             b[0], b[1], b[2], b[3], b[4], b[5], W, PMARGIN, ipi > 0 && ipi < 1 ? ipi : -1.0);
     const int ch[3] = {128, 128, 128};
     zarr *zo = zarr_create(out, 0, n, ch, 1, zarr_voxel_um(z), at);
     const int bad = !zo || zarr_write(zo, (int64_t[3]){0, 0, 0}, n, o);
@@ -138,7 +143,7 @@ static int test_predict(void)
     net *m = net_open(-1, 1);
     const int64_t lo[3] = {40, 40, 40}, n[3] = {64, 64, 64};
     uint8_t *o = malloc(64 * 64 * 64), *wct = malloc(128 * 128 * 128), *prob = malloc((size_t)3 * 128 * 128 * 128);
-    bad |= !z || predict_box(m, z, lo, n, 128, o);
+    bad |= !z || predict_box(m, z, lo, n, 128, NAN, o);
     bad |= zarr_read(z, (int64_t[3]){8, 8, 8}, (int64_t[3]){128, 128, 128}, wct);
     zfill(wct, (const int[3]){128, 128, 128});
     net_infer(m, wct, (const int[3]){128, 128, 128}, prob);

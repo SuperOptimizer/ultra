@@ -37,16 +37,41 @@ static void score(const stats *s, evalres *r)
     r->pfrac = got / P;
 }
 
+void ink_prior_fix(uint8_t *prob, size_t V, double pi)
+{
+    if (!(pi > 0 && pi < 1)) return;
+    const double r = pi / (1 - pi);
+    uint8_t *qp = prob + V, *qi = prob + 2 * V;
+    for (size_t v = 0; v < V; v++) {
+        const double a = (qi[v] ? qi[v] : 0.5), b = (qp[v] ? qp[v] : 0.5), m = (double)qi[v] + qp[v], o = r * a / b, ni = m * o / (1 + o);
+        qi[v] = (uint8_t)lrint(ni), qp[v] = (uint8_t)lrint(m - ni);
+    }
+}
+double ckpt_ink_prior(const char *path)
+{
+    ckpt *k = ckpt_read(path);
+    if (!k) return NAN;
+    const char *p = ckpt_key(k, "ink_prior"), *w = ckpt_key(k, "class_weight");
+    double pi = NAN, wv, wp, wi, wm;
+    if (p) pi = strtod(p, nullptr);
+    else if (w && sscanf(w, "%lf %lf %lf %lf", &wv, &wp, &wi, &wm) == 4 && wp > 0 && wi > 0) pi = wp / (wp + wi);
+    ckpt_free(k);
+    return pi;
+}
+
 static void run(net *n, const data *d, stats *s)
 {
     memset(s, 0, sizeof *s);
-    const double *cw = data_class_weight(d);
+    const double *cw = data_class_weight(d), ipi = data_ink_prior(d);
     for (int e = 0; e < data_neval(d); e++) {
         win w = {};
         data_eval(d, e, &w);
         const size_t V = (size_t)w.n[0] * w.n[1] * w.n[2];
         uint8_t *prob = malloc(V * K);
         net_infer(n, w.ct, w.n, prob);
+        uint8_t *raw = malloc(V * K);   /* the soft CE is the training loss: on the raw probabilities; everything else on the prior-corrected ones */
+        memcpy(raw, prob, V * K);
+        ink_prior_fix(prob, V, ipi);
         const uint8_t *pi = prob + 2 * V;
         for (size_t v = 0; v < V; v++) {
             const int k = w.kind[v];
@@ -55,7 +80,7 @@ static void run(net *n, const data *d, stats *s)
             if (k == T_VOID) s->vmass += pi[v] / 255.0, s->vn++;
             const double tp = w.soft && w.soft[v] ? (w.soft[v] - 1) / 254.0 : k == T_INK ? 1 : k == T_PAP ? 0 : -1;   /* the target's ink share; -1: none */
             if (tp >= 0) {
-                const double qi = (pi[v] ? pi[v] : 0.5) / 255.0, qp = (prob[V + v] ? prob[V + v] : 0.5) / 255.0;
+                const double qi = (raw[2 * V + v] ? raw[2 * V + v] : 0.5) / 255.0, qp = (raw[V + v] ? raw[V + v] : 0.5) / 255.0;
                 s->pos[pi[v]] += tp, s->neg[pi[v]] += 1 - tp;
                 s->ce += cw[T_INK] * tp * -log(qi) + cw[T_PAP] * (1 - tp) * -log(qp), s->cew += cw[T_INK] * tp + cw[T_PAP] * (1 - tp);
             }
@@ -65,7 +90,7 @@ static void run(net *n, const data *d, stats *s)
             const int c = w.ink[v] == LABEL_INK;
             s->n[c][b]++, s->sum[c][b] += pi[v] / 255.0;
         }
-        free(prob);
+        free(prob), free(raw);
         win_free(&w);
     }
 }
@@ -155,3 +180,35 @@ static int test_evalscore(void)
     return 0;
 }
 ULTRA_TEST(evalscore);
+
+/* prior correction: the model a loss with inverse-frequency class weights converges to on a synthetic stream (16 bins, true ink
+   probability p_x from 1 % to 16 %, overall pi about 6.6 %): per bin the weighted maximum-likelihood q = w_i k / (w_i k + w_p (n - k))
+   of the stream's counts (n draws, k ink), weights 1 / pi and 1 / (1 - pi) of the stream. It is off by the prior until ink_prior_fix;
+   after it the u8 p_ink matches p_x to the counts' noise */
+static int test_prior(void)
+{
+    enum { NB = 16 };
+    double p[NB], k[NB] = {0}, n[NB] = {0}, nink = 0, nall = 0;
+    for (int x = 0; x < NB; x++) p[x] = 1 / (1 + exp(-(-4.6 + 0.21 * x)));
+    uint64_t r = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < 4000000; i++) {
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        const int x = (int)(r >> 60);
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        const int y = (double)(r >> 11) / 9007199254740992.0 < p[x];
+        k[x] += y, n[x]++, nink += y, nall++;
+    }
+    const double pi = nink / nall, wi = 1 / pi, wp = 1 / (1 - pi);
+    uint8_t prob[3 * NB];
+    for (int x = 0; x < NB; x++) {
+        const double q = wi * k[x] / (wi * k[x] + wp * (n[x] - k[x]));
+        prob[x] = 0, prob[2 * NB + x] = (uint8_t)lrint(255 * q), prob[NB + x] = (uint8_t)(255 - prob[2 * NB + x]);
+    }
+    double e0 = 0, e1 = 0;
+    for (int x = 0; x < NB; x++) e0 = fmax(e0, fabs(prob[2 * NB + x] / 255.0 - p[x]));
+    ink_prior_fix(prob, NB, pi);
+    for (int x = 0; x < NB; x++) e1 = fmax(e1, fabs(prob[2 * NB + x] / 255.0 - p[x]));
+    printf("  prior: stream pi %.4f; max |p_ink - p| over 16 bins: %.3f before the correction, %.4f after (u8 step 0.0039)\n", pi, e0, e1);
+    return e0 < 0.2 || e1 > 0.006;
+}
+ULTRA_TEST(prior);

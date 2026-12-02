@@ -92,3 +92,11 @@ void loader_close(loader *);
 /* void_mass: share of the p_ink mass that lies in void; pfrac: precision at the targets' ink fraction; ce: weighted soft cross-entropy (eval.c) */
 typedef struct { double auc, ap, npos, nneg, void_mass, void_mean, pfrac, ce; } evalres;
 evalres eval_run(net *, const data *, int verbose);
+/* ink prior: pi = ink / (ink + papyrus) mass of the training zone (data_kind_count). The class weights are inverse frequencies, so the
+   net learns ink-vs-papyrus odds pi^-1 (1 - pi) times too high; ink_prior_fix multiplies each voxel's odds q_ink / q_papyrus by
+   pi / (1 - pi) (exact Bayes correction for that weighted loss), keeping q_ink + q_papyrus and q_void, on u8 planes [K][V] in place
+   (a 0 byte read as half a step, as eval does). ckpt_ink_prior: the checkpoint's "ink_prior" line, or from its class weights
+   (pi = w_papyrus / (w_papyrus + w_ink)) for one written before it; NAN if neither */
+double data_ink_prior(const data *);
+void ink_prior_fix(uint8_t *prob, size_t V, double pi);
+double ckpt_ink_prior(const char *ckpt_path);

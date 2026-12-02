@@ -837,6 +837,11 @@ data *data_open(const cfg *c, const int n[3])
     return d;
 }
 const double *data_class_weight(const data *d) { return d->cw; }
+double data_ink_prior(const data *d)
+{
+    const double i = d->cnt[T_INK], p = d->cnt[T_PAP];
+    return i + p > 0 ? i / (i + p) : NAN;
+}
 const double *data_kind_count(const data *d) { return d->cnt; }
 int data_neval(const data *d) { return d->ne; }
 
@@ -856,8 +861,8 @@ char *data_manifest(const data *d)
                         s->box[5], s->mm2, s->id, s->tvoid, s->rvoid, s->band[0], s->band[1], s->air, s->pap, s->noise, s->blur);
         if (s->z[3]) len += snprintf(out + len, 4096, "soft\t%s\t%.3000s\n", s->id, s->teacher ? s->teacher : "?");   /* the teacher's volume, as ultra xfer recorded it */
     }
-    len += snprintf(out + len, 4096, "class_weight %.6g %.6g %.6g %.6g\nwindow %d %d %d\naugment", d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK], d->cw[T_MAT],
-                    d->n[0], d->n[1], d->n[2]);
+    len += snprintf(out + len, 4096, "class_weight %.6g %.6g %.6g %.6g\nink_prior %.9g\nwindow %d %d %d\naugment", d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK],
+                    d->cw[T_MAT], data_ink_prior(d), d->n[0], d->n[1], d->n[2]);
     for (int k = 0; k < 6; k++)
         len += snprintf(out + len, 4096, " %s %g %g", (const char *[]){"radial_air", "radial_papyrus", "z_air", "z_papyrus", "noise", "blur"}[k], AUG[k][0], AUG[k][1]);
     snprintf(out + len, 4096, "\n");
