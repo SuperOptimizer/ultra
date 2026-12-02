@@ -54,7 +54,8 @@ struct ssl {
     double bsc[SSL_NL];          /* the last scale ssl_balance gave each slot (0: none yet) */
     long bt[SSL_NL];
     /* monitors */
-    double *hg, *hd;             /* prototype usage counts since the last ssl_monitor */
+    double *hg, *hd;             /* prototype usage counts since the last ssl_monitor (argmax of the raw teacher logits) */
+    double *hgt, *hdt;           /* the same of the targets: argmax of the centred global logits, of Q after Sinkhorn */
     long ng, nd, agree_n, nn_n, xagree_n;
     double agree_s, nn_s, xagree_s, loss[6];
     int slot_g, slot_d;          /* the balancer slots of the student calls (ssl_student_slots): SSL_GLOBAL, SSL_DENSE or the cross-scan pair */

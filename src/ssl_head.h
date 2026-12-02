@@ -153,6 +153,8 @@ typedef struct {
     double emb_std;        /* mean per-dimension standard deviation of the queue's unit embeddings x sqrt(emb): 1 = isotropic */
     double ent_g, ent_d;   /* entropy of the prototype usage (argmax of the raw teacher logits) since the last read, in nats */
     double ent_g_max, ent_d_max;   /* log min(K, samples): what the entropy can reach */
+    double ent_g_t, ent_d_t;       /* the usage entropy of the TARGETS (argmax of the centred global logits, of Q after Sinkhorn):
+                                      what centring and Sinkhorn spread; the trip bits 1 / 2 read these */
     double ent_g_v, ent_d_v;       /* variance of the surprisal under the empirical usage, sum p (log p)^2 - H^2: the plug-in
                                       entropy's standard error is about sqrt(v / n) (delta method) */
     long   n_g, n_d;
@@ -163,7 +165,7 @@ typedef struct {
                               has had no gradient yet; 1 with the balancer off) */
     double loss[6];        /* the last step's DINO, KoLeo, iBOT, MGM, cross-scan DINO (global over the overlap), cross-scan iBOT */
     double agree_x;        /* student argmax = target argmax on the cross-scan dense tokens since the last read */
-    int    trip;           /* bit 0: emb_std < 0.1; 1 / 2: ent_g / ent_d below half its maximum; 3: agreement above 0.95 (fingerprints) */
+    int    trip;           /* bit 0: emb_std < 0.1; 1 / 2: ent_g_t / ent_d_t (the targets' usage) below half the maximum; 3: agreement above 0.95 (fingerprints) */
 } ssl_mon;
 void   ssl_monitor(ssl *, ssl_mon *);
 

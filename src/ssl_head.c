@@ -80,6 +80,7 @@ ssl *ssl_open(const ssl_cfg *c, int gpu, uint64_t seed)
     s->cen = calloc(c->kg, 8); s->csum = calloc(c->kg, 8);
     s->queue = calloc((size_t)c->queue * c->emb, 4); s->pend = calloc((size_t)c->queue * c->emb, 4);
     s->hg = calloc(c->kg, 8); s->hd = calloc(c->kd, 8);
+    s->hgt = calloc(c->kg, 8); s->hdt = calloc(c->kd, 8);
     s->tokg = calloc(2 * (size_t)c->max_tok, 8); s->tokd = calloc((size_t)c->max_row, 8);
     s->dqz = calloc((size_t)c->dq * c->emb + 1, 4);
     s->tt = c->tt0;
@@ -101,7 +102,7 @@ void ssl_close(ssl *s)
     if (s->d) sslg_close(s->d);
     opt_close(s->o);
     free(s->p); free(s->t); free(s->g); free(s->ema); free(s->lt); free(s->tq); free(s->slot_ok); free(s->cen); free(s->csum);
-    free(s->queue); free(s->pend); free(s->hg); free(s->hd); free(s->xt); free(s->q); free(s->dqz); free(s->dpend);
+    free(s->queue); free(s->pend); free(s->hg); free(s->hd); free(s->hgt); free(s->hdt); free(s->xt); free(s->q); free(s->dqz); free(s->dpend);
     free(s->tokg); free(s->tokd);
     free(s);
 }
@@ -137,16 +138,16 @@ void ssl_gtargets(ssl *s)
         if (!s->slot_ok[t]) continue;
         const double *l = s->lt + (size_t)t * K;
         double *q = s->tq + (size_t)t * K, mx = -DBL_MAX, Z = 0;
-        int am = 0;
+        int am = 0, at = 0;
         for (int k = 0; k < K; k++) {
             if (l[k] > l[am]) am = k;
             s->csum[k] += l[k];
             q[k] = (l[k] - (s->c.centre >= 0 ? s->cen[k] : 0)) / s->tt;
-            mx = fmax(mx, q[k]);
+            if (q[k] > mx) mx = q[k], at = k;
         }
         for (int k = 0; k < K; k++) Z += (q[k] = exp(q[k] - mx));
         for (int k = 0; k < K; k++) q[k] /= Z;
-        s->hg[am] += 1; s->ng++; s->cn++;
+        s->hg[am] += 1; s->hgt[at] += 1; s->ng++; s->cn++;
     }
 }
 void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, int n, double *dl, double *dz, double out[2])
@@ -471,6 +472,11 @@ void ssl_teacher_end(ssl *s)
             Eq[(size_t)(N + j) * K + k] = exp((a - 1) / s->tt);
         }
     sinkhorn(Eq, N + M, K, s->c.sk_iters);
+    for (int i = 0; i < N; i++) {   /* the targets' usage: argmax of the step's rows of Q */
+        int at = 0;
+        for (int k = 1; k < K; k++) if (Eq[(size_t)i * K + k] > Eq[(size_t)i * K + at]) at = k;
+        s->hdt[at] += 1;
+    }
     if (M) { memcpy(s->q, Eq, (size_t)N * K * 8); free(Eq); }
     if (s->c.dq) { for (size_t i = 0; i < (size_t)N * E; i++) s->dpend[i] = (float)b.z[i]; s->ndpend = N; }
     hb_free(&b);
@@ -736,14 +742,18 @@ void ssl_monitor(ssl *s, ssl_mon *m)
     }
     m->n_g = s->ng; m->n_d = s->nd;
     if (s->ng) {
+        double vt;
         m->ent_g = entropy(s->hg, s->c.kg, s->ng, &m->ent_g_v);
+        m->ent_g_t = entropy(s->hgt, s->c.kg, s->ng, &vt);
         m->ent_g_max = log((double)(s->ng < s->c.kg ? s->ng : s->c.kg));
-        if (s->ng >= 16 && !fp_le(0.5 * m->ent_g_max, m->ent_g)) m->trip |= 2;
+        if (s->ng >= 16 && !fp_le(0.5 * m->ent_g_max, m->ent_g_t)) m->trip |= 2;
     }
     if (s->nd) {
+        double vt;
         m->ent_d = entropy(s->hd, s->c.kd, s->nd, &m->ent_d_v);
+        m->ent_d_t = entropy(s->hdt, s->c.kd, s->nd, &vt);
         m->ent_d_max = log((double)(s->nd < s->c.kd ? s->nd : s->c.kd));
-        if (s->nd >= 16 && !fp_le(0.5 * m->ent_d_max, m->ent_d)) m->trip |= 4;
+        if (s->nd >= 16 && !fp_le(0.5 * m->ent_d_max, m->ent_d_t)) m->trip |= 4;
     }
     if (s->xagree_n) m->agree_x = s->xagree_s / (double)s->xagree_n;
     if (s->agree_n) {

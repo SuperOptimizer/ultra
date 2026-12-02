@@ -390,6 +390,30 @@ static int test_sslent(void)
     printf("  uniform over %d prototypes: entropy %.6f (log K %.6f), surprisal variance %.1e; 1/4 : 3/4: variance %.9f (closed form %.9f)\n",
            c.kd, uh, log((double)c.kd), u, m.ent_d_v, want);
     CHECK(fp_lt(fabs(u), 1e-12) && fp_lt(fabs(m.ent_d_v - want), 1e-12), "the surprisal variance is off");
+    /* raw against target usage: dense teacher rows that are one embedding plus a little noise. The raw argmax is one prototype for
+       nearly every row; Sinkhorn spreads the targets over the prototypes, which the target usage shows */
+    {
+        enum { N = 64 };
+        ssl_cfg c2 = small();
+        c2.max_row = N;
+        ssl *t = ssl_open(&c2, -1, 5);
+        float *tap = malloc((size_t)N * c2.cd * 4);
+        int32_t cell[N];
+        rs = 99;
+        float base[64];
+        for (int k = 0; k < c2.cd; k++) base[k] = (float)gr();
+        for (int i = 0; i < N; i++) { cell[i] = i; for (int k = 0; k < c2.cd; k++) tap[(size_t)i * c2.cd + k] = base[k] + (float)(0.05 * gr()); }
+        ssl_begin(t, 1, 0, 0);
+        ssl_teacher_dense(t, tap, cell, N, 0);
+        ssl_teacher_end(t);
+        ssl_mon m2;
+        ssl_monitor(t, &m2);
+        printf("  %d near-identical dense teacher rows, %d prototypes: usage entropy of the raw argmax %.3f, of the targets (Q after Sinkhorn) %.3f, of %.3f\n",
+               (int)N, c2.kd, m2.ent_d, m2.ent_d_t, m2.ent_d_max);
+        CHECK(m2.ent_d_t > m2.ent_d + 1 && (m2.trip & 4) == 0, "the targets' usage does not show what Sinkhorn spreads");
+        free(tap);
+        ssl_close(t);
+    }
     ssl_close(s);
     return bad;
 }
@@ -932,12 +956,12 @@ static int test_gssl(void)
     const double ez = rel(zg, zh, (size_t)NR * c.emb);
     ssl_mon mh_, mg_;
     ssl_monitor(h, &mh_); ssl_monitor(g, &mg_);
-    printf("  after 3 steps: masters %.1e, teacher %.1e, embeddings %.1e; monitors device / host: emb std %.4f / %.4f, usage entropy dense %.4f / %.4f, global %.4f / %.4f, agreement %.3f / %.3f, nn %.4f / %.4f\n",
-           ep, et, ez, mg_.emb_std, mh_.emb_std, mg_.ent_d, mh_.ent_d, mg_.ent_g, mh_.ent_g, mg_.agree, mh_.agree, mg_.koleo_nn, mh_.koleo_nn);
+    printf("  after 3 steps: masters %.1e, teacher %.1e, embeddings %.1e; monitors device / host: emb std %.4f / %.4f, usage entropy dense %.4f / %.4f (targets %.4f / %.4f), global %.4f / %.4f (targets %.4f / %.4f), agreement %.3f / %.3f, nn %.4f / %.4f\n",
+           ep, et, ez, mg_.emb_std, mh_.emb_std, mg_.ent_d, mh_.ent_d, mg_.ent_d_t, mh_.ent_d_t, mg_.ent_g, mh_.ent_g, mg_.ent_g_t, mh_.ent_g_t, mg_.agree, mh_.agree, mg_.koleo_nn, mh_.koleo_nn);
     /* fp16 operands in the products: about 1e-3 of a gradient (as the device optimiser's Newton-Schulz, gopt.h) */
     CHECK(fp_lt(worst, 1e-2) && fp_lt(wl, 1e-3), "the device is off the reference (worst tensor %.1e, worst loss %.1e)", worst, wl);
     CHECK(fp_lt(ep, 2e-2) && fp_lt(et, 1e-3) && fp_lt(ez, 5e-3), "after three steps the device's heads are off the reference's (masters %.1e, teacher %.1e, embeddings %.1e)", ep, et, ez);
-    CHECK(fabs(mg_.emb_std - mh_.emb_std) < 1e-3 && fabs(mg_.ent_d - mh_.ent_d) < 0.05 && fabs(mg_.koleo_nn - mh_.koleo_nn) < 1e-3 && mg_.n_d == mh_.n_d, "the monitors differ");
+    CHECK(fabs(mg_.emb_std - mh_.emb_std) < 1e-3 && fabs(mg_.ent_d - mh_.ent_d) < 0.05 && fabs(mg_.ent_d_t - mh_.ent_d_t) < 0.05 && fabs(mg_.ent_g_t - mh_.ent_g_t) < 0.05 && fabs(mg_.koleo_nn - mh_.koleo_nn) < 1e-3 && mg_.n_d == mh_.n_d, "the monitors differ");
     ckpt *ck = ckpt_new();
     ssl_save(g, ck);
     ssl *h2 = ssl_open(&c, -1, 99);
