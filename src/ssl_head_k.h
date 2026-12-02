@@ -51,6 +51,7 @@ struct ssl {
                                     the host's copy: reference, checkpoint); this step's rows [max_row][emb] (reference only) */
     int dqn, dqpos, ndpend;      /* filled rows, next slot, this step's rows (pushed by ssl_apply) */
     double bv[SSL_NL], brms[SSL_NL];   /* balancer: EMA of each loss's mean square, its count; the last raw RMS */
+    double bsc[SSL_NL];          /* the last scale ssl_balance gave each slot (0: none yet) */
     long bt[SSL_NL];
     /* monitors */
     double *hg, *hd;             /* prototype usage counts since the last ssl_monitor */

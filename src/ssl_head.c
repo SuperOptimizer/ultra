@@ -119,10 +119,12 @@ float ssl_balance(ssl *s, int slot, double sumsq, size_t nelem)
     if (!fp_pos64(sumsq) || !nelem) return 1;   /* no gradient (or a non-finite one, which the step's own guard refuses): nothing to scale */
     const double ms = sumsq / (double)nelem;
     s->brms[slot] = sqrt(ms);
-    if (!s->c.balance) return 1;
+    if (!s->c.balance) return (float)(s->bsc[slot] = 1);
     s->bv[slot] = (double)B2 * s->bv[slot] + (1.0 - (double)B2) * ms;
     s->bt[slot]++;
-    return (float)(1.0 / sqrt(s->bv[slot] / (1.0 - pow((double)B2, (double)s->bt[slot]))));
+    const float f = (float)(1.0 / sqrt(s->bv[slot] / (1.0 - pow((double)B2, (double)s->bt[slot]))));
+    s->bsc[slot] = f;
+    return f;
 }
 
 /* ---- host pieces of both paths ---- */
@@ -733,6 +735,7 @@ void ssl_monitor(ssl *s, ssl_mon *m)
     }
     if (s->nn_n) m->koleo_nn = s->nn_s / (double)s->nn_n;
     memcpy(m->rms, s->brms, sizeof m->rms);
+    memcpy(m->scale, s->bsc, sizeof m->scale);
     memcpy(m->loss, s->loss, sizeof m->loss);
     s->ng = s->nd = s->agree_n = s->nn_n = 0;
     s->agree_s = s->nn_s = 0;

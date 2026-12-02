@@ -142,6 +142,8 @@ typedef struct {
     double agree;          /* student argmax = target argmax, share of the dense tokens since the last read */
     double koleo_nn;       /* mean nearest-neighbour distance of the KoLeo tokens since the last read */
     double rms[SSL_NL];    /* each loss's last raw gradient RMS at its entry tensor (before the balancer) */
+    double scale[SSL_NL];  /* the scale the balancer last applied to it (rms x scale: the RMS that reached the backbone; 0: the slot
+                              has had no gradient yet; 1 with the balancer off) */
     double loss[4];        /* the last step's DINO, KoLeo, iBOT, MGM */
     int    trip;           /* bit 0: emb_std < 0.1; 1 / 2: ent_g / ent_d below half its maximum; 3: agreement above 0.95 (fingerprints) */
 } ssl_mon;

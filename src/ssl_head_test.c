@@ -346,6 +346,14 @@ static int test_sslbal(void)
     printf("  raw gradient RMS at the entry tensors: global %.2e, dense %.2e, MGM %.2e; balanced: %.6f, %.6f, %.6f (worst |rms - 1| over 4 steps %.1e)\n",
            raw[0], raw[1], raw[2], r[0], r[1], r[2], worst);
     CHECK(fp_lt(worst, 1e-4), "the balanced gradients do not have equal RMS");
+    {   /* the monitor's scale per slot: raw RMS x scale is the RMS that reached the entry tensor */
+        ssl_mon m;
+        ssl_monitor(s, &m);
+        double e = 0;
+        for (int k = 0; k < 3; k++) e = fmax(e, fabs(m.rms[k] * m.scale[k] - r[k]));
+        printf("  monitor: scale global %.3g, dense %.3g, MGM %.3g; |rms x scale - balanced RMS| <= %.1e; unused slot 7: scale %g\n", m.scale[0], m.scale[1], m.scale[2], e, m.scale[7]);
+        CHECK(fp_lt(e, 1e-4) && m.scale[7] == 0, "the monitor's balancer scales are off");
+    }
     /* three losses whose raw mean squares differ by 10^7, jitter by +-20 % and drift by x 3 over 600 steps */
     double lo = DBL_MAX, hi = 0;
     const double base[3] = {1e-4, 3, 2e3};
