@@ -164,3 +164,45 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 - Attention pooling.
 - Sparse-skip masking with a dense decoder.
 - Gram loss (off upstream too).
+
+# Addendum: ink-first ordering
+
+The user's priority is ink. This it replaces the ordering in parts 1-2; the method is unchanged.
+
+## First runnable configuration (R1): self-distillation + ink
+
+`w_sd=1, w_mgm=1 (warm start), w_tgt=1, tgt_kinds=ink`.
+
+**Needed for R1, in dependency order:**
+1. soft's volume-pair path (Paris4 ink probabilities, soft cross-entropy): already under way. It alone gives the targets-only baseline (`w_sd=0`), which should run first and keep running as the deadline fallback.
+2. (a) accumulation, teacher EMA and the two taps.
+3. (b) two-view loader with the shared window descriptor.
+4. (c) heads and losses, built in this order: MGM row group, then DINO global loss with centring, then iBOT with Sinkhorn, then KoLeo, then the balancer. Each is a runnable increment, so MGM + ink can train while the DINO terms are finished.
+5. (d) reduced to `ultra feat` plus the ink probe and the crop-scan transfer script.
+
+**Deferred, must not block R1:** lasagna L2 head on d_1, surface and fibre row groups, .afv rasteriser, surface / lasagna probes, attention pooling, sparse-skip masking. Only their interfaces are fixed now:
+- Head rows reserved: grey 0-15, ink 16-17, surface 18-19, fibre 20-22, free 23-31.
+- The descriptor's `kind` field already enumerates ink, surface, fibre and lasagna.
+- The d_1 tap is the same `gnet_tap` call at another level, so adding lasagna later costs no device work.
+
+**Estimate for R1 (mine):** about 12-14 agent-days of work across (a), (b), (c) in parallel, so roughly 5-6 calendar days to the first desk pilot if three agents start now; the targets-only baseline as soon as soft merges.
+
+## Ink target order
+
+1. Paris4 fullsup probabilities (dense, 9.6 um grid; training set clean per cards).
+2. The same targets carried onto the 137 keV and 1.129 um crop scans through the own records, as extra training inputs ONLY in runs that do not use those scans as the transfer test. Keep one of the two (I suggest 137 keV, the larger look shift) permanently held out as the transfer yardstick.
+3. Upstream's mesh ink segments (per-vertex +1 / -1 / 0, resolved from the bucket metadata.json). Not held locally; which scrolls they cover I have not listed. This is the only provided ink label source on scrolls other than Paris4, so it is what makes cross-scroll ink training and testing possible. Fetching the segment list is the next small job; on prize scrolls, clip at the reserved z.
+4. Fragment infrared labels, when the user's labelling is ready.
+
+## Yardsticks, ranked
+
+1. Held-out Paris4 ink: fit outside level-0 z 28082..56314, score inside.
+2. Crop-scan transfer drop: the same voxels on the held-out crop scan.
+3. Fragments: 0343P within-fragment excess AUC with the shifted-label control (weak: excess 0.07-0.13, standard error 0.03); cross-fragment as a sanity check only.
+4. Once item 3 of the target list is fetched: leave-one-scroll-out on mesh ink segments. This would outrank fragments.
+
+Surface, lasagna and hole-centre measures stay as secondary diagnostics for the winding work.
+
+## Pilot ladder change
+
+Rung 1 gets a third arm on a spare card or run afterwards: targets-only at equal wall time. Promotion now needs the self-distillation + ink arm to beat targets-only on yardstick 2 (transfer drop), not only to beat random-init on a frozen probe. In-scan ink fit alone does not promote anything.
