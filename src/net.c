@@ -8,11 +8,13 @@
 #include "opt.h"
 #include "net_gpu.h"
 #include "gopt.h"
+#include "gpu.h"
+#include <cuda_runtime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-struct net { ref *r; opt *o; float *ema, *g; uint64_t seed; gnet *gn; double *acc; };   /* gn: the GPU net (gpu >= 0), on r's parameters */
+struct net { ref *r; opt *o; float *ema, *g; uint64_t seed; gnet *gn; double *acc; float *dtap; size_t ntap; };   /* gn: the GPU net (gpu >= 0), on r's parameters; dtap: net_feat's device buffer of ntap bytes */
 
 net *net_open(int gpu, uint64_t seed)
 {
@@ -39,6 +41,7 @@ void net_opt(net *n, int kind)
 void net_close(net *n)
 {
     if (!n) return;
+    if (n->dtap) cudaFree(n->dtap);
     gnet_close(n->gn);
     ref_close(n->r); opt_close(n->o); free(n->ema); free(n->g); free(n->acc); free(n);
 }
@@ -124,7 +127,7 @@ void net_infer(net *n, const uint8_t *ct, const int s[3], uint8_t *prob)
 /* Feature taps of the inference forward (EMA weights; docs/SSL.md 4d): the stored, pre-activation MX4 tensors of the bottleneck
    (r8b), d_3 (d_3b) and d_0 (d_0b), zero in masked cells. On the device they are what gnet_infer leaves in its layout. */
 const int net_feat_cv[NET_FEATS] = {27, 33, 42}, net_feat_ch[NET_FEATS] = {192, 128, 32}, net_feat_lev[NET_FEATS] = {5, 3, 0};
-void net_feat(net *n, const uint8_t *ct, const int s[3], uint8_t *const q[NET_FEATS])
+void net_feat(net *n, const uint8_t *ct, const int s[3], float *const f[NET_FEATS])
 {
     const size_t V = (size_t)s[0] * s[1] * s[2];
     size_t i = 0;
@@ -133,11 +136,18 @@ void net_feat(net *n, const uint8_t *ct, const int s[3], uint8_t *const q[NET_FE
     if (prob) net_infer(n, ct, s, prob);
     free(prob);
     for (int k = 0; k < NET_FEATS; k++) {
-        if (!q[k]) continue;
-        const size_t b = ref_mxbytes(net_feat_ch[k], V >> 3 * net_feat_lev[k]);
-        if (i == V) memset(q[k], 0, b);   /* an all-zero crop: nothing runs, every tensor is zero */
-        else if (n->gn) gpu_down(q[k], n->gn->a[net_feat_cv[k]], b);
-        else memcpy(q[k], n->r->a[net_feat_cv[k]].q, b);
+        if (!f[k]) continue;
+        const int l = net_feat_lev[k], C = net_feat_ch[k];
+        const size_t Vl = V >> 3 * l, b = Vl * (size_t)C * 4;
+        if (i == V) { memset(f[k], 0, b); continue; }   /* an all-zero crop: nothing runs, every tensor is zero */
+        if (!n->gn) { ref_mxdec(n->r->a[ref_tap(n->r, l)].q, C, Vl, f[k]); continue; }
+        if (b > n->ntap) {   /* outside the gnet arena, which is sized to the layout */
+            if (n->dtap) cudaFree(n->dtap);
+            GPU_CK(cudaMalloc((void **)&n->dtap, b));
+            n->ntap = b;
+        }
+        gnet_tap(n->gn, l, n->dtap);
+        gpu_down(f[k], n->dtap, b);
     }
 }
 

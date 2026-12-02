@@ -23,11 +23,12 @@ void   net_apply(net *);                         /* optimiser step + EMA on the 
 /* several windows per step: op 0 begin, 1 add the gradient of the last net_grad to the sum, 2 end (net_apply then steps on the sum) */
 void   net_accum(net *, int op);
 void   net_infer(net *, const uint8_t *ct, const int n[3], uint8_t *prob);   /* K planes, round(255 p_k), EMA weights */
-/* feature taps (docs/SSL.md 4d, src/feat.c): the forward of net_infer, then tensor k (0 bottleneck: 192 channels on the 1/32 grid;
-   1 d_3: 128 on 1/8; 2 d_0: 32 on 1/1) as its stored MX4 bytes (ref.h layout, ref_mxbytes(C, V_l)) into q[k]; a nullptr q[k] is skipped */
+/* feature taps (docs/SSL.md 4d, src/feat.c): the forward of net_infer, then tensor k (0 bottleneck d_5: 192 channels on the 1/32
+   grid; 1 d_3: 128 on 1/8; 2 d_0: 32 on 1/1), the tap of level net_feat_lev[k] (ref_tap; on the device gnet_tap), as fp32
+   [cell][C] (the stored pre-activation fp4 values, 0 in masked cells) into f[k]; a nullptr f[k] is skipped */
 enum { NET_FEATS = 3 };
 extern const int net_feat_cv[NET_FEATS], net_feat_ch[NET_FEATS], net_feat_lev[NET_FEATS];
-void   net_feat(net *, const uint8_t *ct, const int n[3], uint8_t *const q[NET_FEATS]);
+void   net_feat(net *, const uint8_t *ct, const int n[3], float *const f[NET_FEATS]);
 
 /* Registries: entries are collected by the linker into sections, no central table.
    ULTRA_TEST(name) after "int test_name(void)" (0 = pass); ULTRA_CMD(name, fn, "help") with "int fn(int argc, char **argv)":

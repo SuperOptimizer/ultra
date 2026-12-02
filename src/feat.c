@@ -1,5 +1,5 @@
 /* `ultra feat` (docs/SSL.md 4d): the fp32 features of a net (bottleneck, d_3, d_0) for a box of a CT volume, on the CPU reference
-   (--gpu -1) or the device. The taps are the stored tensors of the inference forward (net_feat, net.c): pre-activation, fp4 values,
+   (--gpu -1) or the device (gnet_tap). The taps are the stored tensors of the inference forward (net_feat, net.c): pre-activation, fp4 values,
    zero in masked cells; the window gets the same zfill repair as every other window (NETSPEC 5). Output: one zarr v2 array per
    tensor (dtype <f4, shape D_l, H_l, W_l, C, a single uncompressed chunk, readable by any zarr reader) or raw .f32 files, and
    feat.json with the provenance. */
@@ -32,21 +32,18 @@ net *feat_net(const char *ck, uint64_t seed, int gpu, int *opt)
     return m;
 }
 
-int feat_write(const char *dir, int k, const int n[3], const uint8_t *q, int raw)
+int feat_write(const char *dir, int k, const int n[3], const float *f, int raw)
 {
     const int l = net_feat_lev[k], C = net_feat_ch[k];
     const size_t V = feat_cells(k, n);
     char p[4096];
-    float *f = malloc(V * C * 4);
-    if (!f) return -1;
-    ref_mxdec(q, C, V, f);
     if (raw) snprintf(p, sizeof p, "%s/%s.f32", dir, feat_name[k]);
     else {
         snprintf(p, sizeof p, "%s/%s", dir, feat_name[k]);
         mkdir(p, 0777);
         snprintf(p, sizeof p, "%s/%s/.zarray", dir, feat_name[k]);
         FILE *z = fopen(p, "w");
-        if (!z) { perror(p); free(f); return -1; }
+        if (!z) { perror(p); return -1; }
         fprintf(z, "{\"zarr_format\": 2, \"shape\": [%d, %d, %d, %d], \"chunks\": [%d, %d, %d, %d], \"dtype\": \"<f4\", \"compressor\": null, "
                    "\"fill_value\": 0.0, \"order\": \"C\", \"filters\": null, \"dimension_separator\": \".\"}\n",
                 n[0] >> l, n[1] >> l, n[2] >> l, C, n[0] >> l, n[1] >> l, n[2] >> l, C);
@@ -55,9 +52,8 @@ int feat_write(const char *dir, int k, const int n[3], const uint8_t *q, int raw
     }
     FILE *o = fopen(p, "wb");
     const int bad = !o || fwrite(f, 4, V * C, o) != V * C;
-    if (o && fclose(o)) { perror(p); free(f); return -1; }
+    if (o && fclose(o)) { perror(p); return -1; }
     if (bad) perror(p);
-    free(f);
     return -bad;
 }
 
@@ -87,7 +83,8 @@ static int cmd_feat(int argc, char **argv)
     zarr *z = zarr_open(ctp, nullptr, 0);
     if (!z) return 1;
     const size_t V = (size_t)n[0] * n[1] * n[2];
-    uint8_t *ct = malloc(V), *q[NET_FEATS];
+    uint8_t *ct = malloc(V);
+    float *q[NET_FEATS];
     if (zarr_read(z, lo, nn, ct)) { fprintf(stderr, "feat: cannot read the box from %s\n", ctp); return 1; }
     const int64_t filled = zfill(ct, n);
     size_t live = 0;
@@ -153,7 +150,8 @@ static int test_feat(void)
 {
     const int n[3] = {32, 64, 32};
     const size_t V = (size_t)n[0] * n[1] * n[2];
-    uint8_t *ct = malloc(V), *prob = malloc(3 * V), *q[NET_FEATS];
+    uint8_t *ct = malloc(V), *prob = malloc(3 * V);
+    float *q[NET_FEATS];
     window(n, ct);
     net *m = net_open(-1, 11);
     for (int k = 0; k < NET_FEATS; k++) q[k] = malloc(feat_bytes(k, n));
@@ -161,6 +159,9 @@ static int test_feat(void)
     ref *r = ref_open(REF_FP4, 11, 0);
     ref_infer(r, ct, n, prob);
     int bad = 0;
+    for (int k = 0; k < NET_FEATS; k++)   /* the constants name the taps of ref_tap (net_gpu.h) */
+        if (net_feat_cv[k] != ref_tap(r, net_feat_lev[k]) || net_feat_ch[k] != r->cv[ref_tap(r, net_feat_lev[k])].co) printf("  feat %s: conv %d / %d channels, ref_tap says %d / %d\n", feat_name[k],
+            net_feat_cv[k], net_feat_ch[k], ref_tap(r, net_feat_lev[k]), r->cv[ref_tap(r, net_feat_lev[k])].co), bad = 1;
     char d[64], p[128];
     snprintf(d, sizeof d, "/tmp/ultra_test_feat.%d", (int)getpid());
     mkdir(d, 0777);
@@ -168,8 +169,8 @@ static int test_feat(void)
         const int C = net_feat_ch[k];
         const size_t Vl = feat_cells(k, n);
         const float *want = r->a[net_feat_cv[k]].f;
-        float *got = malloc(Vl * C * 4), *rd = malloc(Vl * C * 4);
-        ref_mxdec(q[k], C, Vl, got);
+        const float *got = q[k];
+        float *rd = malloc(Vl * C * 4);
         size_t nd = 0, nz = 0, nr = 0;
         for (size_t i = 0; i < Vl * C; i++) nd += memcmp(&got[i], &want[i], 4) != 0 && (got[i] != 0 || want[i] != 0), nz += got[i] != 0;
         float one[192];   /* the single-cell decode of the last voxel */
@@ -184,14 +185,14 @@ static int test_feat(void)
         }
         printf("  feat %s: %zu values, %zu nonzero, %zu differ from the reference's stored tensor, %zu dumps do not read back\n", feat_name[k], Vl * C, nz, nd, nr);
         bad |= nd || nr || !nz;
-        free(got); free(rd);
+        free(rd);
     }
     float f0[32];   /* d_0 is zero in the masked corner */
     feat_at(q[2], 2, n, 1, 1, 1, f0);
     for (int c = 0; c < 32; c++) bad |= f0[c] != 0;
     memset(ct, 0, V);
     net_feat(m, ct, n, q);
-    for (int k = 0; k < NET_FEATS; k++) for (size_t i = 0; i < feat_bytes(k, n); i++) bad |= q[k][i] != 0;
+    for (int k = 0; k < NET_FEATS; k++) for (size_t i = 0; i < feat_cells(k, n) * (size_t)net_feat_ch[k]; i++) bad |= q[k][i] != 0;
     nftw(d, rm_cb, 8, FTW_DEPTH | FTW_PHYS);
     for (int k = 0; k < NET_FEATS; k++) free(q[k]);
     free(ct); free(prob);
@@ -209,7 +210,8 @@ static int test_gfeat(void)
     GPU_TEST_DEV(dev);
     const int n[3] = {64, 64, 64};
     const size_t V = (size_t)n[0] * n[1] * n[2];
-    uint8_t *ct = malloc(V), *qc[NET_FEATS], *qg[NET_FEATS];
+    uint8_t *ct = malloc(V);
+    float *qc[NET_FEATS], *qg[NET_FEATS];
     window(n, ct);
     for (int k = 0; k < NET_FEATS; k++) qc[k] = malloc(feat_bytes(k, n)), qg[k] = malloc(feat_bytes(k, n));
     net *c = net_open(-1, 11);
@@ -222,16 +224,13 @@ static int test_gfeat(void)
     for (int k = 0; k < NET_FEATS; k++) {
         const int C = net_feat_ch[k];
         const size_t Vl = feat_cells(k, n);
-        float *a = malloc(Vl * C * 4), *b = malloc(Vl * C * 4);
-        ref_mxdec(qg[k], C, Vl, a);
-        ref_mxdec(qc[k], C, Vl, b);
+        const float *a = qg[k], *b = qc[k];
         size_t nd = 0;
         double e = 0, s = 0;
         for (size_t i = 0; i < Vl * C; i++) nd += a[i] != b[i], e += ((double)a[i] - b[i]) * ((double)a[i] - b[i]), s += (double)b[i] * b[i];
         const double rel = sqrt(e / (s > 0 ? s : 1));
         printf("  gfeat %s: %zu of %zu values differ from the CPU reference, RMS difference %.2e of the RMS value\n", feat_name[k], nd, Vl * C, rel);
         bad |= !fp_le(rel, 0.02) || !fp_lt(0, s);
-        free(a); free(b);
     }
     for (int k = 0; k < NET_FEATS; k++) free(qc[k]), free(qg[k]);
     free(ct);

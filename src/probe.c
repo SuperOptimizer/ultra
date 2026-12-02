@@ -322,7 +322,8 @@ typedef struct {
     int win, margin, S, tenc, threads, pink, tvoid, opt, edge;
     double live;
     uint64_t seed;
-    uint8_t *q[NET_FEATS], *prob;
+    float *q[NET_FEATS];
+    uint8_t *prob;
 } pctx;
 
 static inline int tvalid(const pctx *c, uint8_t v) { return !c->tenc || v; }

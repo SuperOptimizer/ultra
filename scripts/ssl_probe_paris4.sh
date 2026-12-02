@@ -33,7 +33,7 @@ mkdir -p "$OUT"
 # confident papyrus. Refuse to run until every CT shard of the level has its target shard (zarr v3 sharded, "/" keys).
 complete() {
     local missing
-    missing=$(LC_ALL=C comm -23 <(cd "$1/c" && find . -type f | LC_ALL=C sort) <(cd "$2/c" && find . -type f | LC_ALL=C sort) | wc -l)
+    missing=$(LC_ALL=C comm -23 <(cd "$1/c" && find . -type f | LC_ALL=C sort) <(cd "$2/c" && find . -type f ! -name "*.tmp*" | LC_ALL=C sort) | wc -l)
     if [ "$missing" -ne 0 ]; then echo "$2: $missing shards of $1 have no target shard yet (store still being written?)" >&2; return 1; fi
 }
 complete "$CT78" "$TG78"
