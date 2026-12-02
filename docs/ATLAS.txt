@@ -1,0 +1,28 @@
+ATLAS-15k recto patches as surface targets (rows 19-20; the recto face indicator for row 30)
+
+Source: https://huggingface.co/datasets/Qualzz20/ATLAS-15k, revision ac4b982a1dc105a861e090ecb60cbff4578b5187, CC BY-NC 4.0. 14,678 patches,
+28 scrolls. Patches that reach a reserved z (data_guard) are dropped: 12,868 kept, PHerc0841 (541) test only. Provenance and counts:
+(atlas-check provenance notes; in the repo as docs/ATLAS-PROVENANCE.txt).
+
+Label: per patch a rows x cols grid of xyz node positions, about 2 voxels apart, in level-0 voxels of the named scan. It is the recto face
+itself (a single surface, no thickness). Measured on PHerc0800 / 0139 / 0490A: the nodes lie on the bright surface layer; the mean CT
+along the grid normal peaks at offset 0 (about 116-128 grey on a median of 83-108), half-width at half maximum 1.6-1.8 voxels.
+The grid normal has no side convention: against the radial direction from the umbilicus the sign is 0.29-0.63 positive in every scroll
+with 100+ patches, and the CT asymmetry (gap side vs body side) is not tied to the grid sign either. So no side is stored.
+
+`ultra band` (src/band.c), input from scripts/atlas_patches.py:
+  python3 scripts/atlas_patches.py PARQUET_DIR IDS.txt OUT_DIR           one .apt file per scroll (kept ids only)
+  ultra band --patches S.apt --ct GROUP                                   measures H and R, prints them
+  ultra band --patches S.apt --ct GROUP --level L --out T.zarr [--half H --shell R] [--source TEXT]
+Output T.zarr: u8 on the CT grid of level L (a level missing from the store: level 0 coarsened by 2^L), attrs record H, R, level, source.
+  0       unlabelled, loss weight 0
+  1 + k   k / 2 level-0 voxels from the nearest patch, measured perpendicular to the mesh, only where the foot point lies inside the patch
+          (past a patch's edge the sheet continues unlabelled, so nothing is labelled there), for distances up to R
+Loader rule (soft): d = (t - 1) / 2; d <= max(H, 0.5 * 2^L): surface (S = {surface}); H < d <= R: S = {not surface}; t = 0: w = 0.
+H, R are measured (mean CT along the normal, folded about the surface): H = half width at half maximum, R = the first minimum beyond it
+(the gap): PHerc0800 H 1.76 R 5, PHerc0139 H 1.63 R 4, PHerc0490A H 1.78 R 5.
+Cost: 0.4 s per patch on 8 threads at level 0 (9 patches of PHerc0490A in 3.8 s), so about 1.5 h for the 12,868.
+Test: `ultra test band` (tilted plane mesh: distances within 0.3 voxel, nothing beyond the patch edge).
+
+Row 30: the data give the recto face only. The shell next to it on the body side is not the verso face (a sheet is thicker than the
+shell), so no verso target follows from ATLAS; row 30 can use the band as its positive class and needs another source for verso.
