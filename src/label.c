@@ -725,9 +725,11 @@ static int rvoid_of(double air, double pap, double noise, double blur)
 static int target_of(const char *normp, const char *source, norm_scan *ns)
 {
     const char *v = strstr(source, "/volumes/"), *f = strrchr(normp, '/');
-    char id[16];
+    char id[64];
     snprintf(id, sizeof id, "%.14s", v ? v + 9 : "");
-    if (strlen(id) != 14 || !strstr(f ? f : normp, id)) {
+    const int dls = v && !strncmp(v + 9, "dls-", 4);   /* a DLS store written by ultra resample (docs/SCANS.md): its name to ".zarr" stands for the volume id */
+    if (dls) snprintf(id, sizeof id, "%.*s", (int)strcspn(v + 9, "/") - (strstr(v + 9, ".zarr") && strstr(v + 9, ".zarr") < v + 9 + strcspn(v + 9, "/") ? 5 : 0), v + 9);
+    if ((strlen(id) != 14 && !dls) || !*id || !strstr(f ? f : normp, id)) {
         fprintf(stderr, "target: %s is not the measurement of %s (volume id %s)\n", normp, source, id);
         return 1;
     }
@@ -781,9 +783,12 @@ ULTRA_CMD(target, target, "T_void, R_void and the scan levels of a training samp
 
 static int audit(int argc, char **argv)
 {
-    const char *sp = argc == 3 && !strcmp(argv[1], "--sample") ? argv[2] : nullptr;
+    const char *sp = (argc == 3 || argc == 5) && !strcmp(argv[1], "--sample") ? argv[2] : nullptr;
+    int fb[2], fixed = 0;
+    if (sp && argc == 5) fixed = !strcmp(argv[3], "--band") && sscanf(argv[4], "%d:%d", &fb[0], &fb[1]) == 2 && fb[0] <= fb[1], sp = fixed ? sp : nullptr;
     if (!sp) {
-        fprintf(stderr, "usage: ultra audit --sample SAMPLE.zarr\n");
+        fprintf(stderr, "usage: ultra audit --sample SAMPLE.zarr [--band LO:HI]\n"
+                        "  --band: write this band instead of the audit's own (pieces of one sheet take the band of the sheet's audit)\n");
         return 2;
     }
     char p[4200];
@@ -814,12 +819,19 @@ static int audit(int argc, char **argv)
     printf("band audit %s: raw CT, ink vs no-ink voxels by depth below the found face (1-voxel bins, dep quarter-voxels [4k-2, 4k+1])\n", sp);
     printf("%6s %12s %12s %9s %9s %7s\n", "depth", "n_no_ink", "n_ink", "mean_no", "mean_ink", "AUC");
     double A[NAB];
-    int pk = 0;
+    /* DLS samples (docs/LABEL.md, "DLS fragments"): the peak is looked for at the surface only, depths 0 .. the ESRF samples' band depth (+3 voxels of
+       9.362 um) in this sample's voxels, because a traced label that follows the thick parts of a thin sheet has its largest AUC deep below the face */
+    json *at = zarr_attrs(sp);
+    const char *src = json_str(json_get(at, "source_url"), "");
+    const double sum = json_num(json_get(at, "voxel_size_um"), 0);
+    const int surf = strstr(src, "/volumes/dls-") && sum > 0, k0 = surf ? -AB0 : 0, k1 = surf ? (int)ceil(3 * 9.362 / sum) - AB0 : NAB - 1;
+    json_free(at);
+    int pk = k0;
     for (int k = 0; k < NAB; k++) {
         uint64_t a = 0, c = 0;
         for (int v = 0; v < 256; v++) a += h[k][1][v], c += h[k][0][v];
         A[k] = auc(h[k][1], h[k][0]);
-        pk = A[k] > A[pk] ? k : pk;
+        pk = k >= k0 && k <= k1 && k < NAB && A[k] > A[pk] ? k : pk;
         printf("%+6d %12lu %12lu %9.2f %9.2f %7.4f\n", k + AB0, c, a, hmean(h[k][0]), hmean(h[k][1]), A[k]);
     }
     free(h), free(b[0]), free(b[1]), free(b[2]);
@@ -827,9 +839,10 @@ static int audit(int argc, char **argv)
     band_of(A, pk, &lo, &hi);
     printf("label band: depth %+d .. %+d voxels (AUC excess over 1/2 at least half its peak %.4f at %+d); written to %s/.zattrs \"band\"\n", lo + AB0,
            hi + AB0, A[pk], pk + AB0, sp);
-    return set_band(sp, lo + AB0, hi + AB0);
+    if (fixed) printf("label band given: depth %+d .. %+d voxels written instead\n", fb[0], fb[1]);
+    return fixed ? set_band(sp, fb[0], fb[1]) : set_band(sp, lo + AB0, hi + AB0);
 }
-ULTRA_CMD(audit, audit, "band audit of a training sample: audit --sample SAMPLE.zarr");
+ULTRA_CMD(audit, audit, "band audit of a training sample: audit --sample SAMPLE.zarr [--band LO:HI]");
 
 /* analytic tilted plane: CT step at sd = 0 (tanh), mesh 3 voxels into the air with du x dv pointing to the air; dep must equal the
    signed distance to within a quarter voxel, the band must be filled over sd in [-8, 24) under the mask, nothing elsewhere */

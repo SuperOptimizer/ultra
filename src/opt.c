@@ -223,8 +223,8 @@ void opt_close(opt *o)
 typedef struct { opt *o; float *p; const float *g; float *ema; float c1, c2, f; } sctx;
 static void pc_finite(void *c_, int i)
 {
-    const sctx *c = c_; const piece q = c->o->pc[i]; int ok = 1;
-    for (size_t j = q.a; j < q.b; j++) ok &= fp_isfinite(c->g[j]);
+    const sctx *c = c_; const piece q = c->o->pc[i];
+    const int ok = fp_all_finite(c->g + q.a, q.b - q.a);
     c->o->part[i] = ok;
 }
 static void pc_grad(void *c_, int i)   /* Adam's u, or the matrix's Nesterov momentum into u (part: its |.|^2) */

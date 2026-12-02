@@ -1,7 +1,7 @@
 # ESRF BM18 scans (2025-2026): acquisition and export settings
 
 Source: each volume's `metadata.json` in the public bucket (`<volume>.zarr/metadata.json`), copies in `/vesuvius/ufsm/ufsm2/norm/meta/`.
-Only ESRF BM18 scans from 2025-2026 are used in ultra. DLS scans (Frag1-6, PHerc0172 7.91 um) are dropped.
+The evaluation recipe and every table on this page are ESRF BM18 2025-2026. The DLS fragment scans (Frag1-6) are used as labelled training samples since 2026-12-01 (user: "lets add the DLS segments"), through `ultra resample` / `ultra volpkg`: see "DLS fragment scans" at the end. PHerc0172 7.91 um (DLS) stays dropped.
 
 u8 value -> reconstructed value: `f = win_lo + (u8/255)*(win_hi - win_lo)`. Every scan: Paganin delta/beta 1000, unsharp coeff 4 sigma 1.2 px, GHBP reconstruction.
 
@@ -86,4 +86,50 @@ Consequences for ultra:
 - Float windows: 32 of the 39 scans use -0.03..0.145 (the evaluation recipe); PHerc0139 2.399 um, 0814 2.399 um, 1299, 0841 2.403 um, 1667, MAN5 and Paris 4 use 0.21, 0.22, 0.19, 0.19, 0.21, 0.21 and
   -0.04..0.22. Their re-window onto the recipe is `ultra norm`'s `norm_rewindow` (slope 1.26-1.49 on grey differences, 0 stays 0, real voxels floor at 1). Measured against the data this
   does not make their papyrus match the evaluation scrolls' (docs/NORM.md, "Cross-check against the data").
-- DLS scans (Frag1-6, PHerc0172) are not in any table here or in the code.
+- DLS scans are not in any table above and not in `ultra norm --table`; Frag1-6 enter through `src/volpkg.c` and the `dls()` guard of `src/data.c` (next section). PHerc0172 is not in the code.
+
+## DLS fragment scans (Frag1-6, Diamond Light Source 2023; `src/volpkg.c`)
+
+Not on the evaluation recipe. They are used because their ink is known to be learnable from CT (published detection at 3.24-4 um); what differs from the recipe is
+listed below and is not hidden by the mapping.
+
+Local data (NAS, read only). CT: `/vesuvius/nas/fragments/volcomp/<sample>/volumes/<scan>-q2.zarr` (volcomp q 2; a q 8 copy beside it), recoded from ash2txt
+`fragments/FragN/<sample>.volpkg/volumes_standardized/<scan>_.zarr`. Surface, labels, infrared: `/vesuvius/nas/fragments/FragN/<sample>.volpkg/working/...`.
+
+| Frag | sample | labelled scan | keV | um | Z, Y, X | volume id | other scans (not used) |
+|---|---|---|---|---|---|---|---|
+| 1 | PHercParis2Fr47 | 54keV_3.24um | 54 | 3.24 | 7219, 1399, 7198 | not on the NAS (unverified, left empty) | 88keV_3.24um |
+| 2 | PHercParis2Fr143 | 54keV_3.24um | 54 | 3.24 | 14111, 2288, 9984 | 20230216174557 (paths/*/meta.json) | 88keV_3.24um |
+| 3 | PHercParis1Fr34 | 54keV_3.24um | 54 | 3.24 | 6656, 1440, 6312 | 20230215142309 (paths/*/meta.json) | 88keV_3.24um |
+| 4 | PHercParis1Fr39 | 54keV_3.24um | 54 | 3.24 | 9231, 1968, 5808 | not on the NAS (unverified, left empty) | 88keV_3.24um |
+| 5 | PHerc1667Cr1Fr3 | 70keV_3.24um | 70 | 3.24 | 7010, 1400, 4420 | 20231121133215 (transforms/) | 70keV_7.91um |
+| 6 | PHerc51Cr4Fr8 | 53keV_3.24um | 53 | 3.24 | 8855, 2260, 6300 | 20231121152933 (transforms/) | 53keV_7.91um, 70keV_3.24um, 88keV_3.24um |
+
+Each volpkg has, on the canvas of its exposed-surface mesh (one canvas px = one 3.24 um voxel): `result.ppm` (x, y, z, normal per px, f64; canvas rows run
+against z), `inklabels.png`, `mask.png`, `ir.png` (the infrared photograph, aligned by hand upstream; a low-resolution image upsampled to the canvas) and a 65-layer
+u16 surface volume. Only Frag1 has been processed so far (2026-12-01).
+
+What the standardized u8 volumes are, measured on Frag1:
+- **Air is clipped at 0 and there is no mask.** More than 75 % of the voxels are the minimum value. 0 is real air, not "masked". `ultra resample --zero real`
+  therefore counts every voxel and writes no 0 (the whole box of a sample is real; outside the box is mask as always). The air noise is lost in the clip.
+- **No Paganin look.** Thin sheets with bright edges and fibres on black, 5-15 voxels thick at 8.64 um; the u16 surface volume shows propagation fringes at the
+  face (air 23200, bright fringe 29400, dark fringe 19000, sheet interior about 24500). The ESRF volumes are homogeneous bands (air 56, papyrus 138).
+- **`ultra norm` cannot measure them**: air and noise only; papyrus, blur and T_void are NaN (no voxel survives the papyrus erosion, no histogram valley).
+- **Energy** 53-70 keV against 113-116 keV.
+
+How a DLS scan is put on ultra's form (all `ultra` commands; Frag1's numbers):
+1. `ultra resample --in <q2 store> --num 8 --den 3 --zero real --anchor A:eval,P:Q --target /vesuvius/ultra/norm --out .../ct/<sample>/volumes/dls-<keV>keV-8.640um.zarr`:
+   box average by exactly 8/3 (3.24 um x 8/3 = 8.64 um, the evaluation voxel size; output voxel j covers source [8j/3, 8(j+1)/3)), and the **anchor level map**
+   (decision A): the store's air A (ultra norm of an unmapped resample: 1.18) -> the evaluation scans' median air (56.63), and the no-ink face-profile peak P of
+   `ultra audit` on an unmapped sample (109.94, infrared target) -> Q = the mean of the two ESRF fragments' peaks (126.18 at +2 for PHerc0343P, 127.25 at +3 for
+   PHerc0500P2). Frag1: out = 0.6444 in + 55.87. `--num 1 --den 1` gives the native-size store with the same kind of map. `resample.json` in the store records
+   the map; `metadata.json` holds the recipe window only so that `ultra norm` runs (it is not an export window and says so).
+2. `ultra norm` on that store, then `ultra dlsnorm`: the scan JSON `ultra label` needs, with air and noise as measured and papyrus (138.01), T_void (69) set **by
+   analogy** to the evaluation medians (decision B) and blur as given; the file's `derived` note says which value is which.
+3. `ultra volpkg`: `.ppm` -> `tifxyz_raw` (one vertex per 20 canvas px, voxels of the resampled store), label and mask planes -> tif; `--rows A:B` cuts a piece of
+   the sheet, `--super K` writes the label canvas K times finer (native-size samples: K = 4, a quarter voxel per px).
+4. `ultra label`, `ultra audit` as for the ESRF fragments (docs/LABEL.md, "DLS fragments").
+
+Names and guard: the store is `<sample>/volumes/dls-<keV>keV-<um>um.zarr`; that name (without `.zarr`) stands where an ESRF store has its 14-digit volume id (the
+scan JSON's file name must contain it). `src/data.c` accepts a sample whose `source_url` is an ESRF 2025-2026 volume or `<one of the six sample names>/volumes/dls-...`;
+no volume id is involved, because two of the six are not on record locally.

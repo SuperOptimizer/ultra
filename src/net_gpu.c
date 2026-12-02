@@ -418,7 +418,7 @@ double gnet_grad(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set,
     }
     t = now();
     r->bad = !fp_isfinite(loss);
-    for (size_t k = 0; k < r->np && !r->bad; k++) r->bad = !fp_isfinite(r->g[k]);
+    r->bad = r->bad || !fp_all_finite(r->g, r->np);
     g->hs[NH_WSB] += 1e3 * (now() - t);
     tally(g);
     return loss;

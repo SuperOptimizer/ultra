@@ -111,6 +111,19 @@ static int esrf(const char *source)
     for (int i = 0; i < 14; i++) if (v[i] < '0' || v[i] > '9') return 0;
     return !strncmp(v, "2025", 4) || !strncmp(v, "2026", 4);
 }
+/* a DLS fragment scan (Frag1-6, 2023) put on ultra's form by ultra resample: ".../<volpkg sample>/volumes/dls-..." (docs/SCANS.md, "DLS fragment
+   scans"). Accepted by the sample's name and the store's name, not by a volume id: the ids of two of the six are not on record locally. */
+static int dls(const char *source)
+{
+    static const char *const frag[6] = {"PHercParis2Fr47", "PHercParis2Fr143", "PHercParis1Fr34", "PHercParis1Fr39", "PHerc1667Cr1Fr3", "PHerc51Cr4Fr8"};
+    const char *v = strstr(source, "/volumes/dls-");
+    if (!v) return 0;
+    const char *e = v;
+    while (e > source && e[-1] != '/') e--;
+    for (int i = 0; i < 6; i++)
+        if ((size_t)(v - e) == strlen(frag[i]) && !strncmp(e, frag[i], (size_t)(v - e))) return 1;
+    return 0;
+}
 
 /* ---- threads ---- */
 typedef struct { void (*fn)(void *, int64_t); void *ctx; int64_t n; atomic_llong next; } job;
@@ -501,7 +514,10 @@ static int load(const char *path, int test, const int n[3], sample *s)
     char why[200];
     if (!s->source || !*s->source) { fprintf(stderr, "data: %s: refused, no \"source_url\" attribute (provenance is required)\n", path); return -1; }
     if (data_guard(s->source, hasbox ? s->box : nullptr, why, sizeof why)) { fprintf(stderr, "data: %s: refused: %s\n", path, why); return -1; }
-    if (!esrf(s->source)) { fprintf(stderr, "data: %s: refused, %s is not an ESRF BM18 2025-2026 volume\n", path, s->source); return -1; }
+    if (!esrf(s->source) && !dls(s->source)) {
+        fprintf(stderr, "data: %s: refused, %s is neither an ESRF BM18 2025-2026 volume nor a resampled DLS fragment store\n", path, s->source);
+        return -1;
+    }
     if (s->tvoid < 1 || s->rvoid < 0 || s->rvoid > 9 || !hasband || s->band[1] < s->band[0] ||
         !fp_isfinite(s->air) || !fp_isfinite(s->pap) || !fp_isfinite(s->noise) || !fp_isfinite(s->blur) ||   /* NaN: the attribute is absent */
         s->pap <= s->air || s->noise < 0 || s->blur < 0) {
@@ -1349,6 +1365,8 @@ static int test_guard(void)
     CHECK(!data_guard("PHerc0343P/volumes/20250521134555", bad, why, sizeof why));
     CHECK(!data_guard("PHerc01255", bad, why, sizeof why) && !data_guard("PHerc0841/20250821151531", bad, why, sizeof why));
     CHECK(esrf("https://x/PHerc0500P2/volumes/20250820143440-9.362um-1.2m-113keV-masked.zarr/0") && esrf(SRC));
+    CHECK(dls("/s/ct/PHercParis2Fr47/volumes/dls-54keV-8.640um.zarr/0") && dls("PHerc51Cr4Fr8/volumes/dls-53keV-3.240um.zarr") && !dls("PHerc0172/volumes/dls-x") &&
+          !dls("XPHercParis2Fr47/volumes/dls-x") && !dls("PHercParis2Fr47/volumes/54keV_3.24um.zarr") && !dls(SRC));
     CHECK(!esrf("Frag1/PHercParis2Fr47.volpkg/volumes_zarr/54keV_3.24um_.zarr") && !esrf("PHerc0172/volumes/20241024131839-7.910um") && !esrf("x"));
     /* data_open refuses a sample reaching the reserved range (z1 = 12652 + 1) and a non-ESRF one, accepts z1 = 12652 */
     const struct { const char *src; int zoff, ok; } cs[] = {{"PHerc0191/volumes/20250821151635-9.362um", 12652 - SZ + 1, 0},

@@ -10,14 +10,15 @@
 static int cmp(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 static int maskstat(int argc, char **argv)
 {
-    const char *cfgp = nullptr;
+    const char *cfgp = nullptr, *dump = nullptr;
     int side = WIN, draws = 200;
     unsigned long long first = 0;
-    for (int i = 0; i < argc; i++) {
+    for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--cfg") && i + 1 < argc) cfgp = argv[++i];
         else if (!strcmp(argv[i], "--win") && i + 1 < argc) side = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--draws") && i + 1 < argc) draws = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first") && i + 1 < argc) first = strtoull(argv[++i], nullptr, 10);
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else goto usage;
     }
     if (!cfgp || side < 32 || side % 32 || draws < 1) goto usage;
@@ -46,6 +47,17 @@ static int maskstat(int argc, char **argv)
         for (size_t v = 0; v < V; v++) { m[0][v] = !w.ct[v]; z0 += !w.ct[v]; w0 += !w.wt[v]; }
         double *r = f + (size_t)k * 14;
         r[0] = (double)z0 / V; r[1] = (double)w0 / V;
+        if (dump) {   /* the mask of this draw, one bit per voxel (bit v & 7 of byte v >> 3), for ultra gbench --maskfile */
+            char path[1200];
+            snprintf(path, sizeof path, "%s/mask-%d-%llu.bits", dump, side, first + (unsigned long long)k);
+            uint8_t *bits = calloc(V / 8, 1);
+            for (size_t v = 0; v < V; v++) bits[v >> 3] |= (uint8_t)(m[0][v] << (v & 7));
+            FILE *fp = fopen(path, "wb");
+            if (!fp || fwrite(bits, 1, V / 8, fp) != V / 8 || fclose(fp)) { fprintf(stderr, "maskstat: cannot write %s\n", path); return 1; }
+            free(bits);
+            printf("draw %llu: ct == 0 on %.4f of the voxels -> %s\n", first + (unsigned long long)k, r[0], path);
+            fflush(stdout);
+        }
         for (int l = 0; l < 6; l++) {
             const int s = side >> l;
             if (l)
@@ -93,7 +105,7 @@ static int maskstat(int argc, char **argv)
     cfg_free(c);
     return 0;
 usage:
-    fprintf(stderr, "usage: ultra maskstat --cfg FILE [--win N (multiple of 32; default 512)] [--draws N (default 200)] [--first I]\n");
+    fprintf(stderr, "usage: ultra maskstat --cfg FILE [--win N (multiple of 32; default 512)] [--draws N (default 200)] [--first I] [--dump DIR (each draw's mask, a bit per voxel)]\n");
     return 2;
 }
-ULTRA_CMD(maskstat, maskstat, "skip-mask statistics of training windows (ct == 0 fraction, skippable tiles per level): --cfg FILE [--win N] [--draws N] [--first I]");
+ULTRA_CMD(maskstat, maskstat, "skip-mask statistics of training windows (ct == 0 fraction, skippable tiles per level): --cfg FILE [--win N] [--draws N] [--first I] [--dump DIR]");
