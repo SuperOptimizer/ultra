@@ -378,6 +378,8 @@ const mon_metric mon_train[] = {
     {"mon", "mon.tent_d", "nats", "mean per-row entropy of the dense targets (Q after Sinkhorn); against log K_d", MN_SD},
     {"mon", "mon.un_g", "count", "consecutive reads with uninformative global targets and a student loss near log K_g (ssl_head.h SSL_UN_*); 3 trips bit 16", MN_SD},
     {"mon", "mon.un_d", "count", "the same for the dense head; 3 trips bit 32", MN_SD},
+    {"mon", "mon.held_g", "steps", "steps since the last row in which the global head was held (optimiser step and teacher EMA skipped while trip bit 16 is set)", MN_SD},
+    {"mon", "mon.held_d", "steps", "the same for the dense head (trip bit 32)", MN_SD},
     {"mon", "mon.k_g", "count", "global prototypes K_g (ssl_mon k_g)", MN_SD},
     {"mon", "mon.k_d", "count", "dense prototypes K_d (ssl_mon k_d)", MN_SD},
     {"mon", "mon.n_g", "count", "samples (teacher global tokens) behind ent_g", MN_SD},
