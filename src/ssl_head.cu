@@ -492,6 +492,7 @@ struct sslg {
     float *P, *T, *G, *EM, *PB;      /* PB: rel, the masters before the optimiser's step */
     double *RS;                      /* rel: per tensor the reference's and the step's sums of squares */
     float *X, *A1, *H1, *A2, *H2, *Y, *Z, *R, *Wn, *vn, *L, *LT, *D1, *D2, *DY, *DZ, *DZX, *DX, *WT, *SC, *Q, *XT, *U, *VV;
+    float *GQ, *GQP, *GQQ, *GU;      /* global queue: ring [gq][emb]; the step's teacher global embeddings by slot; Sinkhorn's E [slots + gq][kg]; u */
     float *DQ, *DQP;                 /* the dense queue's ring [dq][emb]; this step's teacher rows [NQ][emb] (pushed by ssl_apply) */
     float *TL;                       /* the last dense call's per-token iBOT [NR] (ssl_tok_losses) */
     double *MID;                     /* MGM's per-id loss sums and counts [2 SSL_MAXID] (ssl_mgm_ids) */
@@ -531,6 +532,10 @@ static size_t plan(sslg *d, char *base)
     /* Q: the step's rows, then the queue's (Sinkhorn runs over both; the targets are the first rows) */
     TAKE(d->Q, float, ((size_t)d->NQ + c->dq) * c->kd); TAKE(d->XT, float, (size_t)d->NQ * c->cd);
     TAKE(d->U, float, NR + c->dq); TAKE(d->VV, float, KM);
+    {
+        const size_t G = (size_t)c->gq, ns = (size_t)p16(c->max_slot);
+        TAKE(d->GQ, float, G * E); TAKE(d->GQP, float, G ? ns * E : 0); TAKE(d->GQQ, float, G ? (ns + G) * c->kg : 0); TAKE(d->GU, float, G ? ns + G : 0);
+    }
     TAKE(d->DQ, float, (size_t)c->dq * E); TAKE(d->DQP, float, c->dq ? (size_t)d->NQ * E : 0);
     TAKE(d->cs, double, KM); TAKE(d->sc, double, NSC);
     TAKE(d->TL, float, NR); TAKE(d->MID, double, 2 * SSL_MAXID);
@@ -553,6 +558,7 @@ ULTRA_C size_t sslg_bytes(const ssl_cfg *c)
 {
     sslg d = {};
     d.c = *c;
+    d.c.gq = ssl_gq_resolve(c);
     const size_t b = plan(&d, nullptr);
     return b + seg_bytes(c, d.np);
 }
@@ -590,9 +596,10 @@ ULTRA_C void sslg_up(ssl *s)
 {
     gpu_up(s->d->P, s->p, s->np * 4); gpu_up(s->d->T, s->t, s->np * 4);
     if (s->c.dq) gpu_up(s->d->DQ, s->dqz, (size_t)s->c.dq * s->c.emb * 4);
+    if (s->c.gq) gpu_up(s->d->GQ, s->gqz, (size_t)s->c.gq * s->c.emb * 4);
 }
 ULTRA_C void sslg_dqdown(ssl *s) { if (s->c.dq) gpu_down(s->dqz, s->d->DQ, (size_t)s->c.dq * s->c.emb * 4); }
-ULTRA_C void sslg_down(ssl *s) { gpu_down(s->p, s->d->P, s->np * 4); gpu_down(s->t, s->d->T, s->np * 4); gpu_down(s->g, s->d->G, s->np * 4); sslg_dqdown(s); }
+ULTRA_C void sslg_down(ssl *s) { gpu_down(s->p, s->d->P, s->np * 4); gpu_down(s->t, s->d->T, s->np * 4); gpu_down(s->g, s->d->G, s->np * 4); sslg_dqdown(s); sslg_gqdown(s); }
 ULTRA_C void sslg_dqcopy(ssl *s, int to, int from, int n)
 {
     const size_t E = (size_t)s->c.emb;
@@ -698,6 +705,46 @@ ULTRA_C void sslg_teacher_global(ssl *s, const float *tap5, const uint8_t *mk5, 
     fwd(d, 0, d->T, d->X, n16, d->L);
     gpu_down(d->hf, d->L, (size_t)nb * K * 4);
     for (size_t i = 0; i < (size_t)nb * K; i++) s->lt[(size_t)slot0 * K + i] = (double)d->hf[i];
+    if (s->c.gq) {   /* the global queue's rows of this step: the teacher's unit embeddings, and whether a crop pooled any cell */
+        const int E = s->c.emb;
+        int *hc = (int *)malloc((size_t)nb * sizeof(int));
+        GPU_CK(cudaMemcpyAsync(d->GQP + (size_t)slot0 * E, d->Z, (size_t)nb * E * 4, cudaMemcpyDeviceToDevice, 0));
+        gpu_down(hc, d->cnt, (size_t)nb * sizeof(int));
+        for (int i = 0; i < nb; i++) s->gok[slot0 + i] = hc[i] > 0;
+        free(hc);
+    }
+}
+ULTRA_C void sslg_gqcopy(ssl *s, int to, int slot)
+{
+    const size_t E = (size_t)s->c.emb;
+    GPU_CK(cudaMemcpyAsync(s->d->GQ + (size_t)to * E, s->d->GQP + (size_t)slot * E, E * 4, cudaMemcpyDeviceToDevice, 0));
+}
+ULTRA_C void sslg_gqdown(ssl *s) { if (s->c.gq) gpu_down(s->gqz, s->d->GQ, (size_t)s->c.gq * s->c.emb * 4); }
+/* ssl_head.c's gq_targets on the device: E = exp((l - 1) / tt) of the n slots' logits and of the M queue rows against the teacher's
+   current prototypes, Sinkhorn as the dense head's (sk_iters), the n rows of Q into q */
+ULTRA_C void sslg_gq_targets(ssl *s, const int *slot, int n, int M, float *q)
+{
+    sslg *d = s->d;
+    const int K = s->c.kg, E = s->c.emb, Nt = n + M;
+    const float itt = (float)(1.0 / s->tt);
+    for (int i = 0; i < n; i++) for (int k = 0; k < K; k++) d->hf[(size_t)i * K + k] = (float)s->lt[(size_t)slot[i] * K + k];
+    gpu_up(d->GQQ, d->hf, (size_t)n * K * 4);
+    ssl_qexp_k<<<nblk((size_t)n * K), 256>>>(d->GQQ, (size_t)n * K, itt);
+    size_t o[SSL_NT + 1];
+    ssl_lay(&s->c, 0, o);
+    ssl_norm_k<<<nblk(K), 256>>>(d->T + o[SSL_V], nullptr, K, E, d->Wn, d->vn);   /* the teacher's prototypes, weight-normed */
+    gopt_mm(d->GQ, d->Wn, nullptr, d->GQQ + (size_t)n * K, M, K, E, 1, 1.f, 0.f);
+    ssl_qexp_k<<<nblk((size_t)M * K), 256>>>(d->GQQ + (size_t)n * K, (size_t)M * K, itt);
+    const int it = s->c.sk_iters ? s->c.sk_iters : 1;
+    ssl_fill_k<<<nblk(Nt), 256>>>(d->GU, Nt, 1.f);
+    for (int r = 0; r < it; r++) {
+        GPU_CK(cudaMemsetAsync(d->cs, 0, (size_t)K * 8, 0));
+        ssl_colsum_k<<<dim3((unsigned)((K + 255) / 256), (unsigned)((Nt + RS - 1) / RS)), 256>>>(d->GQQ, d->GU, Nt, K, d->cs);
+        ssl_vfin_k<<<nblk(K), 256>>>(d->cs, K, d->VV);
+        ssl_rowu_k<<<Nt, 256>>>(d->GQQ, d->VV, Nt, K, d->GU);
+    }
+    ssl_qfin_k<<<nblk((size_t)n * K), 256>>>(d->GQQ, d->GU, d->VV, n, Nt, K);
+    gpu_down(q, d->GQQ, (size_t)n * K * 4);
 }
 ULTRA_C void sslg_teacher_dense(ssl *s, const float *tap3, const int32_t *cell, int n, int row0)
 {

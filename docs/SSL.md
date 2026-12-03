@@ -403,3 +403,38 @@ desk arms resumed from a 1,300-step MGM warm start (upd.tsv: ||dW|| / ||W|| per 
 optimiser's direction (cosine 1.000000), not at all without r (counted in norel), and independently of lr and of a checkpoint's step
 size. A synthetic run whose heads step by its backbone's relative update reaches margins 0.994 / 0.940 (global / dense), against
 0.972 / 0.872 with Adam at lr 1e-3.
+
+# Global teacher queue (built 2026-12-03; off until the centre-drift data decides)
+
+**Why.** A step has few global teacher tokens (8 with 4 places), so centring over a step cannot spread the global targets, and
+Sinkhorn over 8 rows cannot reach equipartition over K_g prototypes. In ssl-a-2's long runs the targets' argmax usage narrowed while the
+targets stayed fairly flat: long4 (K_g 4096) ent_g_t 4.33 -> 3.26 of ln 800 over steps 1600-1800, long5 (K_g 256) 3.88 -> 2.43 of
+ln 256 over 1600-1900.
+
+**What.** With `ssl_cfg.gq` on, the global targets come from Sinkhorn over the step's teacher global rows plus a FIFO queue of the
+teacher's unit global embeddings of the last gq global tokens. This is the dense queue's device: E = exp((l - 1) / tt), the queue's
+rows scored against the teacher's current prototypes, sk_iters iterations, and the step's rows normalised as targets. Centring is not
+applied while the queue is on, though its EMA still runs. The queue is used only once full and from `gq_from` (0). Tokens pooled over
+no cell do not enter it. It rides in the checkpoint as `ssl_gq`; a checkpoint without it, or of another length, fills afresh.
+
+**Length (derived).** gq < 0 gives SSL_GQ_F x K_g rows, rounded up to 16; the trainer logs `ssl_gq_len`. Sinkhorn's equipartition
+needs at least K_g rows, so the factor is at least 1. `sslgq` measures the rest: a synthetic run with 8 global tokens a step, K_g 64,
+1600 steps.
+
+| gq | usage of the global targets (lowest after fill, over max) | margins global / dense |
+|---|---|---|
+| off (centring) | 0.570 | 0.980 / 0.985 |
+| 0.5 x K_g | 0.971 | 0.987 / 0.985 |
+| 1 x K_g | 0.975 | 0.993 / 0.985 |
+| 2 x K_g | 0.981 | 0.998 / 0.985 |
+| 4 x K_g | 0.980 | 0.996 / 0.985 |
+
+The smallest factor >= 1 within 0.01 of the larger ones is 1, so SSL_GQ_F = 1, and sslgq asserts it stays so.
+
+**Staleness.** At the real default (K_g 4,096, 8 global tokens a step) the oldest row is 512 steps old. In that time the teacher
+(EMA 0.994) replaces 95 % of its weights. The rows' logits are recomputed against the current prototypes every step, so only the
+embeddings are that old. In the synthetic run the teacher's embedding of fixed inputs keeps cosine 0.994-0.997 over 300 steps. A real
+run should log the same drift before the queue is turned on.
+
+**Tests.** `sslgq` / `gsslgq`: targets with a full queue equal the definition (1e-16 CPU), and a queue of the step's own rows leaves
+them at Sinkhorn over the step alone (6e-8). `sslckpt`: the queue survives save / load.

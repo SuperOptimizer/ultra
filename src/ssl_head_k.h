@@ -58,6 +58,10 @@ struct ssl {
     float *dqz, *dpend;          /* dense Sinkhorn queue: [dq][emb] ring of teacher unit embeddings (the device keeps its own, this is
                                     the host's copy: reference, checkpoint); this step's rows [max_row][emb] (reference only) */
     int dqn, dqpos, ndpend;      /* filled rows, next slot, this step's rows (pushed by ssl_apply) */
+    float *gqz, *gpend;          /* global teacher queue: [gq][emb] ring (the device keeps its own; this is the host's copy); this
+                                    step's teacher global embeddings by slot [max_slot][emb] (CPU reference) */
+    uint8_t *gok;                /* per slot: pooled over at least one cell (an empty crop does not enter the queue) */
+    int gqn, gqpos;              /* filled rows, next slot */
     double bv[SSL_NL], brms[SSL_NL];   /* balancer: EMA of each loss's mean square, its count; the last raw RMS */
     double bsc[SSL_NL];          /* the last scale ssl_balance gave each slot (0: none yet) */
     long bt[SSL_NL];
@@ -97,6 +101,7 @@ void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, con
 void ssl_gtargets(ssl *s);       /* tq from lt (centring), the centre's sum, the global usage counts */
 void ssl_post(ssl *s);           /* after a taken step: centre, queues */
 int  ssl_dq_on(const ssl *s);    /* the dense queue joins this step's Sinkhorn */
+int  ssl_gq_on(const ssl *s);    /* the global queue: the global targets by Sinkhorn over the step's rows and the queue */
 /* device (ssl_head.cu) */
 struct sslg *sslg_open(ssl *s);
 void   sslg_close(struct sslg *);
@@ -125,6 +130,9 @@ void   sslg_restore(ssl *s, const void *buf, size_t n);
 void   sslg_usage(ssl *s);
 void   sslg_dqcopy(ssl *s, int to, int from, int n);   /* device ring rows to .. to + n - 1 = this step's teacher rows from .. */
 void   sslg_dqdown(ssl *s);      /* device ring -> s->dqz */
+void   sslg_gqdown(ssl *s);      /* device global ring -> s->gqz */
+void   sslg_gqcopy(ssl *s, int to, int slot);   /* the step's teacher global embedding of slot -> ring row to */
+void   sslg_gq_targets(ssl *s, const int *slot, int n, int M, float *q);   /* Sinkhorn over the n slots' rows and M queue rows: q [n][kg] */
 void   sslg_gz_pack(ssl *s, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz);
 int    sslg_tokd(ssl *s, double *out);          /* the last dense call's per-token iBOT, downloaded */
 void   sslg_mids(ssl *s);                       /* MGM's per-id sums into s->msum */

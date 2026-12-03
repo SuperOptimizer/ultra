@@ -626,6 +626,7 @@ static void converge(ssl *s, const lbb *b, int h, const float *e5, const float *
 /* gpu < 0: the CPU reference. healthy 0: no centring, no Sinkhorn, no KoLeo. Returns the monitors' trip bits of the last read.
    synth_tconst: the teacher sees one constant input (a collapsed teacher: its targets carry nothing); synth_un: the per-read
    targets' entropy and student loss over log K, into synth_un[read][4] (global target, global loss, dense target, dense loss) */
+static int synth_gq;   /* ssl_cfg.gq of the synthetic run (0: centring alone) */
 static int synth_rel;   /* the heads' derived step (ssl_cfg.rel) with r = the linear backbone's relative update of the step before */
 static int synth_tconst, synth_tc_from, synth_tc_until = 1 << 30;   /* the teacher sees the constant in steps [from, until) only */
 static int synth_sd_from;   /* no student call before this step (an MGM-only warm start: the SD terms off) */
@@ -637,6 +638,7 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
     c.cg = 32; c.cd = 16; c.hid = 64; c.emb = 32; c.kg = 64; c.kd = 64;
     c.max_slot = 2 * PB; c.max_tok = 8; c.max_row = 2 * PB * NC; c.queue = 64; c.tt_steps = steps / 2;
     c.rel = synth_rel;   /* rel: the heads' step from the backbone's relative update of the step before */
+    c.gq = synth_gq;
     c.dq = 4 * c.max_row; c.dq_from = 100;   /* the dense Sinkhorn queue: four steps' rows, from step 100 */
     if (!healthy) { c.centre = -1; c.sk_iters = 0; c.w_koleo = 0; c.dq = 0; }
     ssl *s = ssl_open(&c, gpu, 17);
@@ -940,6 +942,174 @@ static int test_sslkoleo(void)
     return bad;
 }
 ULTRA_TEST(sslkoleo);
+
+/* ---- the global teacher queue (ssl_cfg.gq) ----
+   gq_ref: the targets of slots 0 .. n-1 from the definition, in double: E = exp((l - 1) / tt) of their logits and of the queue's rows
+   against the teacher's weight-normed prototypes, Sinkhorn sk_iters (v then u, as ssl_head.c), the rows normalised */
+static void gq_ref(ssl *s, int n, const float *qz, int M, double *out)
+{
+    const int K = s->c.kg, E = s->c.emb, N = n + M;
+    size_t o[SSL_NT + 1];
+    ssl_lay(&s->c, 0, o);
+    const float *T = ssl_teacher(s);
+    double *wn = malloc((size_t)K * E * 8), *Q = malloc((size_t)N * K * 8), *u = malloc((size_t)N * 8), *v = malloc((size_t)K * 8);
+    for (int k = 0; k < K; k++) {
+        double a = 1e-24;
+        for (int e = 0; e < E; e++) a += (double)T[o[SSL_V] + (size_t)k * E + e] * T[o[SSL_V] + (size_t)k * E + e];
+        for (int e = 0; e < E; e++) wn[(size_t)k * E + e] = T[o[SSL_V] + (size_t)k * E + e] / sqrt(a);
+    }
+    for (int i = 0; i < n; i++) for (int k = 0; k < K; k++) Q[(size_t)i * K + k] = exp((s->lt[(size_t)i * K + k] - 1) / s->tt);
+    for (int j = 0; j < M; j++)
+        for (int k = 0; k < K; k++) {
+            double a = 0;
+            for (int e = 0; e < E; e++) a += (double)qz[(size_t)j * E + e] * wn[(size_t)k * E + e];
+            Q[(size_t)(n + j) * K + k] = exp((a - 1) / s->tt);
+        }
+    for (int i = 0; i < N; i++) u[i] = 1;
+    for (int it = 0; it < s->c.sk_iters; it++) {
+        for (int k = 0; k < K; k++) { double a = 0; for (int i = 0; i < N; i++) a += u[i] * Q[(size_t)i * K + k]; v[k] = 1 / (K * a); }
+        for (int i = 0; i < N; i++) { double a = 0; for (int k = 0; k < K; k++) a += Q[(size_t)i * K + k] * v[k]; u[i] = 1 / (N * a); }
+    }
+    for (int i = 0; i < n; i++) {
+        double Z = 0;
+        for (int k = 0; k < K; k++) Z += (out[(size_t)i * K + k] = Q[(size_t)i * K + k] * v[k]);
+        for (int k = 0; k < K; k++) out[(size_t)i * K + k] /= Z;
+    }
+    free(wn); free(Q); free(u); free(v);
+}
+/* one teacher phase of the scene with the queue full of qz (host rows; uploaded for a device ssl): the slots' targets against gq_ref.
+   copies: qz holds the step's own teacher embeddings, repeated, and the reference is Sinkhorn over the step's rows alone */
+static double gq_check(int gpu, int copies, double *dmax)
+{
+    ssl_cfg c = small();
+    c.gq = 64;   /* 2 x kg */
+    ssl *s = ssl_open(&c, gpu, 1);
+    scene q = scene_new(&c, 7, 1.0);
+    const int E = c.emb, K = c.kg, M = c.gq;
+    float *qz = malloc((size_t)M * E * 4);
+    rs = 21;
+    for (int j = 0; j < M; j++) {
+        double a = 0, v[64];
+        for (int e = 0; e < E; e++) { v[e] = gr(); a += v[e] * v[e]; }
+        for (int e = 0; e < E; e++) qz[(size_t)j * E + e] = (float)(v[e] / sqrt(a));
+    }
+    float *d5 = q.ttap5, *dm = nullptr;
+    uint8_t *dk = q.mk5;
+    if (gpu >= 0) { d5 = dput(q.ttap5, V5 * c.cg * 4); dk = dput(q.mk5, V5); (void)dm; }
+    if (copies) {   /* the teacher's embeddings of the two slots: their pooled taps through the teacher */
+        float x[2 * 64];
+        for (int b = 0; b < 2; b++) {
+            const int *bx = q.box[b];
+            int cnt = 0;
+            for (int ch = 0; ch < c.cg; ch++) x[b * c.cg + ch] = 0;
+            for (int z = bx[0]; z < bx[0] + bx[3]; z++)
+                for (int y = bx[1]; y < bx[1] + bx[4]; y++)
+                    for (int xx = bx[2]; xx < bx[2] + bx[5]; xx++) {
+                        const int v = (z * q.n5[1] + y) * q.n5[2] + xx;
+                        if (q.mk5[v]) continue;
+                        for (int ch = 0; ch < c.cg; ch++) x[b * c.cg + ch] += q.ttap5[v * c.cg + ch];
+                        cnt++;
+                    }
+            for (int ch = 0; ch < c.cg; ch++) x[b * c.cg + ch] /= cnt;
+        }
+        float z2[2 * 64];
+        ssl_embed(s, 0, 1, x, 2, z2);
+        for (int j = 0; j < M; j++) memcpy(qz + (size_t)j * E, z2 + (size_t)(j % 2) * E, (size_t)E * 4);
+    }
+    memcpy(s->gqz, qz, (size_t)M * E * 4);
+    s->gqn = M; s->gqpos = 0;
+    ssl_sync(s);
+    ssl_begin(s, 1, 2, 2);
+    ssl_teacher_global(s, d5, dk, q.n5, q.box, 2, 0);
+    ssl_teacher_end(s);
+    double *ref = malloc((size_t)2 * K * 8);
+    gq_ref(s, 2, qz, copies ? 0 : M, ref);
+    double e = 0, m = 0;
+    for (int i = 0; i < 2 * K; i++) { e = fmax(e, fabs(s->tq[i] - ref[i])); m = fmax(m, ref[i]); }
+    *dmax = m;
+    if (gpu >= 0) { GPU_CK(cudaFree(d5)); GPU_CK(cudaFree(dk)); }
+    free(qz); free(ref);
+    scene_free(&q);
+    ssl_close(s);
+    return e;
+}
+/* the synthetic run with the queue at f x kg: usage of the global targets (ent_g_t over its maximum) per read, the teacher's drift over
+   the oldest queued row's age (cosine of its embeddings of fixed inputs now and `age` steps before), margins */
+typedef struct { double use[16], cosl[16]; int nr; } gqrec;
+static gqrec gqr;
+static float *gq_hist[16];
+static void gq_hook(ssl *s, int step, const ssl_mon *m, const lbb *b)
+{
+    enum { NF = 16 };
+    const uint64_t keep = rs;
+    rs = 999;
+    float x5[NF * RD], t5[64 * NF];
+    for (int i = 0; i < NF * RD; i++) x5[i] = (float)gr();
+    rs = keep;
+    lbb_fwd(b, 0, 1, x5, NF, t5);
+    float *z = malloc((size_t)NF * s->c.emb * 4);
+    ssl_embed(s, 0, 1, t5, NF, z);
+    const int r = gqr.nr++;
+    gq_hist[r] = z;
+    gqr.use[r] = m->ent_g_max > 0 ? m->ent_g_t / m->ent_g_max : 0;
+    (void)step;
+}
+static double gq_cos(int a, int b, int E)
+{
+    double c = 0;
+    for (int i = 0; i < 16; i++) { double d = 0; for (int e = 0; e < E; e++) d += (double)gq_hist[a][i * E + e] * gq_hist[b][i * E + e]; c += d; }
+    return c / 16;
+}
+static void gq_run(int gpu, double f, double out[8])
+{
+    double r[6];
+    gqr.nr = 0;
+    synth_gq = f > 0 ? ((int)(f * 64) + 15) / 16 * 16 : 0;   /* kg 64 in synth_run */
+    synth_hook = gq_hook;
+    synth_run(gpu, 1, 1600, 1, r);
+    synth_hook = nullptr; synth_gq = 0;
+    double lo = 1;
+    for (int i = 3; i < gqr.nr; i++) lo = fmin(lo, gqr.use[i]);   /* after the queue has filled (8 rows a step) */
+    out[0] = lo; out[1] = gqr.use[gqr.nr - 1]; out[2] = r[2]; out[3] = r[3];
+    out[4] = gq_cos(gqr.nr - 1, gqr.nr - 2, 32); out[5] = gq_cos(gqr.nr - 1, gqr.nr - 4, 32);
+    for (int i = 0; i < gqr.nr; i++) free(gq_hist[i]);
+}
+static int gq_all(int gpu)
+{
+    int bad = 0;
+    double m1, m2;
+    const double e1 = gq_check(gpu, 0, &m1), e2 = gq_check(gpu, 1, &m2);
+    const double tol = gpu < 0 ? 1e-9 : 1e-3, tolc = gpu < 0 ? 1e-6 : 1e-3;   /* the device's queue products: fp16 operands; copies: Sinkhorn's
+                                                                               3 iterations leave them equal to 6e-8 (sslq, the dense queue) */
+    printf("  targets with a full queue against the definition: worst |diff| %.1e of max %.3f; a queue of the step's own rows: against Sinkhorn over the step alone %.1e\n",
+           e1, m1, e2);
+    CHECK(fp_lt(e1, tol * m1) && fp_lt(e2, tolc * m2), "the global queue's targets are off");
+    if (gpu >= 0) return bad;
+    printf("  synthetic run (8 global teacher tokens a step, kg 64, 1600 steps): global targets' usage entropy over its maximum, lowest after the queue filled / last; margins global / dense; "
+           "teacher drift over 100 / 300 steps (cosine of its embeddings of fixed inputs)\n");
+    const double fs[5] = {0, 0.5, 1, 2, 4};
+    double o[5][8];
+    for (int i = 0; i < 5; i++) {
+        gq_run(gpu, fs[i], o[i]);
+        printf("    gq %3d (%.1f x kg; the oldest row %3d steps old): usage %.3f / %.3f; margins %.3f / %.3f; drift %.4f / %.4f\n", fs[i] > 0 ? ((int)(fs[i] * 64) + 15) / 16 * 16 : 0,
+               fs[i], fs[i] > 0 ? (((int)(fs[i] * 64) + 15) / 16 * 16) / 8 : 0, o[i][0], o[i][1], o[i][2], o[i][3], o[i][4], o[i][5]);
+    }
+    /* SSL_GQ_F: the smallest factor >= 1 (Sinkhorn's equipartition needs rows >= kg) whose usage is within 0.01 of the larger ones' */
+    int fi = 2;
+    double best = 0;
+    for (int i = 2; i < 5; i++) best = fmax(best, o[i][0]);
+    while (fi < 4 && o[fi][0] < best - 0.01) fi++;
+    const int age = (int)(SSL_GQ_F * 4096) / 8;
+    printf("  the smallest factor >= 1 with usage within 0.01 of the larger ones': %.1f (SSL_GQ_F %.1f). At the real default (kg 4,096, 8 global teacher "
+           "tokens a step) the oldest row is %d steps old, in which the teacher (EMA 0.994) replaces %.0f %% of its weights; the queued rows' logits "
+           "are recomputed against the current prototypes each step, only their embeddings are that old\n",
+           fs[fi], SSL_GQ_F, age, 100 * (1 - pow(0.994, age)));
+    CHECK(o[2][0] > o[0][0] + 0.1 && fs[fi] == SSL_GQ_F && o[2][2] > o[0][2] - 0.02 && o[2][3] > o[0][3] - 0.02,
+          "the global queue does not hold usage at SSL_GQ_F, or costs the margins");
+    return bad;
+}
+static int test_sslgq(void) { return gq_all(-1); }
+ULTRA_TEST(sslgq);
 
 static int test_sslrun(void)
 {
@@ -1247,6 +1417,8 @@ static int test_gsslrun(void)
     return bad;
 }
 ULTRA_TEST(gsslrun);
+static int test_gsslgq(void) { GPU_TEST_DEV(dev); return gq_all(dev); }
+ULTRA_TEST(gsslgq);
 static int test_gsslrel(void)
 {
     GPU_TEST_DEV(dev);
@@ -1540,6 +1712,7 @@ static int test_sslckpt(void)
     int bad = 0;
     ssl_cfg c = small();
     c.balance = 1; c.dq = 48; c.dq_from = 0;   /* the dense queue: full after two steps of 40 rows, used in the third */
+    c.gq = 32;   /* the global queue: 2 rows a step, partly filled; it rides in the checkpoint (ssl_gq) */
     ssl *a = ssl_open(&c, -1, 1), *b = ssl_open(&c, -1, 2);
     scene q = scene_new(&c, 3, 1.0);
     for (int t = 0; t < 2; t++) { step_host(a, &q, 0, 4, 3); ssl_student_dense(a, q.tap3, V3, q.cell, q.row, NR, q.g3); ssl_apply(a); }
@@ -1574,7 +1747,8 @@ static int test_sslckpt(void)
     l8[0] = step_host(b8, &q, 0, 4, 3); l8[1] = ssl_student_dense(b8, q.tap3, V3, q.cell, q.row, NR, q.g3); ssl_apply(b8);
     const int same = !memcmp(a->p, b->p, a->np * 4) && !memcmp(a->t, b->t, a->np * 4) && a->qn == b->qn && a->qpos == b->qpos &&
                      !memcmp(a->queue, b->queue, (size_t)c.queue * c.emb * 4) && !memcmp(a->cen, b->cen, (size_t)c.kg * 8) && !memcmp(a->bv, b->bv, sizeof a->bv) &&
-                     a->dqn == b->dqn && a->dqpos == b->dqpos && !memcmp(a->dqz, b->dqz, (size_t)c.dq * c.emb * 4);
+                     a->dqn == b->dqn && a->dqpos == b->dqpos && !memcmp(a->dqz, b->dqz, (size_t)c.dq * c.emb * 4) &&
+                     a->gqn == b->gqn && a->gqpos == b->gqpos && a->gqn > 0 && !memcmp(a->gqz, b->gqz, (size_t)c.gq * c.emb * 4);
     printf("  step 3 after save / load: losses %.6f %.6f against %.6f %.6f; state %s\n", lb[0], lb[1], la[0], la[1], same ? "identical" : "DIFFERS");
     CHECK(same && fp_lt(fabs(la[0] - lb[0]), 1e-12) && fp_lt(fabs(la[1] - lb[1]), 1e-12), "the heads do not continue from their checkpoint");
     const int same8 = !memcmp(a->bv, b8->bv, sizeof a->bv) && !memcmp(a->bt, b8->bt, sizeof a->bt);   /* (its optimisers start afresh: the masters part after the step) */

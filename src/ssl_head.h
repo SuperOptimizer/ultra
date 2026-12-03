@@ -45,6 +45,9 @@ extern "C" {
    9 .. 15 free */
 enum { SSL_GLOBAL, SSL_DENSE, SSL_MGM, SSL_INK, SSL_VOID, SSL_GEOM, SSL_XDENSE, SSL_XGLOBAL, SSL_REL, SSL_NL = 16 };
 enum { SSL_BINS = 16 };                                /* grey bins of the MGM row group */
+/* the global teacher queue's derived length, SSL_GQ_F x kg rounded up to 16 (test sslgq: the factor at which the global targets'
+   usage holds with few global tokens a step) */
+#define SSL_GQ_F 1.0
 enum { SSL_MAXID = 256 };                              /* crop ids of ssl_mgm_ids: a u8 plane */
 /* the uninformative-target trip (ssl_mon un_g / un_d): margins as fractions of log K, and the reads in a row. From sslunin (a
    healthy run against a collapsed teacher, 6 reads each): target entropy / log K at most 0.785 healthy, at least 0.9967 collapsed
@@ -71,6 +74,12 @@ typedef struct {
                               rows (scored against the current prototypes, targets taken for the current rows only): 16,384
                               (docs/SSL.md, changes 1; SwAV's small-batch device); 0: none. Device: a multiple of 16 up to 65,535 */
     int dq_from;           /* the queue is used from this step on, and only once full: 5,000 */
+    int gq;                /* global teacher queue: the teacher's unit global embeddings of the last gq global teacher tokens join
+                              the global head's Sinkhorn (which then replaces centring), scored against the current prototypes, once
+                              the queue is full and from step gq_from. < 0: derived, SSL_GQ_F x kg rows (Sinkhorn's equipartition
+                              needs at least kg rows; ssl_gq_len says the length chosen); 0: none, centring alone (the default until
+                              the measurements decide) */
+    int gq_from;           /* 0 */
     int tt_steps;          /* teacher temperature tt0 -> tt1 over this many steps: 37,500 (U) */
     float ts, tt0, tt1;    /* student temperature 0.1; teacher 0.04 -> 0.07 (U) */
     float centre;          /* EMA of the global teacher logits: 0.9 (DINO v1); < 0: no centring (ablation) */
@@ -83,6 +92,7 @@ typedef struct {
                               by r x its layer matrix's RMS) along the optimiser's direction, lr unused; 0: the optimiser at lr (tests) */
 } ssl_cfg;
 ssl_cfg ssl_defaults(void);
+static inline int ssl_gq_resolve(const ssl_cfg *c) { return c->gq >= 0 ? c->gq : ((int)(SSL_GQ_F * c->kg) + 15) / 16 * 16; }
 
 /* a student global-head token: the level-5 cells {z0, y0, x0, dz, dy, dx} of one crop in the arena; the teacher slots it is scored
    against (-1: none; a global crop: the other view's slot, a local crop: both); its source place (KoLeo never pairs two tokens of
@@ -160,6 +170,7 @@ void   ssl_mgm_id_sums(ssl *, double *sum, double *cnt);
    Derived, no step-size constant: at lr 1e-3 the heads' Adam moved W1 .. W3 5.7 % a step against the backbone's 2e-4 and pulled the
    dense head to the marginal (ssl-a-2's desk arms, 2026-12-02) */
 void   ssl_rel(ssl *, double r);
+int    ssl_gq_len(const ssl *);                           /* the global teacher queue's length in use (0: none); the trainer logs it */
 int    ssl_hold(const ssl *, int head);                   /* 1: head 0 (global) / 1 (dense) is held by the uninformative guard */
 int    ssl_apply(ssl *);                                    /* 0: a non-finite head gradient, nothing changed */
 

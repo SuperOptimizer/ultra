@@ -30,7 +30,7 @@
 ssl_cfg ssl_defaults(void)
 {
     return (ssl_cfg){.cg = 192, .cd = 128, .hid = 2048, .emb = 256, .kg = 4096, .kd = 8192, .max_slot = 64, .max_tok = 64, .max_row = 16384,
-                     .queue = 256, .sk_iters = 3, .dq = 16384, .dq_from = 5000, .tt_steps = 37500, .ts = 0.1f, .tt0 = 0.04f, .tt1 = 0.07f, .centre = 0.9f, .ema = 0.994f,
+                     .queue = 256, .sk_iters = 3, .dq = 16384, .dq_from = 5000, .gq = 0, .gq_from = 0, .tt_steps = 37500, .ts = 0.1f, .tt0 = 0.04f, .tt1 = 0.07f, .centre = 0.9f, .ema = 0.994f,
                      .w_koleo = 0.1f, .opt = 0, .lr = 1e-3f, .balance = 1, .rel = 1};
 }
 
@@ -62,11 +62,12 @@ ssl *ssl_open(const ssl_cfg *c, int gpu, uint64_t seed)
 {
     ssl *s = calloc(1, sizeof *s);
     s->c = *c;
+    s->c.gq = ssl_gq_resolve(c);
     s->gpu = gpu;
     if (c->cg < 1 || c->cd < 1 || c->hid < 1 || c->emb < 2 || c->kg < 2 || c->kd < 2 || c->max_slot < 1 || c->max_tok < 1 || c->max_row < 1 || c->queue < 1 ||
-        c->sk_iters < 0 || c->dq < 0 || !fp_pos32(c->ts) || !fp_pos32(c->tt0) || !fp_pos32(c->tt1)) { fprintf(stderr, "ssl_open: a size or temperature of the configuration is not positive\n"); exit(2); }
-    if (gpu >= 0 && (c->cg % 16 || c->cd % 16 || c->hid % 16 || c->emb % 16 || c->kg % 16 || c->kd % 16 || c->dq % 16 || c->dq > 65535)) {
-        fprintf(stderr, "ssl_open: on the device every width (cg, cd, hid, emb, kg, kd) and the dense queue dq are multiples of 16, dq at most 65535 (the tensor-core products of gopt.h)\n");
+        c->sk_iters < 0 || c->dq < 0 || s->c.gq < 0 || !fp_pos32(c->ts) || !fp_pos32(c->tt0) || !fp_pos32(c->tt1)) { fprintf(stderr, "ssl_open: a size or temperature of the configuration is not positive\n"); exit(2); }
+    if (gpu >= 0 && (c->cg % 16 || c->cd % 16 || c->hid % 16 || c->emb % 16 || c->kg % 16 || c->kd % 16 || c->dq % 16 || c->dq > 65535 || s->c.gq % 16 || s->c.gq > 65535)) {
+        fprintf(stderr, "ssl_open: on the device every width (cg, cd, hid, emb, kg, kd) and the queues dq, gq are multiples of 16, at most 65535 (the tensor-core products of gopt.h)\n");
         exit(2);
     }
     s->np = ssl_hsize(c, 0) + ssl_hsize(c, 1);
@@ -83,6 +84,7 @@ ssl *ssl_open(const ssl_cfg *c, int gpu, uint64_t seed)
     s->hgt = calloc(c->kg, 8); s->hdt = calloc(c->kd, 8);
     s->tokg = calloc(2 * (size_t)c->max_tok, 8); s->tokd = calloc((size_t)c->max_row, 8);
     s->dqz = calloc((size_t)c->dq * c->emb + 1, 4);
+    s->gqz = calloc((size_t)s->c.gq * c->emb + 1, 4); s->gpend = calloc((size_t)c->max_slot * c->emb, 4); s->gok = calloc(c->max_slot, 1);
     s->tt = c->tt0;
     s->slot_g = SSL_GLOBAL; s->slot_d = SSL_DENSE;
     if (gpu >= 0) s->d = sslg_open(s);
@@ -105,7 +107,7 @@ void ssl_close(ssl *s)
     if (s->d) sslg_close(s->d);
     opt_close(s->o[0]); opt_close(s->o[1]);
     free(s->p); free(s->t); free(s->g); free(s->ema); free(s->lt); free(s->tq); free(s->slot_ok); free(s->cen); free(s->csum);
-    free(s->queue); free(s->pend); free(s->hg); free(s->hd); free(s->hgt); free(s->hdt); free(s->xt); free(s->q); free(s->dqz); free(s->dpend);
+    free(s->queue); free(s->pend); free(s->hg); free(s->hd); free(s->hgt); free(s->hdt); free(s->xt); free(s->q); free(s->dqz); free(s->dpend); free(s->gqz); free(s->gpend); free(s->gok);
     free(s->tokg); free(s->tokd); free(s->pb);
     free(s);
 }
@@ -116,6 +118,8 @@ float *ssl_params(ssl *s) { host(s); return s->p; }
 float *ssl_teacher(ssl *s) { host(s); return s->t; }
 const float *ssl_grads(ssl *s) { host(s); return s->g; }
 void ssl_sync(ssl *s) { if (s->d) sslg_up(s); }
+int ssl_gq_on(const ssl *s) { return s->c.gq > 0 && s->gqn == s->c.gq && s->step >= (uint64_t)s->c.gq_from; }
+int ssl_gq_len(const ssl *s) { return s->c.gq; }
 int ssl_dq_on(const ssl *s) { return s->c.dq > 0 && s->dqn == s->c.dq && s->step >= (uint64_t)s->c.dq_from; }
 
 /* ---- the balancer ---- */
@@ -134,9 +138,57 @@ float ssl_balance(ssl *s, int slot, double sumsq, size_t nelem)
 }
 
 /* ---- host pieces of both paths ---- */
+static void sinkhorn(double *Eq, int N, int K, int iters);
+/* the global targets by Sinkhorn over the step's teacher rows and the global queue's rows (ssl_gq_on): E = exp((l - 1) / tt) as the
+   dense head's, the queue's rows scored against the teacher's current prototypes; the step's rows of Q, each normalised, are the
+   targets. Centring is not applied (its EMA still runs) */
+static void gq_targets(ssl *s)
+{
+    const int K = s->c.kg, E = s->c.emb, M = s->c.gq;
+    int *slot = malloc((size_t)s->c.max_slot * sizeof(int)), n = 0;
+    for (int t = 0; t < s->c.max_slot; t++) if (s->slot_ok[t]) slot[n++] = t;
+    if (s->d) {
+        float *q = malloc((size_t)n * K * 4);
+        sslg_gq_targets(s, slot, n, M, q);
+        for (size_t i = 0; i < (size_t)n * K; i++) s->tq[(size_t)slot[i / K] * K + i % K] = q[i];
+        free(q);
+    } else {
+        size_t o[SSL_NT + 1];
+        ssl_lay(&s->c, 0, o);
+        double *wn = malloc((size_t)K * E * 8), *Eq = malloc((size_t)(n + M) * K * 8);
+        for (int k = 0; k < K; k++) {   /* the teacher's prototypes, weight-normed (head_fwd's) */
+            const float *v = s->t + o[SSL_V] + (size_t)k * E;
+            double a = 1e-24;
+            for (int e = 0; e < E; e++) a += (double)v[e] * v[e];
+            for (int e = 0; e < E; e++) wn[(size_t)k * E + e] = (double)v[e] / sqrt(a);
+        }
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < K; k++) Eq[(size_t)i * K + k] = exp((s->lt[(size_t)slot[i] * K + k] - 1) / s->tt);
+        for (int j = 0; j < M; j++)
+            for (int k = 0; k < K; k++) {
+                double a = 0;
+                for (int e = 0; e < E; e++) a += (double)s->gqz[(size_t)j * E + e] * wn[(size_t)k * E + e];
+                Eq[(size_t)(n + j) * K + k] = exp((a - 1) / s->tt);
+            }
+        sinkhorn(Eq, n + M, K, s->c.sk_iters ? s->c.sk_iters : 1);
+        for (int i = 0; i < n; i++) memcpy(s->tq + (size_t)slot[i] * K, Eq + (size_t)i * K, (size_t)K * 8);
+        free(wn); free(Eq);
+    }
+    for (int i = 0; i < n; i++) {   /* each target row normalised; usage and entropy as the centred path's */
+        double *q = s->tq + (size_t)slot[i] * K, Z = 0, hq = 0;
+        const double *l = s->lt + (size_t)slot[i] * K;
+        int am = 0, at = 0;
+        for (int k = 0; k < K; k++) { Z += q[k]; s->csum[k] += l[k]; if (l[k] > l[am]) am = k; if (q[k] > q[at]) at = k; }
+        for (int k = 0; k < K; k++) { q[k] /= Z; if (q[k] > 0) hq -= q[k] * log(q[k]); }
+        s->th_g += hq;
+        s->hg[am] += 1; s->hgt[at] += 1; s->ng++; s->cn++;
+    }
+    free(slot);
+}
 void ssl_gtargets(ssl *s)
 {
     const int K = s->c.kg;
+    if (ssl_gq_on(s)) { gq_targets(s); return; }
     for (int t = 0; t < s->c.max_slot; t++) {
         if (!s->slot_ok[t]) continue;
         const double *l = s->lt + (size_t)t * K;
@@ -253,6 +305,13 @@ void ssl_post(ssl *s)
         from += c; n -= c;
     }
     s->ndpend = 0;
+    for (int t = 0; s->c.gq && t < s->c.max_slot; t++) {   /* the global queue: this step's teacher global embeddings */
+        if (!s->slot_ok[t] || !s->gok[t]) continue;
+        if (s->d) sslg_gqcopy(s, s->gqpos, t);
+        else memcpy(s->gqz + (size_t)s->gqpos * E, s->gpend + (size_t)t * E, (size_t)E * 4);
+        s->gqpos = (s->gqpos + 1) % s->c.gq;
+        if (s->gqn < s->c.gq) s->gqn++;
+    }
     s->cn = 0;
     memset(s->csum, 0, (size_t)K * 8);
 }
@@ -427,6 +486,7 @@ void ssl_begin(ssl *s, uint64_t step, int npair, int nkoleo)
     s->slot_g = SSL_GLOBAL; s->slot_d = SSL_DENSE;
     s->nrow = 0; s->tdone = 0; s->npend = 0; s->ndpend = 0; s->cn = 0;
     memset(s->slot_ok, 0, s->c.max_slot);
+    memset(s->gok, 0, s->c.max_slot);
     memset(s->csum, 0, (size_t)s->c.kg * 8);
     memset(s->loss, 0, sizeof s->loss);
     if (s->d) sslg_begin(s);
@@ -439,9 +499,10 @@ void ssl_teacher_global(ssl *s, const float *tap5, const uint8_t *mk5, const int
     if (s->d) sslg_teacher_global(s, tap5, mk5, n5, box, nb, slot0);
     else {
         hb b = hb_new(s, 0, nb);
-        for (int i = 0; i < nb; i++) pool(tap5, mk5, n5, box[i], s->c.cg, b.x + (size_t)i * s->c.cg);
+        for (int i = 0; i < nb; i++) s->gok[slot0 + i] = pool(tap5, mk5, n5, box[i], s->c.cg, b.x + (size_t)i * s->c.cg) > 0;
         head_fwd(s, 0, s->t, &b);
         memcpy(s->lt + (size_t)slot0 * s->c.kg, b.l, (size_t)nb * s->c.kg * 8);
+        for (size_t i = 0; i < (size_t)nb * s->c.emb; i++) s->gpend[(size_t)slot0 * s->c.emb + i] = (float)b.z[i];
         hb_free(&b);
     }
     memset(s->slot_ok + slot0, 1, nb);
@@ -890,6 +951,15 @@ void ssl_save(ssl *s, ckpt *c)
     memcpy(w, s->queue, (size_t)s->c.queue * s->c.emb * 4);
     memcpy((float *)w + (size_t)s->c.queue * s->c.emb, s->dqz, (size_t)s->c.dq * s->c.emb * 4);
     put(c, "ssl_state", st, ns);
+    if (s->c.gq) {   /* the global queue: [gq, gqn, gqpos] then the ring's floats */
+        if (s->d) sslg_gqdown(s);
+        const size_t gb = 3 * 8 + (size_t)s->c.gq * s->c.emb * 4;
+        double *g = malloc(gb);
+        g[0] = s->c.gq; g[1] = s->gqn; g[2] = s->gqpos;
+        memcpy(g + 3, s->gqz, (size_t)s->c.gq * s->c.emb * 4);
+        put(c, "ssl_gq", g, gb);
+        free(g);
+    }
     free(st);
 }
 void ssl_load(ssl *s, const ckpt *c)
@@ -924,5 +994,12 @@ void ssl_load(ssl *s, const ckpt *c)
     s->dqn = (int)w[1]; s->dqpos = (int)w[2]; w += 3;
     memcpy(s->queue, w, (size_t)s->c.queue * s->c.emb * 4);
     memcpy(s->dqz, (const float *)w + (size_t)s->c.queue * s->c.emb, (size_t)s->c.dq * s->c.emb * 4);
+    const ckpt_t *gt = ckpt_get(c, "ssl_gq");
+    s->gqn = s->gqpos = 0;   /* none or another length: the queue fills afresh */
+    if (gt && s->c.gq && gt->n == (3 * 8 + (size_t)s->c.gq * s->c.emb * 4 + 3) / 4 && ((const double *)gt->d)[0] == s->c.gq) {
+        const double *g = (const double *)gt->d;
+        s->gqn = (int)g[1]; s->gqpos = (int)g[2];
+        memcpy(s->gqz, g + 3, (size_t)s->c.gq * s->c.emb * 4);
+    }
     if (s->d) sslg_up(s);
 }
