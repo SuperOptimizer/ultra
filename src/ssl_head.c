@@ -740,6 +740,7 @@ int ssl_apply(ssl *s)
         }
     }
     for (int h = 0; h < 2; h++) s->held[h] += hold[h];
+    s->norel += s->c.rel && !(s->rel > 0);
     s->rel = 0;   /* r is per step */
     ssl_post(s);
     return 1;
@@ -784,6 +785,8 @@ void ssl_monitor(ssl *s, ssl_mon *m)
     m->n_g = s->ng; m->n_d = s->nd;
     m->k_g = s->c.kg; m->k_d = s->c.kd;
     m->held_g = s->held[0]; m->held_d = s->held[1];
+    m->norel = s->norel;
+    s->norel = 0;
     s->held[0] = s->held[1] = 0;
     if (s->ng) {
         double vt;

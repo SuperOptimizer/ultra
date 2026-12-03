@@ -853,7 +853,10 @@ static int rel_check(ssl *a, ssl *b, ssl *z, scene *q, const char *who)
             if (nb > 0) cosmin = fmin(cosmin, dot / sqrt(ssd * nb));
         }
     }
-    const int still = !memcmp(pz, p0, np * 4);
+    int still = !memcmp(pz, p0, np * 4);
+    ssl_mon mz;
+    ssl_monitor(z, &mz);
+    still &= mz.norel == 1;   /* and the step without r is counted */
     printf("  %s: r %.1e: worst |step RMS / (r x reference RMS) - 1| %.1e over the 14 head tensors; cosine with the plain step's direction >= %.6f; "
            "without r the heads %s\n", who, r, worst, cosmin, still ? "stay" : "MOVE");
     CHECK(fp_lt(worst, 1e-3) && cosmin > 0.999 && still, "%s: the derived step is off", who);
@@ -1245,7 +1248,10 @@ static int test_gsslrel(void)
             if (nb > 0) cosmin = fmin(cosmin, dot / sqrt(ssd * nb));
         }
     }
-    const int still = !memcmp(pz, p0, np * 4);
+    int still = !memcmp(pz, p0, np * 4);
+    ssl_mon mz;
+    ssl_monitor(z, &mz);
+    still &= mz.norel == 1;   /* the step without r is counted */
     printf("  device: r %.1e: worst |step RMS / (r x reference RMS) - 1| %.1e; cosine with the plain step >= %.6f; without r the heads %s\n", r, worst, cosmin, still ? "stay" : "MOVE");
     CHECK(fp_lt(worst, 1e-3) && cosmin > 0.999 && still, "device: the derived step is off");
     free(p0);

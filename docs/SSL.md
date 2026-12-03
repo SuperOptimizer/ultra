@@ -381,3 +381,25 @@ cross-scan margin (same place across scans minus other places) goes from -0.053 
 With pairs it goes to 0.998 / 0.948, the cross-scan dense loss falls from 1.80 to 1.20, and the same-scan margins hold (0.957 /
 0.925 against 0.968 / 0.983). No monitor trips in either run. The device (`gsslxscan`, RTX PRO 6000 MIG slice) gives the same: plain
 0.065 / -0.026, with pairs 0.998 / 0.948.
+
+# Heads' step: derived from the backbone (2026-12-02)
+
+**Why.** The heads' own Adam at lr 1e-3 moved W1-W3 by 5.7 % of their norm at step 1 (1.4 % at step 10), while the backbone (adaptive
+Muon) moved 1.2-2.8e-4 per conv, and the prototypes V moved 60x less than W1-W3 at any single lr. At that step size the dense head
+drifted to the marginal, the EMA head followed, and the teacher's raw dense usage went from 6.65 to 0.002 nats in 300 steps, even with
+iBOT's backbone gradient zeroed. At lr 3.5e-6 (about 2e-4 relative on W1-W3) there was no collapse in 300 steps. These are ssl-a-2's
+desk arms resumed from a 1,300-step MGM warm start (upd.tsv: ||dW|| / ||W|| per step).
+
+**Rule** (`ssl_cfg.rel = 1`, the default; `ssl_rel(s, r)` before each `ssl_apply`).
+- r is the backbone's MEDIAN per-tensor relative update ||dW|| / ||W|| of the same optimiser step (over its 44 convs).
+- Each head tensor steps in the heads' optimiser's direction, with step RMS = r x RMS(W) for W1, W2, W3 and the prototypes V. A bias
+  uses its layer matrix's RMS (biases start at 0).
+- No step-size constant, and no warm-up of its own, since r comes from the backbone. `ssl_cfg.lr` is unused while rel is on, and a
+  checkpoint's optimiser step size never overrides the configuration.
+- A step without r: the heads and their teacher do not move, and `ssl_mon.norel` counts it. Health warns on any non-zero norel, and
+  the trainer asserts on its first step that r was given while rel is on.
+
+**Tests.** `sslrel` / `gsslrel`: all 14 head tensors step at r x their reference RMS (worst error 6e-5, CPU and device), in the plain
+optimiser's direction (cosine 1.000000), not at all without r (counted in norel), and independently of lr and of a checkpoint's step
+size. A synthetic run whose heads step by its backbone's relative update reaches margins 0.994 / 0.940 (global / dense), against
+0.972 / 0.872 with Adam at lr 1e-3.

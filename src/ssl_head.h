@@ -155,7 +155,8 @@ void   ssl_head_geom(ssl *, struct sgeo *q, const float *tgt, const float *wt);
 void   ssl_mgm_ids(ssl *, const uint8_t *id);
 void   ssl_mgm_id_sums(ssl *, double *sum, double *cnt);
 /* the backbone's relative update of this step (||dW|| / ||W||, its optimiser's, e.g. the median over its matrices): the heads' next
-   ssl_apply moves each head tensor by r x RMS (rel = 1). Without a positive r for the step the heads do not step (nor their teacher).
+   ssl_apply moves each head tensor by r x RMS (rel = 1). r is the backbone's MEDIAN per-tensor relative update of the same step.
+   Without a positive r for the step the heads do not step (nor their teacher), and ssl_mon.norel counts it.
    Derived, no step-size constant: at lr 1e-3 the heads' Adam moved W1 .. W3 5.7 % a step against the backbone's 2e-4 and pulled the
    dense head to the marginal (ssl-a-2's desk arms, 2026-12-02) */
 void   ssl_rel(ssl *, double r);
@@ -177,6 +178,8 @@ typedef struct {
                                       after Sinkhorn), in nats; log K is uniform targets, which teach nothing */
     long   held_g, held_d;         /* steps since the last read in which the head was held (ssl_hold: its optimiser step and
                                       teacher EMA skipped while its targets teach nothing) */
+    long   norel;                  /* steps since the last read that had no ssl_rel r with rel on: the heads did not step (a trainer
+                                      that forgot ssl_rel; health warns) */
     int    probe_g, probe_d;       /* 1: the next read is the head's release probe (free after SSL_UN_READS held reads) */
     int    un_g, un_d;             /* consecutive reads with the targets within SSL_UN_T of log K AND the head's student loss (last
                                       step's DINO / iBOT) within SSL_UN_L of log K: trip bits 4 / 5 at SSL_UN_READS */
