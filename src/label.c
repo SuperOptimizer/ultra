@@ -27,7 +27,7 @@ enum {
 #define NONE 0xFFFF
 #define REACH(J) ((J)->reach > 1 ? (J)->reach : 1)
 
-typedef struct { double px, ink, fpx, fink, wpx[5], zb[8][2]; int64_t n, nf; } rowstat;   /* wpx: no-face mm2 by find_face's why (1..4), [0]: CT 0 at the mesh point; zb: labelled, no-face mm2 by z eighth of the box */
+typedef struct { double px, ink, fpx, fink, wpx[7], zb[8][2]; int64_t n, nf; } rowstat;   /* wpx: no-face mm2 by find_face's why (1..6), [0]: CT 0 at the mesh point; zb: labelled, no-face mm2 by z eighth of the box */
 typedef struct {
     const float *g[3]; int gw, gh; double s, co;   /* tifxyz x, y, z (level-0 voxels, < 0 unset); canvas px (r, c) = grid ((c + co) s, (r + co) s) */
     const uint8_t *lab, *msk; int W, H;            /* canvas */
@@ -41,6 +41,8 @@ typedef struct {
     int bulkiso;                                   /* sheet: 1 = iso from the scan's bulk levels (--iso bulk), 0 = from the segment's own profile */
     double iso_peak, iso_gap;                      /* sheet: the mean profile's peak near the mesh and its gap (local iso), NAN if not used */
     int contact;                                   /* sheet: 0 no target at a contact, 1 the face at the contact's dip */
+    double tfar;                                   /* sheet: faces at t < tfar (along -du x dv) lie farther in front of the mesh than the
+                                                      segment's mean gap: no target (NF_FAR); NAN: no clear gap, no cut */
     double tfm;                                    /* sheet: the mean profile's front face (voxels along +N); a column's face more than 2 voxels
                                                       from it is another sheet's (NAN: no check) */
     float *face;                                   /* per canvas px: face t, NAN = none */
@@ -190,20 +192,28 @@ static int lprof_finish(job *J, lprof *L)
             const float *v = L->v + i * 33;
             for (int t = 0; t < 33; t++) {
                 const int u = J->side > 0 ? t : 32 - t, u0 = u > 0 ? u - 1 : u, u1 = u < 32 ? u + 1 : u;
-                mf[t] = (v[u0] + v[u] + v[u1]) / 3.0;
+                mf[t] = 0.25 * v[u0] + 0.5 * v[u] + 0.25 * v[u1];
             }
             int j = -1;
             for (int d = 0; d <= 2 && j < 0; d++)
-                for (int sg = -1; sg <= 1 && j < 0; sg += 2)
+                for (int sg = 1; sg >= -1 && j < 0; sg -= 2)
                     if (mf[16 + sg * d] >= J->iso) j = 16 + sg * d;
             if (j < 0) continue;
-            while (j > 1 && mf[j - 1] >= J->iso) j--;
-            if (j > 1) tv[nt++] = (float)(REACH(J) * (j - 1 + (J->iso - mf[j - 1]) / (mf[j] - mf[j - 1]) - 16));
+            while (j > 7 && mf[j - 1] >= J->iso) j--;   /* the finder's reach: its profile starts 10 voxels in front of the mesh */
+            if (j > 7) tv[nt++] = (float)(REACH(J) * (j - 1 + (J->iso - mf[j - 1]) / (mf[j] - mf[j - 1]) - 16));
         }
         qsort(tv, nt, sizeof *tv, fcmp);
         J->tfm = nt ? tv[nt / 2] : NAN;
+        /* the far cut: the segment's own gap distance. On the mean profile along du x dv (the gap side), the peak within 2 voxels of the
+           mesh and the gap = the lowest point beyond it; where the peak stands clear of the gap (10 grey levels, the levels' own margin) a
+           face farther in front of the mesh than the gap is another population (the next sheet's surface, a mesh off its sheet); where
+           the profile has no clear gap there is no cut */
+        int pi = 16, gi = -1;
+        for (int t = 14; t <= 18; t++) if (mean[t] > mean[pi]) pi = t;
+        for (int t = pi + 1; t < 33; t++) if (gi < 0 || mean[t] < mean[gi]) gi = t;
+        J->tfar = gi > pi && (mean[pi] - mean[gi]) / nc > 10 ? -(double)REACH(J) * (gi - 16) : NAN;
         printf("sheet: face on the sheet's du x dv side; reference face t = %.2f voxels along -du x dv (median of %zu sampled columns' faces);"
-               " (for the record)\n", J->tfm, nt);
+               " (for the record); far cut: faces more than %.2f voxels in front of the mesh (the mean profile's gap) get no target\n", J->tfm, nt, -J->tfar);
         free(tv);
     }
     printf("mean CT profile over %zu columns, t = -16..16 x %d voxels along du x dv:", nc, REACH(J));
@@ -230,7 +240,10 @@ static float gk[13];
    stops at mask voxels (0): the crossing, its checks and their smoothing support lie in the first unmasked run of the profile.
    *why: NF_MASK if the profile touches the mask, else for no face NF_DARK (the searched profile stays below iso), NF_BRIGHT (stays at or
    above iso) or NF_OTHER (crossings that fail the checks), else 0 */
-enum { NF_MASK = 1, NF_DARK, NF_BRIGHT, NF_OTHER, NF_N };
+/* sheet mode adds NF_FAR (the face farther in front of the mesh than the segment's mean gap) and NF_PLY (a second ply: a
+   dip inside the run between the mesh and the face, deeper than a quarter of the prominence but not a contact); the why map also
+   records NF_ERODED (the ink edge eroded away) and NF_NOMESH (no valid mesh point under a supervised px) */
+enum { NF_MASK = 1, NF_DARK, NF_BRIGHT, NF_OTHER, NF_FAR, NF_PLY, NF_N, NF_ERODED = NF_N, NF_NOMESH };
 /* the search on samples t = c + K (-10 + 0.5 i): K = 1, c = 0 is the rule above. near < 0: the first crossing; else the crossing nearest
    sample `near` among samples i0..i1 */
 static double face_scan(const job *J, const double P[3], const double N[3], int *why, double c, int K, int i0, int i1, int near)
@@ -330,8 +343,17 @@ static double sheet_face(const job *J, const double P[3], const double N[3], int
                 return K * (-10 + 0.5 * m);
             }
         }
+        /* a second ply: a local minimum inside the run deeper than a quarter of the prominence of the lower side (but not a contact): the
+           face beyond it may lie on a ply that is not the labelled sheet's */
+        rmax = g[j];
+        for (int m = j - 1; m > l; m--) {
+            rmax = g[m + 1] > rmax ? g[m + 1] : rmax;
+            const float low = lmax[m - 1] < rmax ? lmax[m - 1] : rmax;
+            if (g[m] < g[m - 1] && g[m] <= g[m + 1] && g[m] <= low - (low - iso) / 4) { *why = NF_PLY; return NAN; }
+        }
     }
     const double tf = K * (-10 + 0.5 * (l - 1) + 0.5 * (iso - g[l - 1]) / (g[l] - g[l - 1]));
+    if (!fp_isnan(J->tfar) && tf < J->tfar) { *why = NF_FAR; return NAN; }
     *why = 0;
     /* the back face; where the run merges into the next sheet (not closed inside the profile) the band stops at f + 2: no deep negatives */
     *tb = r + 1 > b ? tf + 2 : K * (-10 + 0.5 * r + 0.5 * (g[r] - iso) / (g[r] - g[r + 1]));
@@ -355,7 +377,11 @@ static void column(const job *J, int r, int c, rowstat *S)
 {
     size_t i = (size_t)r * J->W + c;
     double P[3], N[3], a;
-    if (J->msk[i] <= 127 || pn(J, r, c, P, N, &a)) return;
+    if (J->msk[i] <= 127) return;
+    if (pn(J, r, c, P, N, &a)) {
+        if (J->why) J->why[i] = NF_NOMESH;
+        return;
+    }
     int ink = J->lab[i] > 127;
     const double zf = 8 * (P[0] + J->wo[0]) / J->bn[0];
     const int zb = zf < 0 ? 0 : zf > 7 ? 7 : (int)zf;
@@ -604,7 +630,7 @@ static uint8_t *tile_read(tjob *X, job *L)
 static void rs_add(rowstat *a, const rowstat *b)
 {
     a->px += b->px, a->ink += b->ink, a->fpx += b->fpx, a->fink += b->fink, a->n += b->n, a->nf += b->nf;
-    for (int k = 0; k < 5; k++) a->wpx[k] += b->wpx[k];
+    for (int k = 0; k < NF_N; k++) a->wpx[k] += b->wpx[k];
     for (int k = 0; k < 8; k++) a->zb[k][0] += b->zb[k][0], a->zb[k][1] += b->zb[k][1];
 }
 static void tile_run(int k, void *u)
@@ -872,7 +898,7 @@ static int64_t erode_ink(const uint8_t *lab, uint8_t *msk, int W, int H, int r)
             if (lab[i] <= 127 || msk[i] <= 127) continue;
             int all = 1;
             for (int d = -r; d <= r && all; d++) all = y + d >= 0 && y + d < H && h[(size_t)(y + d) * W + x];
-            if (!all) msk[i] = 0, n++;
+            if (!all) msk[i] = 1, n++;   /* 1: eroded (no target, as 0), for the why map */
         }
     free(h);
     return n;
@@ -905,19 +931,21 @@ static int test_sheetface(void)
 {
     enum { B = 64 };
     uint8_t *ct = malloc((size_t)B * B * B);
-    job J = {.ct = ct, .n = {B, B, B}, .sheet = 1, .iso = 75, .reach = 1};
+    job J = {.ct = ct, .n = {B, B, B}, .sheet = 1, .iso = 75, .reach = 1, .tfm = NAN, .tfar = NAN};
     const double P[3] = {32, 32, 32}, N[3] = {1, 0, 0};
-    struct { const char *name; double lay[2][3]; int nl, contact, why; double tf; } c[] = {
-        {"thin sheet 1.5 voxels behind the mesh", {{1.5, 3.5, 120}}, 1, 0, 0, 1.4},
-        {"thick sheet, mesh at its back", {{-4, 2, 120}}, 1, 0, 0, -4.6},
-        {"two sheets touching, mesh in the nearer", {{-6, 2, 120}, {-4, -2, 85}}, 2, 0, NF_OTHER, NAN},
-        {"the same, --contact dip", {{-6, 2, 120}, {-4, -2, 85}}, 2, 1, 0, -3.0},
-        {"no sheet within 2 voxels", {{4, 6, 120}}, 1, 0, NF_DARK, NAN},
+    struct { const char *name; double lay[2][3]; int nl, contact, why; double tf, tfar; } c[] = {
+        {"thin sheet 1.5 voxels behind the mesh", {{1.5, 3.5, 120}}, 1, 0, 0, 1.4, NAN},
+        {"thick sheet, mesh at its back", {{-4, 2, 120}}, 1, 0, 0, -4.6, NAN},
+        {"two sheets touching, mesh in the nearer", {{-6, 2, 120}, {-4, -2, 85}}, 2, 0, NF_OTHER, NAN, NAN},
+        {"the same, --contact dip", {{-6, 2, 120}, {-4, -2, 85}}, 2, 1, 0, -3.0, NAN},
+        {"no sheet within 2 voxels", {{4, 6, 120}}, 1, 0, NF_DARK, NAN, NAN},
+        {"thick sheet, face beyond the segment's p95", {{-4, 2, 120}}, 1, 0, NF_FAR, NAN, -3},
+        {"a second ply (dip to 103, not a contact)", {{-6, 2, 120}, {-4, -2, 103}}, 2, 0, NF_PLY, NAN, NAN},
     };
     int bad = 0;
     for (size_t k = 0; k < sizeof c / sizeof *c; k++) {
         sheet_case(ct, B, (const double (*)[3])c[k].lay, c[k].nl);
-        J.contact = c[k].contact;
+        J.contact = c[k].contact, J.tfar = c[k].tfar;
         int why = -1;
         double tb = 0;
         const double tf = sheet_face(&J, P, N, &why, &tb);
@@ -987,6 +1015,7 @@ static int label(int argc, char **argv)
     long long zhold = -1;   /* --zhold Z: level-0 z below which a column is held (-1: none) */
     int isob = 0;           /* --iso bulk|local (sheet): 0 local */
     int contact = 0;        /* --contact none|dip (sheet) */
+    int wmap = 0;           /* --why-map 1: write the per-px reason map (u8) beside the sample */
     int fmap = 0;           /* --face-map 1: write the face map beside the sample (overlays; 4 bytes per canvas px) */
     int level = 0, reach = 0, ck = -1, linkct = 0;   /* reach 0: from the voxel size; ck -1: the canvas level from the CT level */
     const char *face = "ct";
@@ -1009,6 +1038,7 @@ static int label(int argc, char **argv)
         else if (!strcmp(k, "--zhold")) zhold = atoll(v) >= 0 ? atoll(v) : -2;
         else if (!strcmp(k, "--iso")) isob = !strcmp(v, "bulk") ? 1 : !strcmp(v, "local") ? 0 : -1;
         else if (!strcmp(k, "--face-map")) fmap = atoi(v) != 0;
+        else if (!strcmp(k, "--why-map")) wmap = atoi(v) != 0;
         else if (!strcmp(k, "--contact")) contact = !strcmp(v, "dip") ? 1 : !strcmp(v, "none") ? 0 : -1;
         else if (!strcmp(k, "--link-ct")) linkct = atoi(v) != 0;
         else if (!strcmp(k, "--face")) face = v;
@@ -1167,8 +1197,8 @@ static int label(int argc, char **argv)
     rowstat T = {0};
     for (int r = 0; r < J.H; r++) rs_add(&T, &J.rs[r]);
     printf("labelled %ld px = %.2f mm2 (ink %.2f mm2); face found %ld px = %.1f %% = %.2f mm2 (ink %.2f mm2); band voxels %ld (ink %ld); %.1f s\n"
-           "no face, mm2: profile reaches the mask (CT 0) %.2f (CT 0 at the mesh point itself %.2f), stays below iso %.2f, stays at or above iso %.2f, crossings fail the checks %.2f\n",
-           T.n, T.px, T.ink, T.nf, 100.0 * T.nf / (T.n ? T.n : 1), T.fpx, T.fink, nb, ni, now() - t0, T.wpx[1], T.wpx[0], T.wpx[2], T.wpx[3], T.wpx[4]);
+           "no face, mm2: profile reaches the mask (CT 0) %.2f (CT 0 at the mesh point itself %.2f), stays below iso %.2f, stays at or above iso %.2f, crossings fail the checks %.2f, farther than the segment's gap %.2f, second ply %.2f\n",
+           T.n, T.px, T.ink, T.nf, 100.0 * T.nf / (T.n ? T.n : 1), T.fpx, T.fink, nb, ni, now() - t0, T.wpx[1], T.wpx[0], T.wpx[2], T.wpx[3], T.wpx[4], T.wpx[5], T.wpx[6]);
     double fq[5] = {NAN, NAN, NAN, NAN, NAN}, far2 = NAN;   /* sheet: the found face's depth t along +N from the mesh, voxels: p5 p25 p50 p75 p95; share |t| > 2 */
     if (J.sheet && J.face) {
         size_t nf = 0;
@@ -1186,8 +1216,11 @@ static int label(int argc, char **argv)
         snprintf(fp, sizeof fp, "%.4000s_face_%dx%d.f32", out, J.W, J.H);
         FILE *ff = fmap ? fopen(fp, "wb") : nullptr;
         if (ff) fwrite(J.face, sizeof *J.face, (size_t)J.W * J.H, ff), fclose(ff);
-        snprintf(fp, sizeof fp, "%.4000s_why_%dx%d.u8", out, J.W, J.H);   /* per px: 0 face or unlabelled, 1 mask, 2 dark, 3 no front face, 4 other sheet */
-        ff = fmap && J.why ? fopen(fp, "wb") : nullptr;
+        /* per px: 0 face found or not supervised; 1 mask, 2 dark, 3 no front face (bright to the gap), 4 contact, 5 far, 6 second ply,
+           7 eroded ink edge, 8 no mesh point */
+        snprintf(fp, sizeof fp, "%.4000s_why_%dx%d.u8", out, J.W, J.H);
+        for (size_t i = 0; J.why && i < (size_t)J.W * J.H; i++) if (J.msk[i] == 1) J.why[i] = NF_ERODED;
+        ff = (fmap || wmap) && J.why ? fopen(fp, "wb") : nullptr;
         if (ff) fwrite(J.why, 1, (size_t)J.W * J.H, ff), fclose(ff);
         free(fv);
     }
@@ -1249,10 +1282,10 @@ static int label(int argc, char **argv)
     return rc;
 usage:
     fprintf(stderr, "usage: ultra label --ct VOLUME.zarr --mesh TIFXYZ --label TIF|ZARR --mask TIF|ZARR --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K]\n"
-                    "       [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--face-map 1]\n");
+                    "       [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--contact none|dip] [--face-map 1] [--why-map 1]\n");
     return 2;
 }
-ULTRA_CMD(label, label, "training sample from a registered fragment label or a published segment label set: label --ct ZARR --mesh TIFXYZ --label TIF|ZARR --mask TIF|ZARR --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--face-map 1]");
+ULTRA_CMD(label, label, "training sample from a registered fragment label or a published segment label set: label --ct ZARR --mesh TIFXYZ --label TIF|ZARR --mask TIF|ZARR --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--contact none|dip] [--face-map 1] [--why-map 1]");
 
 /* ---- ultra audit: raw-CT AUC of ink vs no-ink voxels per 1-voxel depth bin from the found face ---- */
 enum { AB0 = -16, AB1 = 16, NAB = AB1 - AB0 + 1, FB0 = -6, FB1 = 12 };   /* depth bins; FB0..FB1: those of a CT-found face */
