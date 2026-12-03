@@ -51,7 +51,8 @@ const hrule health_rules[] = {
                   "held reads again is the same hold, as is a probe that is the stream's last read"},
     {"heads_step", "w_sd: the heads step every step. mon.norel counts the steps of a read in which the heads' derived step (r x RMS(W), "
                    "docs/SSL.md 'Heads' step: derived from the backbone') got no r from the trainer, so heads and teacher did not move. warn "
-                   "on any norel > 0; fail when norel equals the read's whole interval for 2 reads in a row (the heads never train)"},
+                   "on any norel > 0; fail when norel equals the read's whole interval for SSL_UN_READS reads in a row (the heads never train; "
+                   "the guard's own persistence count, so one stalled read is not taken for a frozen head)"},
     {"balancer", "each ON loss's raw gradient RMS is non-zero, and with the balancer's scale logged its gradient after the balancer "
                  "(raw x scale; 1 by design) is within [0.5, 2] after 200 steps: otherwise the loss is on but contributes (almost) nothing, "
                  "or dominates"},
@@ -586,7 +587,7 @@ static void r_hstep(const mrun *r, hcheck *c)
         any++, tot += n->v[i];
         set(c, H_WARN, n->step[i], "the trainer's ssl_rel call: is r computed and passed every step (rel on)?", "the heads got no step size in %.0f steps of the read at step %d", n->v[i], n->step[i]);
         full = iv > 0 && n->v[i] >= iv ? full + 1 : 0;
-        if (full >= 2) set(c, H_FAIL, n->step[i], "the trainer never calls ssl_rel: with rel on the heads and their teacher are frozen",
+        if (full >= SSL_UN_READS) set(c, H_FAIL, n->step[i], "the trainer never calls ssl_rel: with rel on the heads and their teacher are frozen",
                            "the heads never train: no r in every step of %d reads in a row (to step %d)", full, n->step[i]);
     }
     if (any) ev(c, "%d reads with norel > 0, %.0f steps in all", any, tot);
@@ -1275,7 +1276,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 400, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
