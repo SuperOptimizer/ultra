@@ -1057,27 +1057,58 @@ static void blur_line(void *c_, int64_t i)   /* one pass of the normalised Gauss
     free(an), free(num), free(den);
 }
 typedef struct { const sample *s; const augp *p; uint8_t *ct; const uint16_t *v; const int *n; int za; } aug_ctx;
+/* aug_plane's white noise, in float and branch-free so a row vectorises: a 32-bit counter hash per voxel (lowbias32) for the two
+   uniforms of Box-Muller, ln and cos by polynomials (relative error ~1e-6 over the ranges used; the noise only needs its law) */
+static inline uint32_t hash32(uint32_t x)
+{
+    x ^= x >> 16, x *= 0x7feb352du, x ^= x >> 15, x *= 0x846ca68bu, x ^= x >> 16;
+    return x;
+}
+static inline float ln01(float u)   /* ln u, u in (0, 1] */
+{
+    union { float f; uint32_t i; } b = {.f = u};
+    const float e = (float)((int32_t)(b.i >> 23) - 127);
+    b.i = (b.i & 0x007fffffu) | 0x3f800000u;   /* m in [1, 2) */
+    const float t = (b.f - 1) / (b.f + 1), t2 = t * t;   /* ln m = 2 atanh t, t in [0, 1/3) */
+    return e * 0.69314718f + 2 * t * (1 + t2 * (1.f / 3 + t2 * (1.f / 5 + t2 * (1.f / 7 + t2 * (1.f / 9)))));
+}
+static inline float cos2pi(float u)   /* cos(2 pi u), u in [0, 1): cos of pi (2u - 1) negated, an even polynomial on [-pi, pi] */
+{
+    const float a = 3.14159265f * (2 * u - 1), r = a * a;
+    /* cos a on [-pi, pi] by a minimax-like Taylor to a^16 */
+    const float c = 1 + r * (-1.f / 2 + r * (1.f / 24 + r * (-1.f / 720 + r * (1.f / 40320 + r * (-1.f / 3628800 + r * (1.f / 479001600
+                     + r * (-1.f / 87178291200.f + r * (1.f / 20922789888000.f))))))));
+    return -c;
+}
 static void aug_plane(void *c_, int64_t z)
 {
     const aug_ctx *c = c_;
     const augp *p = c->p;
     const int *n = c->n;
-    for (int64_t y = 0; y < n[1]; y++)
+    const float air = (float)c->s->air, ipa = (float)(1 / (c->s->pap - c->s->air)), sn = (float)p->sn, u2 = (float)p->u[2], ix = 1.f / n[2];
+    const float dr0 = (float)p->dr[0], dr1 = (float)p->dr[1], dz0 = (float)p->dz[0], dz1 = (float)p->dz[1];
+    const uint32_t h0 = (uint32_t)p->h, h1 = (uint32_t)(p->h >> 32) ^ 0x9e3779b9u;
+    const double tz = (z + 0.5) / n[0] - 0.5;
+    for (int64_t y = 0; y < n[1]; y++) {
+        const double ty = (y + 0.5) / n[1] - 0.5;
+        const float r0 = (float)(p->u[0] * tz + p->u[1] * ty), tzy = (float)(c->za == 0 ? tz : ty);
+        const size_t q0 = ((size_t)z * n[1] + y) * n[2];
+        uint8_t *ct = c->ct + q0;
+        const uint16_t *v16 = c->v ? c->v + q0 : nullptr;
         for (int64_t x = 0; x < n[2]; x++) {
-            const size_t q = ((size_t)z * n[1] + y) * n[2] + x;
-            if (!c->ct[q]) continue;
-            const double t[3] = {(z + 0.5) / n[0] - 0.5, (y + 0.5) / n[1] - 0.5, (x + 0.5) / n[2] - 0.5}, rho = p->u[0] * t[0] + p->u[1] * t[1] + p->u[2] * t[2];
-            const double v = c->v ? c->v[q] / 256.0 : c->ct[q], f = fmin(fmax((v - c->s->air) / (c->s->pap - c->s->air), 0), 1);
-            const double A = p->dr[0] * rho + p->dz[0] * t[c->za], B = p->dr[1] * rho + p->dz[1] * t[c->za];
-            double g = 0;
-            if (p->sn > 0) {
-                uint64_t h = p->h ^ q * 0xd6e8feb86659fd93ull;
-                const double u1 = (rng(&h) >> 11) * 0x1p-53, u2 = (rng(&h) >> 11) * 0x1p-53;
-                g = p->sn * sqrt(-2 * log(1 - u1)) * cos(2 * M_PI * u2);
-            }
-            const double o = rint(v + A + (B - A) * f + g);
-            c->ct[q] = (uint8_t)(o < 1 ? 1 : o > 255 ? 255 : o);
+            const float tx = (x + 0.5f) * ix - 0.5f, rho = r0 + u2 * tx, ta = c->za == 2 ? tx : tzy;
+            const float v = v16 ? v16[x] * (1.f / 256) : ct[x];
+            float f = (v - air) * ipa;
+            f = f < 0 ? 0 : f > 1 ? 1 : f;
+            const float A = dr0 * rho + dz0 * ta, B = dr1 * rho + dz1 * ta;
+            const uint32_t k = hash32((uint32_t)(q0 + x) ^ h0), k2 = hash32(k ^ h1);   /* the second uniform chained from the first */
+            const float a = ((k >> 8) + 0.5f) * 0x1p-24f, b = (k2 >> 8) * 0x1p-24f;
+            const float g = sn * sqrtf(-2 * ln01(a)) * cos2pi(b);
+            float o = v + A + (B - A) * f + g;
+            o = o < 1 ? 1 : o > 255 ? 255 : o;
+            ct[x] = ct[x] ? (uint8_t)(o + 0.5f) : 0;
         }
+    }
 }
 static void aug_apply(const sample *s, const augp *p, uint8_t *ct, const int n[3], int za)
 {
@@ -1844,6 +1875,26 @@ static int test_augment(void)
     const double sd = sqrt(q / k - m * m);
     printf("  noise 2: mean %.3f sd %.3f\n", m, sd);
     CHECK(fabs(m - 100) < 0.05 && fabs(sd - sqrt(4 + 1 / 12.0)) < 0.05);
+    /* the noise's law: Gaussian before the rounding (sd 8: kurtosis 3, the tail beyond 16.5 as the normal's), and aug_plane's
+       ln and cos against libm */
+    p = (augp){.sn = 8, .h = 12};
+    for (int v = 0; v < N * N * N; v++) ct[v] = 100;
+    aug_apply(&s, &p, ct, n, 0);
+    double m2 = 0, m4 = 0, out = 0;
+    for (int v = 0; v < N * N * N; v++) {
+        const double d = ct[v] - 100.0;
+        m2 += d * d, m4 += d * d * d * d, out += fabs(d) > 16.5;
+    }
+    m2 /= N * N * N, m4 /= N * N * N, out /= N * N * N;
+    printf("  noise 8: sd %.3f kurtosis %.3f beyond 16.5 %.2f %%\n", sqrt(m2), m4 / (m2 * m2), 100 * out);
+    CHECK(fabs(sqrt(m2) - 8) < 0.05 && fabs(m4 / (m2 * m2) - 3) < 0.05 && fabs(out - erfc(16.5 / (sqrt(64 + 1 / 12.0) * M_SQRT2))) < 0.003);
+    double el = 0, ec = 0;
+    for (int i = 1; i <= 100000; i++) {
+        const float u = i / 100000.f, w = (i - 1) / 100000.f;
+        el = fmax(el, fabs(ln01(u) - log(u)) / fmax(1, fabs(log(u)))), ec = fmax(ec, fabs(cos2pi(w) - cos(2 * M_PI * w)));
+    }
+    printf("  ln01 error %.2g, cos2pi error %.2g\n", el, ec);
+    CHECK(el < 1e-5 && ec < 1e-5);
     /* blur alone on a step along x (40 | 140) next to a mask half-space (z < 8): the 10-90 % width / 2.563 is the sigma, the mask does not
        darken its neighbours */
     p = (augp){.sb = 1.5};
