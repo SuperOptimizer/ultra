@@ -228,6 +228,13 @@ static void spread3(const float *tap3, size_t V3, const int32_t *cell, int n, do
     sp[0] += sd, sp[1] += sqrt(rms), sp[2] += 1;
 }
 static int run(ssl_train *, ssld_sample *, int P, uint64_t step, int k0, ssl_stats *);
+/* the losses' means since the last monitor read (ssl_mon.tsv, the stream's mon.loss.*): a step's DINO; iBOT and MGM over the steps that had them */
+static void mon_means(ssl_train *t, const ssl_stats *st)
+{
+    t->md += st->dino, t->mn++;
+    if (st->ibot_rows) t->mi += st->ibot, t->mni++;
+    if (st->mgm_vox > 0) t->mm += st->mgm, t->mnm++;
+}
 int ssl_train_step(ssl_train *t, uint64_t step, int k0, ssl_stats *st)
 {
     const int P = t->c.places;
@@ -250,9 +257,7 @@ int ssl_train_step(ssl_train *t, uint64_t step, int k0, ssl_stats *st)
     st->wait = now() - w0;
     t->lstep = step;
     const int r = run(t, sm, P, step, k0, st);
-    t->md += st->dino, t->mn++;
-    if (st->ibot_rows) t->mi += st->ibot, t->mni++;
-    if (st->mgm_vox > 0) t->mm += st->mgm, t->mnm++;
+    mon_means(t, st);
     for (int p = 0; p < P; p++) ssld_free(&sm[p]);
     free(sm);
     return r;
@@ -970,6 +975,7 @@ static int test_sslmon(void)
         ssl_stats st = {};
         gnet_grad_accum(t->g, GA_BEGIN);
         r = run(t, sm, 2, (uint64_t)s, 0, &st);
+        mon_means(t, &st);   /* what ssl_train_step adds after run */
         gnet_grad_accum(t->g, GA_END);
         ssl_train_snap(t);
         gnet_apply(t->g);
