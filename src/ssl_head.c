@@ -31,7 +31,7 @@ ssl_cfg ssl_defaults(void)
 {
     return (ssl_cfg){.cg = 192, .cd = 128, .hid = 2048, .emb = 256, .kg = 4096, .kd = 8192, .max_slot = 64, .max_tok = 64, .max_row = 16384,
                      .queue = 256, .sk_iters = 3, .dq = 16384, .dq_from = 5000, .tt_steps = 37500, .ts = 0.1f, .tt0 = 0.04f, .tt1 = 0.07f, .centre = 0.9f, .ema = 0.994f,
-                     .w_koleo = 0.1f, .opt = 0, .lr = 1e-3f, .balance = 1};
+                     .w_koleo = 0.1f, .opt = 0, .lr = 1e-3f, .balance = 1, .rel = 1};
 }
 
 /* ---- initialisation: upstream's head (truncated normal, standard deviation 0.02, cut at 2 sigma; biases 0); prototypes: normal
@@ -91,7 +91,7 @@ ssl *ssl_open(const ssl_cfg *c, int gpu, uint64_t seed)
             const size_t n = ssl_hsize(c, h);
             const opt_seg seg = {0, 0, 0, 0, n};
             s->o[h] = opt_open(c->opt, &seg, 1, n, seed + (uint64_t)h);
-            opt_lr(s->o[h], c->lr);
+            opt_lr(s->o[h], c->rel ? 1.0 : c->lr);   /* rel: the direction only, ssl_apply sizes the step */
         }
         s->xt = calloc((size_t)c->max_row * c->cd, 8);
         s->q = calloc((size_t)c->max_row * c->kd, 8);
@@ -106,7 +106,7 @@ void ssl_close(ssl *s)
     opt_close(s->o[0]); opt_close(s->o[1]);
     free(s->p); free(s->t); free(s->g); free(s->ema); free(s->lt); free(s->tq); free(s->slot_ok); free(s->cen); free(s->csum);
     free(s->queue); free(s->pend); free(s->hg); free(s->hd); free(s->hgt); free(s->hdt); free(s->xt); free(s->q); free(s->dqz); free(s->dpend);
-    free(s->tokg); free(s->tokd);
+    free(s->tokg); free(s->tokd); free(s->pb);
     free(s);
 }
 size_t ssl_bytes(const ssl_cfg *c) { return sslg_bytes(c); }
@@ -705,6 +705,7 @@ void ssl_head_rows(ssl *s, float *lg, int K, const uint8_t *set, const uint8_t *
    frozen where its own targets cannot recover (a run's first reads uniform-looking) is not held for ever. A held head: its
    optimiser step and its teacher EMA are skipped, so the student does not learn the marginal of uniform targets and the teacher
    does not follow it; the backbone (its gradients came back from the calls as usual) and the other head go on */
+void ssl_rel(ssl *s, double r) { s->rel = fp_isfinite(r) && r > 0 ? r : 0; }
 int ssl_hold(const ssl *s, int head) { return s->armed[head] && (head ? s->un_d : s->un_g) >= SSL_UN_READS && !s->probe[head]; }
 int ssl_apply(ssl *s)
 {
@@ -716,13 +717,30 @@ int ssl_apply(ssl *s)
         if (!fp_all_finite(s->g, s->np)) return 0;
         const float m = s->c.ema;
         for (int h = 0; h < 2; h++) {
-            if (hold[h]) continue;
+            if (hold[h] || (s->c.rel && !(s->rel > 0))) continue;
             const size_t o = h ? ssl_hsize(&s->c, 0) : 0, n = ssl_hsize(&s->c, h);
+            if (s->c.rel) {
+                if (!s->pb) s->pb = malloc(s->np * 4);
+                memcpy(s->pb + o, s->p + o, n * 4);
+            }
             opt_step(s->o[h], s->p + o, s->g + o, s->ema + o);
+            if (s->c.rel) {   /* each tensor's step to r x the RMS of its reference */
+                size_t L[SSL_NT + 1];
+                ssl_lay(&s->c, h, L);
+                for (int k = 0; k < SSL_NT; k++) {
+                    const int rk = ssl_relref(k);
+                    double ssr = 0, ssd = 0;
+                    for (size_t i = L[rk]; i < L[rk + 1]; i++) ssr += (double)s->pb[i] * s->pb[i];
+                    for (size_t i = L[k]; i < L[k + 1]; i++) { const double d = (double)s->p[i] - s->pb[i]; ssd += d * d; }
+                    const double f = ssl_relf(s->rel, ssr, L[rk + 1] - L[rk], ssd, L[k + 1] - L[k]);
+                    for (size_t i = L[k]; i < L[k + 1]; i++) s->p[i] = (float)((double)s->pb[i] + f * ((double)s->p[i] - s->pb[i]));
+                }
+            }
             for (size_t i = o; i < o + n; i++) s->t[i] = m * s->t[i] + (1.f - m) * s->p[i];
         }
     }
     for (int h = 0; h < 2; h++) s->held[h] += hold[h];
+    s->rel = 0;   /* r is per step */
     ssl_post(s);
     return 1;
 }
@@ -875,6 +893,7 @@ void ssl_load(ssl *s, const ckpt *c)
         const char *b = get(c, "ssl_opt", no);
         opt_restore(s->o[0], b, n0);
         opt_restore(s->o[1], b + n0, no - n0);
+        for (int h = 0; h < 2; h++) opt_lr(s->o[h], s->c.rel ? 1.0 : s->c.lr);   /* the step rule is this configuration's, not the checkpoint's */
     }
     const double *w = get(c, "ssl_state", ns);
     if (w[0] != s->c.kg || w[1] != s->c.emb || w[2] != s->c.queue) { fprintf(stderr, "ssl_load: the checkpoint's heads have another shape\n"); exit(1); }

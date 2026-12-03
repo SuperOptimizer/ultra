@@ -4,6 +4,7 @@
    the balancer, the monitors). Plain C that is also C++. */
 #include "ssl_head.h"
 #include "opt.h"
+#include <math.h>
 
 enum { SSL_W1, SSL_B1, SSL_W2, SSL_B2, SSL_W3, SSL_B3, SSL_V, SSL_NT };
 static inline int ssl_cin(const ssl_cfg *c, int h) { return h ? c->cd : c->cg; }
@@ -36,6 +37,8 @@ struct ssl {
     float *p, *t, *g, *ema;      /* host: masters, teacher, the step's gradient sum, the optimiser's 0.999 EMA (kept, unused) */
     opt *o[2];                   /* the host optimisers (CPU reference), one per head: a held head skips its step (ssl_apply) */
     long held[2];                /* steps a head was held since the last ssl_monitor */
+    double rel;                  /* ssl_rel's r for the next ssl_apply (0: none given) */
+    float *pb;                   /* rel: the host masters before the optimiser's step (CPU reference) */
     int armed[2];                /* the guard of a head is armed by its first student call (the SD terms are on: never in the MGM warm start) */
     int hreads[2], probe[2];     /* consecutive reads a head was held; 1: the next read is the release probe (the head steps) */
     struct sslg *d;              /* the device side (gpu >= 0) */
@@ -98,7 +101,14 @@ void   sslg_teacher_end(ssl *s);
 double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const int n5[3], const ssl_tok *tok, int nt, float *gtap5);
 double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const int32_t *cell, const int32_t *row, int n, float *gtap3);
 double sslg_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale);
-int    sslg_apply(ssl *s, const int hold[2]);   /* hold[h]: skip head h's optimiser step and teacher EMA */
+int    sslg_apply(ssl *s, const int hold[2]);
+/* rel: the factor that makes a tensor's step RMS r x its reference's RMS: ssr / nr the reference's sum of squares and size, ssd / nd
+   the step's (both paths) */
+static inline double ssl_relf(double r, double ssr, size_t nr, double ssd, size_t nd)
+{
+    return ssd > 0 && ssr > 0 ? r * sqrt(ssr / (double)nr) / sqrt(ssd / (double)nd) : 0;
+}
+static inline int ssl_relref(int k) { return k == SSL_B1 || k == SSL_B2 || k == SSL_B3 ? k - 1 : k; }   /* a bias by its layer's matrix */   /* hold[h]: skip head h's optimiser step and teacher EMA */
 double sslg_rows_ce(ssl *s, int slot, const float *lg, int nr, const uint8_t *set, const uint8_t *wt, size_t V, float *g, float *scale);
 void   sslg_down(ssl *s);        /* device masters, teacher, gradient -> s->p, s->t, s->g */
 void   sslg_up(ssl *s);

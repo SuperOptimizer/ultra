@@ -27,6 +27,7 @@ static ssl_cfg small(void)
     ssl_cfg c = ssl_defaults();
     c.cg = 32; c.cd = 16; c.hid = 48; c.emb = 16; c.kg = 32; c.kd = 48;
     c.max_slot = 8; c.max_tok = 8; c.max_row = 64; c.queue = 8; c.balance = 0; c.dq = 0;
+    c.rel = 0;   /* the optimiser at lr: these tests check the losses, not the step rule (sslrel) */
     return c;
 }
 /* one synthetic step's inputs: a level-5 grid 2 x 2 x 4 with two masked cells, a level-3 grid 8 x 8 x 16, student and teacher taps,
@@ -570,8 +571,9 @@ static void lbb_bwd(lbb *b, int h, const float *r, int n, const float *gtap)
         for (int c = 0; c < C; c++)
             for (int k = 0; k < RD; k++) b->g[h][c * RD + k] += gtap[i * C + c] * r[i * RD + k];
 }
-static void lbb_step(lbb *b, float lr, float ema)
+static double lbb_step(lbb *b, float lr, float ema)   /* returns its relative update ||dB|| / ||B|| */
 {
+    double dd = 0, bb = 0;
     b->t++;
     const double c1 = 1 / (1 - pow(0.9, b->t)), c2 = 1 / (1 - pow(0.99, b->t));
     for (int h = 0; h < 2; h++)
@@ -579,10 +581,13 @@ static void lbb_step(lbb *b, float lr, float ema)
             const float g = b->g[h][i];
             b->m[h][i] = 0.9f * b->m[h][i] + 0.1f * g;
             b->v[h][i] = 0.99f * b->v[h][i] + 0.01f * g * g;
-            b->B[h][i] -= lr * (float)((double)b->m[h][i] * c1 / (sqrt((double)b->v[h][i] * c2) + 1e-8));
+            const float du = lr * (float)((double)b->m[h][i] * c1 / (sqrt((double)b->v[h][i] * c2) + 1e-8));
+            b->B[h][i] -= du;
+            dd += (double)du * du; bb += (double)b->B[h][i] * b->B[h][i];
             b->T[h][i] = ema * b->T[h][i] + (1.f - ema) * b->B[h][i];
             b->g[h][i] = 0;
         }
+    return bb > 0 ? sqrt(dd / bb) : 0;
 }
 /* a place's inputs: r5 [2 views][RD], r3 [2 views][NC][RD] (content | the view's nuisance) */
 static void place(float *r5, float *r3)
@@ -621,6 +626,7 @@ static void converge(ssl *s, const lbb *b, int h, const float *e5, const float *
 /* gpu < 0: the CPU reference. healthy 0: no centring, no Sinkhorn, no KoLeo. Returns the monitors' trip bits of the last read.
    synth_tconst: the teacher sees one constant input (a collapsed teacher: its targets carry nothing); synth_un: the per-read
    targets' entropy and student loss over log K, into synth_un[read][4] (global target, global loss, dense target, dense loss) */
+static int synth_rel;   /* the heads' derived step (ssl_cfg.rel) with r = the linear backbone's relative update of the step before */
 static int synth_tconst, synth_tc_from, synth_tc_until = 1 << 30;   /* the teacher sees the constant in steps [from, until) only */
 static int synth_sd_from;   /* no student call before this step (an MGM-only warm start: the SD terms off) */
 static double (*synth_un)[4];
@@ -630,6 +636,7 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
     ssl_cfg c = ssl_defaults();
     c.cg = 32; c.cd = 16; c.hid = 64; c.emb = 32; c.kg = 64; c.kd = 64;
     c.max_slot = 2 * PB; c.max_tok = 8; c.max_row = 2 * PB * NC; c.queue = 64; c.tt_steps = steps / 2;
+    c.rel = synth_rel;   /* rel: the heads' step from the backbone's relative update of the step before */
     c.dq = 4 * c.max_row; c.dq_from = 100;   /* the dense Sinkhorn queue: four steps' rows, from step 100 */
     if (!healthy) { c.centre = -1; c.sk_iters = 0; c.w_koleo = 0; c.dq = 0; }
     ssl *s = ssl_open(&c, gpu, 17);
@@ -651,6 +658,7 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
     res[0] = sa - so;
     converge(s, &b, 1, e5, e3, &sa, &so);
     res[1] = sa - so;
+    double rbb = 0;   /* the backbone's relative update of the step before */
     for (int t = 0; t < steps; t++) {
         for (int p = 0; p < PB; p++) place(r5 + p * 2 * RD, r3 + p * 2 * NC * RD);
         ssl_begin(s, (uint64_t)t, 2 * PB, 2 * PB);
@@ -681,8 +689,9 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
             if (gpu >= 0) gpu_down(g3, dg3, NC * c.cd * 4);
             lbb_bwd(&b, 1, r3 + a * NC * RD, NC, g3);
         }
+        if (synth_rel) ssl_rel(s, rbb);
         if (!ssl_apply(s)) { printf("  step %d: non-finite head gradient\n", t); break; }
-        lbb_step(&b, 1e-3f, c.ema);
+        rbb = lbb_step(&b, 1e-3f, c.ema);
         if ((t + 1) % 100 == 0) {
             ssl_monitor(s, &m);
             trip = m.trip;
@@ -804,6 +813,90 @@ static int hold_check(int gpu)
 static int test_sslhold(void) { return hold_check(-1); }
 ULTRA_TEST(sslhold);
 
+/* ---- the heads' derived step (ssl_cfg.rel, ssl_rel): one step from the same state and gradient. Each matrix and the prototypes move by
+   exactly r x their RMS, each bias by r x its layer matrix's RMS, in the optimiser's direction (the same per tensor as the plain step's
+   up to a positive factor); no r: nothing moves; the step does not depend on lr nor on a checkpoint's optimiser. Then a synthetic run
+   with r = its backbone's relative update trains as the healthy one does ---- */
+static void rel_step(ssl *s, scene *q, double r)
+{
+    step_host(s, q, 0, 4, 3);
+    ssl_student_dense(s, q->tap3, V3, q->cell, q->row, NR, q->g3);
+    if (r > 0) ssl_rel(s, r);
+    ssl_apply(s);
+}
+static int rel_check(ssl *a, ssl *b, ssl *z, scene *q, const char *who)
+{
+    int bad = 0;
+    const size_t np = ssl_np(a);
+    float *p0 = malloc(np * 4), *pa, *pb;
+    memcpy(p0, ssl_params(a), np * 4);
+    const double r = 3e-4;
+    rel_step(a, q, r);   /* rel, lr 1e-3 */
+    rel_step(b, q, 0);   /* the plain optimiser at lr: the direction */
+    rel_step(z, q, 0);   /* rel without r: nothing moves */
+    pa = ssl_params(a); pb = ssl_params(b);
+    const float *pz = ssl_params(z);
+    double worst = 0, cosmin = 1;
+    for (int h = 0; h < 2; h++) {
+        size_t L[SSL_NT + 1];
+        ssl_lay(&a->c, h, L);
+        for (int k = 0; k < SSL_NT; k++) {
+            const int rk = k == SSL_B1 || k == SSL_B2 || k == SSL_B3 ? k - 1 : k;
+            double ssr = 0, ssd = 0, dot = 0, nb = 0;
+            for (size_t i = L[rk]; i < L[rk + 1]; i++) ssr += (double)p0[i] * p0[i];
+            for (size_t i = L[k]; i < L[k + 1]; i++) {
+                const double da = (double)pa[i] - p0[i], db = (double)pb[i] - p0[i];
+                ssd += da * da; dot += da * db; nb += db * db;
+            }
+            const double want = r * sqrt(ssr / (double)(L[rk + 1] - L[rk])), got = sqrt(ssd / (double)(L[k + 1] - L[k]));
+            worst = fmax(worst, fabs(got - want) / want);
+            if (nb > 0) cosmin = fmin(cosmin, dot / sqrt(ssd * nb));
+        }
+    }
+    const int still = !memcmp(pz, p0, np * 4);
+    printf("  %s: r %.1e: worst |step RMS / (r x reference RMS) - 1| %.1e over the 14 head tensors; cosine with the plain step's direction >= %.6f; "
+           "without r the heads %s\n", who, r, worst, cosmin, still ? "stay" : "MOVE");
+    CHECK(fp_lt(worst, 1e-3) && cosmin > 0.999 && still, "%s: the derived step is off", who);
+    free(p0);
+    return bad;
+}
+static int test_sslrel(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();
+    ssl_cfg cr = c;
+    cr.rel = 1;
+    ssl *a = ssl_open(&cr, -1, 1), *b = ssl_open(&c, -1, 1), *z = ssl_open(&cr, -1, 1);
+    scene q = scene_new(&c, 3, 1.0);
+    bad += rel_check(a, b, z, &q, "CPU");
+    /* lr and a checkpoint's optimiser do not enter: a rel head with lr 1 (and loaded from a checkpoint saved at lr 1e-3) steps the same */
+    ssl_cfg cr2 = cr;
+    cr2.lr = 1.f;
+    ssl *a2 = ssl_open(&cr2, -1, 1), *src = ssl_open(&c, -1, 1);
+    ckpt *ck = ckpt_new();
+    ssl_save(src, ck);
+    ssl_load(a2, ck);
+    ckpt_free(ck);
+    ssl *a1 = ssl_open(&cr, -1, 1);
+    rel_step(a1, &q, 3e-4); rel_step(a2, &q, 3e-4);
+    double dmax = 0;
+    for (size_t i = 0; i < ssl_np(a1); i++) dmax = fmax(dmax, fabs((double)ssl_params(a1)[i] - ssl_params(a2)[i]));
+    printf("  lr 1e-3 against lr 1 loaded from a checkpoint saved at lr 1e-3: masters differ by %.1e\n", dmax);
+    CHECK(fp_lt(dmax, 1e-7), "the derived step depends on lr or on the checkpoint");
+    ssl_close(a); ssl_close(b); ssl_close(z); ssl_close(a1); ssl_close(a2); ssl_close(src);
+    scene_free(&q);
+    /* a synthetic run with r from its own backbone */
+    double res[6];
+    synth_rel = 1;
+    const int trip = synth_run(-1, 1, 600, 1, res);
+    synth_rel = 0;
+    printf("  synthetic run, heads stepped by r = the backbone's relative update: margin global %.3f -> %.3f, dense %.3f -> %.3f; cos same place %.3f / %.3f; trip %d\n",
+           res[0], res[2], res[1], res[3], res[4], res[5], trip);
+    CHECK(res[2] > res[0] + 0.1 && res[3] > res[1] + 0.1 && !(trip & 7), "the derived step does not train the synthetic run");
+    return bad;
+}
+ULTRA_TEST(sslrel);
+
 static int test_sslrun(void)
 {
     int bad = 0;
@@ -848,6 +941,7 @@ static void xscan_run(int gpu, int pairs, int steps, double res[8])
     ssl_cfg c = ssl_defaults();
     c.cg = 32; c.cd = 16; c.hid = 64; c.emb = 32; c.kg = 64; c.kd = 64;
     c.max_slot = 4 * PB; c.max_tok = 8; c.max_row = 4 * PB * NC; c.queue = 64; c.tt_steps = steps / 2;
+    c.rel = 0;
     c.dq = 4 * c.max_row; c.dq_from = 100;
     ssl *s = ssl_open(&c, gpu, 17);
     lbb b;
@@ -1109,6 +1203,58 @@ static int test_gsslrun(void)
     return bad;
 }
 ULTRA_TEST(gsslrun);
+static int test_gsslrel(void)
+{
+    GPU_TEST_DEV(dev);
+    int bad = 0;
+    ssl_cfg c = small(), cr = c;
+    cr.rel = 1;
+    ssl *a = ssl_open(&cr, dev, 1), *b = ssl_open(&c, dev, 1), *z = ssl_open(&cr, dev, 1);
+    scene q = scene_new(&c, 3, 1.0);
+    float *d5 = dput(q.tap5, V5 * c.cg * 4), *d3 = dput(q.tap3, V3 * c.cd * 4), *dt5 = dput(q.ttap5, V5 * c.cg * 4), *dt3 = dput(q.ttap3, V3 * c.cd * 4);
+    float *dg5 = dnew(V5 * c.cg * 4), *dg3 = dnew(V3 * c.cd * 4);
+    uint8_t *dmk = dput(q.mk5, V5);
+    /* rel_check's step on device buffers */
+    const size_t np = ssl_np(a);
+    float *p0 = malloc(np * 4);
+    memcpy(p0, ssl_params(a), np * 4);
+    const double r = 3e-4;
+    ssl *sv[3] = {a, b, z};
+    for (int k = 0; k < 3; k++) {
+        ssl_begin(sv[k], 1000, 4, 3);
+        ssl_teacher_global(sv[k], dt5, dmk, q.n5, q.box, 2, 0);
+        ssl_teacher_dense(sv[k], dt3, q.tcell, NR, 0);
+        ssl_teacher_end(sv[k]);
+        ssl_student_global(sv[k], d5, dmk, q.n5, q.tok, NTOK, dg5);
+        ssl_student_dense(sv[k], d3, V3, q.cell, q.row, NR, dg3);
+        if (!k) ssl_rel(sv[k], r);
+        ssl_apply(sv[k]);
+    }
+    const float *pa = ssl_params(a), *pb = ssl_params(b), *pz = ssl_params(z);
+    double worst = 0, cosmin = 1;
+    for (int h = 0; h < 2; h++) {
+        size_t L[SSL_NT + 1];
+        ssl_lay(&c, h, L);
+        for (int k = 0; k < SSL_NT; k++) {
+            const int rk = k == SSL_B1 || k == SSL_B2 || k == SSL_B3 ? k - 1 : k;
+            double ssr = 0, ssd = 0, dot = 0, nb = 0;
+            for (size_t i = L[rk]; i < L[rk + 1]; i++) ssr += (double)p0[i] * p0[i];
+            for (size_t i = L[k]; i < L[k + 1]; i++) { const double da = (double)pa[i] - p0[i], db = (double)pb[i] - p0[i]; ssd += da * da; dot += da * db; nb += db * db; }
+            const double want = r * sqrt(ssr / (double)(L[rk + 1] - L[rk])), got = sqrt(ssd / (double)(L[k + 1] - L[k]));
+            worst = fmax(worst, fabs(got - want) / want);
+            if (nb > 0) cosmin = fmin(cosmin, dot / sqrt(ssd * nb));
+        }
+    }
+    const int still = !memcmp(pz, p0, np * 4);
+    printf("  device: r %.1e: worst |step RMS / (r x reference RMS) - 1| %.1e; cosine with the plain step >= %.6f; without r the heads %s\n", r, worst, cosmin, still ? "stay" : "MOVE");
+    CHECK(fp_lt(worst, 1e-3) && cosmin > 0.999 && still, "device: the derived step is off");
+    free(p0);
+    GPU_CK(cudaFree(d5)); GPU_CK(cudaFree(d3)); GPU_CK(cudaFree(dt5)); GPU_CK(cudaFree(dt3)); GPU_CK(cudaFree(dg5)); GPU_CK(cudaFree(dg3)); GPU_CK(cudaFree(dmk));
+    scene_free(&q);
+    ssl_close(a); ssl_close(b); ssl_close(z);
+    return bad;
+}
+ULTRA_TEST(gsslrel);
 static int test_gsslhold(void) { GPU_TEST_DEV(dev); return hold_check(dev); }
 ULTRA_TEST(gsslhold);
 static int test_gsslxscan(void) { GPU_TEST_DEV(dev); return xscan_check(dev); }
@@ -1262,6 +1408,7 @@ static int test_gsslfull(void)
     GPU_CK(cudaMemGetInfo(&fr, &tot));
     ssl_cfg c = ssl_defaults();
     c.dq_from = 0;   /* the dense queue (16,384 rows) is full after the first step and joins Sinkhorn in every timed step */
+    c.rel = 0;
     enum { S5 = 8, S3 = 32, N = 16384 };
     const size_t v5 = S5 * S5 * S5, v3 = S3 * S3 * S3, V = (size_t)256 * 256 * 256, need = ssl_bytes(&c) + (v5 * c.cg + v3 * c.cd) * 16 + V * (SSL_BINS * 4 + 2);
     if (fr < need + ((size_t)256 << 20)) { printf("  skip: %zu MiB free on GPU %d, the test needs %zu\n", fr >> 20, dev, (need >> 20) + 256); return ULTRA_SKIP; }

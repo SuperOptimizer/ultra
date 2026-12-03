@@ -207,6 +207,17 @@ __global__ void __launch_bounds__(256) ssl_sumsq_k(const float *__restrict__ x, 
     for (size_t i = (size_t)blockIdx.x * 4096 + threadIdx.x, e = ((size_t)blockIdx.x + 1) * 4096; i < e && i < n; i += 256) s += x[i] * x[i];
     bsum(s, out);
 }
+__global__ void __launch_bounds__(256) ssl_dsq_k(const float *__restrict__ x, const float *__restrict__ y, size_t n, double *out)
+{
+    float s = 0.f;
+    for (size_t i = (size_t)blockIdx.x * 4096 + threadIdx.x, e = ((size_t)blockIdx.x + 1) * 4096; i < e && i < n; i += 256) { const float d = x[i] - y[i]; s += d * d; }
+    bsum(s, out);
+}
+__global__ void ssl_rescale_k(float *__restrict__ p, const float *__restrict__ pb, size_t n, float f)
+{
+    const size_t t = TID;
+    if (t < n) p[t] = pb[t] + f * (p[t] - pb[t]);
+}
 __global__ void ssl_scal_k(float *__restrict__ x, size_t n, float f)
 {
     const size_t t = TID;
@@ -478,7 +489,8 @@ struct sslg {
     size_t np, bytes;
     char *base;
     gopt *go[2];                     /* one optimiser per head (the guard holds one head at a time) */
-    float *P, *T, *G, *EM;
+    float *P, *T, *G, *EM, *PB;      /* PB: rel, the masters before the optimiser's step */
+    double *RS;                      /* rel: per tensor the reference's and the step's sums of squares */
     float *X, *A1, *H1, *A2, *H2, *Y, *Z, *R, *Wn, *vn, *L, *LT, *D1, *D2, *DY, *DZ, *DZX, *DX, *WT, *SC, *Q, *XT, *U, *VV;
     float *DQ, *DQP;                 /* the dense queue's ring [dq][emb]; this step's teacher rows [NQ][emb] (pushed by ssl_apply) */
     float *TL;                       /* the last dense call's per-token iBOT [NR] (ssl_tok_losses) */
@@ -506,6 +518,7 @@ static size_t plan(sslg *d, char *base)
     size_t at = 0;
 #define TAKE(p, T, cnt) ((p) = (T *)(base ? base + at : nullptr), at += al((size_t)(cnt) * sizeof(T)))
     TAKE(d->P, float, d->np); TAKE(d->T, float, d->np); TAKE(d->G, float, d->np); TAKE(d->EM, float, d->np);
+    TAKE(d->PB, float, c->rel ? d->np : 0); TAKE(d->RS, double, 4 * SSL_NT);
     TAKE(d->X, float, NR * CM);
     TAKE(d->A1, float, NR * H); TAKE(d->H1, float, NR * H); TAKE(d->A2, float, NR * H); TAKE(d->H2, float, NR * H);
     TAKE(d->Y, float, NR * E); TAKE(d->Z, float, NR * E); TAKE(d->R, float, NR);
@@ -556,7 +569,7 @@ ULTRA_C struct sslg *sslg_open(ssl *s)
         const size_t n = ssl_hsize(&s->c, h);
         const opt_seg seg = {0, 0, 0, 0, n};
         d->go[h] = gopt_open(s->c.opt, &seg, 1, n);
-        gopt_lr(d->go[h], s->c.lr);
+        gopt_lr(d->go[h], s->c.rel ? 1.0 : s->c.lr);   /* rel: the direction only */
     }
     const int nrg = p16(s->c.max_tok > s->c.max_slot ? s->c.max_tok : s->c.max_slot);
     d->hf = (float *)malloc(((size_t)nrg * d->c.kg + (size_t)d->NR * d->c.emb + (size_t)d->NR * d->CM) * 4);
@@ -595,6 +608,7 @@ ULTRA_C void sslg_restore(ssl *s, const void *buf, size_t n)
     const size_t n0 = gopt_state(s->d->go[0], nullptr);
     gopt_restore(s->d->go[0], buf, n0);
     gopt_restore(s->d->go[1], (const char *)buf + n0, n - n0);
+    for (int h = 0; h < 2; h++) gopt_lr(s->d->go[h], s->c.rel ? 1.0 : s->c.lr);   /* the step rule is this configuration's */
 }
 ULTRA_C void sslg_usage(ssl *s)
 {
@@ -826,9 +840,28 @@ ULTRA_C int sslg_apply(ssl *s, const int hold[2])
     gpu_down(&ss, d->sc, 8);
     if (!fp_isfinite(ss)) return 0;
     for (int h = 0; h < 2; h++) {
-        if (hold[h]) continue;
+        if (hold[h] || (s->c.rel && !(s->rel > 0))) continue;
         const size_t o = h ? ssl_hsize(&s->c, 0) : 0, n = ssl_hsize(&s->c, h);
+        if (s->c.rel) GPU_CK(cudaMemcpyAsync(d->PB + o, d->P + o, n * 4, cudaMemcpyDeviceToDevice, 0));
         if (!gopt_step(d->go[h], d->P + o, d->G + o, d->EM + o)) return 0;
+        if (s->c.rel) {   /* each tensor's step to r x the RMS of its reference (ssl_head.c's rule) */
+            size_t L[SSL_NT + 1];
+            double rs[2 * SSL_NT];
+            ssl_lay(&s->c, h, L);
+            GPU_CK(cudaMemsetAsync(d->RS, 0, 2 * SSL_NT * 8, 0));
+            for (int k = 0; k < SSL_NT; k++) {
+                const size_t nk = L[k + 1] - L[k];
+                ssl_sumsq_k<<<(unsigned)((nk + 4095) / 4096), 256>>>(d->PB + L[k], nk, d->RS + 2 * k);
+                ssl_dsq_k<<<(unsigned)((nk + 4095) / 4096), 256>>>(d->P + L[k], d->PB + L[k], nk, d->RS + 2 * k + 1);
+            }
+            gpu_down(rs, d->RS, 2 * SSL_NT * 8);
+            for (int k = 0; k < SSL_NT; k++) {
+                const int rk = ssl_relref(k);
+                const size_t nk = L[k + 1] - L[k];
+                const double f = ssl_relf(s->rel, rs[2 * rk], L[rk + 1] - L[rk], rs[2 * k + 1], nk);
+                ssl_rescale_k<<<nblk(nk), 256>>>(d->P + L[k], d->PB + L[k], nk, (float)f);
+            }
+        }
         ssl_ema_k<<<nblk(n), 256>>>(d->T + o, d->P + o, n, s->c.ema);
     }
     return 1;

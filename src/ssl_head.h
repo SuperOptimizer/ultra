@@ -79,6 +79,8 @@ typedef struct {
     int opt;               /* the heads' optimiser kind (opt.h): 0 */
     float lr;              /* its step size (kind 0) or first step (kind 2): 1e-3, opt.h's default */
     int balance;           /* 1; 0: every scale is 1 (the gradient tests) */
+    int rel;               /* 1: the heads' step is derived from the backbone's (ssl_rel): each head tensor moves by r x its RMS (a bias
+                              by r x its layer matrix's RMS) along the optimiser's direction, lr unused; 0: the optimiser at lr (tests) */
 } ssl_cfg;
 ssl_cfg ssl_defaults(void);
 
@@ -152,6 +154,11 @@ void   ssl_head_geom(ssl *, struct sgeo *q, const float *tgt, const float *wt);
    gives those of the last call: sum[SSL_MAXID], cnt[SSL_MAXID] (host). The id plane must live until the call that reads it */
 void   ssl_mgm_ids(ssl *, const uint8_t *id);
 void   ssl_mgm_id_sums(ssl *, double *sum, double *cnt);
+/* the backbone's relative update of this step (||dW|| / ||W||, its optimiser's, e.g. the median over its matrices): the heads' next
+   ssl_apply moves each head tensor by r x RMS (rel = 1). Without a positive r for the step the heads do not step (nor their teacher).
+   Derived, no step-size constant: at lr 1e-3 the heads' Adam moved W1 .. W3 5.7 % a step against the backbone's 2e-4 and pulled the
+   dense head to the marginal (ssl-a-2's desk arms, 2026-12-02) */
+void   ssl_rel(ssl *, double r);
 int    ssl_hold(const ssl *, int head);                   /* 1: head 0 (global) / 1 (dense) is held by the uninformative guard */
 int    ssl_apply(ssl *);                                    /* 0: a non-finite head gradient, nothing changed */
 
