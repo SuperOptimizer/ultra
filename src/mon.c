@@ -382,6 +382,7 @@ const mon_metric mon_train[] = {
     {"mon", "mon.held_d", "steps", "the same for the dense head (trip bit 32)", MN_SD},
     {"mon", "mon.probe_g", "flag", "1 at the read that opens a release probe of the global head (the next interval is free; that read logs held_g 0)", MN_SD},
     {"mon", "mon.probe_d", "flag", "the same for the dense head", MN_SD},
+    {"mon", "mon.norel", "steps", "steps since the last row in which the heads' derived step (ssl_cfg rel) got no r from the trainer (ssl_rel): heads and their teacher did not step", MN_SD},
     {"mon", "mon.k_g", "count", "global prototypes K_g (ssl_mon k_g)", MN_SD},
     {"mon", "mon.k_d", "count", "dense prototypes K_d (ssl_mon k_d)", MN_SD},
     {"mon", "mon.n_g", "count", "samples (teacher global tokens) behind ent_g", MN_SD},
