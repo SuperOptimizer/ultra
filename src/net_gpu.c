@@ -373,13 +373,13 @@ void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, co
     const int dv = !P;   /* the device masters, gradient and optimiser (gnet_opt) */
     double t = now();
     setup(g, n, 1);
-    if (!dv) wpack(r, P, g->hw, g->hwb, g->hb);
-    g->wok = 0;
+    if (!dv) wpack(r, P, g->hw, g->hwb, g->hb), g->wok = 0;
     g->hs[NH_PACK] = 1e3 * (now() - t);
     g->ne = 0;
     tick(g, NG_UP);
     if (dv) {
-        dpack(g, g->dP, 1);
+        if (g->wok != 3) dpack(g, g->dP, 1);   /* the masters are packed once until they change (gnet_apply) or other weights are packed */
+        g->wok = 3;
         /* the residual scales' gradients are summed by atomics; a stopped forward leaves the convs after it without a gradient */
         if (full) GPU_CK(cudaMemsetAsync(g->dg + r->soff, 0, 8 * 4, 0));
         else GPU_CK(cudaMemsetAsync(g->dg, 0, r->np * 4, 0));

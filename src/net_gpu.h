@@ -33,7 +33,7 @@ enum { NG_ELEM, NG_FWD, NG_LOSS, NG_WPREP, NG_WMM, NG_BWD, NG_UP, NG_DOWN, NG_PA
 enum { NH_PACK, NH_WSB, NH_N };   /* host: standardise + pack the weights; the gradient through the standardisation (busy time, overlapped) */
 typedef struct gnet {
     ref *r;
-    int dev, n[3], train, wok;      /* layout of window n (train or inference); wok: the packed weights the device holds: 1 gnet_infer's, 2 the teacher's, 0 neither */
+    int dev, n[3], train, wok;      /* layout of window n (train or inference); wok: the packed weights the device holds: 1 gnet_infer's, 2 the teacher's, 3 the device masters' (gnet_fwd, with the backward-data ones), 0 none */
     size_t cap, used;               /* arena bytes; of them the current layout */
     uint8_t *hw, *hwb;              /* host packed weights (forward, backward-data), biases after hw */
     float *hb;

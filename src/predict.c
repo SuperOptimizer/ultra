@@ -8,6 +8,7 @@
 #include "fill.h"
 #include "zarr.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +32,18 @@ static int ptiles(int64_t n, int W, int64_t *w, int64_t *k0, int64_t *k1)
     return t;
 }
 
+/* a window read (zarr_read + zfill) on its own thread: the next window is read while the net runs on this one */
+typedef struct { zarr *z; int64_t o[3]; int W, rc; uint8_t *ct; double t; } wread;
+static void *wread_run(void *a)
+{
+    wread *r = a;
+    const double t = pnow();
+    const int64_t wv[3] = {r->W, r->W, r->W};
+    r->rc = zarr_read(r->z, r->o, wv, r->ct);
+    if (!r->rc) zfill(r->ct, (const int[3]){r->W, r->W, r->W});
+    r->t = pnow() - t;
+    return nullptr;
+}
 static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, double ipi, uint8_t *out)
 {
     int64_t w[3][512], k0[3][512], k1[3][512];
@@ -39,26 +52,45 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
         if ((n[a] + W - 2 * PMARGIN - 1) / (W - 2 * PMARGIN) > 512) { fprintf(stderr, "predict: box too large\n"); return -1; }
         nt[a] = ptiles(n[a], W, w[a], k0[a], k1[a]);
     }
-    const int wn[3] = {W, W, W};
+    const int wn[3] = {W, W, W}, NT = nt[0] * nt[1] * nt[2];
     const size_t V = (size_t)W * W * W;
-    uint8_t *ct = malloc(V), *prob = malloc(V * 3);
-    for (int i = 0; i < nt[0]; i++)
-        for (int j = 0; j < nt[1]; j++)
-            for (int k = 0; k < nt[2]; k++) {
-                const int64_t o[3] = {lo[0] + w[0][i], lo[1] + w[1][j], lo[2] + w[2][k]}, wv[3] = {W, W, W};
-                if (zarr_read(z, o, wv, ct)) { free(ct), free(prob); return -1; }
-                zfill(ct, wn);
-                net_infer(m, ct, wn, prob);
-                ink_prior_fix(prob, V, ipi);   /* p_ink on the training zone's ink prior (data.h) */
-                const uint8_t *pi = prob + 2 * V;
-                for (int64_t zz = k0[0][i]; zz < k1[0][i]; zz++)
-                    for (int64_t yy = k0[1][j]; yy < k1[1][j]; yy++) {
-                        const size_t src = ((size_t)(zz - w[0][i]) * W + (size_t)(yy - w[1][j])) * W + (size_t)(k0[2][k] - w[2][k]);
-                        memcpy(out + ((size_t)zz * n[1] + yy) * n[2] + k0[2][k], pi + src, (size_t)(k1[2][k] - k0[2][k]));
-                    }
-            }
-    free(ct), free(prob);
-    return 0;
+    uint8_t *ct[2] = {malloc(V), malloc(V)}, *prob = malloc(V * 3);
+    double tr = 0, ti = 0, tc = 0, tw = 0;   /* seconds reading (on the reader), in the net, keeping, waiting for a read */
+    wread rd[2] = {};
+    pthread_t th;
+    int bad = 0;
+    for (int t = 0; t <= NT && !bad; t++) {
+        /* window t is read (or being read) into ct[t & 1]; start window t + 1, run window t */
+        if (t < NT) {
+            const int i = t / (nt[1] * nt[2]), j = t / nt[2] % nt[1], k = t % nt[2];
+            rd[t & 1] = (wread){z, {lo[0] + w[0][i], lo[1] + w[1][j], lo[2] + w[2][k]}, W, 0, ct[t & 1], 0};
+            if (!t) wread_run(&rd[0]);
+            else if (pthread_create(&th, nullptr, wread_run, &rd[t & 1])) wread_run(&rd[t & 1]), th = 0;
+        }
+        if (t) {   /* window t - 1 */
+            const int u = t - 1, i = u / (nt[1] * nt[2]), j = u / nt[2] % nt[1], k = u % nt[2];
+            double c = pnow();
+            net_infer(m, ct[u & 1], wn, prob);
+            ti += pnow() - c, c = pnow();
+            ink_prior_fix(prob, V, ipi);   /* p_ink on the training zone's ink prior (data.h) */
+            const uint8_t *pi = prob + 2 * V;
+            for (int64_t zz = k0[0][i]; zz < k1[0][i]; zz++)
+                for (int64_t yy = k0[1][j]; yy < k1[1][j]; yy++) {
+                    const size_t src = ((size_t)(zz - w[0][i]) * W + (size_t)(yy - w[1][j])) * W + (size_t)(k0[2][k] - w[2][k]);
+                    memcpy(out + ((size_t)zz * n[1] + yy) * n[2] + k0[2][k], pi + src, (size_t)(k1[2][k] - k0[2][k]));
+                }
+            tc += pnow() - c;
+        }
+        if (t && t < NT) {
+            const double c = pnow();
+            if (th) pthread_join(th, nullptr);
+            tw += pnow() - c;
+        }
+        if (t < NT) tr += rd[t & 1].t, bad = rd[t & 1].rc != 0;
+    }
+    fprintf(stderr, "predict: %d windows of %d^3: read %.2f s (on the reader thread, the net waited %.2f s of it), net %.2f s, keep %.2f s\n", NT, W, tr, tw, ti, tc);
+    free(ct[0]), free(ct[1]), free(prob);
+    return bad ? -1 : 0;
 }
 
 static int cmd_predict(int argc, char **argv)
