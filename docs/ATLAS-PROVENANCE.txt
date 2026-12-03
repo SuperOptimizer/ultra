@@ -1,0 +1,12 @@
+ATLAS-15k recto surface patches, provenance (written 2026-12-02 by atlas-check)
+Source: https://huggingface.co/datasets/Qualzz20/ATLAS-15k  revision (git sha) ac4b982a1dc105a861e090ecb60cbff4578b5187, last modified 2026-11-27T16:11:05Z
+Files: data/train-00000..00017-of-00018.parquet, 14,678 rows, 28 scrolls, 2,305.7 cm2 (dataset card). Local copy: /data/atlas-check/raw/ (8.6 GB decimal).
+Licence: CC BY-NC 4.0 (dataset card). The CT scans follow Vesuvius Challenge open-data terms.
+Scope decision: user chose the patches as training data; the model Qualzz20/atlas-mini-h stays out (lead, 2026-12-02).
+Filter: ultra's own data_guard, extracted verbatim from src/data.c (lines 77-106, reserved[] and data_guard) into a standalone guard.c, built with mcc.
+  Input per patch: source = the `scan` URL, box = box_min/box_max z,y,x. A patch is dropped iff its scan is a reserved volume and box_max z > reserved z.
+  Edge cases tested: box_max z == reserved z passes; reserved z + 1 is refused; PHerc0841 (not reserved) passes at any z.
+  Script: filt.py (atlas-check tooling). Result: kept 12,868, dropped 1,810 (all on the 13 reserved scans; PHerc1203 only has the 9.362 um scan, so its 279 are dropped by the 20250820131727 rule).
+Counts kept per scroll: 0009B 189, 0125 739, 0139 1178, 0175A 1323, 0175B 101, 0191 34, 0211 101, 0257 27, 0268 3, 0306B 1131, 0343 67, 0358 73, 0483A 75, 0483B 27, 0490A 9, 0490B 38, 0800 1823, 0813 368, 0814 614, 0826 391, 0841 541, 0846A 581, 0846B 504, 1203 533, 1218 618, 1447 1282, 1451 6, 1545 492.
+Split: PHerc0841 held out as test only (541 patches). Train ids 12,327 (train_ids.txt), test ids test_ids_PHerc0841.txt, kept ids keep_ids.txt, all in /data/atlas-check/.
+Caveat: the "any other scan of the same physical region" clause. The 2.4 um PHerc1203 scan (20260319130212) has no patches; nothing was registered to map reserved z between scans. Patches on non-reserved scrolls are used whole.

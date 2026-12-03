@@ -2,7 +2,7 @@ ATLAS-15k recto patches as surface targets (rows 19-20; the recto face indicator
 
 Source: https://huggingface.co/datasets/Qualzz20/ATLAS-15k, revision ac4b982a1dc105a861e090ecb60cbff4578b5187, CC BY-NC 4.0. 14,678 patches,
 28 scrolls. Patches that reach a reserved z (data_guard) are dropped: 12,868 kept, PHerc0841 (541) test only. Provenance and counts:
-(atlas-check provenance notes; in the repo as docs/ATLAS-PROVENANCE.txt).
+docs/ATLAS-PROVENANCE.txt.
 
 Label: per patch a rows x cols grid of xyz node positions, about 2 voxels apart, in level-0 voxels of the named scan. It is the recto face
 itself (a single surface, no thickness). Measured on PHerc0800 / 0139 / 0490A: the nodes lie on the bright surface layer; the mean CT
