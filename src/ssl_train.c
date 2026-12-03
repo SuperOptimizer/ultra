@@ -21,6 +21,13 @@ void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t 
 #endif
 #include "ssl_head.h"
 #include "ssl_data.h"
+#include "ssl_watch.h"
+#include "mon.h"
+#include "zarr.h"
+#include "json.h"
+#include <ftw.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "net_gpu.h"
 #include "arena.h"
 #include "mx.h"
@@ -71,6 +78,9 @@ struct ssl_train {
     FILE *upd;
     uint64_t lstep;
     char out[1024];
+    sslw *w;               /* the learning-quality records (ssl_watch.h); nullptr: off */
+    uint8_t *did;          /* device: the MGM crop-id plane of an arena (the watch's per-source MGM) */
+    double *tl;            /* host: per-token losses of the last student call (ssl_tok_losses) */
 };
 
 static uint64_t fs_seed(uint64_t step, int i) { return (step + 1) * 0x9E3779B97F4A7C15ull ^ (uint64_t)(i + 1) * 0xD1B54A32D192ED03ull; }
@@ -96,6 +106,8 @@ static void bufs(ssl_train *t)
     t->d5 = dnew(mv / 32768 * 192 * 4 + 4096); t->g5 = dnew(mv / 32768 * 192 * 4 + 4096); t->m5 = dnew(mv / 32768 + 4096);
     if (t->c.w_sd) { t->d3 = dnew(mv / 512 * 128 * 4 + 4096); t->g3 = dnew(mv / 512 * 128 * 4 + 4096); }
     if (t->c.w_mgm) { t->tg = dnew(mv); t->mk = dnew(mv); }
+    if (t->w && t->c.w_mgm) t->did = dnew(mv);
+    if (t->w) t->tl = malloc(sizeof(double) * ((size_t)2 * ssl_defaults().max_row + 2 * (size_t)ssl_defaults().max_tok * MAXP + 16));
 }
 
 ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ckpt *resume, struct mon *mon)
@@ -139,6 +151,11 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
                   .held = c->ssl_held, .seed = c->seed, .long_every = c->long_every};
     t->S = ssld_open(&o);
     if (!t->S) { ssl_close(t->s); free(t); return nullptr; }
+    /* the learning-quality records before the budget: their device buffers are allocated here */
+    if (c->watch_every) {
+        t->w = sslw_open(c->watch_every, c->watch_draws, c->watch, c->w_sd, g, t->s, t->S, mon, resume && ckpt_key(resume, "step") ? atoi(ckpt_key(resume, "step")) : 0);
+        if (!t->w) { ssl_train_close(t); return nullptr; }
+    }
     const int th = c->loaders < 1 ? 1 : c->loaders > 8 ? 8 : c->loaders;
     t->L = ssld_loader_open(t->S, t->next, th, th + 2);
     /* the arena budget: what the device has free now (heads, teacher and optimiser are allocated), plus the arena the net already
@@ -182,9 +199,11 @@ void ssl_train_close(ssl_train *t)
     if (!t) return;
     if (t->L) ssld_loader_close(t->L);
     if (t->S) ssld_close(t->S);
+    sslw_close(t->w);
     ssl_close(t->s);
-    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk};
-    for (int i = 0; i < 7; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
+    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk, t->did};
+    for (int i = 0; i < 8; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
+    free(t->tl);
     if (t->log) fclose(t->log);
     if (t->man) fclose(t->man);
     if (t->mon) fclose(t->mon);
@@ -226,6 +245,35 @@ static void spread3(const float *tap3, size_t V3, const int32_t *cell, int n, do
     }
     free(h);
     sp[0] += sd, sp[1] += sqrt(rms), sp[2] += 1;
+}
+/* ---- the watch's per-source losses: each loss value goes to the source volume of its draw (ssld_sample.vol) ----
+   global tokens: tl[2 i] DINO, tl[2 i + 1] KoLeo (ssl_tok_losses head 0) of token i, whose place is tok[i].place */
+static void src_global(sslw *w, const ssld_sample *sm, const ssl_tok *tok, int nt, const double *tl, int n)
+{
+    for (int i = 0; i < n && i < nt; i++) {
+        const int v = sm[tok[i].place].vol;
+        sslw_add(w, SSLW_DINO, v, tl[2 * i], 1);
+        if (tok[i].koleo) sslw_add(w, SSLW_KOLEO, v, tl[2 * i + 1], 1);
+    }
+}
+/* dense tokens: tl[i] iBOT of student token i, scored against teacher row row[i]; rows rbeg[2 p + a] .. rbeg[2 p + a + 1] are place p's */
+static void src_dense(sslw *w, const ssld_sample *sm, int P, const int *rbeg, const int32_t *row, const double *tl, int n)
+{
+    for (int i = 0; i < n; i++) {
+        int v = 0;
+        while (v < 2 * P - 1 && row[i] >= rbeg[v + 1]) v++;
+        sslw_add(w, SSLW_IBOT, sm[v / 2].vol, tl[i], 1);
+    }
+}
+/* MGM: the sums and counts of crop id p + 1 are place p's (ssl_mgm_id_sums; id 0: the separators) */
+static void src_mgm(sslw *w, const ssld_sample *sm, int P, const double *sum, const double *cnt)
+{
+    for (int p = 0; p < P && p + 1 < SSL_MAXID; p++) sslw_add(w, SSLW_MGM, sm[p].vol, sum[p + 1], cnt[p + 1]);
+}
+static void tokw(ssl_train *t, const ssld_sample *sm, const ssl_tok *tok, int nt)
+{
+    if (!t->w) return;
+    src_global(t->w, sm, tok, nt, t->tl, ssl_tok_losses(t->s, 0, t->tl));
 }
 static int run(ssl_train *, ssld_sample *, int P, uint64_t step, int k0, ssl_stats *);
 /* the losses' means since the last monitor read (ssl_mon.tsv, the stream's mon.loss.*): a step's DINO; iBOT and MGM over the steps that had them */
@@ -443,6 +491,18 @@ static int run(ssl_train *t, ssld_sample *sm, int P, uint64_t step, int k0, ssl_
             }
             gpu_up(t->tg, TG, V);
             gpu_up(t->mk, MK, V);
+            if (t->did) {   /* the crop-id plane: place + 1 over each crop (0: separators), for the per-source MGM sums */
+                memset(MK, 0, V);
+                for (int i = 0; i < ng; i++) {
+                    if (gc[i].c.arena != a) continue;
+                    const size_t n3 = (size_t)gc[i].v->n * gc[i].v->n * gc[i].v->n;
+                    vm = realloc(vm, n3);
+                    memset(vm, gc[i].p + 1, n3);
+                    arena_put(MK, gan[a], vm, gc[i].c.n, gc[i].c.o);
+                }
+                gpu_up(t->did, MK, V);
+                ssl_mgm_ids(t->s, t->did);
+            }
         }
         const uint64_t fs = step | (uint64_t)k << 40;
         gnet_fwd(g, nullptr, A, nullptr, nullptr, gan[a], fs, c->w_mgm ? -1 : 3);
@@ -460,6 +520,7 @@ static int run(ssl_train *t, ssld_sample *sm, int P, uint64_t step, int k0, ssl_
             if (c->sd_terms & 1) {
                 st->dino += ssl_student_global(t->s, t->d5, t->m5, n5, tok, nt, t->g5);
                 gnet_tap_grad(g, 5, t->g5);
+                tokw(t, sm, tok, nt);
             }
             gnet_tap(g, 3, t->d3);
             /* the scored cells of every student view in this arena, in one call (it overwrites the whole tap gradient) */
@@ -472,6 +533,10 @@ static int run(ssl_train *t, ssld_sample *sm, int P, uint64_t step, int k0, ssl_
             if (n3 && (c->sd_terms & 2)) {
                 spread3(t->d3, V / 512, acell, n3, st->sp_s);
                 st->ibot += ssl_student_dense(t->s, t->d3, V / 512, acell, arow, n3, t->g3);
+                if (t->w) {   /* per source: a row's place from the (place, view) row ranges */
+                    const int nr = ssl_tok_losses(t->s, 1, t->tl);
+                    src_dense(t->w, sm, P, rbeg, arow, t->tl, nr < n3 ? nr : n3);
+                }
                 if (!c->ibot_nograd) gnet_tap_grad(g, 3, t->g3);   /* ibot_nograd (diagnostic): the dense head trains, the backbone gets nothing from iBOT */
             }
         }
@@ -480,6 +545,12 @@ static int run(ssl_train *t, ssld_sample *sm, int P, uint64_t step, int k0, ssl_
             float sc = 1;
             const double w = mtot > 0 ? mcnt[a] / mtot : 0;
             st->mgm += w * ssl_mgm(t->s, lg + (size_t)REF_ROW_GREY * V, t->tg, t->mk, V, lg + (size_t)REF_ROW_GREY * V, &sc);
+            if (t->did) {
+                double sum[SSL_MAXID], cnt[SSL_MAXID];
+                ssl_mgm_id_sums(t->s, sum, cnt);
+                src_mgm(t->w, sm, P, sum, cnt);
+                ssl_mgm_ids(t->s, nullptr);
+            }
             sc *= (float)w;
             GPU_CK(cudaMemsetAsync(lg, 0, (size_t)REF_ROW_GREY * V * 4, 0));   /* rows without a target on unlabelled data */
             for (int r = 0; r < 32; r++) t->scale[r] = r >= REF_ROW_GREY && r < REF_ROW_GREY + SSL_BINS ? sc : 1.f;
@@ -509,6 +580,7 @@ static int run(ssl_train *t, ssld_sample *sm, int P, uint64_t step, int k0, ssl_
         gnet_tap_mask(g, 5, t->m5);
         st->dino += ssl_student_global(t->s, t->d5, t->m5, n5, tok, nt, t->g5);
         gnet_tap_grad(g, 5, t->g5);
+        tokw(t, sm, tok, nt);
         gnet_bwd(g);
         gnet_grad_accum(g, GA_ADD);
         st->arenas++;
@@ -655,6 +727,7 @@ int ssl_train_monitor(ssl_train *t, int step)
     t->rsum = 0, t->rn = 0;
     t->md = t->mi = t->mm = 0, t->mn = t->mni = t->mnm = 0;
     fflush(t->mon);
+    sslw_monitor(t->w, step);   /* the learning-quality records due at this step (between steps: no forward held) */
     return trip;
 }
 
@@ -1019,3 +1092,125 @@ static int test_sslmon(void)
     return bad;
 }
 ULTRA_TEST(sslmon);
+
+/* sslwsrc (CPU): the watch's per-source path end to end. A corpus of two scrolls (two synthetic volumes) opened by the loader, a
+   stream in a run directory, the watch without a teacher or probe (kind src only; q and probe declared n/a). Losses of three
+   places (draws of volumes 0, 1, 0) go through the trainer's mappings (src_global, src_dense, src_mgm) as run() calls them; the
+   src record of metrics.jsonl must hold both sources, named scroll.scanid, with the hand-computed means and counts */
+static int rmcb(const char *p, const struct stat *, int, struct FTW *) { return remove(p); }
+static int test_sslwsrc(void)
+{
+    enum { SZ = 160, SY = 192, P = 3 };
+    char d[96], roots[128], g[2][300], ix[160], run[160];
+    snprintf(d, sizeof d, "/tmp/ultra_sslwsrc_%d", (int)getpid());
+    snprintf(roots, sizeof roots, "%s/a", d), snprintf(ix, sizeof ix, "%s/ssl.index", d), snprintf(run, sizeof run, "%s/run", d);
+    static const char *const scroll[2] = {"PHercTESTA", "PHercTESTB"}, *const id[2] = {"20250101000000", "20250202000000"};
+    mkdir(d, 0700), mkdir(roots, 0700), mkdir(run, 0700);
+    int bad = 0;
+    uint8_t *vol = malloc((size_t)SZ * SY * SY);
+    for (int k = 0; k < 2 && !bad; k++) {
+        char q[300], p0[320];
+        snprintf(q, sizeof q, "%s/%s", roots, scroll[k]), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/%s/volumes", roots, scroll[k]), mkdir(q, 0700);
+        snprintf(g[k], sizeof g[k], "%s/%s/volumes/%s-9.000um-masked.zarr", roots, scroll[k], id[k]);
+        zarr_group_create(g[k], 0, nullptr);
+        snprintf(p0, sizeof p0, "%s/0", g[k]);
+        const int64_t sh[3] = {SZ, SY, SY};
+        zarr *z = zarr_create(p0, 0, sh, (const int[3]){64, 64, 64}, 0, 9, nullptr);
+        for (int zz = 0; zz < SZ; zz++)
+            for (int y = 0; y < SY; y++)
+                for (int x = 0; x < SY; x++) {
+                    const double m = fmod(0.8 * zz + 0.5 * y + 0.33 * x + 7 * k, 24);
+                    vol[((size_t)zz * SY + y) * SY + x] = (uint8_t)(m > 8 && m < 16 ? 140 : 56);
+                }
+        bad |= !z || zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
+        if (z) zarr_close(z);
+        bad |= zarr_pyramid(g[k], 6) != 0;
+    }
+    free(vol);
+    ssld_opt o = {.roots = roots, .index = ix, .seed = 9, .std = {96, 64, 2, 32, 3, 0}, .lng = {128, 128, 2, 0, 0, 1}, .threads = 2, .held = ""};
+    ssld_src *S = bad ? nullptr : ssld_open(&o);
+    bad |= !S || ssld_nvol(S) != 2;
+    cfg *c = cfg_parse("seed 1\nw_sd 0\nw_mgm 1\nw_tgt 0\n");
+    mon *m = S && c ? mon_open(run, c, 0, nullptr, -1, 0, nullptr) : nullptr;
+    sslw *w = m ? sslw_open(100, 4, nullptr, 0, nullptr, nullptr, S, m, 0) : nullptr;
+    bad |= !w;
+    /* the volumes' order in the loader decides which index is which scroll */
+    int va = -1;
+    for (int v = 0; S && v < 2; v++) if (strstr(ssld_vol(S, v, nullptr, nullptr, nullptr, nullptr, nullptr), scroll[0])) va = v;
+    bad |= va < 0;
+    double want[2][SSLW_NK][2] = {};   /* [source A / B][kind][sum, count] */
+    if (w && va >= 0) {
+        ssld_sample sm[P] = {};
+        const int src[P] = {0, 1, 0};   /* place -> A / B */
+        for (int p = 0; p < P; p++) sm[p].vol = src[p] ? 1 - va : va;
+        /* global tokens: places 0, 1, 2, 1, 0; KoLeo on the first three */
+        const ssl_tok tok[5] = {{.place = 0, .koleo = 1}, {.place = 1, .koleo = 1}, {.place = 2, .koleo = 1}, {.place = 1}, {.place = 0}};
+        const double tl[10] = {1.0, -0.5, 2.0, -0.25, 3.0, -0.75, 4.0, 0, 5.0, 0};
+        src_global(w, sm, tok, 5, tl, 5);
+        for (int i = 0; i < 5; i++) {
+            want[src[tok[i].place]][SSLW_DINO][0] += tl[2 * i], want[src[tok[i].place]][SSLW_DINO][1]++;
+            if (tok[i].koleo) want[src[tok[i].place]][SSLW_KOLEO][0] += tl[2 * i + 1], want[src[tok[i].place]][SSLW_KOLEO][1]++;
+        }
+        /* dense rows: place 0 views 0, 1: rows 0-1, 2-4; place 1: none, 5-6; place 2: 7, 8-9; tokens in scrambled row order */
+        const int rbeg[2 * P + 1] = {0, 2, 5, 5, 7, 8, 10};
+        const int32_t row[10] = {9, 0, 5, 3, 7, 1, 8, 6, 2, 4};
+        double dl[10];
+        for (int i = 0; i < 10; i++) {
+            dl[i] = 0.1 * (i + 1);
+            int v = 0;
+            while (v < 2 * P - 1 && row[i] >= rbeg[v + 1]) v++;
+            want[src[v / 2]][SSLW_IBOT][0] += dl[i], want[src[v / 2]][SSLW_IBOT][1]++;
+        }
+        src_dense(w, sm, P, rbeg, row, dl, 10);
+        /* MGM: crop ids 1..3 = places 0..2, id 0 (separators) ignored */
+        double sum[SSL_MAXID] = {}, cnt[SSL_MAXID] = {};
+        sum[0] = 99, cnt[0] = 9, sum[1] = 6, cnt[1] = 3, sum[2] = 10, cnt[2] = 4, sum[3] = 2, cnt[3] = 1;
+        src_mgm(w, sm, P, sum, cnt);
+        for (int p = 0; p < P; p++) want[src[p]][SSLW_MGM][0] += sum[p + 1], want[src[p]][SSLW_MGM][1] += cnt[p + 1];
+        sslw_monitor(w, 100);
+        sslw_monitor(w, 200);   /* an interval without losses: no src record */
+    }
+    sslw_close(w);
+    mon_close(m);
+    /* the stream: one src record at step 100 */
+    char mp[200];
+    snprintf(mp, sizeof mp, "%s/metrics.jsonl", run);
+    FILE *f = fopen(mp, "r");
+    char *line = nullptr;
+    size_t cap = 0;
+    int nsrc = 0, matched = 0;
+    static const char *const F[SSLW_NK] = {"dino", "koleo", "ibot", "mgm"}, *const FN[SSLW_NK] = {"n_dino", "n_koleo", "n_ibot", "n_mgm"};
+    char nm[2][64];
+    snprintf(nm[0], sizeof nm[0], "pherctesta.%s", id[0]), snprintf(nm[1], sizeof nm[1], "pherctestb.%s", id[1]);
+    while (f && getline(&line, &cap, f) > 0) {
+        if (!strstr(line, "\"kind\":\"src\"")) continue;
+        nsrc++;
+        json *j = json_parse(line, strlen(line));
+        const json *names = j ? json_get(j, "names") : nullptr;
+        if (!names || names->n != 2) { bad = 1; json_free(j); continue; }
+        for (size_t i = 0; i < names->n; i++) {
+            const char *n = json_str(json_at(names, i), "");
+            const int s = !strcmp(n, nm[0]) ? 0 : !strcmp(n, nm[1]) ? 1 : -1;
+            if (s < 0) { printf("  unexpected source name %s\n", n); bad = 1; continue; }
+            for (int k = 0; k < SSLW_NK; k++) {
+                const double mean = json_num(json_at(json_get(j, F[k]), i), NAN), num = json_num(json_at(json_get(j, FN[k]), i), NAN);
+                const double wm = want[s][k][1] > 0 ? want[s][k][0] / want[s][k][1] : 0;
+                const int ok = fp_le(fabs(mean - wm), 1e-6 * (1 + fabs(wm))) && num == want[s][k][1];
+                if (!ok) printf("  %s %s: mean %.7g count %.0f, want %.7g count %.0f\n", n, F[k], mean, num, wm, want[s][k][1]);
+                bad |= !ok;
+                matched += ok;
+            }
+        }
+        json_free(j);
+    }
+    free(line);
+    if (f) fclose(f);
+    printf("  %d src record(s); %d of %d per-source means and counts as computed by hand (2 scrolls, 3 places, DINO / KoLeo / iBOT / MGM)\n", nsrc, matched, 2 * SSLW_NK);
+    bad |= nsrc != 1 || matched != 2 * SSLW_NK;
+    if (S) ssld_close(S);
+    cfg_free(c);
+    nftw(d, rmcb, 8, FTW_DEPTH | FTW_PHYS);
+    return bad;
+}
+ULTRA_TEST(sslwsrc);

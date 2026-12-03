@@ -27,6 +27,10 @@ typedef struct cfg {
     int ibot_mode, ibot_nograd;                               /* diagnostics: iBOT rows 0 cross-view (spec), 1 same view (DINOv2), 2 cross-view unmasked, every mapped inner token, 3 same view unmasked (the pipeline's identity check); 1: no iBOT tap gradient */
     int trip_stop;                                            /* 1: a monitor trip ends the run (exit 3); 0: logged only (diagnostic arms) */
     char *ssl_roots, *corpus_root, *ssl_index, *ssl_norm, *ssl_eq, *ssl_exclude, *ssl_held;   /* ssl_data.h's ssld_opt; nullptr: its default */
+    /* learning-quality records (ssl_watch.h): kind q every watch_every steps (0: off; default 500) on watch_draws held draws (default
+       64); the probe records from the spec file `watch` (nullptr: no probe) */
+    int watch_every, watch_draws;
+    char *watch;
     unsigned tgt_kinds;                                       /* bit WK_* (wdesc.h) per target kind of tgt_kinds a,b,...; default ink */
     int nsamples;
     /* sample PATH [train|test [Z0 Z1]]: with a z range (the sample's own voxels, Z1 exclusive; volume pairs only, docs/DATA.md 9) a train sample

@@ -554,7 +554,7 @@ void sslw_close(sslw *w)
 /* kind q: RankMe of the teacher's global, dense and pooled-bottleneck features, and the scroll-ID probe, on the held set */
 static void qrec(sslw *w, int step)
 {
-    if (!w->g->dT || !w->nh) return;
+    if (!w->g || !w->g->dT || !w->nh) return;
     const ssl_cfg *c = &w->s->c;
     const int C5 = c->cg, C3 = c->cd, E = c->emb;
     float *xg = malloc(sizeof(float) * (size_t)w->nh * C5), *xd = malloc(sizeof(float) * (size_t)w->nh * DENSE_PER_CROP * C3);

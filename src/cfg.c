@@ -39,9 +39,9 @@ static int line(cfg *c, char **t, int nt)
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
         return nt == 2 && *t[1] >= '0' && *t[1] <= '9' && !*e ? 0 : -1;
     }
-    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log"};
-    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log};
-    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0}, hi[] = {[10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1};   /* hi 0: no bound */
+    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws"};
+    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws};
+    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2}, hi[] = {[10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1};   /* hi 0: no bound */
     for (int i = 0; i < (int)(sizeof keys / sizeof *keys); i++) {
         double v;
         if (strcmp(t[0], keys[i])) continue;
@@ -50,8 +50,8 @@ static int line(cfg *c, char **t, int nt)
         *dst[i] = (int)v;
         return 0;
     }
-    static const char *skeys[] = {"ssl_roots", "corpus_root", "ssl_index", "ssl_norm", "ssl_eq", "ssl_exclude", "ssl_held"};
-    char **sdst[] = {&c->ssl_roots, &c->corpus_root, &c->ssl_index, &c->ssl_norm, &c->ssl_eq, &c->ssl_exclude, &c->ssl_held};
+    static const char *skeys[] = {"ssl_roots", "corpus_root", "ssl_index", "ssl_norm", "ssl_eq", "ssl_exclude", "ssl_held", "watch"};
+    char **sdst[] = {&c->ssl_roots, &c->corpus_root, &c->ssl_index, &c->ssl_norm, &c->ssl_eq, &c->ssl_exclude, &c->ssl_held, &c->watch};
     for (int i = 0; i < (int)(sizeof skeys / sizeof *skeys); i++) {
         if (strcmp(t[0], skeys[i])) continue;
         if (nt > 2) return -1;
@@ -82,7 +82,7 @@ cfg *cfg_parse(const char *text)
 {
     cfg *c = calloc(1, sizeof *c);
     *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1, .rows = 3, .intro_every = 500, .reserved = 1,
-            .w_tgt = 1, .places = 1, .mon_every = 100, .trip_stop = 1, .ssl_dq_from = -1, .sd_terms = 3, .tgt_kinds = 1u << WK_INK};
+            .w_tgt = 1, .places = 1, .mon_every = 100, .trip_stop = 1, .ssl_dq_from = -1, .sd_terms = 3, .tgt_kinds = 1u << WK_INK, .watch_every = 500, .watch_draws = 64};
     char *buf = strdup(text), *save = nullptr;
     int ln = 0;
     for (char *l = strtok_r(buf, "\n", &save); l; l = strtok_r(nullptr, "\n", &save)) {
@@ -122,7 +122,7 @@ void cfg_free(cfg *c)
 {
     if (!c) return;
     for (int i = 0; i < c->nsamples; i++) free(c->samples[i].path);
-    free(c->ssl_roots); free(c->corpus_root); free(c->ssl_index); free(c->ssl_norm); free(c->ssl_eq); free(c->ssl_exclude); free(c->ssl_held);
+    free(c->ssl_roots); free(c->corpus_root); free(c->ssl_index); free(c->ssl_norm); free(c->ssl_eq); free(c->ssl_exclude); free(c->ssl_held); free(c->watch);
     free(c->text);
     free(c);
 }
