@@ -758,7 +758,10 @@ ULTRA_C double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5
     gpu_down(hz, d->Z, (size_t)nt * E * 4);
     for (size_t i = 0; i < (size_t)nt * K; i++) L[i] = (double)hl[i];
     for (size_t i = 0; i < (size_t)nt * E; i++) Z[i] = (double)hz[i];
-    ssl_gloss(s, L, Z, tok, nt, dl, dz, out);
+    int *hc = (int *)malloc((size_t)nt * sizeof(int));
+    gpu_down(hc, d->cnt, (size_t)nt * sizeof(int));
+    ssl_gloss(s, L, Z, tok, hc, nt, dl, dz, out);
+    free(hc);
     memset(hl, 0, (size_t)n16 * K * 4);
     memset(hz, 0, (size_t)n16 * E * 4);
     for (int i = 0; i < nt; i++) {   /* transposed, the padded rows zero */

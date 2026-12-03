@@ -706,8 +706,8 @@ static int synth_run(int gpu, int healthy, int steps, int quiet, double res[6])
             converge(s, &b, 0, e5, e3, &sg, &og);
             converge(s, &b, 1, e5, e3, &sd, &od);
             if (!quiet)
-                printf("    step %4d: loss global %.3f dense %.3f; cos same / other place: global %.3f / %.3f, dense %.3f / %.3f; emb std %.3f, usage entropy global %.2f of %.2f, dense %.2f of %.2f, agreement %.2f, nn %.3f, trip %d\n",
-                       t + 1, lg, ld, sg, og, sd, od, m.emb_std, m.ent_g, m.ent_g_max, m.ent_d, m.ent_d_max, m.agree, m.koleo_nn, m.trip);
+                printf("    step %4d: loss global %.3f dense %.3f; cos same / other place: global %.3f / %.3f, dense %.3f / %.3f; emb std %.3f, usage entropy global %.2f of %.2f, dense %.2f of %.2f, agreement %.2f, nn %.3f, KoLeo rows at the floor %ld of %ld, trip %d\n",
+                       t + 1, lg, ld, sg, og, sd, od, m.emb_std, m.ent_g, m.ent_g_max, m.ent_d, m.ent_d_max, m.agree, m.koleo_nn, m.koleo_clip, m.koleo_n, m.trip);
             res[2] = sg - og; res[3] = sd - od; res[4] = sg; res[5] = sd;
         }
     }
@@ -899,6 +899,47 @@ static int test_sslrel(void)
     return bad;
 }
 ULTRA_TEST(sslrel);
+
+/* ---- KoLeo's floor and empty tokens (ssl_gloss): four global tokens of four places, 0 and 1 a near-duplicate pair (distance 1e-9),
+   2 an exact copy of 0 pooled over no cell (cnt 0), 3 apart. The pair is clipped at SSL_KOLEO_FLOOR (both rows counted), its push is
+   finite and at most kap / floor, the empty token is neither scored, nor anyone's neighbour, nor queued, and it is counted ---- */
+static int test_sslkoleo(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();
+    ssl *s = ssl_open(&c, -1, 1);
+    enum { N = 4 };
+    const int E = c.emb, K = c.kg;
+    double *L = calloc((size_t)N * K, 8), *Z = calloc((size_t)N * E, 8), *dl = malloc((size_t)N * K * 8), *dz = malloc((size_t)N * E * 8), out[2];
+    rs = 5;
+    double nz = 0, n3 = 0;
+    for (int e = 0; e < E; e++) { Z[e] = gr(); nz += Z[e] * Z[e]; Z[3 * E + e] = gr(); n3 += Z[3 * E + e] * Z[3 * E + e]; }
+    for (int e = 0; e < E; e++) { Z[e] /= sqrt(nz); Z[3 * E + e] /= sqrt(n3); Z[E + e] = Z[e] + (e ? 0 : 1e-9); Z[2 * E + e] = Z[e]; }
+    ssl_tok tok[N];
+    for (int i = 0; i < N; i++) tok[i] = (ssl_tok){{0, 0, 0, 1, 1, 1}, {-1, -1}, i, 1};
+    const int cnt[N] = {3, 3, 0, 3};
+    ssl_begin(s, 1, 1, N);
+    const int q0 = s->npend;
+    ssl_gloss(s, L, Z, tok, cnt, N, dl, dz, out);
+    const double kap = (double)c.w_koleo * 1 / N;
+    double dmax = 0;
+    int fin = 1;
+    for (size_t i = 0; i < (size_t)N * E; i++) { fin &= fp_isfinite(dz[i]); dmax = fmax(dmax, fabs(dz[i])); }
+    double d2 = 0;
+    for (int e = 0; e < E; e++) d2 = fmax(d2, fabs(dz[2 * E + e]));
+    const int queued = s->npend - q0;
+    ssl_mon m;
+    ssl_monitor(s, &m);
+    printf("  near-duplicate pair at 1e-9 and an empty token: KoLeo %.4f (-log floor %.4f); max |dz| %.3e against kap / floor %.3e, finite %s; "
+           "empty token's |dz| %g; queued %d of %d; clipped rows %ld, empty tokens %ld\n",
+           out[1], -log(SSL_KOLEO_FLOOR), dmax, kap / SSL_KOLEO_FLOOR, fin ? "yes" : "NO", d2, queued, N, m.koleo_clip, m.tok_empty);
+    CHECK(fin && dmax <= kap / SSL_KOLEO_FLOOR * (1 + 1e-9) && d2 == 0 && queued == 3 && m.koleo_clip == 2 && m.koleo_n == 3 && m.tok_empty == 1,
+          "KoLeo's floor or the empty token is off");
+    free(L); free(Z); free(dl); free(dz);
+    ssl_close(s);
+    return bad;
+}
+ULTRA_TEST(sslkoleo);
 
 static int test_sslrun(void)
 {

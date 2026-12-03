@@ -190,6 +190,9 @@ typedef struct {
     long   n_g, n_d;
     double agree;          /* student argmax = target argmax, share of the dense tokens since the last read */
     double koleo_nn;       /* mean nearest-neighbour distance of the KoLeo tokens since the last read */
+    long   koleo_clip;     /* KoLeo rows whose neighbour sat closer than SSL_KOLEO_FLOOR (2^-11) since the last read */
+    long   koleo_n;        /* KoLeo rows since the last read (those with a neighbour: koleo_clip's and koleo_nn's denominator) */
+    long   tok_empty;      /* student global tokens pooled over no cell (an all-skip crop box) since the last read: no KoLeo, not queued */
     double rms[SSL_NL];    /* each loss's last raw gradient RMS at its entry tensor (before the balancer) */
     double scale[SSL_NL];  /* the scale the balancer last applied to it (rms x scale: the RMS that reached the backbone; 0: the slot
                               has had no gradient yet; 1 with the balancer off) */

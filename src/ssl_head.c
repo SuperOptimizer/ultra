@@ -155,7 +155,7 @@ void ssl_gtargets(ssl *s)
         s->hg[am] += 1; s->hgt[at] += 1; s->ng++; s->cn++;
     }
 }
-void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, int n, double *dl, double *dz, double out[2])
+void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, const int *cnt, int n, double *dl, double *dz, double out[2])
 {
     const int K = s->c.kg, E = s->c.emb;
     const double its = 1.0 / s->c.ts;
@@ -188,13 +188,17 @@ void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, int
         dino += s->tokg[2 * i];
     }
     const double kap = s->nkoleo > 0 ? (double)s->c.w_koleo * (s->npair > 0 ? s->npair : 1) / s->nkoleo : 0;
+    /* KoLeo: a token pooled over no cell (cnt 0: its crop's box is all skipped) is the head's bias-only embedding, the same every
+       time: it is neither scored, nor a neighbour, nor queued. Distances below SSL_KOLEO_FLOOR count as the floor: loss -log(floor),
+       and the push apart keeps its direction with |dz| <= kap / floor */
+    for (int i = 0; i < n; i++) s->tok0 += !cnt[i];
     for (int i = 0; i < n; i++) {
-        if (!tok[i].koleo) continue;
+        if (!tok[i].koleo || !cnt[i]) continue;
         const double *zi = Z + (size_t)i * E;
         double best = DBL_MAX;
         int bj = -1, bq = -1;
         for (int j = 0; j < n; j++) {
-            if (j == i || !tok[j].koleo || tok[j].place == tok[i].place) continue;
+            if (j == i || !tok[j].koleo || !cnt[j] || tok[j].place == tok[i].place) continue;
             double d2 = 0;
             for (int e = 0; e < E; e++) { const double x = zi[e] - Z[(size_t)j * E + e]; d2 += x * x; }
             if (d2 < best) { best = d2; bj = j; bq = -1; }
@@ -206,12 +210,13 @@ void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, int
         }
         if (s->npend < s->c.queue) { for (int e = 0; e < E; e++) s->pend[(size_t)s->npend * E + e] = (float)zi[e]; s->npend++; }
         if (bj < 0 && bq < 0) continue;
-        const double d = sqrt(best);
-        kol -= log(d + 1e-8);
-        s->tokg[2 * i + 1] = -log(d + 1e-8);
+        const double d = sqrt(best), df = fmax(d, SSL_KOLEO_FLOOR);
+        s->kclip += d < SSL_KOLEO_FLOOR;
+        kol -= log(df);
+        s->tokg[2 * i + 1] = -log(df);
         s->nn_s += d; s->nn_n++;
-        if (d > 1e-12) {
-            const double c = kap / (d * (d + 1e-8));
+        if (d > 0) {
+            const double c = kap / (df * df);
             for (int e = 0; e < E; e++) {
                 const double x = zi[e] - (bj >= 0 ? Z[(size_t)bj * E + e] : (double)s->queue[(size_t)bq * E + e]);
                 dz[(size_t)i * E + e] -= c * x;
@@ -509,7 +514,7 @@ double ssl_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const i
     for (int i = 0; i < nt; i++) cnt[i] = pool(tap5, mk5, n5, tok[i].box, C, b.x + (size_t)i * C);
     head_fwd(s, 0, s->p, &b);
     double *dl = malloc((size_t)nt * K * 8), *dz = malloc((size_t)nt * E * 8), *dx = malloc((size_t)nt * C * 8), out[2];
-    ssl_gloss(s, b.l, b.z, tok, nt, dl, dz, out);
+    ssl_gloss(s, b.l, b.z, tok, cnt, nt, dl, dz, out);
     head_bwd(s, 0, s->p, &b, dl, dz, 1.0 / (s->npair > 0 ? s->npair : 1), s->g, dx);
     memset(gtap5, 0, V * C * 4);
     for (int i = 0; i < nt; i++) {
@@ -838,6 +843,8 @@ void ssl_monitor(ssl *s, ssl_mon *m)
         if (!fp_le(m->agree, 0.95)) m->trip |= 8;
     }
     if (s->nn_n) m->koleo_nn = s->nn_s / (double)s->nn_n;
+    m->koleo_clip = s->kclip; m->tok_empty = s->tok0; m->koleo_n = s->nn_n;
+    s->kclip = s->tok0 = 0;
     memcpy(m->rms, s->brms, sizeof m->rms);
     memcpy(m->scale, s->bsc, sizeof m->scale);
     memcpy(m->loss, s->loss, sizeof m->loss);

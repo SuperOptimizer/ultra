@@ -68,6 +68,7 @@ struct ssl {
     int un_g, un_d;              /* consecutive reads whose targets and student loss both sat near log K (the uninformative trip) */
     long ng, nd, agree_n, nn_n, xagree_n;
     double agree_s, nn_s, xagree_s, loss[6];
+    long kclip, tok0;           /* since the last read: KoLeo rows at the distance floor; global tokens pooled over no cell */
     int slot_g, slot_d;          /* the balancer slots of the student calls (ssl_student_slots): SSL_GLOBAL, SSL_DENSE or the cross-scan pair */
     /* per-token read-out (ssl_tok_losses): the last student global call's DINO, KoLeo per token [max_tok][2], the last dense call's
        iBOT per token (CPU: tokd [max_row]; device: sslg's TL, downloaded on read); MGM sums per crop id (ssl_mgm_ids) */
@@ -88,7 +89,11 @@ extern "C" {
 /* the global losses of n tokens from their logits L [n][kg] and unit embeddings Z [n][emb]: dl [n][kg] and dz [n][emb] are the
    gradients of npair x (the returned loss) (so that the head's backward runs at per-token magnitude: the device's fp16 operands);
    out: DINO, KoLeo (each already divided by npair / nkoleo, KoLeo not yet weighted) */
-void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, int n, double *dl, double *dz, double out[2]);
+void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, const int *cnt, int n, double *dl, double *dz, double out[2]);
+/* KoLeo's distance floor: 2^-11, the fp16 resolution of a difference of two unit vectors (each component ~1/sqrt(emb) carries a
+   relative rounding of 2^-11, so the distance carries 2^-11 whatever emb is). The device head runs its products with fp16 operands:
+   below this a pair is one point there, and 1 / d grew to 1e6 - 1e8 at near-duplicates (ssl-a-2's long5: non-finite head steps) */
+#define SSL_KOLEO_FLOOR 0x1p-11
 void ssl_gtargets(ssl *s);       /* tq from lt (centring), the centre's sum, the global usage counts */
 void ssl_post(ssl *s);           /* after a taken step: centre, queues */
 int  ssl_dq_on(const ssl *s);    /* the dense queue joins this step's Sinkhorn */
