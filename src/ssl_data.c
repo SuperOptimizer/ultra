@@ -27,6 +27,9 @@ static const double RESP_F = 0.20;            /* cycles / voxel */
    for a scan that has no ultra norm measurement */
 static const double NOISE_R[2] = {0.351, 1.021};
 static const double MED_AIR = 54.91, MED_PAP = 138, MED_NOISE = 0.547;
+/* docs/NORM.md, the same table: edge blur sigma (voxels of the measured level), the median over all 39 scans (a scan without a measurement) and
+   over the 13 evaluation scans (whose median response is the equalisation target, so an equalised scan has it) */
+static const double MED_BLUR = 0.823, MED_BLUR_EVAL = 0.805;
 /* docs/SSL.md 1 "Masking" (upstream: applied with probability 0.5, ratio 0.1-0.5; blocks of 16-32 and 64-128 voxels, 128-256 in 512^3 globals) */
 static const double MASK_P = 0.5, MASK_R[2] = {0.1, 0.5};
 static const int MASK_B[3][2] = {{16 / SSLD_TOK, 32 / SSLD_TOK}, {64 / SSLD_TOK, 128 / SSLD_TOK}, {128 / SSLD_TOK, 256 / SSLD_TOK}};   /* tokens */
@@ -48,6 +51,7 @@ typedef struct {
     uint8_t *fill;             /* per cell: share of its level-5 voxels that are not mask, x 255 rounded up; 0 for cells not wholly below zlim */
     double *zc, tot, p;        /* inclusive prefix of the fill over cell planes; non-mask voxels; draw probability */
     double noise, lev[2];      /* the scan's white-equivalent noise sigma; air and papyrus levels after its equalisation */
+    double blur;               /* the edge blur sigma of its base grey (what a view's ref has), voxels of its level */
     eq_filter eq;
     int has_norm, has_eq;
     zarr *z;
@@ -326,17 +330,19 @@ static void *ix_thread(void *a)
 /* the scan's measurements: noise and levels from ultra norm (measured at this level), the equalisation constants and the levels they aim at */
 static void vol_look(svol *v, const ssld_opt *o, const double eqt[2])
 {
-    v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY;
+    v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY, v->blur = MED_BLUR;
     char name[160], p[600];
     const double um0 = v->um / (1 << v->level);
     snprintf(name, sizeof name, "%s__%s-%.3fum", v->scroll, v->id, um0);
     if (o->norm_dir) {
         norm_scan s;
         snprintf(p, sizeof p, "%s/%s.json", o->norm_dir, name);
-        if (!access(p, R_OK) && !norm_load(p, &s) && fabs(s.level_um / v->um - 1) < 0.01 && fp_isfinite(s.noise))
+        if (!access(p, R_OK) && !norm_load(p, &s) && fabs(s.level_um / v->um - 1) < 0.01 && fp_isfinite(s.noise)) {
             v->has_norm = 1, v->noise = s.noise, v->lev[0] = s.air, v->lev[1] = s.pap;
+            if (fp_isfinite(s.blur) && s.blur > 0) v->blur = s.blur;   /* norm measures it at this level */
+        }
     }
-    if (o->eq_json && !eq_load(o->eq_json, name, &v->eq)) v->has_eq = 1, v->lev[0] = eqt[0], v->lev[1] = eqt[1];
+    if (o->eq_json && !eq_load(o->eq_json, name, &v->eq)) v->has_eq = 1, v->lev[0] = eqt[0], v->lev[1] = eqt[1], v->blur = MED_BLUR_EVAL;
 }
 static int eq_target(const char *file, double t[2])
 {
@@ -870,6 +876,26 @@ static void pair_valid(const ssld_src *S, const ssld_sample *s, uint8_t *valid)
     }
     free(ok);
 }
+/* the blur of scan o resampled (trilinear) onto the grid of g, in g's voxels: o's own, and the interpolation's 1/6 of an o voxel squared per
+   axis (the variance t (1 - t) of linear interpolation, averaged over the offset t) */
+static double pair_blur(const svol *o, const svol *g) { return sqrt(o->blur * o->blur + 1.0 / 6) * o->um / g->um; }
+double ssld_blur_max(const ssld_src *S)
+{
+    double m = 0;
+    for (int k = 0; k < S->nv; k++) m = fmax(m, S->v[k].blur);
+    for (int k = 0; k < S->npr; k++)
+        m = fmax(m, fmax(pair_blur(&S->v[S->pr[k].mov], &S->v[S->pr[k].fix]), pair_blur(&S->v[S->pr[k].fix], &S->v[S->pr[k].mov])));
+    return m;
+}
+/* token t of view w (on v's grid) has data by v's level-5 fill table: its 32^3 cell is at least half non-mask. The plan's guess, before voxels;
+   ssld_load checks the voxels (score_data) */
+static int tok_data(const svol *v, const ssld_view *w, int64_t t)
+{
+    int64_t c[3];
+    tok_corner(w, t, c);
+    const double q[3] = {c[0] + SSLD_TOK / 2.0 - 0.5, c[1] + SSLD_TOK / 2.0 - 0.5, c[2] + SSLD_TOK / 2.0 - 0.5};
+    return fill_at(v, q) >= 128;
+}
 
 /* ---- the draw ---- */
 int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
@@ -923,10 +949,12 @@ int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
             view_offsets(w, sh, bo, &r);
             w->perm = (int)(rng(&r) % 6), w->flip = (int)(rng(&r) % 8);
             for (int a = 0; a < 3; a++) w->shift[a] = unif(&r) - 0.5;
-            look_draw(pair && j == 1 ? &S->v[s->ovol] : v, &r, w);   /* a pair's second global has the other scan's look */
+            const svol *lv = pair && j == 1 ? &S->v[s->ovol] : v;
+            look_draw(lv, &r, w);   /* a pair's second global has the other scan's look */
+            w->air = lv->lev[0], w->pap = lv->lev[1], w->blur = lv == v ? v->blur : pair_blur(lv, v);
         }
-        /* the cell map between the first two globals, then the masks: the scorable tokens (mapped, SSLD_EDGE from every face of both, and for a
-           pair inside the other scan's data) steer them; a pair with no scorable token has the second global's offsets redrawn (docs/SSL.md,
+        /* the cell map between the first two globals, then the masks: the scorable tokens (mapped, SSLD_EDGE from every face of both, with data
+           by the level-5 fill table (tok_data), and for a pair inside the other scan's data) steer them; a pair with no scorable token has the second global's offsets redrawn (docs/SSL.md,
            "Changes after the first measurements" 2) */
         for (int k = 0; k < 64 && !ns; k++) {
             if (k) s->redraw_off++, view_offsets(&s->v[1], sh, bo, &r);
@@ -943,7 +971,7 @@ int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
                 ssld_cellmap(x, y, s->map[a]);
                 for (int64_t t = 0; t < N; t++) {
                     const int32_t u = s->map[a][t];
-                    ns += s->score[a][t] = u >= 0 && tok_inner((int32_t)t, T) && tok_inner(u, Ty) && (!pair || s->valid[a ? t : u]);
+                    ns += s->score[a][t] = u >= 0 && tok_inner((int32_t)t, T) && tok_inner(u, Ty) && (!pair || s->valid[a ? t : u]) && tok_data(v, x, t);
                 }
             }
         }
@@ -1352,6 +1380,36 @@ static int views_make(const ssld_src *S, const sbuf *b, const eq_filter *base, s
     }
     return 0;
 }
+/* the voxels of token t of view w's ref that are data (not 0) */
+static int tok_nz(const ssld_view *w, int64_t t)
+{
+    const int T = w->n / SSLD_TOK, c[3] = {(int)(t / ((int64_t)T * T)), (int)(t / T % T), (int)(t % T)};
+    int nz = 0;
+    for (int z = 0; z < SSLD_TOK; z++)
+        for (int y = 0; y < SSLD_TOK; y++) {
+            const uint8_t *p = w->ref + ((size_t)(c[0] * SSLD_TOK + z) * (size_t)w->n + (size_t)(c[1] * SSLD_TOK + y)) * (size_t)w->n + (size_t)(c[2] * SSLD_TOK);
+            for (int x = 0; x < SSLD_TOK; x++) nz += p[x] != 0;
+        }
+    return nz;
+}
+/* a scored token must have data in both views: at least half its voxels non-zero in each view's ref (the masked grey model scores the
+   non-zero voxels of the same tokens, so a token iBOT scores always carries MGM's too). The plan's fill-table guess (tok_data) misses the
+   mask's edges inside a half-filled cell and the parts of a pair's second global outside the other scan; this cuts them */
+static void score_data(ssld_sample *s)
+{
+    for (int a = 0; a < 2; a++) {
+        const ssld_view *x = &s->v[a], *y = &s->v[1 - a];
+        if (!x->ref || !y->ref || !s->score[a]) continue;
+        const int T = x->n / SSLD_TOK, H = SSLD_TOK * SSLD_TOK * SSLD_TOK / 2;
+        int n = 0;
+        for (int64_t t = 0; t < (int64_t)T * T * T; t++) {
+            if (!s->score[a][t]) continue;
+            if (tok_nz(x, t) < H || tok_nz(y, s->map[a][t]) < H) s->score[a][t] = 0, s->cut_data++;
+            else n++;
+        }
+        s->nscore[a] = n;
+    }
+}
 /* what ssld_load reads for a draw: the box and SSLD_PAD of context, cut to the volume and to its z limit. A pair cuts only global 0 from the
    box's volume (global 1 is the other scan's, and a pair has no locals), so it reads that view and its context, not the whole box */
 static void read_range(const svol *v, const ssld_sample *s, int64_t lo[3], int64_t n[3])
@@ -1386,6 +1444,7 @@ int ssld_load(const ssld_src *S, ssld_sample *s)
     }
     int rc = norm_read(v->z, v->path, v->level, b.o, b.m, b.v);
     if (!rc) rc = views_make(S, &b, &v->eq, s);
+    if (!rc) score_data(s);
     return rc;
 }
 int ssld_draw(const ssld_src *S, uint64_t i, ssld_sample *s)
@@ -1627,7 +1686,7 @@ static ssld_src *src_fake(const fvol *f, int n, const ssld_opt *o)
         snprintf(v->path, sizeof v->path, "%s", f[k].path), snprintf(v->scroll, sizeof v->scroll, "s%d", k), snprintf(v->id, sizeof v->id, "%d", k);
         v->level = f[k].level, v->um = 9, memcpy(v->S, f[k].S, sizeof v->S);
         v->rlim = z_limit(o->held, v->path, v->level, v->S), v->zlim = z_use(o->held, v->path, v->rlim, v->S);
-        v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY;
+        v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY, v->blur = MED_BLUR;
         for (int a = 0; a < 3; a++) v->cn[a] = (v->S[a] + SSLD_CELL - 1) / SSLD_CELL;
         v->fill = calloc((size_t)(v->cn[0] * v->cn[1] * v->cn[2]), 1);
         memset(v->fill, 255, (size_t)(v->zlim / SSLD_CELL * v->cn[1] * v->cn[2]));
@@ -2409,7 +2468,7 @@ int test_ssld_pair(void)
     snprintf(q, sizeof q, "%s/field.f32", rd);
     if ((f = fopen(q, "wb"))) { for (int k = 0; k < 8; k++) for (int a = 0; a < 3; a++) { const float v = (float)PAIR_D[a]; fwrite(&v, 4, 1, f); } fclose(f); } else bad++;
     ssld_opt o = {.roots = roots, .xforms = xf, .held = "", .seed = 6, .std = {128, 96, 2, 32, 2, 0}, .pair_every = 1, .threads = 2};
-    int side[2] = {}, ntok = 0, nctl = 0, nlim = 0, fails = 0;
+    int side[2] = {}, ntok = 0, nctl = 0, nlim = 0, fails = 0, blurbad = 0;
     double err = 0, emax = 0, ctl = 0;
     for (int c = 0; c < 2 && !bad; c++) {   /* c = 1: the moving scan read from a local copy whose marker cuts its limit to ZL */
         if (c == 1) {
@@ -2424,12 +2483,17 @@ int test_ssld_pair(void)
         ssld_src *S = ssld_open(&o);
         if (!S || S->npr != 1) { bad++; ssld_close(S); break; }
         const int mi = S->pr[0].mov;
+        /* the views' ref blur and levels: no norm measurement, so the corpus median blur and levels; the second global adds the trilinear
+           resampling's 1/6 (both scans 9 um at their level, so no scale) */
+        const double b1 = sqrt(MED_BLUR * MED_BLUR + 1.0 / 6);
+        blurbad += fabs(ssld_blur_max(S) - b1) > 1e-12;
         if (c == 1 && S->v[mi].zlim != ZL) bad++;
         for (int i = 0; i < ND; i++) {
             ssld_sample s;
             const int rc = ssld_draw(S, (uint64_t)(i + 100 * c), &s);
             if (rc || !s.pair) { fails++, ssld_free(&s); continue; }
             side[s.gside]++;
+            blurbad += s.v[0].blur != MED_BLUR || fabs(s.v[1].blur - b1) > 1e-12 || s.v[0].air != MED_AIR || s.v[1].pap != MED_PAP;
             /* nothing of the moving scan at or past its limit: the box when it is the grid, the read of the other scan when it is not */
             if (c == 1) nlim += s.vol == mi ? s.src.box[1] > ZL : s.src2.box[1] > ZL;
             for (int64_t t = 0; t < (int64_t)(s.v[0].n / SSLD_TOK) * (s.v[0].n / SSLD_TOK) * (s.v[0].n / SSLD_TOK); t++) {
@@ -2452,7 +2516,8 @@ int test_ssld_pair(void)
     const int held_ok = !bad && !H;
     ssld_close(H);
     err = ntok ? err / ntok : 1e9, ctl = nctl ? ctl / nctl : 0;
-    bad += fails || !side[0] || !side[1] || ntok < ND || err > 1.0 || emax > 4 || ctl < 10 * err || ctl < 5 || nlim || !held_ok;
+    bad += fails || !side[0] || !side[1] || ntok < ND || err > 1.0 || emax > 4 || ctl < 10 * err || ctl < 5 || nlim || !held_ok || blurbad;
+    if (blurbad) fprintf(stderr, "FAIL ssld_pair: %d views with a wrong ref blur or level, or a wrong ssld_blur_max\n", blurbad);
     printf("ssld_pair: %d pair draws (%d on the fixed grid, %d on the moving), %d failed; %d scored tokens: mean |token mean difference| %.3f (largest %.3f), "
            "%.2f against the neighbouring token; %d reads past the cut limit; held-out moving scan leaves no pair: %s\n", side[0] + side[1], side[0], side[1],
            fails, ntok, err, emax, ctl, nlim, held_ok ? "yes" : "no");
@@ -2533,3 +2598,65 @@ int test_ssld_pair_gp(void)
     return bad != 0;
 }
 ULTRA_TEST(ssld_pair_gp);
+
+/* Scored tokens carry data: on a store whose low-x side and rim are mask (0), every token scored in a draw has at least half its voxels non-zero
+   in both views' ref (the set the masked grey model scores), nscore counts them, and the draws reach the mask (some globals hold mask voxels and
+   some tokens are cut at load), so the check bites. Pairs are covered by the same ssld_load path. */
+int test_ssld_scoredata(void)
+{
+    enum { SZ = 224, SY = 288, ND = 30 };
+    char d[96], g[400], roots[200], q[500];
+    snprintf(d, sizeof d, "/tmp/ultra_ssld_sdata_%d", (int)getpid());
+    snprintf(roots, sizeof roots, "%s/a", d);
+    snprintf(g, sizeof g, "%s/PHercTEST4/volumes/20250101000000-9.000um-masked.zarr", roots);
+    mkdir(d, 0700), mkdir(roots, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST4", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST4/volumes", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/0", g);
+    int bad = zarr_group_create(g, 0, nullptr);
+    const int64_t sh[3] = {SZ, SY, SY};
+    zarr *z = bad ? nullptr : zarr_create(q, 0, sh, (const int[3]){64, 64, 64}, 0, 9, nullptr);
+    uint8_t *vol = malloc((size_t)SZ * SY * SY);
+    uint64_t r = 17;
+    for (int zz = 0; zz < SZ; zz++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SY; x++) {
+                const double m = fmod(0.8 * zz + 0.5 * y + 0.33 * x, 24);
+                vol[((size_t)zz * SY + y) * SY + x] = hypot(y - SY / 2., x - SY / 2.) > 0.95 * SY / 2 || x < SY / 2 - 40 ? 0 : (uint8_t)lrint((m > 8 && m < 16 ? 140 : 56) + 2 * gaus(&r));
+            }
+    bad = bad || !z || zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
+    if (z) zarr_close(z);
+    free(vol);
+    bad = bad || zarr_pyramid(g, 6);
+    ssld_opt o = {.roots = roots, .held = "", .seed = 12, .std = {160, 128, 2, 32, 2, 0}, .threads = 1};
+    ssld_src *S = bad ? nullptr : ssld_open(&o);
+    bad += !S;
+    int scored = 0, nodata = 0, miscount = 0, withmask = 0, cut = 0, drawn = 0;
+    for (int i = 0; i < ND && S; i++) {
+        ssld_sample s;
+        if (ssld_draw(S, (uint64_t)i, &s)) { bad++; ssld_free(&s); continue; }
+        drawn++, cut += s.cut_data;
+        for (int a = 0; a < 2; a++) {
+            const ssld_view *x = &s.v[a], *y = &s.v[1 - a];
+            const int T = x->n / SSLD_TOK;
+            const size_t V = (size_t)x->n * x->n * x->n;
+            int n = 0, zero = 0;
+            for (size_t k = 0; k < V; k++) zero += !x->ref[k];
+            withmask += zero > 0;
+            for (int64_t t = 0; t < (int64_t)T * T * T; t++) {
+                if (!s.score[a][t]) continue;
+                n++, scored++;
+                nodata += tok_nz(x, t) < 256 || tok_nz(y, s.map[a][t]) < 256;
+            }
+            miscount += n != s.nscore[a];
+        }
+        ssld_free(&s);
+    }
+    ssld_close(S);
+    bad += drawn != ND || nodata || miscount || !scored || !withmask;
+    printf("ssld_scoredata: %d draws, %d scored tokens, %d of them under half data (must be 0), nscore off in %d views; %d globals hold mask voxels, "
+           "%d tokens cut at load\n", drawn, scored, nodata, miscount, withmask, cut);
+    rm_tree(d);
+    return bad != 0;
+}
+ULTRA_TEST(ssld_scoredata);

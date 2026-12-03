@@ -52,6 +52,10 @@ typedef struct {
     eq_filter look;         /* the scan's equalisation composed with this view's level and edge-response draw (eq_apply) */
     double noise;           /* white sigma added after the filter and the shift */
     double d_air, d_pap, d_resp, noise_total;   /* the draws: level changes (u8), log response change at 0.2 cycles / voxel, total noise aimed at */
+    /* what ref has (no look, shift or noise), for targets computed from ref (ssl_geom): its edge blur sigma in view voxels, and the air and
+       papyrus grey of its scan. A pair's second global: the other scan's, its blur carried to this grid with the trilinear resampling's
+       variance (1/6 of an other-scan voxel squared per axis, averaged over the sub-voxel offset) */
+    double blur, air, pap;
     int masked, nmask;      /* globals: this view is masked for the student; masked tokens */
     double ratio;
     uint8_t fill;           /* median grey of the view's non-mask voxels: what masked voxels are set to */
@@ -68,11 +72,13 @@ typedef struct {
     int vol, nv, ng;        /* volume index; views; the first ng are global */
     ssld_view v[SSLD_MAXV];
     /* between the first two globals, a = 0, 1: map[a][t] = the token of global 1 - a at the same physical place as token t of global a
-       (-1: outside it); score[a][t] = 1 where L_ibot of student global a is taken: masked, mapped, and SSLD_EDGE from every face of both */
+       (-1: outside it); score[a][t] = 1 where L_ibot of student global a is taken: masked, mapped, SSLD_EDGE from every face of both, and
+       data in both (at least half the token's voxels non-zero in each view's ref, checked by ssld_load: an air or no-data token is never scored) */
     int32_t *map[2];
     uint8_t *score[2];
     int nscore[2];
     int redraw_off, redraw_mask;   /* times the second global's offsets were redrawn (no scorable token) and a masked global's masks (none scored) */
+    int cut_data;                  /* scored tokens ssld_load took out: under half their voxels data (non-zero ref) in one of the two views */
     /* a registered pair (cross-scan views): the box and every view lie on the grid of volume `vol` at its level; global 1 is the other scan,
        volume `ovol`, resampled (trilinear) onto that grid through registration record `rec`; locals are cut from `vol`. gside: 0 = the grid is
        the record's fixed scan, 1 = its moving scan (drawn at random). valid[t] = 1 where token t of global 1 lies in the other scan's data (its
@@ -99,6 +105,7 @@ int ssld_nvol(const ssld_src *);
 const char *ssld_vol(const ssld_src *, int k, int *level, double *um, double *voxels, double *p, int64_t *zlim);
 /* registered pairs (pair_every > 0): their count; pair k: its record directory, moving and fixed volume indices, draw probability */
 int ssld_npair(const ssld_src *);
+double ssld_blur_max(const ssld_src *);   /* the largest view blur the run can draw (ssld_view.blur), pairs' resampled ones included */
 const char *ssld_pair(const ssld_src *, int k, int *mov, int *fix, double *p);
 
 int ssld_plan(const ssld_src *, uint64_t i, ssld_sample *);    /* geometry, looks, masks and the cell map; no voxel is read. 0 ok */

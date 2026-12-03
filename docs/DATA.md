@@ -485,7 +485,15 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   allows at most 35 %, no masked global without one; 512^3 pairs 81,111.
 - **Out, per view:** `ct` (student input), and for globals `tch` (unmasked: teacher input), `ref` (no look, shift or noise: the masked grey model's
   target), `mask`. **Cell map** `map[a][t]`: the token of the other global at the same physical place, exact because offsets are multiples of the
-  token; `score[a][t]`: masked, mapped, and 32 voxels from every face of both views.
+  token; `score[a][t]`: masked, mapped, 32 voxels from every face of both views, and data in both: the plan keeps tokens whose
+  level-5 cell is at least half non-mask, and `ssld_load` cuts any scored token with under half its voxels non-zero in either view's `ref`
+  (`cut_data` counts them), so iBOT never scores a token the masked grey model has nothing on (an arm-A monitor row had iBOT > 0 with
+  MGM = 0). Per view, for targets computed from `ref` (ssl_geom): `blur` (its edge blur sigma in view voxels: ultra norm's measurement at
+  the level, 0.805 for an equalised scan (the 13 evaluation scans' median, the equalisation target), else the corpus median 0.823;
+  docs/NORM.md), `air`, `pap` (the scan's levels in `ref`'s grey); a pair's second global has the other scan's, its blur carried to the
+  grid with the trilinear resampling's variance 1/6 (other-scan voxels squared); `ssld_blur_max` is the largest the run can draw.
+  Speed: each loader thread reuses its float and read buffers across draws (fresh ones cost about a fifth of a draw in page faults and
+  zeroing), and a pair reads only global 0's region from the grid scan. Tests `ssld_scoredata`, `ssld_pair`.
 - **Registered pairs** (cross-scan views for the consistency loss; option `pair_every` / `--pair-every K`: every K-th draw that is not long, 1 =
   every draw; `xforms` / `--xforms DIR`, default /vesuvius/nas/volcomp; `pair_mask` / `--pair-mask 1` masks pair globals like standard ones, default
   none). A pair is a ufsm registration record `DIR/<scroll>/transforms/<moving id>_to_<fixed id>` (transform.json: affine moving -> fixed; field.json
