@@ -57,8 +57,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
        introspection step, eval and event. Opened before the data so that a failed start ends the stream with its reason */
     const int tgt = c->w_tgt || (!c->w_sd && !c->w_mgm);   /* labelled windows: data_open below */
     mon *mo = mon_open(out, c, rk ? atoi(ckpt_key(rk, "step")) : 0, resume, gpu, targc, targv);
-    mon_def_train(mo, c->w_sd, c->w_mgm, tgt, gpu);
-    mon_schema(mo);
+    mon_def_train(mo, c->w_sd, c->w_mgm, tgt, gpu);   /* the schema record is written after ssl_train_open: ssl-d's watch declares its keys there */
 #define FAIL_START(why) do { mon_end(mo, 0, 1, why); mon_close(mo); } while (0)
     /* the labelled windows (w_tgt); a run of self-distillation alone has none */
     data *d = tgt ? data_open(c, n) : nullptr;
@@ -77,6 +76,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     ckpt_free(rk);
     if (!st && (c->w_sd || c->w_mgm)) { FAIL_START("ssl_train_open failed"); return 1; }
 #undef FAIL_START
+    mon_schema(mo);
     intro *io = c->intro_every > 0 ? intro_open(net_gnet(m)) : nullptr;   /* GPU only (net_gnet is nullptr on the CPU) */
     char p[1100];
     snprintf(p, sizeof p, "%s/log.tsv", out);
