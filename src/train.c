@@ -1,6 +1,10 @@
 /* The training loop (NETSPEC 7): a step is net_grad on one window, or on cfg `arenas` windows with their gradients summed
-   (net_accum), then net_apply; the step size is the optimiser's (no schedule here). */
+   (net_accum), then net_apply; the step size is the optimiser's (no schedule here). With w_sd / w_mgm (docs/SSL.md 5) the
+   self-distillation arenas of ssl_train.c join each step's sum after the labelled windows; w_tgt 0: no labelled windows. */
 #include "data.h"
+#include "ssl_train.h"
+#include "ssl_head.h"
+#include "ref.h"
 #include <math.h>
 #include "fp.h"
 #include <stdlib.h>
@@ -16,15 +20,17 @@
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-static int save(const net *n, const data *d, const cfg *c, int step, const char *out)
+static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int step, const char *out)
 {
     ckpt *k = ckpt_new();
-    char *man = data_manifest(d);
+    char *man = d ? data_manifest(d) : strdup("");
     const size_t len = strlen(man) + strlen(c->text) + 256;
     k->header = malloc(len);
-    snprintf(k->header, len, "step %d\nseed %llu\nopt %d\nnet %d\nmcc %s\n%scfg\n%s", step, (unsigned long long)c->seed, c->opt, NET_VERSION, ckpt_mcc(), man, c->text);
+    snprintf(k->header, len, "step %d\nseed %llu\nopt %d\nnet %d\nmcc %s\nsaw_reserved %d\n%scfg\n%s", step, (unsigned long long)c->seed, c->opt, NET_VERSION,
+             ckpt_mcc(), reserved_saw(), man, c->text);
     free(man);
     net_save(n, k);
+    if (st) ssl_train_save(st, k);
     char p[1100];
     snprintf(p, sizeof p, "%s/ckpt.bin", out);
     const int r = ckpt_write(k, p);
@@ -37,20 +43,27 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
 {
     mkdir(out, 0777);
     const double t00 = now();
-    data *d = data_open(c, n);
-    if (!d) return 1;
+    ckpt *rk = resume ? ckpt_read(resume) : nullptr;
+    if (resume && !rk) { fprintf(stderr, "train: cannot read checkpoint %s\n", resume); return 1; }
+    /* the reserved switch before any data is opened (its limits follow the mode, the SSL loader's included); a resumed checkpoint's
+       saw_reserved carries over or is refused */
+    if (reserved_begin(c, rk ? ckpt_key(rk, "saw_reserved") : nullptr, nullptr)) { ckpt_free(rk); return 1; }
+    /* the labelled windows (w_tgt); a run of self-distillation alone has none */
+    data *d = c->w_tgt || (!c->w_sd && !c->w_mgm) ? data_open(c, n) : nullptr;
+    if (!d && (c->w_tgt || (!c->w_sd && !c->w_mgm))) { ckpt_free(rk); return 1; }
     const double topen = now() - t00;
+    if (c->w_mgm && c->rows < REF_ROW_GREY + SSL_BINS) { fprintf(stderr, "train: w_mgm needs the grey row group: rows %d or more\n", REF_ROW_GREY + SSL_BINS); data_close(d); ckpt_free(rk); return 1; }
     net *m = net_open_k(gpu, c->seed, c->rows);
-    if (!m) { data_close(d); return 1; }
+    if (!m) { data_close(d); ckpt_free(rk); return 1; }
     net_opt(m, c->opt);
     int step = 0;
-    if (resume) {
-        ckpt *k = ckpt_read(resume);
-        if (!k) { fprintf(stderr, "train: cannot read checkpoint %s\n", resume); return 1; }
-        net_load(m, k);
-        step = atoi(ckpt_key(k, "step"));
-        ckpt_free(k);
+    if (rk) {
+        net_load(m, rk);
+        step = atoi(ckpt_key(rk, "step"));
     }
+    ssl_train *st = ssl_train_open(c, m, out, rk, nullptr);   /* w_sd / w_mgm: the self-distillation part of every step */
+    ckpt_free(rk);
+    if (!st && (c->w_sd || c->w_mgm)) return 1;
     char p[1100];
     snprintf(p, sizeof p, "%s/log.tsv", out);
     FILE *log = fopen(p, step ? "a" : "w");
@@ -59,14 +72,17 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     if (!log || !ev) { fprintf(stderr, "train: cannot write in %s\n", out); return 1; }
     if (!step) {
         fprintf(log, "# step\tloss\ts/step\tMvox/s\tloader_wait_%%\tnon-finite\n");
+        if (!d) fprintf(log, "# no labelled windows (w_tgt 0): loss is nan; Mvox/s counts the self-distillation arenas, their losses are in ssl.tsv\n");
         fprintf(ev, "# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\n");
     }
-    const int na = c->arenas;   /* windows per step: window s na + k is arena k of step s */
-    loader *l = loader_open(d, (uint64_t)step * na, c->loaders, c->loaders + 1);   /* one window ahead per loader: host RAM (data_open's estimate) */
+    const int na = d ? c->arenas : 0;   /* labelled windows per step: window s na + k is arena k of step s */
+    const int acc = na > 1 || st;      /* gradients summed over the step's arenas */
+    loader *l = d ? loader_open(d, (uint64_t)step * na, c->loaders, c->loaders + 1) : nullptr;   /* one window ahead per loader: host RAM (data_open's estimate) */
+    ssl_stats ss = {};
     double t0 = now(), w0 = 0, lsum = 0, vox = 0;
     int nl = 0, bad = 0, ns = 0;
     for (int s = step; s < c->steps; s++) {
-        if (na > 1) net_accum(m, 0);
+        if (acc) net_accum(m, 0);
         for (int k = 0; k < na; k++) {
             win w = {};
             loader_next(l, &w);
@@ -77,31 +93,59 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             else bad++;
             vox += (double)w.n[0] * w.n[1] * w.n[2];
             win_free(&w);
-            if (na > 1) net_accum(m, 1);
+            if (acc) net_accum(m, 1);
         }
-        if (na > 1) net_accum(m, 2);
+        if (st) {   /* its arenas add their own gradients (GA_ADD); they follow the labelled windows in the step's rounding draws */
+            ssl_stats one;
+            if (ssl_train_step(st, (uint64_t)s, na, &one)) { fprintf(stderr, "train: the two-view loader failed at step %d\n", s); return 1; }
+            ss.dino += one.dino, ss.ibot += one.ibot, ss.mgm += one.mgm, ss.places += one.places, ss.arenas += one.arenas, ss.bad += one.bad, ss.wait += one.wait;
+            vox += one.vox;
+            ss.mgm_vox += one.mgm_vox, ss.ibot_rows += one.ibot_rows, ss.dino_pairs += one.dino_pairs, ss.koleo_tok += one.koleo_tok;
+            for (int q = 0; q < 3; q++) ss.sp_s[q] += one.sp_s[q], ss.sp_t[q] += one.sp_t[q];
+            if (s == step) fprintf(stderr, "train: first self-distillation step %.1f s after the start\n", now() - t00);
+        }
+        if (acc) net_accum(m, 2);
+        if (st) ssl_train_snap(st);
         net_apply(m);
+        if (st) ss.head_skips += ssl_train_after(st);
         const int done = s + 1;
         ns++;
         if (done % c->log_every == 0 || done == c->steps) {
-            const double t = now(), wt = loader_wait(l);
+            const double t = now(), wt = l ? loader_wait(l) : 0;
             fprintf(log, "%d\t%.6f\t%.3f\t%.4f\t%.2f\t%d\n", done, nl ? lsum / nl : NAN, (t - t0) / ns, vox / (t - t0) * 1e-6, 100 * (wt - w0) / (t - t0), bad);
             fflush(log);
+            if (st) ssl_train_log(st, done, &ss, ns, t - t0), ss = (ssl_stats){};
             t0 = t, w0 = wt, lsum = 0, nl = 0, vox = 0, bad = 0, ns = 0;
         }
-        if (done % c->eval_every == 0 && data_neval(d)) {
+        /* the collapse monitors (docs/SSL.md 6). A trip stops the run before this step's checkpoint: the last one written is the last good
+           one, from which the run continues with w_sd 0 (the MGM + targets fallback) */
+        if (st && done % c->mon_every == 0) {
+            const int trip = ssl_train_monitor(st, done);
+            if (trip && !c->trip_stop) fprintf(stderr, "train: collapse monitor bits %#x at step %d (trip_stop 0: continuing)\n", trip, done);
+            else if (trip) {
+                fprintf(stderr, "train: collapse monitor tripped at step %d (bits %#x, ssl_mon.tsv); resume from the last checkpoint with w_sd 0\n", done, trip);
+                if (l) loader_close(l);
+                ssl_train_close(st);
+                fclose(log), fclose(ev);
+                net_close(m);
+                if (d) data_close(d);
+                return 3;
+            }
+        }
+        if (done % c->eval_every == 0 && d && data_neval(d)) {
             const evalres r = eval_run(m, d, 0);
             fprintf(ev, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\n", done, r.auc, r.ap, r.npos, r.nneg, r.void_mass, r.void_mean, r.pfrac, r.ce);
             fflush(ev);
-            t0 = now(), w0 = loader_wait(l);
+            t0 = now(), w0 = l ? loader_wait(l) : 0;
         }
-        if ((done % c->ckpt_every == 0 || done == c->steps) && save(m, d, c, done, out)) { fprintf(stderr, "train: cannot write the checkpoint\n"); return 1; }
+        if ((done % c->ckpt_every == 0 || done == c->steps) && save(m, d, st, c, done, out)) { fprintf(stderr, "train: cannot write the checkpoint\n"); return 1; }
     }
-    loader_close(l);
+    if (l) loader_close(l);
+    ssl_train_close(st);
     fclose(log);
     fclose(ev);
     net_close(m);
-    data_close(d);
+    if (d) data_close(d);
     return 0;
 }
 
@@ -112,6 +156,9 @@ static int manifest(const char *path)
     if (!k) { fprintf(stderr, "train: cannot read checkpoint %s\n", path); return 1; }
     printf("# Training data\n\nFrom checkpoint %s: step %d, seed %.20s, built with mcc %.7s.\n\n", path, atoi(ckpt_key(k, "step")), ckpt_key(k, "seed"),
            ckpt_key(k, "mcc"));
+    const char *sr = ckpt_key(k, "saw_reserved");
+    printf("Reserved regions (the top-z third of the 13 Grand Prize volumes): %s.\n\n", !sr ? "not recorded (a checkpoint from before the switch: trained under refuse)"
+           : atoi(sr) ? "SEEN (saw_reserved 1): not eligible for the 3D ink prize" : "not seen (saw_reserved 0)");
     printf("| sample | object | source volume | voxel size (um) | box z y x (level-0 voxels) | area (mm2) | split | attribute CRC32 |\n|---|---|---|---|---|---|---|---|\n");
     for (int pass = 0; pass < 2; pass++) {
         if (pass) printf("\nTargets (NETSPEC 4) and the scan's levels for the augmentation, measured values stored in the checkpoint:\n\n| sample | T_void | R_void (voxels) | label band (voxels below the face) | air | papyrus | noise | blur (voxels) |\n|---|---|---|---|---|---|---|---|\n");
@@ -319,6 +366,67 @@ static int test_train(void)
     return 0;
 }
 ULTRA_TEST(train);
+
+/* The reserved switch through training (data.h): a sample reaching PHerc0125's reserved third trains under `reserved allow` (the default) and its
+   checkpoint says saw_reserved 1 (its 64-deep box from z 13886 reaches the limit 13894), and is refused under `reserved refuse`; a clean sample's checkpoint says 0; resuming from a saw_reserved
+   checkpoint is refused under refuse and carries the flag under allow. One step each. */
+static char rs[64], rc[64], ra[64], rb[64], rr[64];
+static void test_train_reserved_clean(void) { rmrf(rs), rmrf(rc), rmrf(ra), rmrf(rb), rmrf(rr); }
+static int saw_of(const char *dir)   /* the checkpoint's saw_reserved, -1 if none */
+{
+    char p[128];
+    snprintf(p, sizeof p, "%s/ckpt.bin", dir);
+    ckpt *k = ckpt_read(p);
+    const char *v = k ? ckpt_key(k, "saw_reserved") : nullptr;
+    const int s = v ? atoi(v) : -1;
+    ckpt_free(k);
+    return s;
+}
+static int test_train_reserved(void)
+{
+    atexit(test_train_reserved_clean);
+    const int pid = (int)getpid();
+    snprintf(rs, sizeof rs, "/tmp/ultra_test_trres.%d.zarr", pid), snprintf(rc, sizeof rc, "/tmp/ultra_test_trclean.%d.zarr", pid);
+    snprintf(ra, sizeof ra, "/tmp/ultra_test_runres_a.%d", pid), snprintf(rb, sizeof rb, "/tmp/ultra_test_runres_b.%d", pid);
+    snprintf(rr, sizeof rr, "/tmp/ultra_test_runres_r.%d", pid);
+    test_train_reserved_clean();
+    CHECK(!data_synth(rs, "PHerc0125/volumes/20250821151825-9.362um", 13894 - 8) && !data_synth(rc, "PHerc0343P/volumes/20250521134555-8.640um", 0));
+    const int n[3] = {32, 32, 32};
+    char t[512], p[160];
+    const char *common = "seed 3\nlog_every 1\neval_every 100\nckpt_every 1\nloaders 1\n";
+    int r[6];
+    snprintf(t, sizeof t, "sample %s train\nsteps 1\n%s", rs, common);   /* reserved allow by default */
+    cfg *c = cfg_parse(t);
+    r[0] = c && !train_run(c, n, ra, nullptr, -1) && saw_of(ra) == 1;
+    cfg_free(c);
+    snprintf(t, sizeof t, "sample %s train\nsteps 1\nreserved refuse\n%s", rs, common);
+    c = cfg_parse(t);
+    r[1] = c && train_run(c, n, rr, nullptr, -1) != 0;
+    cfg_free(c);
+    snprintf(t, sizeof t, "sample %s train\nsteps 1\n%s", rc, common);
+    c = cfg_parse(t);
+    r[2] = c && !train_run(c, n, rb, nullptr, -1) && saw_of(rb) == 0;
+    cfg_free(c);
+    snprintf(p, sizeof p, "%s/ckpt.bin", ra);   /* resume the saw_reserved run on the clean sample */
+    snprintf(t, sizeof t, "sample %s train\nsteps 2\nreserved refuse\n%s", rc, common);
+    c = cfg_parse(t);
+    r[3] = c && train_run(c, n, ra, p, -1) != 0 && saw_of(ra) == 1;
+    cfg_free(c);
+    snprintf(t, sizeof t, "sample %s train\nsteps 2\n%s", rc, common);
+    c = cfg_parse(t);
+    r[4] = c && !train_run(c, n, ra, p, -1) && saw_of(ra) == 1;
+    /* the checkpoint's manifest names it */
+    ckpt *k = ckpt_read(p);
+    r[5] = k && atoi(ckpt_key(k, "step")) == 2;
+    ckpt_free(k), cfg_free(c);
+    printf("  reserved: allow on a reserved sample %d, refuse refuses it %d, clean sample saw 0 %d, refuse refuses a saw resume %d, allow carries it %d, "
+           "resumed to step 2 %d\n", r[0], r[1], r[2], r[3], r[4], r[5]);
+    data_reserved_set(0), data_saw_reset();
+    test_train_reserved_clean();
+    CHECK(r[0] && r[1] && r[2] && r[3] && r[4] && r[5]);
+    return 0;
+}
+ULTRA_TEST(train_reserved);
 
 /* trainlock: train_lock waits for a holder (a child with the lock for 1.5 s) instead of failing, and under a holding ancestor runs at once */
 #include <sys/wait.h>

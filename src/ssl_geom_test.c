@@ -511,8 +511,8 @@ int test_sgeorows(void)
         printf("  training arena (gnet_bytes, GiB):");
         for (int k = 0; k < 4; k++) {
             ref *r = ref_open_k(REF_FP4, 1, 1, Ks[k]);
-            printf(" K %d: 256^3 %.2f, 512^3 %.2f;", Ks[k], gnet_bytes(r, (const int[3]){256, 256, 256}, 1) / 1073741824.0,
-                   gnet_bytes(r, (const int[3]){512, 512, 512}, 1) / 1073741824.0);
+            printf(" K %d: 256^3 %.2f, 512^3 %.2f;", Ks[k], gnet_bytes(r, (const int[3]){256, 256, 256}, 1, 0) / 1073741824.0,
+                   gnet_bytes(r, (const int[3]){512, 512, 512}, 1, 0) / 1073741824.0);
             ref_close(r);
         }
         printf("\n");

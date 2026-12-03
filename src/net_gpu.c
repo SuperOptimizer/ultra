@@ -118,9 +118,9 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
 }
 /* setloss's scratch (elem.cu) on top of the layout */
 static size_t slack(const int n[3]) { return 256 + al((vol(n) + 255) / 256 * 8) + 256; }
-size_t gnet_bytes(const ref *r, const int n[3], int train)
+size_t gnet_bytes(const ref *r, const int n[3], int train, int taps)
 {
-    gnet g = {.r = (ref *)r};
+    gnet g = {.r = (ref *)r, .tapm = train ? taps : 0};
     return layout(&g, n, train, nullptr) + slack(n);
 }
 /* the arena holds the layout of window n; the tiles of its six grids uploaded */
@@ -389,13 +389,13 @@ void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, co
         gpu_up(g->bias, g->hb, wpack_boff(r, REF_NCONV) * 4);
     }
     gpu_up(g->ct, ct, V);
-    if (full) {
+    if (full && set && wt) {   /* none: a caller's head loss only (gnet_gz) */
         gpu_up(g->set, set, V);
         gpu_up(g->wt, wt, V);
     }
     tick(g, NG_UP);
     gmask(g);
-    if (full && lmask(g, 0)) mzero8(g->wt, g->mk[0], V, 1);   /* no loss at masked voxels */
+    if (full && set && wt && lmask(g, 0)) mzero8(g->wt, g->mk[0], V, 1);   /* no loss at masked voxels */
     tick(g, NG_ELEM);
     g->last = full ? REF_HEAD : ref_tap(r, lev);
     g->flev = full ? 0 : lev;
@@ -403,6 +403,7 @@ void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, co
     g->fstep = step;
     g->fst = 1;
     g->gzon = 0;
+    g->fset = set && wt;
     memset(g->tgon, 0, sizeof g->tgon);
     forward(g, g->last);
 }
@@ -465,6 +466,7 @@ double gnet_bwd(gnet *g)
     double loss = 0, t;
     uint8_t *gy, *prev = nullptr;
     if (full) {
+        if (!g->gzon && !g->fset) { fprintf(stderr, "gnet_bwd: a forward without set and weight needs the caller's loss (gnet_gz)\n"); abort(); }
         if (!g->gzon) loss = setloss(g->logit, g->set, g->wt, V, mx_seed(r->run, step, REF_NCONV, 1), g->gz);
         g->gzon = 0;
         tick(g, NG_LOSS);

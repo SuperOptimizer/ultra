@@ -15,6 +15,19 @@ typedef struct cfg {
     int intro_every;                                          /* introspection (intro.h, docs/MONITOR.md) every this many steps; 0 off; default 500 */
     int rows;                                                 /* head rows K (ref.h's row groups): 3 (ink), 19, 21, 24 */
     int reserved;                                             /* `reserved allow` (1, the default: the whole-task phase) | `refuse` (0): data.h */
+    /* self-distillation (docs/SSL.md 5; src/ssl_train.c): loss families 0 / 1 (the balancer sets their scale), source places of the
+       two-view loader per step, its long-range draw every long_every draws (0: never; 512^3 training arenas need more than 16 GB) */
+    int w_sd, w_mgm, w_tgt, places, long_every;
+    int mon_every;                                            /* collapse monitors every this many steps (docs/SSL.md 6: 100) */
+    int ssl_kd, ssl_dq_from;                                  /* the dense head's prototypes, the dense queue's first step (ssl_cfg kd, dq_from); 0 / -1: ssl_head's default */
+    int mask_noise;                                           /* 1: the student's masked voxels are the fill plus noise of the view's own spread, not the constant fill (experiment) */
+    int sd_terms, teacher_frozen;                             /* diagnostics: w_sd's terms (bit 0 DINO + KoLeo, bit 1 iBOT; 3); 1: no teacher EMA (backbone and heads) */
+    int upd_log;                                              /* diagnostic: upd.tsv, the relative weight update of the first this many steps */
+    int ibot_depth;                                           /* diagnostic: iBOT scores only masked tokens within this many tokens of an unmasked one (0: all) */
+    int ibot_mode, ibot_nograd;                               /* diagnostics: iBOT rows 0 cross-view (spec), 1 same view (DINOv2), 2 cross-view unmasked, every mapped inner token, 3 same view unmasked (the pipeline's identity check); 1: no iBOT tap gradient */
+    int trip_stop;                                            /* 1: a monitor trip ends the run (exit 3); 0: logged only (diagnostic arms) */
+    char *ssl_roots, *corpus_root, *ssl_index, *ssl_norm, *ssl_eq, *ssl_exclude, *ssl_held;   /* ssl_data.h's ssld_opt; nullptr: its default */
+    unsigned tgt_kinds;                                       /* bit WK_* (wdesc.h) per target kind of tgt_kinds a,b,...; default ink */
     int nsamples;
     /* sample PATH [train|test [Z0 Z1]]: with a z range (the sample's own voxels, Z1 exclusive; volume pairs only, docs/DATA.md 9) a train sample
        is trained on outside it and a test sample evaluated inside it; z1 <= z0: no range */

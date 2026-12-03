@@ -1,0 +1,896 @@
+/* The self-distillation part of a training step (ssl_train.h). One step of P source places:
+     1. P draws of the two-view loader (2 globals of 224^3, 8 locals of 96^3; long-range draws are 2 globals of 512^3);
+     2. the crops packed into arenas (arena.h, 32-voxel separators), globals and locals apart: the same packing for the teacher's
+        unmasked globals and the student's masked ones;
+     3. w_sd: per global arena the teacher's forward to d_3 (gteacher_fwd), its global tokens (one slot per global crop) and its
+        dense rows (the d_3 cells that a scored masked token of the OTHER view maps to), then ssl_teacher_end;
+     4. per student global arena a forward (whole when w_mgm: the head's grey rows; else to d_3), the DINO + KoLeo gradient at the
+        bottleneck and the iBOT gradient at d_3 handed in (gnet_tap_grad), the MGM gradient packed as the logit gradient
+        (ssl_gz_pack, rows other than the grey ones zero: unlabelled data has no target), backward, GA_ADD;
+     5. w_sd: per student local arena a forward stopped at the bottleneck, DINO against both teacher slots of its place, backward
+        from that tap alone, GA_ADD.
+   Pairs of a step (DINO's normaliser): a global crop against the other view's slot (2 per place), a local crop against both
+   slots (16 per place); KoLeo on the global crops (2 per place). */
+#include "ssl_train.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t *len, int nseg, double *acc, double *out);   /* ssl_bstep.cu */
+#ifdef __cplusplus
+}
+#endif
+#include "ssl_head.h"
+#include "ssl_data.h"
+#include "net_gpu.h"
+#include "arena.h"
+#include "mx.h"
+#include "opt_k.h"
+#include "ultra.h"
+#include "gpu.h"
+#include "fp.h"
+#include <cuda_runtime_api.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <math.h>
+
+/* the head's rows: ref.h's row groups (REF_ROW_*); MGM needs the grey group, K >= REF_ROW_SURF */
+enum { MAXP = 64 };
+
+struct ssl_train {
+    cfg c;
+    gnet *g;
+    ssl *s;
+    ssld_src *S;
+    ssld_loader *L;
+    uint64_t next;          /* the loader's next draw */
+    int taps, K;            /* gnet_taps levels; the head's rows */
+    size_t maxvox;
+    float *d5, *g5, *d3, *g3, *sc;   /* device: taps and their gradients at the largest arena; */
+    uint8_t *m5, *tg, *mk;  /* level-5 skip mask, MGM target and voxel mask (arena-sized) */
+    float scale[32];
+    FILE *log, *man, *mon;
+    struct mon *ms;         /* the run's metrics stream (mon.h), not owned */
+    double sg, sd;          /* usage entropies at the previous monitor read, as shares of their maximum */
+    int nmon;
+    /* since the previous monitor read: the losses summed over steps (iBOT and MGM over the steps that had any of their tokens or voxels:
+       a step whose globals are both unmasked, upstream's mask probability 0.5 per view, has neither), and those step counts */
+    double md, mi, mm;
+    int mn, mni, mnm;
+    /* cfg upd_log: the relative update of the first steps (upd.tsv): masters and heads before the step's apply */
+    float *P0, *P1, *H0;   /* host copies of the masters before / after the step and of the heads before (cfg upd_log only) */
+    float *dP0;            /* device: the backbone's conv weights before the step (w_sd: the heads' step is derived from the backbone's) */
+    double *dacc;          /* device scratch of ssl_relseg */
+    int snapped, napply, rel;   /* ssl_cfg rel: the heads' step is derived from the backbone's */
+    size_t roff[REF_NCONV], rlen[REF_NCONV];
+    double rsum;           /* the backbone's relative updates since the previous monitor read */
+    int rn;
+    int nupd;
+    FILE *upd;
+    uint64_t lstep;
+    char out[1024];
+};
+
+static uint64_t fs_seed(uint64_t step, int i) { return (step + 1) * 0x9E3779B97F4A7C15ull ^ (uint64_t)(i + 1) * 0xD1B54A32D192ED03ull; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static size_t vol3(const int n[3]) { return (size_t)n[0] * n[1] * n[2]; }
+static void *dnew(size_t b) { void *p; GPU_CK(cudaMalloc(&p, b ? b : 1)); return p; }
+
+/* device bytes per voxel of a training arena beyond gnet_bytes: fp32 taps and their gradients at levels 5 (192) and 3 (128), the
+   level-5 mask, the MGM target and mask */
+static double extra_bpv(void) { return 2.0 * 192 * 4 / 32768 + 2.0 * 128 * 4 / 512 + 1.0 / 32768 + 2; }
+
+/* the device copy of the backbone's conv weights before a step and the reduction's scratch (the heads' derived step) */
+static void relbufs(ssl_train *t)
+{
+    const ref *r = t->g->r;   /* the conv weights W_0 .. W_43 are the masters' first nw values (ref.h) */
+    for (int i = 0; i < REF_NCONV; i++) t->roff[i] = r->cv[i].w, t->rlen[i] = (size_t)r->cv[i].co * 27 * r->cv[i].ci;
+    t->dP0 = dnew(r->nw * 4), t->dacc = dnew((size_t)2 * REF_NCONV * 8);
+}
+/* the device buffers of an arena of up to maxvox voxels */
+static void bufs(ssl_train *t)
+{
+    const size_t mv = t->maxvox;
+    t->d5 = dnew(mv / 32768 * 192 * 4 + 4096); t->g5 = dnew(mv / 32768 * 192 * 4 + 4096); t->m5 = dnew(mv / 32768 + 4096);
+    if (t->c.w_sd) { t->d3 = dnew(mv / 512 * 128 * 4 + 4096); t->g3 = dnew(mv / 512 * 128 * 4 + 4096); }
+    if (t->c.w_mgm) { t->tg = dnew(mv); t->mk = dnew(mv); }
+}
+
+ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ckpt *resume, struct mon *mon)
+{
+    if (!c->w_sd && !c->w_mgm) return nullptr;
+    gnet *g = net_gnet(m);
+    if (!g) { fprintf(stderr, "ssl_train: self-distillation runs on the GPU only\n"); return nullptr; }
+    const int K = g->r->K;
+    if (c->w_mgm && K < REF_ROW_GREY + SSL_BINS) {
+        fprintf(stderr, "ssl_train: w_mgm needs the grey rows %d..%d of the head, which has %d rows (cfg rows %d or more)\n", REF_ROW_GREY,
+                REF_ROW_GREY + SSL_BINS - 1, K, REF_ROW_GREY + SSL_BINS);
+        return nullptr;
+    }
+    if (c->places > MAXP) { fprintf(stderr, "ssl_train: places %d (at most %d)\n", c->places, (int)MAXP); return nullptr; }
+    ssl_train *t = calloc(1, sizeof *t);
+    t->c = *c;
+    t->g = g;
+    t->K = K;
+    t->ms = mon;
+    snprintf(t->out, sizeof t->out, "%s", out);
+    t->taps = c->w_sd ? 1 << 5 | 1 << 3 : 0;
+    gnet_taps(g, t->taps);
+    ssl_cfg sc = ssl_defaults();
+    sc.max_slot = 2 * c->places;
+    sc.max_tok = 8 * c->places;
+    if (c->teacher_frozen) sc.ema = 1.f;   /* diagnostic: the heads' teacher stays where it starts */
+    if (c->ssl_kd) sc.kd = c->ssl_kd;
+    if (c->ssl_dq_from >= 0) sc.dq_from = c->ssl_dq_from;
+    t->s = ssl_open(&sc, g->dev, c->seed);
+    t->rel = sc.rel;
+    if (!t->s) { free(t); return nullptr; }
+    if (resume && ckpt_get(resume, "ssl_p")) ssl_load(t->s, resume);
+    if (resume) {
+        const ckpt_t *k = ckpt_get(resume, "ssl_next");
+        if (k && k->n == 2) memcpy(&t->next, k->d, 8);
+    }
+    if (c->w_sd && !g->dT) gteacher_update(g, 0.f);
+    if (c->w_sd) relbufs(t);   /* no teacher in the checkpoint (a warm start): it starts as the student */
+    ssld_opt o = {.roots = c->ssl_roots ? c->ssl_roots : "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .corpus_root = c->corpus_root, .index = c->ssl_index,
+                  .norm_dir = c->ssl_norm ? c->ssl_norm : "/vesuvius/ultra/norm", .eq_json = c->ssl_eq, .exclude = c->ssl_exclude,
+                  .held = c->ssl_held, .seed = c->seed, .long_every = c->long_every};
+    t->S = ssld_open(&o);
+    if (!t->S) { ssl_close(t->s); free(t); return nullptr; }
+    const int th = c->loaders < 1 ? 1 : c->loaders > 8 ? 8 : c->loaders;
+    t->L = ssld_loader_open(t->S, t->next, th, th + 2);
+    /* the arena budget: what the device has free now (heads, teacher and optimiser are allocated), plus the arena the net already
+       holds, less 0.5 GB of slack for the CUDA context's growth; gnet_bytes is linear in the voxels */
+    size_t fr, tot;
+    GPU_CK(cudaMemGetInfo(&fr, &tot));
+    const int probe[3] = {224, 224, 480};
+    const double bpv = (double)gnet_bytes(g->r, probe, 1, t->taps) / (double)vol3(probe) + extra_bpv();
+    const double avail = (double)fr + (double)g->cap - 0.5e9;
+    t->maxvox = avail > 0 ? (size_t)(avail / bpv) : 0;
+    const size_t need = c->long_every ? (size_t)512 * 512 * 512 : (size_t)224 * 224 * 224;
+    if (t->maxvox < need) {
+        fprintf(stderr, "ssl_train: %.2f GB free hold arenas of %.1f Mvox, a crop needs %.1f (long_every 0 on a 16 GB card)\n", avail * 1e-9,
+                t->maxvox * 1e-6, need * 1e-6);
+        ssl_train_close(t);
+        return nullptr;
+    }
+    bufs(t);
+    char p[1100];
+    snprintf(p, sizeof p, "%s/ssl.tsv", out);
+    t->log = fopen(p, resume ? "a" : "w");
+    snprintf(p, sizeof p, "%s/ssl_manifest.tsv", out);
+    t->man = fopen(p, resume ? "a" : "w");
+    snprintf(p, sizeof p, "%s/ssl_mon.tsv", out);
+    t->mon = fopen(p, resume ? "a" : "w");
+    if (!t->log || !t->man || !t->mon) { fprintf(stderr, "ssl_train: cannot write in %s\n", out); ssl_train_close(t); return nullptr; }
+    if (!resume) {
+        char h[2048];
+        ssld_manifest_head(t->S, h, sizeof h);
+        fprintf(t->man, "%s\n", h);
+        fprintf(t->log, "# step\tdino_koleo\tibot\tmgm\tplaces/step\tarenas/step\tbad_draws\tssl_wait_s/step\ts/step\tmgm_vox/step\tibot_rows/step\tdino_pairs/step\tkoleo_tok/step\thead_skips\td3_spread_student\td3_rms_student\td3_spread_teacher\td3_rms_teacher\n");
+        fprintf(t->mon, "# step\temb_std\tent_g\tent_g_t\tent_g_max\tent_d\tent_d_t\tent_d_max\tagree\tkoleo_nn\trms_global\trms_dense\trms_mgm\tdino_koleo\tibot\tmgm\tsteps\tibot_steps\tmgm_steps\ttrip\ttrip_raw\tr_backbone\n");
+    }
+    fprintf(stderr, "ssl_train: w_sd %d w_mgm %d, %d places a step, arenas up to %.1f Mvox (%.0f bytes a voxel, %.2f GB free), loader from draw %llu\n",
+            c->w_sd, c->w_mgm, c->places, t->maxvox * 1e-6, bpv, avail * 1e-9, (unsigned long long)t->next);
+    return t;
+}
+
+void ssl_train_close(ssl_train *t)
+{
+    if (!t) return;
+    if (t->L) ssld_loader_close(t->L);
+    if (t->S) ssld_close(t->S);
+    ssl_close(t->s);
+    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk};
+    for (int i = 0; i < 7; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
+    if (t->log) fclose(t->log);
+    if (t->man) fclose(t->man);
+    if (t->mon) fclose(t->mon);
+    if (t->upd) fclose(t->upd);
+    free(t->P0), free(t->P1), free(t->H0);
+    if (t->dP0) GPU_CK(cudaFree(t->dP0));
+    if (t->dacc) GPU_CK(cudaFree(t->dacc));
+    free(t);
+}
+size_t ssl_train_maxvox(const ssl_train *t) { return t->maxvox; }
+
+/* token u of a view of side n (z, y, x order of its axes, SSLD_TOK voxels a side) -> the d_3 cell of the arena (grid an >> 3) */
+static int32_t cell3(int u, int n, const int o[3], const int an[3])
+{
+    const int T = n / SSLD_TOK, z = u / (T * T), y = u / T % T, x = u % T;
+    return (int32_t)(((size_t)(o[0] / 8 + z) * (an[1] / 8) + (size_t)(o[1] / 8 + y)) * (an[2] / 8) + (size_t)(o[2] / 8 + x));
+}
+
+typedef struct {
+    int p, a;           /* place, view */
+    const ssld_view *v;
+    acrop c;
+} crop;
+
+/* the across-token spread of d_3 features at n cells of a device tap [V3][128]: per channel the standard deviation over the cells,
+   averaged over channels, and the mean RMS of a cell's features (the scale it is read against). Sums into sp[0..2] (spread, RMS, 1) */
+static void spread3(const float *tap3, size_t V3, const int32_t *cell, int n, double sp[3])
+{
+    enum { C = 128 };
+    if (n < 2) return;
+    float *h = malloc(V3 * C * 4);
+    gpu_down(h, tap3, V3 * C * 4);
+    double sd = 0, rms = 0;
+    for (int c = 0; c < C; c++) {
+        double m = 0, q = 0;
+        for (int i = 0; i < n; i++) { const double x = h[(size_t)cell[i] * C + c]; m += x, q += x * x; }
+        m /= n, q /= n;
+        sd += sqrt(fmax(q - m * m, 0)) / C, rms += q / C;
+    }
+    free(h);
+    sp[0] += sd, sp[1] += sqrt(rms), sp[2] += 1;
+}
+static int run(ssl_train *, ssld_sample *, int P, uint64_t step, int k0, ssl_stats *);
+int ssl_train_step(ssl_train *t, uint64_t step, int k0, ssl_stats *st)
+{
+    const int P = t->c.places;
+    ssld_sample *sm = calloc((size_t)P, sizeof *sm);
+    memset(st, 0, sizeof *st);
+    /* 1. the draws */
+    const double w0 = now();
+    for (int p = 0; p < P; p++) {
+        for (;;) {
+            const int rc = ssld_loader_next(t->L, &sm[p]);
+            t->next++;
+            if (!rc) break;
+            fprintf(stderr, "ssl_train: draw %llu %s, the next draw replaces it\n", (unsigned long long)(t->next - 1), rc == -2 ? "refused by the guard" : "unreadable");
+            ssld_free(&sm[p]);
+            if (++st->bad > 8 * P) { for (int q = 0; q < p; q++) ssld_free(&sm[q]); free(sm); return -1; }
+        }
+        char line[2048];
+        if (ssld_manifest(&sm[p], line, sizeof line) > 0) fprintf(t->man, "%llu\t%s\n", (unsigned long long)step, line);
+    }
+    st->wait = now() - w0;
+    t->lstep = step;
+    const int r = run(t, sm, P, step, k0, st);
+    t->md += st->dino, t->mn++;
+    if (st->ibot_rows) t->mi += st->ibot, t->mni++;
+    if (st->mgm_vox > 0) t->mm += st->mgm, t->mnm++;
+    for (int p = 0; p < P; p++) ssld_free(&sm[p]);
+    free(sm);
+    return r;
+}
+
+/* the step on P samples (draws or a test's) */
+static int run(ssl_train *t, ssld_sample *sm, int P, uint64_t step, int k0, ssl_stats *st)
+{
+    const cfg *c = &t->c;
+    gnet *g = t->g;
+    st->places = P;
+    /* 2. the crops and their arenas: globals, then locals (arena_pack does not mix sides) */
+    int ng = 0, nl = 0;
+    for (int p = 0; p < P; p++) for (int a = 0; a < sm[p].nv; a++) *(a < sm[p].ng ? &ng : &nl) += 1;
+    crop *gc = calloc((size_t)ng + 1, sizeof *gc), *lc = calloc((size_t)nl + 1, sizeof *lc);
+    acrop *ac = calloc((size_t)(ng > nl ? ng : nl) + 1, sizeof *ac);
+    int (*gan)[3] = calloc((size_t)ng + 1, sizeof *gan), (*lan)[3] = calloc((size_t)nl + 1, sizeof *lan);
+    ng = nl = 0;
+    for (int p = 0; p < P; p++)
+        for (int a = 0; a < sm[p].nv; a++) {
+            crop *x = a < sm[p].ng ? &gc[ng++] : &lc[nl++];
+            const int n = sm[p].v[a].n;
+            *x = (crop){p, a, &sm[p].v[a], {{n, n, n}, 0, {0, 0, 0}}};
+        }
+    for (int i = 0; i < ng; i++) ac[i] = gc[i].c;
+    const int nga = arena_pack(ac, ng, t->maxvox, gan);
+    for (int i = 0; i < ng; i++) gc[i].c = ac[i];
+    for (int i = 0; i < nl; i++) ac[i] = lc[i].c;
+    const int nla = c->w_sd && (c->sd_terms & 1) && nl ? arena_pack(ac, nl, t->maxvox, lan) : 0;
+    for (int i = 0; i < nl; i++) lc[i].c = ac[i];
+    if (nga < 0 || nla < 0) { fprintf(stderr, "ssl_train: crops do not fit the arena budget\n"); abort(); }
+    /* a global crop's slot: its index among the globals (2 p + a for standard and long-range draws alike) */
+    int slot0[MAXP + 1];
+    for (int p = 0, s = 0; p <= P; p++) { slot0[p] = s; if (p < P) s += sm[p].ng; }
+    /* the dense pairs: student (place, view a, its cell) -> teacher row; the teacher's rows are the cells of view 1 - a its scored
+       tokens map to. Rows past the heads' capacity are left out (both sides) */
+    int nrow = 0, maxrow = ssl_defaults().max_row;
+    int32_t *srow = nullptr, *scell = nullptr, *tcell = nullptr;   /* per row: student cell, teacher cell; ordered by (place, a) */
+    int32_t *acell = nullptr, *arow = nullptr;                     /* one student arena's */
+    int *rbeg = calloc((size_t)2 * P + 1, sizeof *rbeg);
+    if (c->w_sd) {
+        size_t cap = 0;
+        for (int p = 0; p < P; p++)
+            for (int a = 0; a < 2 && a < sm[p].ng; a++) {
+                const int T = sm[p].v[a].n / SSLD_TOK;
+                cap += c->ibot_mode >= 2 ? (size_t)T * T * T : (size_t)sm[p].nscore[a];
+            }
+        srow = malloc((cap + 1) * 4); scell = malloc((cap + 1) * 4); tcell = malloc((cap + 1) * 4);
+        acell = malloc((cap + 1) * 4); arow = malloc((cap + 1) * 4);
+        for (int p = 0; p < P; p++) {
+            const crop *cg[2] = {nullptr, nullptr};
+            for (int i = 0; i < ng; i++) if (gc[i].p == p && gc[i].a < 2) cg[gc[i].a] = &gc[i];
+            for (int a = 0; a < 2; a++) {
+                rbeg[2 * p + a] = nrow;
+                if (sm[p].ng < 2 || !sm[p].score[a]) continue;
+                const int n = sm[p].v[a].n, T = n / SSLD_TOK, nt = T * T * T, e = SSLD_EDGE / SSLD_TOK;
+                for (int u = 0; u < nt && nrow < maxrow; u++) {
+                    if (sm[p].map[a][u] < 0) continue;
+                    if (c->ibot_mode >= 2) {   /* diagnostic: every mapped token SSLD_EDGE inside both views, the student unmasked */
+                        const int32_t q = sm[p].map[a][u];
+                        const int z = u / (T * T), y = u / T % T, x = u % T, zq = q / (T * T), yq = q / T % T, xq = q % T;
+                        if (z < e || z >= T - e || y < e || y >= T - e || x < e || x >= T - e || zq < e || zq >= T - e || yq < e || yq >= T - e || xq < e || xq >= T - e) continue;
+                    } else if (!sm[p].score[a][u]) continue;
+                    else if (c->ibot_depth > 0) {   /* diagnostic: only masked tokens within ibot_depth tokens of an unmasked one */
+                        const uint8_t *mk = sm[p].v[a].mask;
+                        const int z = u / (T * T), y = u / T % T, x = u % T, D = c->ibot_depth;
+                        int near = 0;
+                        for (int dz = -D; dz <= D && !near; dz++)
+                            for (int dy = -D; dy <= D && !near; dy++)
+                                for (int dx = -D; dx <= D && !near; dx++) {
+                                    const int zz = z + dz, yy = y + dy, xx = x + dx;
+                                    near = zz >= 0 && zz < T && yy >= 0 && yy < T && xx >= 0 && xx < T && !mk[(zz * T + yy) * T + xx];
+                                }
+                        if (!near) continue;
+                    }
+                    scell[nrow] = cell3(u, n, cg[a]->c.o, gan[cg[a]->c.arena]);
+                    /* ibot_mode 1 (diagnostic, DINOv2's iBOT): the teacher's row is the student's own view at the same cell, unmasked */
+                    tcell[nrow] = c->ibot_mode == 1 || c->ibot_mode == 3 ? scell[nrow] : cell3(sm[p].map[a][u], n, cg[1 - a]->c.o, gan[cg[1 - a]->c.arena]);
+                    srow[nrow] = nrow;
+                    nrow++;
+                }
+            }
+        }
+        rbeg[2 * P] = nrow;
+    }
+    ssl_begin(t->s, step, c->w_sd ? 2 * P + 2 * nl : 1, c->w_sd ? ng : 1);
+    st->ibot_rows = nrow, st->dino_pairs = c->w_sd ? 2 * P + 2 * nl : 0, st->koleo_tok = c->w_sd ? ng : 0;
+    /* 3. the teacher */
+    uint8_t *A = nullptr;
+    size_t Acap = 0;
+    if (c->w_sd) {
+        for (int k = 0; k < nga; k++) {
+            const size_t V = vol3(gan[k]);
+            if (V > Acap) { free(A); A = malloc(V); Acap = V; }
+            memset(A, 0, V);
+            for (int i = 0; i < ng; i++) if (gc[i].c.arena == k) arena_put(A, gan[k], gc[i].v->tch, gc[i].c.n, gc[i].c.o);
+            gteacher_fwd(g, A, gan[k], 3);
+            gnet_tap(g, 5, t->d5);
+            gnet_tap_mask(g, 5, t->m5);
+            const int n5[3] = {gan[k][0] / 32, gan[k][1] / 32, gan[k][2] / 32};
+            for (int i = 0; i < ng; i++) {
+                if (gc[i].c.arena != k) continue;
+                const int s = gc[i].c.n[0] / 32, box[1][6] = {{gc[i].c.o[0] / 32, gc[i].c.o[1] / 32, gc[i].c.o[2] / 32, s, s, s}};
+                if (c->sd_terms & 1) ssl_teacher_global(t->s, t->d5, t->m5, n5, box, 1, slot0[gc[i].p] + gc[i].a);
+            }
+            /* the rows whose teacher cell is in this arena: those of student view a whose other view 1 - a lies here */
+            gnet_tap(g, 3, t->d3);
+            for (int p = 0; p < P; p++)
+                for (int a = 0; a < 2; a++) {
+                    int here = 0;
+                    for (int i = 0; i < ng; i++) here |= gc[i].p == p && gc[i].a == (c->ibot_mode == 1 || c->ibot_mode == 3 ? a : 1 - a) && gc[i].c.arena == k;
+                    const int r0 = rbeg[2 * p + a], r1 = rbeg[2 * p + a + 1];
+                    if (here && r1 > r0 && (c->sd_terms & 2)) {
+                        ssl_teacher_dense(t->s, t->d3, tcell + r0, r1 - r0, r0);
+                        spread3(t->d3, (size_t)vol3(gan[k]) / 512, tcell + r0, r1 - r0, st->sp_t);
+                    }
+                }
+        }
+        ssl_teacher_end(t->s);
+    }
+    /* 4. the student's globals. MGM is the mean over the step's masked voxels with a target (ssl_mgm's mean of one arena, weighted by
+       that arena's share), so the loss and its gradient do not depend on how the crops were packed */
+    int k = k0;
+    uint8_t *TG = nullptr, *MK = nullptr, *vm = nullptr;
+    double *mcnt = calloc((size_t)nga + 1, sizeof *mcnt), mtot = 0;
+    if (c->w_mgm)
+        for (int i = 0; i < ng; i++) {
+            const ssld_view *v = gc[i].v;
+            if (!v->masked || !v->mask) continue;
+            const int n = v->n, T = n / SSLD_TOK;
+            size_t m = 0;
+            for (int z = 0; z < n; z++)
+                for (int y = 0; y < n; y++)
+                    for (int x = 0; x < n; x++)
+                        m += v->mask[((size_t)(z / SSLD_TOK) * T + y / SSLD_TOK) * T + x / SSLD_TOK] && v->ref[((size_t)z * n + y) * n + x];
+            mcnt[gc[i].c.arena] += (double)m, mtot += (double)m;
+        }
+    st->mgm_vox = mtot;
+    for (int a = 0; a < nga; a++, k++) {
+        const size_t V = vol3(gan[a]);
+        if (V > Acap) { free(A); A = malloc(V); Acap = V; }
+        memset(A, 0, V);
+        for (int i = 0; i < ng; i++) {
+            if (gc[i].c.arena != a) continue;
+            const ssld_view *v = gc[i].v;
+            if (c->mask_noise && v->masked && v->mask) {   /* cfg mask_noise: masked voxels drawn around the fill instead of the constant */
+                const size_t n = (size_t)v->n, T = n / SSLD_TOK, N3 = n * n * n;
+                double m = 0, q = 0, k = 0;   /* the spread of the view's unmasked non-zero voxels */
+                for (size_t x = 0; x < N3; x++) {
+                    const size_t z = x / (n * n), y = x / n % n, w = x % n;
+                    if (v->ct[x] && !v->mask[(z / SSLD_TOK * T + y / SSLD_TOK) * T + w / SSLD_TOK]) m += v->ct[x], q += (double)v->ct[x] * v->ct[x], k++;
+                }
+                const double sd = k > 1 ? sqrt(fmax(q / k - (m / k) * (m / k), 0)) : 0;
+                vm = realloc(vm, N3);
+                memcpy(vm, v->ct, N3);
+                uint64_t r = fs_seed(step, i);
+                for (size_t x = 0; x < N3; x++) {
+                    const size_t z = x / (n * n), y = x / n % n, w = x % n;
+                    if (!vm[x] || !v->mask[(z / SSLD_TOK * T + y / SSLD_TOK) * T + w / SSLD_TOK]) continue;
+                    double u[2];
+                    for (int j = 0; j < 2; j++) { r = r * 6364136223846793005ull + 1442695040888963407ull; u[j] = ((r >> 11) + 0.5) / 9007199254740992.0; }
+                    const double g = v->fill + sd * sqrt(-2 * log(u[0])) * cos(6.283185307179586 * u[1]);
+                    vm[x] = (uint8_t)(g < 1 ? 1 : g > 255 ? 255 : g + 0.5);   /* never 0: 0 is the skip value */
+                }
+                arena_put(A, gan[a], vm, gc[i].c.n, gc[i].c.o);
+            } else arena_put(A, gan[a], c->ibot_mode >= 2 && v->tch ? v->tch : v->ct, gc[i].c.n, gc[i].c.o);
+        }
+        if (c->w_mgm) {   /* the target (the window without look, shift and noise; 0 = no loss) and the masked voxels */
+            TG = realloc(TG, V); MK = realloc(MK, V);
+            memset(TG, 0, V); memset(MK, 0, V);
+            for (int i = 0; i < ng; i++) {
+                if (gc[i].c.arena != a) continue;
+                const ssld_view *v = gc[i].v;
+                const int n = v->n, T = n / SSLD_TOK;
+                arena_put(TG, gan[a], v->ref, gc[i].c.n, gc[i].c.o);
+                if (!v->masked || !v->mask) continue;
+                vm = realloc(vm, (size_t)n * n * n);
+                for (int z = 0; z < n; z++)
+                    for (int y = 0; y < n; y++)
+                        for (int x = 0; x < n; x++)
+                            vm[((size_t)z * n + y) * n + x] = v->mask[((size_t)(z / SSLD_TOK) * T + y / SSLD_TOK) * T + x / SSLD_TOK];
+                arena_put(MK, gan[a], vm, gc[i].c.n, gc[i].c.o);
+            }
+            gpu_up(t->tg, TG, V);
+            gpu_up(t->mk, MK, V);
+        }
+        const uint64_t fs = step | (uint64_t)k << 40;
+        gnet_fwd(g, nullptr, A, nullptr, nullptr, gan[a], fs, c->w_mgm ? -1 : 3);
+        if (c->w_sd) {
+            const int n5[3] = {gan[a][0] / 32, gan[a][1] / 32, gan[a][2] / 32};
+            gnet_tap(g, 5, t->d5);
+            gnet_tap_mask(g, 5, t->m5);
+            ssl_tok tok[2 * MAXP];
+            int nt = 0;
+            for (int i = 0; i < ng; i++) {
+                if (gc[i].c.arena != a) continue;
+                const int s = gc[i].c.n[0] / 32, p = gc[i].p;
+                tok[nt++] = (ssl_tok){{gc[i].c.o[0] / 32, gc[i].c.o[1] / 32, gc[i].c.o[2] / 32, s, s, s}, {slot0[p] + (1 - gc[i].a), -1}, p, 1};
+            }
+            if (c->sd_terms & 1) {
+                st->dino += ssl_student_global(t->s, t->d5, t->m5, n5, tok, nt, t->g5);
+                gnet_tap_grad(g, 5, t->g5);
+            }
+            gnet_tap(g, 3, t->d3);
+            /* the scored cells of every student view in this arena, in one call (it overwrites the whole tap gradient) */
+            int n3 = 0;
+            for (int i = 0; i < ng; i++) {
+                if (gc[i].c.arena != a || gc[i].a > 1) continue;
+                const int v = 2 * gc[i].p + gc[i].a;
+                for (int r = rbeg[v]; r < rbeg[v + 1]; r++) acell[n3] = scell[r], arow[n3++] = srow[r];
+            }
+            if (n3 && (c->sd_terms & 2)) {
+                spread3(t->d3, V / 512, acell, n3, st->sp_s);
+                st->ibot += ssl_student_dense(t->s, t->d3, V / 512, acell, arow, n3, t->g3);
+                if (!c->ibot_nograd) gnet_tap_grad(g, 3, t->g3);   /* ibot_nograd (diagnostic): the dense head trains, the backbone gets nothing from iBOT */
+            }
+        }
+        if (c->w_mgm) {
+            float *lg = gnet_logits(g);
+            float sc = 1;
+            const double w = mtot > 0 ? mcnt[a] / mtot : 0;
+            st->mgm += w * ssl_mgm(t->s, lg + (size_t)REF_ROW_GREY * V, t->tg, t->mk, V, lg + (size_t)REF_ROW_GREY * V, &sc);
+            sc *= (float)w;
+            GPU_CK(cudaMemsetAsync(lg, 0, (size_t)REF_ROW_GREY * V * 4, 0));   /* rows without a target on unlabelled data */
+            for (int r = 0; r < 32; r++) t->scale[r] = r >= REF_ROW_GREY && r < REF_ROW_GREY + SSL_BINS ? sc : 1.f;
+            ssl_gz_pack(t->s, lg, REF_ROW_GREY + SSL_BINS, t->scale, V, mx_seed(g->r->run, fs, REF_NCONV, 1), gnet_gz(g));
+        }
+        gnet_bwd(g);
+        gnet_grad_accum(g, GA_ADD);
+        st->arenas++;
+        st->vox += (double)V;
+    }
+    /* 5. the student's locals: forward to the bottleneck, DINO against both teacher slots of the place */
+    for (int a = 0; a < nla; a++, k++) {
+        const size_t V = vol3(lan[a]);
+        if (V > Acap) { free(A); A = malloc(V); Acap = V; }
+        memset(A, 0, V);
+        ssl_tok *tok = malloc(sizeof *tok * ((size_t)nl + 1));
+        int nt = 0;
+        for (int i = 0; i < nl; i++) {
+            if (lc[i].c.arena != a) continue;
+            arena_put(A, lan[a], lc[i].v->ct, lc[i].c.n, lc[i].c.o);
+            const int s = lc[i].c.n[0] / 32, p = lc[i].p;
+            tok[nt++] = (ssl_tok){{lc[i].c.o[0] / 32, lc[i].c.o[1] / 32, lc[i].c.o[2] / 32, s, s, s}, {slot0[p], slot0[p] + 1}, p, 0};
+        }
+        gnet_fwd(g, nullptr, A, nullptr, nullptr, lan[a], step | (uint64_t)k << 40, 5);
+        const int n5[3] = {lan[a][0] / 32, lan[a][1] / 32, lan[a][2] / 32};
+        gnet_tap(g, 5, t->d5);
+        gnet_tap_mask(g, 5, t->m5);
+        st->dino += ssl_student_global(t->s, t->d5, t->m5, n5, tok, nt, t->g5);
+        gnet_tap_grad(g, 5, t->g5);
+        gnet_bwd(g);
+        gnet_grad_accum(g, GA_ADD);
+        st->arenas++;
+        st->vox += (double)V;
+        free(tok);
+    }
+    free(gc); free(lc); free(ac); free(gan); free(lan); free(A); free(TG); free(MK); free(vm); free(mcnt);
+    free(srow); free(scell); free(tcell); free(acell); free(arow); free(rbeg);
+    return 0;
+}
+
+void ssl_train_snap(ssl_train *t)
+{
+    if (t->dP0) GPU_CK(cudaMemcpyAsync(t->dP0, t->g->dP, t->g->r->nw * 4, cudaMemcpyDeviceToDevice, 0)), t->snapped = 1;
+    if (t->nupd >= t->c.upd_log) return;
+    const size_t np = t->g->r->np, nh = ssl_np(t->s);
+    if (!t->P0) t->P0 = malloc(np * 4), t->P1 = malloc(np * 4), t->H0 = malloc(nh * 4);
+    gpu_down(t->P0, t->g->dP, np * 4);
+    memcpy(t->H0, ssl_params(t->s), nh * 4);
+}
+static double rel(const float *a, const float *b, size_t n)   /* ||b - a|| / ||a|| */
+{
+    double d = 0, w = 0;
+    for (size_t i = 0; i < n; i++) d += ((double)b[i] - a[i]) * ((double)b[i] - a[i]), w += (double)a[i] * a[i];
+    return w > 0 ? sqrt(d / w) : NAN;
+}
+/* the backbone's relative update of the step, ||W_after - W_before|| / ||W_before||, median over the 44 convs (P0 before, P1 after) */
+static double backbone_r(ssl_train *t)
+{
+    double v[REF_NCONV];
+    ssl_relseg(t->dP0, t->g->dP, t->roff, t->rlen, REF_NCONV, t->dacc, v);
+    for (int i = 1; i < REF_NCONV; i++) for (int j = i; j > 0 && v[j - 1] > v[j]; j--) { const double x = v[j]; v[j] = v[j - 1]; v[j - 1] = x; }
+    return 0.5 * (v[REF_NCONV / 2 - 1] + v[REF_NCONV / 2]);
+}
+static void upd_report(ssl_train *t, uint64_t step)
+{
+    const ref *r = t->g->r;
+    const size_t nh = ssl_np(t->s);
+    const float *P1 = t->P1;
+    const float *H1 = ssl_params(t->s);
+    if (!t->upd) {
+        char p[1100];
+        snprintf(p, sizeof p, "%s/upd.tsv", t->out);
+        t->upd = fopen(p, "w");
+        fprintf(t->upd, "# step\tbackbone_median\tbackbone_max\tmax_conv\tconv27_bottleneck\tconv33_d3\tconv43_head\tgW1\tgW2\tgW3\tgV\tdW1\tdW2\tdW3\tdV\n");
+    }
+    double v[REF_NCONV], srt[REF_NCONV], mx = 0;
+    int im = 0;
+    for (int i = 0; i < REF_NCONV; i++) {
+        const refcv *c = &r->cv[i];
+        v[i] = rel(t->P0 + c->w, P1 + c->w, (size_t)c->co * 27 * c->ci), srt[i] = v[i];
+        if (v[i] > mx) mx = v[i], im = i;
+    }
+    for (int i = 1; i < REF_NCONV; i++) for (int j = i; j > 0 && srt[j - 1] > srt[j]; j--) { const double x = srt[j]; srt[j] = srt[j - 1]; srt[j - 1] = x; }
+    fprintf(t->upd, "%llu\t%.3e\t%.3e\t%d\t%.3e\t%.3e\t%.3e", (unsigned long long)step, srt[REF_NCONV / 2], mx, im, v[27], v[33], v[43]);
+    const ssl_cfg c = ssl_defaults();
+    const size_t H = (size_t)c.hid, E = (size_t)c.emb;
+    size_t o = 0;
+    for (int h = 0; h < 2; h++) {
+        const size_t ci = h ? (size_t)c.cd : (size_t)c.cg, K = h ? (size_t)(t->c.ssl_kd ? t->c.ssl_kd : c.kd) : (size_t)c.kg;
+        const size_t w1 = o, w2 = w1 + H * ci + H, w3 = w2 + H * H + H, vv = w3 + E * H + E;
+        fprintf(t->upd, "\t%.3e\t%.3e\t%.3e\t%.3e", rel(t->H0 + w1, H1 + w1, H * ci), rel(t->H0 + w2, H1 + w2, H * H), rel(t->H0 + w3, H1 + w3, E * H), rel(t->H0 + vv, H1 + vv, K * E));
+        o = vv + K * E;
+    }
+    fprintf(t->upd, "%s\n", o == nh ? "" : "\t(layout mismatch)");
+    fflush(t->upd);
+}
+int ssl_train_after(ssl_train *t)
+{
+    const int log = t->nupd < t->c.upd_log;
+    if (log && t->P0) gpu_down(t->P1, t->g->dP, t->g->r->np * 4);   /* upd_log: the backbone after its step (net_apply) */
+    if (!t->c.w_sd) { if (log) upd_report(t, t->lstep), t->nupd++; return 0; }
+    /* the heads' step: each head tensor moves by the backbone's relative update of this step times its own RMS (ssl_rel; ssl_head.h) */
+    const double r = t->dP0 && t->snapped ? backbone_r(t) : 0;
+    t->snapped = 0;
+    if (!t->napply++ && t->rel && !(r > 0)) {   /* the first step: a head step without the backbone's r is a wiring error */
+        fprintf(stderr, "ssl_train: the first heads' step has no backbone relative update (r = %g; ssl_train_snap before net_apply?)\n", r);
+        abort();
+    }
+    t->rsum += r, t->rn++;
+    ssl_rel(t->s, r);
+    const int skip = !ssl_apply(t->s);
+    if (log) {
+        ssl_params(t->s);   /* the host copy after the step */
+        upd_report(t, t->lstep), t->nupd++;
+    }
+    if (skip) fprintf(stderr, "ssl_train: a non-finite head gradient, the heads' step skipped\n");
+    if (!t->c.teacher_frozen) gteacher_update(t->g, TEMA);
+    return skip;
+}
+
+void ssl_train_log(ssl_train *t, int step, const ssl_stats *s, int ns, double sec)
+{
+    const double d = ns > 0 ? ns : 1;
+    fprintf(t->log, "%d\t%.6f\t%.6f\t%.6f\t%.2f\t%.2f\t%d\t%.3f\t%.3f\t%.0f\t%.1f\t%.1f\t%.1f\t%d\t%.4g\t%.4g\t%.4g\t%.4g\n", step, s->dino / d, s->ibot / d, s->mgm / d, s->places / d,
+            s->arenas / d, s->bad, s->wait / d, sec / d, s->mgm_vox / d, s->ibot_rows / d, s->dino_pairs / d, s->koleo_tok / d, s->head_skips,
+            s->sp_s[2] ? s->sp_s[0] / s->sp_s[2] : NAN, s->sp_s[2] ? s->sp_s[1] / s->sp_s[2] : NAN, s->sp_t[2] ? s->sp_t[0] / s->sp_t[2] : NAN, s->sp_t[2] ? s->sp_t[1] / s->sp_t[2] : NAN);
+    fflush(t->log);
+    fflush(t->man);
+}
+
+int ssl_train_monitor(ssl_train *t, int step)
+{
+    ssl_mon m = {};
+    ssl_monitor(t->s, &m);
+    const int raw = t->c.w_sd ? m.trip : 0;   /* MGM alone: no head, no queue, no prototypes; only its gradient RMS and loss mean anything */
+    /* Usage entropy of the targets (bits 1, 2; ent_g_t / ent_d_t; the raw teacher argmax ent_g / ent_d is logged beside it): collapse is
+       the entropy low AND not rising, so these bits count only when the share of the maximum has not grown since the previous read (never
+       at the first read). Bits 0 and 3 count as ssl_head sets them */
+    const double sg = m.ent_g_max > 0 ? m.ent_g_t / m.ent_g_max : 0, sd = m.ent_d_max > 0 ? m.ent_d_t / m.ent_d_max : 0;   /* the targets' usage (ssl_head trips on it) */
+    int trip = raw & ~6;
+    if ((raw & 2) && t->nmon && !(sg > t->sg)) trip |= 2;
+    if ((raw & 4) && t->nmon && !(sd > t->sd)) trip |= 4;
+    t->sg = sg, t->sd = sd, t->nmon++;
+    fprintf(t->mon, "%d\t%.4f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.4f\t%.4f\t%.3e\t%.3e\t%.3e\t%.5f\t%.5f\t%.5f\t%d\t%d\t%d\t%d\t%d\t%.3e\n", step, m.emb_std, m.ent_g, m.ent_g_t, m.ent_g_max,
+            m.ent_d, m.ent_d_t, m.ent_d_max, m.agree, m.koleo_nn, m.rms[SSL_GLOBAL], m.rms[SSL_DENSE], m.rms[SSL_MGM], t->mn ? t->md / t->mn : 0, t->mni ? t->mi / t->mni : 0, t->mnm ? t->mm / t->mnm : 0, t->mn, t->mni, t->mnm, trip, raw, t->rn ? t->rsum / t->rn : 0);
+    t->rsum = 0, t->rn = 0;
+    t->md = t->mi = t->mm = 0, t->mn = t->mni = t->mnm = 0;
+    fflush(t->mon);
+    return trip;
+}
+
+void ssl_train_save(ssl_train *t, ckpt *k)
+{
+    ssl_save(t->s, k);
+    float f[2];
+    memcpy(f, &t->next, 8);
+    ckpt_add(k, "ssl_next", (int[]){2}, 1, f);
+}
+
+/* ---------------- ssltrain: the step's composition on synthetic draws ----------------
+   Two places of 2 globals (64^3) and 2 locals (32^3) each, the second global the first seen again (cell map the identity), masked
+   tokens scored. The step runs twice from the same net and heads: crops packed into shared arenas, and each global alone (the
+   budget one global). A packed crop computes what it computes alone (gtile), so every loss of the step - DINO + KoLeo, iBOT, MGM -
+   must agree: a wrong crop origin, cell, slot or row in the packing would pair other features. Then the step on the sum is taken
+   and the teacher moves. */
+static void synth(ssld_sample *s, int p, uint64_t *z)
+{
+    memset(s, 0, sizeof *s);
+    s->nv = 4, s->ng = 2;
+    const int ng = 64, T = ng / SSLD_TOK, nt = T * T * T;
+    for (int a = 0; a < 4; a++) {
+        ssld_view *v = &s->v[a];
+        const int n = a < 2 ? ng : 32;
+        const size_t V = (size_t)n * n * n;
+        v->n = n, v->global = a < 2;
+        v->ct = malloc(V);
+        for (size_t i = 0; i < V; i++) {
+            *z = *z * 6364136223846793005ull + 1442695040888963407ull;
+            v->ct[i] = (uint8_t)(40 + (*z >> 56) % 180 + 20 * p);
+        }
+        if (a < 2) {
+            v->tch = malloc(V); v->ref = malloc(V); v->mask = calloc((size_t)nt, 1);
+            memcpy(v->tch, v->ct, V);
+            for (size_t i = 0; i < V; i++) v->ref[i] = (uint8_t)(255 - v->ct[i]);
+            v->masked = 1;
+            for (int u = 0; u < nt; u++) v->mask[u] = (u * 7 + a + p) % 3 == 0;
+        }
+    }
+    for (int a = 0; a < 2; a++) {
+        s->map[a] = malloc((size_t)nt * 4); s->score[a] = calloc((size_t)nt, 1);
+        for (int u = 0; u < nt; u++) {
+            s->map[a][u] = u;
+            s->score[a][u] = s->v[a].mask[u];
+            s->nscore[a] += s->score[a][u];
+        }
+    }
+}
+static int sstep(int dev, size_t maxvox, int mgm, ssl_stats *st, int *moved)
+{
+    cfg *c = cfg_parse("seed 5\n");
+    c->w_sd = 1, c->w_mgm = mgm, c->places = 2;
+    net *m = net_open_k(dev, 5, mgm ? REF_ROW_SURF : REF_K);
+    ssl_train *t = calloc(1, sizeof *t);
+    t->c = *c;
+    t->g = net_gnet(m);
+    t->K = t->g->r->K;
+    t->taps = 1 << 5 | 1 << 3;
+    gnet_taps(t->g, t->taps);
+    ssl_cfg sc = ssl_defaults();
+    sc.max_slot = 4, sc.max_tok = 8, sc.hid = 256, sc.kg = 256, sc.kd = 512, sc.dq = 0;
+    sc.w_koleo = 0;   /* KoLeo's neighbours are the tokens of one call (ssl_head.h): they depend on the packing by design */
+    t->s = ssl_open(&sc, dev, 5);
+    gteacher_update(t->g, 0.f);
+    t->maxvox = maxvox;
+    bufs(t);
+    relbufs(t);
+    t->rel = sc.rel;
+    ssld_sample sm[2];
+    uint64_t z = 99;
+    for (int p = 0; p < 2; p++) synth(&sm[p], p, &z);
+    gnet_grad_accum(t->g, GA_BEGIN);
+    const int r = run(t, sm, 2, 3, 0, st);
+    gnet_grad_accum(t->g, GA_END);
+    const size_t np = t->g->r->np;
+    float *t0 = malloc(np * 4), *t1 = malloc(np * 4);
+    gteacher_down(t->g, t0);
+    ssl_train_snap(t);
+    const int ok = gnet_apply(t->g);
+    ssl_train_after(t);
+    gteacher_down(t->g, t1);
+    *moved = 0;
+    for (size_t i = 0; i < np; i++) *moved += t0[i] != t1[i];
+    *moved = ok ? *moved : -1;
+    free(t0); free(t1);
+    for (int p = 0; p < 2; p++) ssld_free(&sm[p]);
+    ssl_train_close(t);
+    net_close(m);
+    cfg_free(c);
+    return r;
+}
+static int test_ssltrain(void)
+{
+    GPU_TEST_DEV(dev);
+    const int mgm = 1;   /* a K = 19 head: ink + grey rows */
+    ssl_stats a, b;
+    int ma, mb;
+    const int ra = sstep(dev, (size_t)1 << 24, mgm, &a, &ma), rb = sstep(dev, (size_t)64 * 64 * 64, mgm, &b, &mb);
+    printf("  packed: %d arenas, DINO+KoLeo %.9f, iBOT %.9f, MGM %.9f; each global alone: %d arenas, %.9f, %.9f, %.9f%s\n", a.arenas, a.dino, a.ibot, a.mgm,
+           b.arenas, b.dino, b.ibot, b.mgm, mgm ? "" : " (MGM not run: the head has fewer than 19 rows)");
+    printf("  the step on the sum: teacher values moved %d (packed) / %d (alone) of the net's parameters\n", ma, mb);
+    int bad = ra || rb || a.arenas >= b.arenas;
+    bad |= !fp_le(fabs(a.dino - b.dino), 1e-5 * fabs(b.dino)) || !fp_le(fabs(a.ibot - b.ibot), 1e-5 * fabs(b.ibot)) || !fp_le(fabs(a.mgm - b.mgm), 1e-5 * fabs(b.mgm));
+    bad |= !fp_lt(0, a.dino) || !fp_lt(0, a.ibot) || (mgm && !fp_lt(0, a.mgm));
+    bad |= ma < 1000 || mb < 1000;
+    return bad;
+}
+ULTRA_TEST(ssltrain);
+
+
+/* ---------------- ibotfit: the dense head alone can fit a fixed teacher ----------------
+   iBOT only: N fixed d_3 cells as the student's tap, the same cells plus noise as the teacher's, the teacher's heads frozen (EMA 1),
+   no backbone. 100 heads' steps; the student's loss must fall clearly below ln kd (a uniform student) and the targets must not be
+   uniform. A loss stuck at ln kd here is a bug in the dense head, its gradient or its optimiser, not a property of the data */
+static int ibotfit(int dev, int N, int kd, int hid, int STEPS)
+{
+    enum { C = 128 };
+    ssl_cfg sc = ssl_defaults();
+    sc.hid = hid, sc.kg = 64, sc.kd = kd, sc.dq = 0, sc.max_slot = 4, sc.max_tok = 8, sc.max_row = N, sc.ema = 1.f;
+    sc.rel = 0;   /* the head alone, no backbone to derive a step from: Adam at ssl_cfg lr */
+    ssl *s = ssl_open(&sc, dev, 7);
+    float *xs = malloc((size_t)N * C * 4), *xt = malloc((size_t)N * C * 4), *g = malloc((size_t)N * C * 4);
+    uint64_t z = 12345;
+    for (size_t i = 0; i < (size_t)N * C; i++) {
+        double u[2];
+        for (int k = 0; k < 2; k++) { z = z * 6364136223846793005ull + 1442695040888963407ull; u[k] = ((z >> 11) + 0.5) / 9007199254740992.0; }
+        const double nrm = sqrt(-2 * log(u[0])) * cos(6.283185307179586 * u[1]);
+        xs[i] = (float)nrm;
+        xt[i] = (float)(nrm + 0.3 * sin(i * 0.37));
+    }
+    int32_t *cell = malloc((size_t)N * 4), *row = malloc((size_t)N * 4);
+    for (int i = 0; i < N; i++) cell[i] = i, row[i] = i;
+    const float *ps = xs, *pt = xt;
+    float *gs = g, *dxs = nullptr, *dxt = nullptr, *dg = nullptr;
+    if (dev >= 0) {
+        dxs = dnew((size_t)N * C * 4), dxt = dnew((size_t)N * C * 4), dg = dnew((size_t)N * C * 4);
+        gpu_up(dxs, xs, (size_t)N * C * 4), gpu_up(dxt, xt, (size_t)N * C * 4);
+        ps = dxs, pt = dxt, gs = dg;
+    }
+    double l0 = 0, l1 = 0, qmax = 0, hq = 0;
+    for (int t = 0; t < STEPS; t++) {
+        ssl_begin(s, (uint64_t)t, 1, 1);
+        ssl_teacher_dense(s, pt, cell, N, 0);
+        ssl_teacher_end(s);
+        const double l = ssl_student_dense(s, ps, N, cell, row, N, gs);   /* per token: the call divides by the step's rows */
+        if (!t) {
+            float *q = malloc((size_t)N * sc.kd * 4);
+            ssl_targets(s, q);
+            for (int i = 0; i < N; i++) {
+                double m = 0;
+                for (int k = 0; k < sc.kd; k++) { const double v = q[(size_t)i * sc.kd + k]; m = fmax(m, v); if (v > 0) hq -= v * log(v) / N; }
+                qmax += m / N;
+            }
+            free(q);
+            l0 = l;
+        }
+        l1 = l;
+        ssl_apply(s);
+    }
+    printf("  %s: iBOT per token %.4f -> %.4f over %d steps (ln K %.4f, the targets' entropy %.4f: the floor); mean max target %.4f (uniform %.5f)\n",
+           dev >= 0 ? "device" : "CPU", l0, l1, STEPS, log((double)sc.kd), hq, qmax, 1.0 / sc.kd);
+    if (dev >= 0) GPU_CK(cudaFree(dxs)), GPU_CK(cudaFree(dxt)), GPU_CK(cudaFree(dg));
+    free(xs); free(xt); free(g); free(cell); free(row);
+    ssl_close(s);
+    return !(l1 - hq < 0.5 * (l0 - hq)) || !(qmax > 10.0 / sc.kd);   /* half the gap to the floor closed */
+}
+/* the small case (256 tokens, 512 prototypes) must fit; the desk step's shape (about 1,100 scored tokens, 8,192 prototypes, the dense
+   queue off before step 5,000) is printed: its targets' entropy says how much there is to learn */
+static int test_ibotfit(void) { const int bad = ibotfit(-1, 256, 512, 256, 300); ibotfit(-1, 1024, 8192, 2048, 20); return bad; }
+ULTRA_TEST(ibotfit);
+static int test_gibotfit(void) { GPU_TEST_DEV(dev); GPU_CK(cudaSetDevice(dev)); const int bad = ibotfit(dev, 256, 512, 256, 300); ibotfit(dev, 1024, 8192, 2048, 300); return bad; }
+ULTRA_TEST(gibotfit);
+
+/* sslproto --ckpt CKPT [--kd K]: the dense and global heads' prototypes in a checkpoint (tensor ssl_p, ssl_head.h's flat layout at the
+   default widths): the mean and largest |cosine| between distinct prototypes (random directions in 256 dimensions: about 0.05), and the
+   effective rank of the prototype matrix. A dense head whose prototypes have merged gives every token the same logits: a uniform
+   student and iBOT at ln K whatever the targets */
+static void protostat(const float *V, int K, int E, const char *name)
+{
+    double *u = malloc((size_t)K * E * 8), mc = 0, xc = 0, n = 0;
+    for (int k = 0; k < K; k++) {
+        double q = 0;
+        for (int e = 0; e < E; e++) q += (double)V[(size_t)k * E + e] * V[(size_t)k * E + e];
+        q = q > 0 ? 1 / sqrt(q) : 0;
+        for (int e = 0; e < E; e++) u[(size_t)k * E + e] = V[(size_t)k * E + e] * q;
+    }
+    const int S = K < 1024 ? K : 1024;   /* pairs among the first S */
+    double *G = calloc((size_t)E * E, 8), m[256] = {0};
+    for (int a = 0; a < S; a++)
+        for (int b = a + 1; b < S; b++) {
+            double d = 0;
+            for (int e = 0; e < E; e++) d += u[(size_t)a * E + e] * u[(size_t)b * E + e];
+            mc += fabs(d), xc = fmax(xc, fabs(d)), n++;
+        }
+    for (int k = 0; k < K; k++) for (int e = 0; e < E && e < 256; e++) m[e] += u[(size_t)k * E + e] / K;
+    double mm = 0;
+    for (int e = 0; e < E && e < 256; e++) mm += m[e] * m[e];
+    printf("%s: %d prototypes of %d: mean |cos| %.4f, max %.4f, |mean unit prototype| %.4f\n", name, K, E, mc / n, xc, sqrt(mm));
+    free(u), free(G);
+}
+static int cmd_sslproto(int argc, char **argv)
+{
+    const char *p = nullptr;
+    int kd = 8192;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--ckpt")) p = argv[i + 1];
+        else if (!strcmp(argv[i], "--kd")) kd = atoi(argv[i + 1]);
+    }
+    ckpt *k = p ? ckpt_read(p) : nullptr;
+    const ckpt_t *t = k ? ckpt_get(k, "ssl_p") : nullptr;
+    if (!t) { fprintf(stderr, "sslproto: --ckpt CKPT with tensor ssl_p\n"); return 2; }
+    const ssl_cfg c = ssl_defaults();
+    const size_t H = c.hid, E = c.emb;
+    const size_t g = H * c.cg + H + H * H + H + E * H + E, gV = g, d0 = g + (size_t)c.kg * E;
+    const size_t dV = d0 + H * c.cd + H + H * H + H + E * H + E;
+    if (dV + (size_t)kd * E != t->n) { fprintf(stderr, "sslproto: ssl_p has %zu values, the default widths with kd %d give %zu\n", t->n, kd, dV + (size_t)kd * E); return 2; }
+    protostat(t->d + gV, c.kg, (int)E, "global");
+    protostat(t->d + dV, kd, (int)E, "dense");
+    ckpt_free(k);
+    return 0;
+}
+ULTRA_CMD(sslproto, cmd_sslproto, "sslproto --ckpt CKPT [--kd K]: prototype spread of the self-distillation heads in a checkpoint");
+
+/* sslmapcheck [--draws N] [--corpus_root DIR] [--index FILE]: on real draws, the teacher inputs (tch) of the two views at token u of
+   view 0 and its mapped token map[0][u] of view 1 must show the same tissue: the correlation of the tokens' mean grey across the mapped
+   pairs should be high, and that of a deliberately wrong pairing (map of another token) near 0 */
+static int cmd_sslmapcheck(int argc, char **argv)
+{
+    int nd = 8;
+    const char *cr = nullptr, *ix = nullptr;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--draws")) nd = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--corpus_root")) cr = argv[i + 1];
+        else if (!strcmp(argv[i], "--index")) ix = argv[i + 1];
+    }
+    ssld_opt o = {.roots = "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .corpus_root = cr, .index = ix, .norm_dir = "/vesuvius/ultra/norm", .seed = 1};
+    ssld_src *S = ssld_open(&o);
+    if (!S) return 1;
+    for (int d = 0; d < nd; d++) {
+        ssld_sample s;
+        if (ssld_draw(S, (uint64_t)d, &s)) { ssld_free(&s); continue; }
+        const ssld_view *a = &s.v[0], *b = &s.v[1];
+        const int T = a->n / SSLD_TOK, N = T * T * T, Tb = b->n / SSLD_TOK;
+        double *ma = calloc(N, 8), *mb = calloc((size_t)Tb * Tb * Tb, 8);
+        for (int z = 0; z < a->n; z++) for (int y = 0; y < a->n; y++) for (int x = 0; x < a->n; x++)
+            ma[(z / SSLD_TOK * T + y / SSLD_TOK) * T + x / SSLD_TOK] += a->tch[((size_t)z * a->n + y) * a->n + x];
+        for (int z = 0; z < b->n; z++) for (int y = 0; y < b->n; y++) for (int x = 0; x < b->n; x++)
+            mb[(z / SSLD_TOK * Tb + y / SSLD_TOK) * Tb + x / SSLD_TOK] += b->tch[((size_t)z * b->n + y) * b->n + x];
+        double r[2];
+        for (int wrong = 0; wrong < 2; wrong++) {
+            double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, n = 0;
+            for (int u = 0; u < N; u++) {
+                const int v = wrong ? (u * 7919 + 13) % N : u;
+                const int32_t m = s.map[0][v];
+                if (m < 0) continue;
+                const double X = ma[u], Y = mb[m];
+                sx += X, sy += Y, sxx += X * X, syy += Y * Y, sxy += X * Y, n++;
+            }
+            const double cv = sxy / n - sx / n * sy / n, va = sxx / n - sx / n * sx / n, vb = syy / n - sy / n * sy / n;
+            r[wrong] = va > 0 && vb > 0 ? cv / sqrt(va * vb) : NAN;
+        }
+        int nm = 0;
+        for (int u = 0; u < N; u++) nm += s.map[0][u] >= 0;
+        printf("draw %d: %d of %d tokens of view 0 mapped; token-mean grey correlation mapped %.3f, shuffled %.3f\n", d, nm, N, r[0], r[1]);
+        free(ma), free(mb);
+        ssld_free(&s);
+    }
+    ssld_close(S);
+    return 0;
+}
+ULTRA_CMD(sslmapcheck, cmd_sslmapcheck, "sslmapcheck [--draws N] [--corpus_root DIR] [--index FILE]: the two views' tissue at mapped tokens agrees");

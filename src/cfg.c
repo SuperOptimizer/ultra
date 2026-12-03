@@ -2,6 +2,7 @@
 #include "http.h"
 #include "fp.h"
 #include "ref.h"
+#include "wdesc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,14 +39,40 @@ static int line(cfg *c, char **t, int nt)
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
         return nt == 2 && *t[1] >= '0' && *t[1] <= '9' && !*e ? 0 : -1;
     }
-    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles"};
-    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles};
-    for (int i = 0; i < 10; i++) {
+    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log"};
+    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log};
+    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0}, hi[] = {[10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1};   /* hi 0: no bound */
+    for (int i = 0; i < (int)(sizeof keys / sizeof *keys); i++) {
         double v;
         if (strcmp(t[0], keys[i])) continue;
         /* strtod also reads "nan" and "inf": finite and in range before the cast, which is undefined otherwise */
-        if (nt != 2 || !num(t[1], &v) || !fp_isfinite(v) || v < (i == 5 || i == 8 || i == 9 ? 0 : 1) || v > 0x7fffffff || v != (int)v) return -1;
+        if (nt != 2 || !num(t[1], &v) || !fp_isfinite(v) || v < lo[i] || v > (hi[i] ? hi[i] : 0x7fffffff) || v != (int)v) return -1;
         *dst[i] = (int)v;
+        return 0;
+    }
+    static const char *skeys[] = {"ssl_roots", "corpus_root", "ssl_index", "ssl_norm", "ssl_eq", "ssl_exclude", "ssl_held"};
+    char **sdst[] = {&c->ssl_roots, &c->corpus_root, &c->ssl_index, &c->ssl_norm, &c->ssl_eq, &c->ssl_exclude, &c->ssl_held};
+    for (int i = 0; i < (int)(sizeof skeys / sizeof *skeys); i++) {
+        if (strcmp(t[0], skeys[i])) continue;
+        if (nt > 2) return -1;
+        free(*sdst[i]);
+        *sdst[i] = strdup(nt == 2 ? t[1] : "");   /* the key alone: the empty list (ssl_held: no held-out scan) */
+        return 0;
+    }
+    if (!strcmp(t[0], "tgt_kinds")) {   /* comma list of ink, surface, fibre, lasagna */
+        static const char *kn[] = {[WK_INK] = "ink", [WK_SURFACE] = "surface", [WK_FIBRE] = "fibre", [WK_LASAGNA] = "lasagna"};
+        if (nt != 2) return -1;
+        unsigned m = 0;
+        char *b = strdup(t[1]), *sv = nullptr;
+        for (char *w = strtok_r(b, ",", &sv); w; w = strtok_r(nullptr, ",", &sv)) {
+            int k = WK_INK;
+            while (k <= WK_LASAGNA && strcmp(w, kn[k])) k++;
+            if (k > WK_LASAGNA) { free(b); return -1; }
+            m |= 1u << k;
+        }
+        free(b);
+        if (!m) return -1;
+        c->tgt_kinds = m;
         return 0;
     }
     return -2;
@@ -54,7 +81,8 @@ static int line(cfg *c, char **t, int nt)
 cfg *cfg_parse(const char *text)
 {
     cfg *c = calloc(1, sizeof *c);
-    *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1, .rows = 3, .intro_every = 500, .reserved = 1};
+    *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1, .rows = 3, .intro_every = 500, .reserved = 1,
+            .w_tgt = 1, .places = 1, .mon_every = 100, .trip_stop = 1, .ssl_dq_from = -1, .sd_terms = 3, .tgt_kinds = 1u << WK_INK};
     char *buf = strdup(text), *save = nullptr;
     int ln = 0;
     for (char *l = strtok_r(buf, "\n", &save); l; l = strtok_r(nullptr, "\n", &save)) {
@@ -94,6 +122,7 @@ void cfg_free(cfg *c)
 {
     if (!c) return;
     for (int i = 0; i < c->nsamples; i++) free(c->samples[i].path);
+    free(c->ssl_roots); free(c->corpus_root); free(c->ssl_index); free(c->ssl_norm); free(c->ssl_eq); free(c->ssl_exclude); free(c->ssl_held);
     free(c->text);
     free(c);
 }
@@ -120,11 +149,21 @@ int test_cfg(void)
     c = cfg_parse("reserved allow\n");
     bad |= !c || c->reserved != 1;
     cfg_free(c);
+    /* the self-distillation keys */
+    c = cfg_parse("w_sd 1\nw_mgm 1\nw_tgt 0\nplaces 3\nlong_every 4\nssl_eq /e.json\nssl_held\ntgt_kinds ink,fibre\n");
+    bad |= !c || c->w_sd != 1 || c->w_mgm != 1 || c->w_tgt || c->places != 3 || c->long_every != 4 || !c->ssl_eq || strcmp(c->ssl_eq, "/e.json") ||
+           !c->ssl_held || *c->ssl_held || c->corpus_root || c->tgt_kinds != (1u << WK_INK | 1u << WK_FIBRE);
+    cfg_free(c);
+    c = cfg_parse("steps 1\n");
+    bad |= !c || c->w_sd || c->w_mgm || c->w_tgt != 1 || c->places != 1 || c->long_every || c->tgt_kinds != 1u << WK_INK;
+    cfg_free(c);
     /* typos, bad values and every removed architecture / optimiser / sampler key are refused */
     const char *e[] = {"stpes 5\n", "steps abc\n", "steps 0\n", "opt 3\n", "seed -1\n", "sample /x val\n", "channels 32\n", "lr 1e-3\n",
                        "warmup 10\n", "precision fp4\n", "dilations 1 2\n", "size 8 8 8 1\n", "batch 1\n", "holdout 0.1\n", "threads 4\n", "rows 4\n", "rows 33\n",
                        "sample /x train 5\n", "sample /x train 9 9\n", "sample /x test -1 4\n", "sample /x 1 2\n", "eval_tiles -1\n",
-                       "reserved\n", "reserved yes\n", "reserved allow refuse\n"};
+                       "reserved\n", "reserved yes\n", "reserved allow refuse\n",
+
+                       "w_sd 2\n", "w_mgm -1\n", "places 0\n", "tgt_kinds ink,colour\n", "tgt_kinds\n", "ssl_eq a b\n"};
     for (int i = 0; i < (int)(sizeof e / sizeof *e); i++) { c = cfg_parse(e[i]); bad |= c != nullptr; cfg_free(c); }
     return bad;
 }

@@ -2,7 +2,8 @@
    Optimiser: opt.h kind 2 (adaptive Muon, NETSPEC 6) over ref.h's segments unless net_opt sets another; EMA weights for inference.
    On the GPU the masters, the EMA, the gradient and the optimiser are the device's (net_gpu.h gnet_opt, gopt.h): r->p and ema here
    are then only the copies of the last net_save / net_load, and there is no host optimiser.
-   Checkpoint tensors: "p" and "ema" [np] (ref.h's layout), "opt" (opt_state bytes), "seed" (the u64's 8 bytes), "K" (head rows). */
+   Checkpoint tensors: "p" and "ema" [np] (ref.h's layout), "opt" (opt_state bytes), "seed" (the u64's 8 bytes), "K" (head rows), and on the GPU
+   "teacher" [np] once a self-distillation teacher exists (gteacher_update; restored by net_load when present and K matches). */
 #include "ultra.h"
 #include "ref.h"
 #include "opt.h"
@@ -35,6 +36,7 @@ net *net_open_k(int gpu, uint64_t seed, int K)
     } else n->o = opt_open(2, seg, ref_segs(n->r, seg), n->r->np, seed);
     return n;
 }
+gnet *net_gnet(net *n) { return n->gn; }
 void net_opt(net *n, int kind)
 {
     if (n->gn) { gnet_opt(n->gn, kind, n->r->p, n->ema); return; }
@@ -77,6 +79,12 @@ void net_save(const net *n, ckpt *c)
     const float ver = NET_VERSION, K = (float)n->r->K;
     put(c, "net", &ver, 4);
     put(c, "K", &K, 4);
+    if (n->gn && n->gn->dT) {   /* the self-distillation teacher (net_gpu.h), once it exists */
+        float *t = malloc(n->r->np * 4);
+        gteacher_down(n->gn, t);
+        put(c, "teacher", t, n->r->np * 4);
+        free(t);
+    }
     free(s);
 }
 void net_load(net *n, const ckpt *c)
@@ -111,6 +119,12 @@ void net_load(net *n, const ckpt *c)
     if (n->gn) {
         gnet_up(n->gn, n->r->p, n->ema);
         if (K == n->r->K) gopt_restore(n->gn->go, s, ns);
+        if (K == n->r->K && ckpt_get(c, "teacher")) {   /* another K: no teacher loaded, ssl_train starts it as the student */
+            float *t = malloc(n->r->np * 4);
+            get(c, "teacher", t, n->r->np * 4);
+            gteacher_up(n->gn, t);
+            free(t);
+        }
     } else if (K == n->r->K) opt_restore(n->o, s, ns);
     n->r->run = (uint32_t)(n->seed ^ n->seed >> 32);
     free(s);

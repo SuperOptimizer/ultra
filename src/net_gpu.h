@@ -46,7 +46,7 @@ typedef struct gnet {
     float *dP, *dE, *dg;
     float *dA, *dT;                 /* the gradient summed over a step's arenas (gnet_grad_accum); the teacher's masters (gteacher_*); each its own allocation, made on first use */
     int acc, nacc;                  /* between GA_BEGIN and GA_END; arenas added */
-    int tapm, tgon[6];              /* gnet_taps; tap gradients handed in since the forward */
+    int tapm, tgon[6], fset;              /* gnet_taps; tap gradients handed in since the forward */
     uint8_t *tg[6];                 /* training layout: the tap gradient of level l (MX4, the channels of d_l) */
     int gzon;                       /* gnet_gz: the caller wrote dL/dlogits, gnet_bwd computes no head loss */
     int fst, last, flev;            /* the forward held: 0 none, 1 gnet_fwd's (gnet_bwd follows), 2 the teacher's; its last conv; the level it stopped at (0: none) */
@@ -70,7 +70,7 @@ typedef struct gnet {
 } gnet;
 gnet *gnet_open(ref *r, int gpu);
 void gnet_close(gnet *);
-size_t gnet_bytes(const ref *r, const int n[3], int train);   /* arena bytes of a window */
+size_t gnet_bytes(const ref *r, const int n[3], int train, int taps);   /* arena bytes of a window; taps: gnet_taps's levels (training) */
 /* forward + loss + backward at parameters P (ref.h layout); gradient into r->g, r->bad. P nullptr: the device masters and gradient */
 double gnet_grad(gnet *, const float *P, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step);
 /* K planes round(255 p_k) at parameters P; packed once until gnet_stale (P is the EMA: net.c calls gnet_stale when it changes).
@@ -95,7 +95,7 @@ gpack_cv gnet_pcv(const ref *r, int i);      /* conv i for gpack.h */
    gnet_tap_grad hands in dL/d(those values) in the same layout: it is rounded once to MX4 (exact SR, seed (run, step, 44 + l, 1))
    and added as the residual of the backward-data conv that writes dL/dd_l, so it meets the net's own gradient before that
    rounding; in skipped cells it is dropped. Levels that take gradients are named once with gnet_taps (bits 1..5; their buffers
-   cost 17 w_l / 32 / 8^l bytes per voxel of the training layout, beyond gnet_bytes).
+   cost 17 w_l / 32 / 8^l bytes per voxel of the training layout: gnet_bytes(..., taps)).
    lev of gnet_fwd: -1 the whole net and the head loss; 1..5: the forward stops at d_lev (set and wt are not read, no head loss),
    and the backward starts from that level's tap gradient: convs after d_lev get a zero gradient (a local crop that only feeds
    the global token costs the encoder alone). */
@@ -108,7 +108,8 @@ int gnet_tap_ch(const gnet *, int level);
 /* a head loss of the caller's instead of setloss (row groups, docs/SSL.md 2): after a whole gnet_fwd the logits, device fp32
    [K][V] (they sit in a gradient slot: gone after gnet_bwd), and gnet_gz: the buffer of dL/dlogits the caller then fills before
    gnet_bwd, MX4 32 channels on the window's grid (rows >= K zero, zero blocks at skipped voxels, rounded by SR with
-   mx_seed(run, step, 44, 1)); gnet_bwd then skips setloss and returns 0. The set and weight of gnet_fwd are on the device
+   mx_seed(run, step, 44, 1)); gnet_bwd then skips setloss and returns 0. set and wt of gnet_fwd may then be nullptr (a whole
+   forward whose head loss is the caller's alone: g->set and g->wt are not written). Otherwise the set and weight of gnet_fwd are on the device
    (g->set, g->wt, the weight zeroed in the skip mask) */
 float *gnet_logits(gnet *);
 uint8_t *gnet_gz(gnet *);
@@ -127,3 +128,6 @@ void gteacher_update(gnet *, float rate);
 void gteacher_fwd(gnet *, const uint8_t *ct, const int n[3], int lev);
 void gteacher_up(gnet *, const float *t);                /* checkpoints */
 void gteacher_down(gnet *, float *t);
+/* the GPU net of a net (net.c), nullptr on the CPU path: for the self-distillation step (ssl_train.c) */
+struct net;
+gnet *net_gnet(struct net *);

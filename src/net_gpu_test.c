@@ -710,7 +710,7 @@ static int gbench(int argc, char **argv)
     const size_t ob = host ? 0 : gnet_obytes(r, 2);
     if (!host) gnet_opt(g, 2, r->p, ema);
     int sz[4] = {128, 192, 256}, ns = 3, big = 256;
-    while (gnet_bytes(r, (const int[3]){big + 32, big + 32, big + 32}, 1) + ob + ((size_t)400 << 20) < f0) big += 32;
+    while (gnet_bytes(r, (const int[3]){big + 32, big + 32, big + 32}, 1, 0) + ob + ((size_t)400 << 20) < f0) big += 32;
     if (big > 256) sz[ns++] = big;
     if (mfile) { sz[0] = mside; ns = 1; }
     printf("GPU %d: %.2f of %.2f GB free with this process's context; training steps with optimiser kind 2 (net.c's), %s\n", dev, f0 * 1e-9, tot * 1e-9,
@@ -780,7 +780,7 @@ static int gbench(int argc, char **argv)
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
     printf("\nhost: peak RSS of this process %.2f GB\nlayout model (training arena):", ru.ru_maxrss * 1e-6);
-    for (int s = 128; s <= 512; s += 64) printf(" %d^3 %.2f GB%s", s, gnet_bytes(r, (const int[3]){s, s, s}, 1) * 1e-9, s < 512 ? "," : "\n");
+    for (int s = 128; s <= 512; s += 64) printf(" %d^3 %.2f GB%s", s, gnet_bytes(r, (const int[3]){s, s, s}, 1, 0) * 1e-9, s < 512 ? "," : "\n");
     free(ct); free(set); free(wt); free(prob);
     gnet_close(g);
     opt_close(o);
@@ -839,9 +839,9 @@ static int test_grows(void)
         if (i < 3 * V) { di = fmax(di, d); mi = fmax(mi, m); } else { dg = fmax(dg, d); mg = fmax(mg, m); }
     }
     const int s2[3] = {256, 256, 256}, s5[3] = {512, 512, 512};
-    const double b2[2] = {(double)gnet_bytes(Q[0], s2, 1) / 1073741824.0, (double)gnet_bytes(Q[1], s2, 1) / 1073741824.0};
-    const double b5[2] = {(double)gnet_bytes(Q[0], s5, 1) / 1073741824.0, (double)gnet_bytes(Q[1], s5, 1) / 1073741824.0};
-    const double bi = (double)gnet_bytes(Q[1], s5, 0) / 1073741824.0, bi3 = (double)gnet_bytes(Q[0], s5, 0) / 1073741824.0;
+    const double b2[2] = {(double)gnet_bytes(Q[0], s2, 1, 0) / 1073741824.0, (double)gnet_bytes(Q[1], s2, 1, 0) / 1073741824.0};
+    const double b5[2] = {(double)gnet_bytes(Q[0], s5, 1, 0) / 1073741824.0, (double)gnet_bytes(Q[1], s5, 1, 0) / 1073741824.0};
+    const double bi = (double)gnet_bytes(Q[1], s5, 0, 0) / 1073741824.0, bi3 = (double)gnet_bytes(Q[0], s5, 0, 0) / 1073741824.0;
     printf("  GPU %d, %dx%dx%d, K = 19 against K = 3: loss %.17g / %.17g; ink logits %s; %zu non-zero gradients beyond the ink rows; "
            "|g19 - g3| / |g3| %.2e against one step's SR noise %.2e\n", dev, n[0], n[1], n[2], l[1], l[0], lsame ? "identical" : "DIFFER", gzero, sqrt(dk / gg), sqrt(ds / gg));
     printf("  logits against the CPU reference (K = 19): ink max |diff| %.3g of max |z| %.3g, grey %.3g of %.3g\n", di, mi, dg, mg);
