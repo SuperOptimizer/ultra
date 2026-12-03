@@ -39,6 +39,7 @@ struct ssl {
     long held[2];                /* steps a head was held since the last ssl_monitor */
     double rel;                  /* ssl_rel's r for the next ssl_apply (0: none given) */
     long norel;                  /* rel steps without an r (the heads did not step) since the last ssl_monitor */
+    int norel_said;              /* the first such step is said on stderr */
     float *pb;                   /* rel: the host masters before the optimiser's step (CPU reference) */
     int armed[2];                /* the guard of a head is armed by its first student call (the SD terms are on: never in the MGM warm start) */
     int hreads[2], probe[2];     /* consecutive reads a head was held; 1: the next read is the release probe (the head steps) */

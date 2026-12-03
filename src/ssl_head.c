@@ -740,7 +740,14 @@ int ssl_apply(ssl *s)
         }
     }
     for (int h = 0; h < 2; h++) s->held[h] += hold[h];
-    s->norel += s->c.rel && !(s->rel > 0);
+    if (s->c.rel && !(s->rel > 0)) {
+        s->norel++;
+        if (!s->norel_said) {
+            fprintf(stderr, "ssl_apply: step %llu: ssl_cfg.rel is on but no r was given (ssl_rel before ssl_apply): the heads and their "
+                    "teacher did not step; ssl_mon.norel counts such steps (said once)\n", (unsigned long long)s->step);
+            s->norel_said = 1;
+        }
+    }
     s->rel = 0;   /* r is per step */
     ssl_post(s);
     return 1;
