@@ -1027,33 +1027,85 @@ static int gtaps(double sig, float *k)
     for (int q = -R; q <= R; q++) k[q + R] = (float)(exp(-0.5 * q * q / (sig * sig)) / t);
     return R;
 }
-static void conv_ax(const float *in, float *out, int m, int ax, const float *k, int R)
+/* per-thread scratch reused across draws (a draw's float regions are ~70 MB a global: allocating them fresh cost about a fifth of a draw in page
+   faults and zeroing, measured with perf). Slots: 0 region u8, 1-2 float planes, 3 the box read, 4-5 a pair's read and resampled region. Kept for
+   the thread's life: about 0.25 GB per loader thread at the standard shapes */
+enum { SCR_RG, SCR_F, SCR_G, SCR_BOX, SCR_PREAD, SCR_PRES, SCR_PL, SCR_N };
+static _Thread_local struct { void *p[SCR_N]; size_t n[SCR_N]; } scr;
+static void *scratch(int k, size_t n)
 {
-    const size_t W = (size_t)m, HW = W * W, N = HW * W;
-    memset(out, 0, N * sizeof(float));
-    if (ax == 2) {
-        for (size_t r = 0; r < HW; r++) {
-            const float *a = in + r * W;
-            float *o = out + r * W;
-            for (int q = -R; q <= R; q++) {
-                const float w = k[q + R];
-                const int x0 = q < 0 ? -q : 0, x1 = q > 0 ? m - q : m;
-                for (int x = x0; x < x1; x++) o[x] += w * a[x + q];
-            }
-        }
-        return;
+    if (scr.n[k] < n) {
+        free(scr.p[k]);
+        scr.p[k] = malloc(n), scr.n[k] = scr.p[k] ? n : 0;
     }
-    const size_t step = ax == 1 ? W : HW, outer = N / (step * W);
-    for (size_t b = 0; b < outer; b++)
+    return scr.p[k];
+}
+/* One row (x) of the separable Gaussian, every output written once: the edges with the taps inside the row, the interior tap by tap */
+static inline void conv_row(const float *restrict a, float *restrict o, int m, const float *k, int R)
+{
+    for (int x = 0; x < m && x < R; x++) {
+        float s = 0;
+        for (int q = -x; q <= R && x + q < m; q++) s += k[q + R] * a[x + q];
+        o[x] = s;
+    }
+    for (int x = m - R > R ? m - R : R; x < m; x++) {
+        float s = 0;
+        for (int q = -R; x + q < m; q++) s += k[q + R] * a[x + q];
+        o[x] = s;
+    }
+    if (m <= 2 * R) return;
+    const float w = k[0];
+    for (int x = R; x < m - R; x++) o[x] = w * a[x - R];
+    for (int q = -R + 1; q <= R; q++) {
+        const float wq = k[q + R];
+        for (int x = R; x < m - R; x++) o[x] += wq * a[x + q];
+    }
+}
+/* rows i of the output (n floats apart, rows of L floats from x0) along an axis of m rows of stride st: the 2 R + 1 input rows of a strip of
+   CONV_STRIP floats stay in L1 */
+enum { CONV_STRIP = 512 };
+static void conv_rows(const float *restrict in, float *restrict out, int m, size_t st, size_t len, const float *k, int R)
+{
+    for (size_t x0 = 0; x0 < len; x0 += CONV_STRIP) {
+        const size_t L = len - x0 < CONV_STRIP ? len - x0 : CONV_STRIP;
         for (int i = 0; i < m; i++) {
-            float *o = out + b * step * W + (size_t)i * step;
-            for (int q = -R; q <= R; q++) {
-                if (i + q < 0 || i + q >= m) continue;
-                const float w = k[q + R], *a = in + b * step * W + (size_t)(i + q) * step;
-                for (size_t x = 0; x < step; x++) o[x] += w * a[x];
+            float *o = out + (size_t)i * st + x0;
+            const int q0 = i - R < 0 ? -i : -R, q1 = i + R >= m ? m - 1 - i : R;
+            {
+                const float w = k[q0 + R], *a = in + (size_t)(i + q0) * st + x0;
+                for (size_t x = 0; x < L; x++) o[x] = w * a[x];
+            }
+            for (int q = q0 + 1; q <= q1; q++) {
+                const float w = k[q + R], *a = in + (size_t)(i + q) * st + x0;
+                for (size_t x = 0; x < L; x++) o[x] += w * a[x];
             }
         }
+    }
 }
+/* out = the separable Gaussian of in along one axis (2: x, 1: y, 0: z) over a cube of side m, zero outside the cube */
+static void conv_ax(const float *restrict in, float *restrict out, int m, int ax, const float *k, int R)
+{
+    const size_t W = (size_t)m, HW = W * W;
+    if (ax == 2) { for (size_t r = 0; r < HW; r++) conv_row(in + r * W, out + r * W, m, k, R); return; }
+    if (ax == 1) { for (int z = 0; z < m; z++) conv_rows(in + z * HW, out + z * HW, m, W, W, k, R); return; }
+    conv_rows(in, out, m, HW, HW, k, R);
+}
+/* out = the 3D Gaussian of the cube src (src8: of src8 != 0 instead), x and y plane by plane (a plane stays in L2), then z in strips: the cube
+   streams through memory twice rather than six times. pl: scratch of a plane. out may not be src */
+static void blur3(const float *src, const uint8_t *src8, float *restrict t, float *out, int m, const float *k, int R, float *restrict pl)
+{
+    const size_t W = (size_t)m, HW = W * W;
+    for (int z = 0; z < m; z++) {
+        if (src8) {
+            float *a = out + z * HW;   /* out's plane z as the row source: it is written by the z pass only after every plane is done */
+            for (size_t i = 0; i < HW; i++) a[i] = src8[z * HW + i] != 0;
+            for (size_t r = 0; r < W; r++) conv_row(a + r * W, pl + r * W, m, k, R);
+        } else for (size_t r = 0; r < W; r++) conv_row(src + z * HW + r * W, pl + r * W, m, k, R);
+        conv_rows(pl, t + z * HW, m, W, W, k, R);
+    }
+    conv_rows(t, out, m, HW, HW, k, R);
+}
+
 /* normalised Gaussian of v over the known voxels (in != 0), in place; t, d: scratch. d = nullptr: every voxel of the cube is known, and the result
    is exact from the kernel radius inwards */
 static void nblur3(float *v, const uint8_t *in, int m, double sig, float *t, float *d)
@@ -1062,11 +1114,11 @@ static void nblur3(float *v, const uint8_t *in, int m, double sig, float *t, flo
     const int R = gtaps(sig, k);
     const size_t N = (size_t)m * (size_t)m * (size_t)m;
     if (!R) return;
-    conv_ax(v, t, m, 2, k, R), conv_ax(t, v, m, 1, k, R), conv_ax(v, t, m, 0, k, R);
-    if (!d) { memcpy(v, t, N * sizeof(float)); return; }
-    for (size_t i = 0; i < N; i++) v[i] = in[i] != 0;
-    conv_ax(v, d, m, 2, k, R), conv_ax(d, v, m, 1, k, R), conv_ax(v, d, m, 0, k, R);
-    for (size_t i = 0; i < N; i++) v[i] = in[i] ? t[i] / d[i] : 0;
+    float *pl = scratch(SCR_PL, (size_t)m * (size_t)m * sizeof(float));
+    blur3(v, nullptr, t, v, m, k, R, pl);   /* v -> t (x, y) -> v (z): the z pass reads only t */
+    if (!d) return;
+    blur3(nullptr, in, t, d, m, k, R, pl);
+    for (size_t i = 0; i < N; i++) v[i] = in[i] ? v[i] / d[i] : 0;
 }
 /* v = g U(B(in)) + o over a cube of side m; t: scratch; nullptr (no memory): -1 */
 static int look_apply(const eq_filter *e, const uint8_t *in, int m, float *v, float *t)
@@ -1139,19 +1191,6 @@ static void gather(const ssld_view *w, int rad, const uint8_t *z8, const float *
             }
         }
     }
-}
-/* per-thread scratch reused across draws (a draw's float regions are ~70 MB a global: allocating them fresh cost about a fifth of a draw in page
-   faults and zeroing, measured with perf). Slots: 0 region u8, 1-2 float planes, 3 the box read, 4-5 a pair's read and resampled region. Kept for
-   the thread's life: about 0.25 GB per loader thread at the standard shapes */
-enum { SCR_RG, SCR_F, SCR_G, SCR_BOX, SCR_PREAD, SCR_PRES, SCR_N };
-static _Thread_local struct { void *p[SCR_N]; size_t n[SCR_N]; } scr;
-static void *scratch(int k, size_t n)
-{
-    if (scr.n[k] < n) {
-        free(scr.p[k]);
-        scr.p[k] = malloc(n), scr.n[k] = scr.p[k] ? n : 0;
-    }
-    return scr.p[k];
 }
 static int view_make(const sbuf *b, const eq_filter *base, ssld_view *w, uint64_t h)
 {
@@ -1860,6 +1899,78 @@ int test_ssld_edge(void)
     return bad != 0 || sc[0] == 0 || sc[1] == 0 || sm < 0.75 * bound;   /* the placement takes most of what the overlap allows */
 }
 ULTRA_TEST(ssld_edge);
+
+/* conv_ax against the plain sum (zero outside the cube) on every axis, sides and radii around the corpus's (sb ~ 1: R 4..5, wide su: R up to 12),
+   edge cases m <= 2 R included; relative error under 1e-5 */
+static void conv_ref(const float *in, double *out, int m, int ax, const float *k, int R)
+{
+    const size_t st[3] = {(size_t)m * m, (size_t)m, 1};
+    for (int z = 0; z < m; z++)
+        for (int y = 0; y < m; y++)
+            for (int x = 0; x < m; x++) {
+                const int c[3] = {z, y, x};
+                double s = 0;
+                for (int q = -R; q <= R; q++) {
+                    const int j = c[ax] + q;
+                    if (j < 0 || j >= m) continue;
+                    s += (double)k[q + R] * in[(size_t)z * st[0] + (size_t)y * st[1] + x + (size_t)((ptrdiff_t)q * (ptrdiff_t)st[ax])];
+                }
+                out[((size_t)z * m + y) * m + x] = s;
+            }
+}
+int test_ssld_conv(void)
+{
+    static const int ms[] = {1, 5, 9, 37, 241}, Rs[] = {1, 4, 5, 12};
+    int bad = 0;
+    uint64_t r = 3;
+    for (int a = 0; a < 5; a++)
+        for (int b = 0; b < 4; b++) {
+            const int m = ms[a], R = Rs[b];
+            if (m > 100 && R != 4) continue;
+            const size_t N = (size_t)m * m * m;
+            float *in = malloc(N * 4), *out = malloc(N * 4), k[129];
+            double *ref = malloc(N * 8);
+            gtaps(R / 4.0, k);
+            for (size_t i = 0; i < N; i++) in[i] = (float)(unif(&r) * 255);
+            for (int ax = 0; ax < 3; ax++) {
+                conv_ax(in, out, m, ax, k, R);
+                conv_ref(in, ref, m, ax, k, R);
+                double e = 0;
+                for (size_t i = 0; i < N; i++) e = fmax(e, fabs(out[i] - ref[i]) / (fabs(ref[i]) + 1));
+                if (e > 1e-5) { printf("  m %d R %d axis %d: relative error %.2g\n", m, R, ax, e); bad++; }
+            }
+            {   /* blur3 (the plane-fused passes, also of the mask in != 0) against the three passes of conv_ax */
+                float *t = malloc(N * 4), *o3 = malloc(N * 4), *pl = malloc((size_t)m * m * 4);
+                uint8_t *u8 = malloc(N);
+                for (size_t i = 0; i < N; i++) u8[i] = unif(&r) < 0.3 ? 0 : 1;
+                double e = 0;
+                for (int mode = 0; mode < 2; mode++) {
+                    if (mode) for (size_t i = 0; i < N; i++) in[i] = u8[i] != 0;
+                    conv_ax(in, t, m, 2, k, R), conv_ax(t, out, m, 1, k, R), conv_ax(out, t, m, 0, k, R);
+                    blur3(mode ? nullptr : in, mode ? u8 : nullptr, out, o3, m, k, R, pl);
+                    for (size_t i = 0; i < N; i++) e = fmax(e, fabs(o3[i] - t[i]) / (fabs(t[i]) + 1));
+                }
+                if (e > 1e-5) { printf("  m %d R %d blur3: relative error %.2g\n", m, R, e); bad++; }
+                if (m > 100) {   /* the time at a global's region size, best of 7 */
+                    double tb = 1e9, tc = 1e9;
+                    for (int rep = 0; rep < 7; rep++) {
+                        double t0 = now();
+                        blur3(in, nullptr, out, o3, m, k, R, pl);
+                        tb = fmin(tb, now() - t0);
+                        t0 = now();
+                        conv_ax(in, t, m, 2, k, R), conv_ax(t, out, m, 1, k, R), conv_ax(out, t, m, 0, k, R);
+                        tc = fmin(tc, now() - t0);
+                    }
+                    printf("  m %d R %d: blur3 %.1f ms, three conv_ax passes %.1f ms\n", m, R, 1e3 * tb, 1e3 * tc);
+                }
+                free(t), free(o3), free(pl), free(u8);
+            }
+            free(in), free(out), free(ref);
+        }
+    printf("  conv_ax: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+ULTRA_TEST(ssld_conv);
 
 /* The look draws and what they do to voxels.
    (1) 4000 views: level draws have sd LEV_SD / sqrt 2, the log response draw sd RESP_SD, and the blur chosen gives that response; every noise total lies in
