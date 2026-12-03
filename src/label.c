@@ -27,7 +27,7 @@ enum {
 #define NONE 0xFFFF
 #define REACH(J) ((J)->reach > 1 ? (J)->reach : 1)
 
-typedef struct { double px, ink, fpx, fink, wpx[7], zb[8][2]; int64_t n, nf; } rowstat;   /* wpx: no-face mm2 by find_face's why (1..6), [0]: CT 0 at the mesh point; zb: labelled, no-face mm2 by z eighth of the box */
+typedef struct { double px, ink, fpx, fink, wpx[10], zb[8][2]; int64_t n, nf; } rowstat;   /* wpx: no-face mm2 by find_face's why (1..6), [0]: CT 0 at the mesh point; zb: labelled, no-face mm2 by z eighth of the box */
 typedef struct {
     const float *g[3]; int gw, gh; double s, co;   /* tifxyz x, y, z (level-0 voxels, < 0 unset); canvas px (r, c) = grid ((c + co) s, (r + co) s) */
     const uint8_t *lab, *msk; int W, H;            /* canvas */
@@ -47,6 +47,12 @@ typedef struct {
                                                       from it is another sheet's (NAN: no check) */
     float *face;                                   /* per canvas px: face t, NAN = none */
     uint8_t *why;                                  /* per canvas px, sheet mode: 0 face or not labelled, else find_face / sheet_face's why */
+    int sideonly;                                  /* sheet: the sheet-side finder (default; 0 = --finder old: the run within 2 voxels on either
+                                                      side, one pass). Two passes: faces (pass 1), sheet_post's continuity check, bands (pass 2) */
+    int pass;                                      /* the sheet-side finder's pass, 1 or 2 */
+    double sreach, step;                           /* sheet-side finder: its reach behind the mesh (voxels, measured: lprof_finish) and the
+                                                      continuity step limit (voxels, measured: sheet_post) */
+    int8_t *jdm; uint8_t *bth;                     /* per px: where the face's run starts behind the mesh (half voxels), back - front (quarter voxels) */
     _Atomic(_Atomic uint16_t *) *work; int64_t nc[3];  /* per voxel: dist2 * 20 << 12 | ink << 8 | dep, min wins; NONE = untouched */
     rowstat *rs;
 } job;
@@ -204,6 +210,23 @@ static int lprof_finish(job *J, lprof *L)
         }
         qsort(tv, nt, sizeof *tv, fcmp);
         J->tfm = nt ? tv[nt / 2] : NAN;
+        /* the sheet-side finder's reach: over the sampled columns whose sheet does not start within 2 voxels of the mesh, where the nearest
+           above-iso sample behind the mesh lies; the reach is the 95th percentile of that distance (2 voxels, the old reach, when fewer
+           than 20 such columns) */
+        size_t nr = 0;
+        for (size_t i = 0; i < nc; i++) {
+            const float *v = L->v + i * 33;
+            int k = -1;
+            for (int t = 16; t < 33 && k < 0; t++) {
+                const int u = J->side > 0 ? t : 32 - t, u0 = u > 0 ? u - 1 : u, u1 = u < 32 ? u + 1 : u;
+                if (0.25 * v[u0] + 0.5 * v[u] + 0.25 * v[u1] >= J->iso) k = t - 16;
+            }
+            if (k > 2) tv[nr++] = (float)k;
+        }
+        qsort(tv, nr, sizeof *tv, fcmp);
+        J->sreach = nr >= 20 ? REACH(J) * (double)tv[nr * 95 / 100] : 2;
+        if (J->sideonly) printf("sheet-side finder: reach %.1f voxels behind the mesh (95th percentile over %zu of %zu sampled columns without a sheet within 2)\n",
+                                J->sreach, nr, nc);
         /* the far cut: the segment's own gap distance. On the mean profile along du x dv (the gap side), the peak within 2 voxels of the
            mesh and the gap = the lowest point beyond it; where the peak stands clear of the gap (10 grey levels, the levels' own margin) a
            face farther in front of the mesh than the gap is another population (the next sheet's surface, a mesh off its sheet); where
@@ -243,7 +266,8 @@ static float gk[13];
 /* sheet mode adds NF_FAR (the face farther in front of the mesh than the segment's mean gap) and NF_PLY (a second ply: a
    dip inside the run between the mesh and the face, deeper than a quarter of the prominence but not a contact); the why map also
    records NF_ERODED (the ink edge eroded away) and NF_NOMESH (no valid mesh point under a supervised px) */
-enum { NF_MASK = 1, NF_DARK, NF_BRIGHT, NF_OTHER, NF_FAR, NF_PLY, NF_N, NF_ERODED = NF_N, NF_NOMESH };
+/* NF_UNATT (the sheet-side finder): a face that does not connect to the anchors through steps of at most the step limit (sheet_post) */
+enum { NF_MASK = 1, NF_DARK, NF_BRIGHT, NF_OTHER, NF_FAR, NF_PLY, NF_N, NF_ERODED = NF_N, NF_NOMESH, NF_UNATT, NF_CODES };
 /* the search on samples t = c + K (-10 + 0.5 i): K = 1, c = 0 is the rule above. near < 0: the first crossing; else the crossing nearest
    sample `near` among samples i0..i1 */
 static double face_scan(const job *J, const double P[3], const double N[3], int *why, double c, int K, int i0, int i1, int near)
@@ -298,7 +322,9 @@ static double find_face(const job *J, const double P[3], const double N[3], int 
    run's upward crossing (the front face, along +N) and *tb = its downward crossing (the back face; f + 2 where the run merges into the
    next sheet). NAN when there is no such run (*why NF_DARK), no front face inside the profile (NF_BRIGHT, or NF_MASK at the mask), or
    a contact (a dip to within half the prominence above iso between the mesh and the face) with --contact none (NF_OTHER) */
-static double sheet_face(const job *J, const double P[3], const double N[3], int *why, double *tb)
+/* wmax: how far from the mesh (samples, half voxels) the sheet run may start; sheetonly: on the sheet side (+t, behind the mesh) only;
+   *jd: where the run starts (samples from the mesh, + = sheet side) */
+static double sheet_face_w(const job *J, const double P[3], const double N[3], int *why, double *tb, int wmax, int sheetonly, int *jd)
 {
     const int K = REACH(J), i0 = 20;   /* sample i0: t = 0 */
     float raw[NS], g[NS];
@@ -315,9 +341,10 @@ static double sheet_face(const job *J, const double P[3], const double N[3], int
     const float iso = (float)J->iso;
     *why = NF_DARK;
     int j = -1;
-    for (int d = 0; d <= 4 && j < 0; d++)   /* 4 samples = 2 voxels; at equal distance the sheet side (+t, behind the face) first */
-        for (int sg = 1; sg >= -1 && j < 0; sg -= 2)
+    for (int d = 0; d <= wmax && j < 0; d++)   /* at equal distance the sheet side (+t, behind the face) first */
+        for (int sg = 1; sg >= (sheetonly ? 1 : -1) && j < 0; sg -= 2)
             if (i0 + sg * d >= a && i0 + sg * d <= b && g[i0 + sg * d] >= iso) j = i0 + sg * d;
+    if (jd) *jd = j < 0 ? 0 : j - i0;
     if (j < 0) return NAN;
     int l = j, r = j;
     while (l - 1 >= a && g[l - 1] >= iso) l--;
@@ -360,6 +387,9 @@ static double sheet_face(const job *J, const double P[3], const double N[3], int
     return tf;
 }
 
+/* the old finder: the run within 2 voxels of the mesh on either side */
+static double sheet_face(const job *J, const double P[3], const double N[3], int *why, double *tb) { return sheet_face_w(J, P, N, why, tb, 4, 0, nullptr); }
+
 static _Atomic uint16_t *wchunk(job *J, size_t ci)
 {
     _Atomic uint16_t *p = atomic_load(&J->work[ci]);
@@ -373,29 +403,9 @@ static _Atomic uint16_t *wchunk(job *J, size_t ci)
 
 /* one labelled canvas px: its face, then the band samples every 0.25 voxel along the normal; each voxel keeps the sample nearest its
    centre, with the depth of the centre itself projected on that column's normal */
-static void column(const job *J, int r, int c, rowstat *S)
+/* the band of a column with face tf and back face tb: every 0.25 voxel along the normal, each voxel keeping the sample nearest its centre */
+static void band_write(const job *J, const double P[3], const double N[3], double tf, double tb, int ink)
 {
-    size_t i = (size_t)r * J->W + c;
-    double P[3], N[3], a;
-    if (J->msk[i] <= 127) return;
-    if (pn(J, r, c, P, N, &a)) {
-        if (J->why) J->why[i] = NF_NOMESH;
-        return;
-    }
-    int ink = J->lab[i] > 127;
-    const double zf = 8 * (P[0] + J->wo[0]) / J->bn[0];
-    const int zb = zf < 0 ? 0 : zf > 7 ? 7 : (int)zf;
-    S->n++, S->px += a, S->ink += ink * a, S->zb[zb][0] += a;
-    int why = NF_MASK;
-    double tb = INFINITY;
-    double tf = J->meshface ? (masked_at(J, P, N, 0) ? NAN : 0) : J->sheet ? sheet_face(J, P, N, &why, &tb) : find_face(J, P, N, &why);
-    if (fp_isnan(tf)) {
-        S->wpx[why] += a, S->wpx[0] += (why == NF_MASK && masked_at(J, P, N, 0)) * a, S->zb[zb][1] += a;
-        if (J->why) J->why[i] = (uint8_t)why;
-        return;
-    }
-    J->face[i] = (float)tf;
-    S->nf++, S->fpx += a, S->fink += ink * a;
     for (int k = J->blo; k < J->bhi && k * 0.25 <= tb - tf; k++) {   /* sheet: not past the sheet's back face */
         double t = tf + k * 0.25, d2 = 0, dn = 0;
         int64_t v[3];
@@ -417,10 +427,110 @@ static void column(const job *J, int r, int c, rowstat *S)
         while (w < o && !atomic_compare_exchange_weak_explicit(e, &o, w, memory_order_relaxed, memory_order_relaxed));
     }
 }
+
+/* one labelled canvas px: its face, then the band samples every 0.25 voxel along the normal; each voxel keeps the sample nearest its
+   centre, with the depth of the centre itself projected on that column's normal. The sheet-side finder splits this in two passes:
+   pass 1 finds and keeps the face (no band), sheet_post refuses the unattached ones, pass 2 writes the bands of the faces kept */
+static void column(const job *J, int r, int c, rowstat *S)
+{
+    size_t i = (size_t)r * J->W + c;
+    double P[3], N[3], a;
+    if (J->msk[i] <= 127) return;
+    if (pn(J, r, c, P, N, &a)) {
+        if (J->why && J->pass != 2) J->why[i] = NF_NOMESH;
+        return;
+    }
+    int ink = J->lab[i] > 127;
+    const double zf = 8 * (P[0] + J->wo[0]) / J->bn[0];
+    const int zb = zf < 0 ? 0 : zf > 7 ? 7 : (int)zf;
+    if (J->sideonly && J->pass == 2) {
+        if (fp_isnan(J->face[i])) {
+            if (J->why[i] == NF_UNATT) S->wpx[NF_UNATT] += a, S->zb[zb][1] += a;
+            return;
+        }
+        S->nf++, S->fpx += a, S->fink += ink * a;
+        band_write(J, P, N, J->face[i], J->face[i] + J->bth[i] / 4.0, ink);
+        return;
+    }
+    S->n++, S->px += a, S->ink += ink * a, S->zb[zb][0] += a;
+    int why = NF_MASK, jd = 0;
+    double tb = INFINITY;
+    double tf = J->meshface ? (masked_at(J, P, N, 0) ? NAN : 0)
+              : J->sheet && J->sideonly ? sheet_face_w(J, P, N, &why, &tb, (int)lrint(2 * J->sreach), 1, &jd)
+              : J->sheet ? sheet_face(J, P, N, &why, &tb) : find_face(J, P, N, &why);
+    if (fp_isnan(tf)) {
+        S->wpx[why] += a, S->wpx[0] += (why == NF_MASK && masked_at(J, P, N, 0)) * a, S->zb[zb][1] += a;
+        if (J->why) J->why[i] = (uint8_t)why;
+        return;
+    }
+    J->face[i] = (float)tf;
+    if (J->sideonly) {   /* pass 1: keep the face for sheet_post and pass 2 */
+        const double th = 4 * (tb - tf);
+        J->jdm[i] = (int8_t)(jd > 127 ? 127 : jd), J->bth[i] = (uint8_t)(th < 0 ? 0 : th > 255 ? 255 : lrint(th));
+        return;
+    }
+    S->nf++, S->fpx += a, S->fink += ink * a;
+    band_write(J, P, N, tf, tb, ink);
+}
 static void row(int r, void *u)
 {
     job *J = u;
     for (int c = 0; c < J->W; c++) J->face[(size_t)r * J->W + c] = NAN, column(J, r, c, &J->rs[r]);
+}
+static void row2(int r, void *u)   /* the sheet-side finder's pass 2: the faces are kept */
+{
+    job *J = u;
+    for (int c = 0; c < J->W; c++) column(J, r, c, &J->rs[r]);
+}
+
+/* the sheet-side finder's continuity check, between its passes. Anchors: faces whose run starts within 2 voxels behind the mesh (the old
+   finder's reach, on the sheet side only). Step limit S: the 99th percentile of |face - face of the 4-neighbour| over adjacent anchors
+   (measured per sample; histogram of 0.01 voxel bins). A face that is not an anchor is kept if a chain of 4-neighbour faces with steps of at
+   most S joins it to an anchor (raster sweeps forward and backward until nothing changes); the others get no target (NF_UNATT).
+   Returns S; *na / *nk / *nr: anchors, faces joined, faces refused */
+static double sheet_post(job *J, int64_t *na, int64_t *nk, int64_t *nr)
+{
+    const int W = J->W, H = J->H;
+    enum { NBIN = 2000 };   /* 0.01 voxel bins to 20 voxels */
+    int64_t hist[NBIN + 1] = {0}, nh = 0;
+    uint8_t *acc = calloc((size_t)W * H, 1);
+    *na = *nk = *nr = 0;
+    for (size_t i = 0; i < (size_t)W * H; i++)
+        if (!fp_isnan(J->face[i]) && J->jdm[i] <= 4) acc[i] = 1, (*na)++;
+    for (int r = 0; r < H; r++)
+        for (int c = 0; c < W; c++) {
+            const size_t i = (size_t)r * W + c;
+            if (!acc[i]) continue;
+            for (int q = 0; q < 2; q++) {
+                const size_t j = q ? i + W : i + 1;
+                if ((q ? r + 1 >= H : c + 1 >= W) || !acc[j]) continue;
+                const double d = fabs(J->face[i] - J->face[j]);
+                hist[d >= 20 ? NBIN : (int)(d * 100)]++, nh++;
+            }
+        }
+    double S = 2;   /* without anchor pairs: the old reach */
+    if (nh >= 100) {
+        int64_t cum = 0;
+        int k = 0;
+        for (; k < NBIN && (cum += hist[k]) < nh * 99 / 100; k++) {}
+        S = (k + 1) * 0.01;
+    }
+    for (int changed = 1, sweep = 0; changed; sweep++) {
+        changed = 0;
+        for (size_t n = 0; n < (size_t)W * H; n++) {
+            const size_t i = sweep & 1 ? (size_t)W * H - 1 - n : n;
+            if (acc[i] || fp_isnan(J->face[i])) continue;
+            const int r = (int)(i / W), c = (int)(i % W);
+            const size_t nb[4] = {c > 0 ? i - 1 : i, c + 1 < W ? i + 1 : i, r > 0 ? i - W : i, r + 1 < H ? i + W : i};
+            for (int q = 0; q < 4; q++)
+                if (nb[q] != i && acc[nb[q]] && fabs(J->face[i] - J->face[nb[q]]) <= S) { acc[i] = 2, changed = 1, (*nk)++; break; }
+        }
+    }
+    for (size_t i = 0; i < (size_t)W * H; i++)
+        if (!acc[i] && !fp_isnan(J->face[i])) J->face[i] = NAN, J->why[i] = NF_UNATT, (*nr)++;
+    free(acc);
+    J->step = S;
+    return S;
 }
 
 static uint16_t work_at(const job *J, int64_t z, int64_t y, int64_t x)
@@ -442,14 +552,24 @@ static int build(job *J)
     J->work = calloc(J->nc[0] * J->nc[1] * J->nc[2], sizeof *J->work);
     J->face = malloc(sizeof(float) * J->W * J->H);
     J->why = J->sheet ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->jdm = J->sheet && J->sideonly ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->bth = J->sheet && J->sideonly ? calloc((size_t)J->W * J->H, 1) : nullptr;
     J->rs = calloc(J->H, sizeof *J->rs);
+    J->pass = 1;
     par(J->H, row, J);
+    if (J->sheet && J->sideonly) {
+        int64_t na, nk, nr;
+        const double S = sheet_post(J, &na, &nk, &nr);
+        printf("sheet-side finder: step limit %.2f voxels; anchors %lld, joined %lld, refused %lld\n", S, (long long)na, (long long)nk, (long long)nr);
+        J->pass = 2;
+        par(J->H, row2, J);
+    }
     return 0;
 }
 static void unbuild(job *J)
 {
     for (int64_t i = 0; i < J->nc[0] * J->nc[1] * J->nc[2]; i++) free((void *)J->work[i]);
-    free(J->work), free(J->face), free(J->why), free(J->rs);
+    free(J->work), free(J->face), free(J->why), free(J->jdm), free(J->bth), free(J->rs);
 }
 
 /* ---- overlays ---- */
@@ -630,7 +750,7 @@ static uint8_t *tile_read(tjob *X, job *L)
 static void rs_add(rowstat *a, const rowstat *b)
 {
     a->px += b->px, a->ink += b->ink, a->fpx += b->fpx, a->fink += b->fink, a->n += b->n, a->nf += b->nf;
-    for (int k = 0; k < NF_N; k++) a->wpx[k] += b->wpx[k];
+    for (int k = 0; k < NF_CODES; k++) a->wpx[k] += b->wpx[k];
     for (int k = 0; k < 8; k++) a->zb[k][0] += b->zb[k][0], a->zb[k][1] += b->zb[k][1];
 }
 static void tile_run(int k, void *u)
@@ -640,12 +760,13 @@ static void tile_run(int k, void *u)
     if (X->start[t] == X->start[t + 1] || X->fail) return;
     job L;
     tile_box(X, t, &L);
-    if (!tile_read(X, &L)) return;
+    const int p2 = L.sideonly && L.pass == 2;
+    if (!p2 && !tile_read(X, &L)) return;
     rowstat S = {0};
     for (int64_t q = X->start[t]; q < X->start[t + 1]; q++) {
         const int r = (int)(X->col[q] / (uint32_t)L.W), c = (int)(X->col[q] % (uint32_t)L.W);
         column(&L, r, c, &S);
-        if (r % 4 != 2 || c % 4 != 2 || r / 4 >= X->ih || c / 4 >= X->iw) continue;   /* the slab overlay's px (render_row) */
+        if (p2 || r % 4 != 2 || c % 4 != 2 || r / 4 >= X->ih || c / 4 >= X->iw) continue;   /* the slab overlay's px (render_row) */
         double P[3], N[3], a;
         if (pn(&L, r, c, P, N, &a)) continue;
         const size_t i = (size_t)r * L.W + c;
@@ -655,7 +776,7 @@ static void tile_run(int k, void *u)
         if (fp_isnan(L.face[i])) o[0] = o[1] = v / 2, o[2] = (uint8_t)(v / 2 + 100);
         else o[0] = o[1] = o[2] = v;
     }
-    free((void *)L.ct);
+    if (!p2) free((void *)L.ct);
     pthread_mutex_lock(&X->mu);
     rs_add(&X->J->rs[0], &S);
     pthread_mutex_unlock(&X->mu);
@@ -749,9 +870,19 @@ static int build_tiled(job *J, zarr *z, zarr *zi, zarr *zd, int64_t ts, uint8_t 
     J->work = calloc(J->nc[0] * J->nc[1] * J->nc[2], sizeof *J->work);
     J->face = malloc(sizeof(float) * J->W * J->H);
     J->why = J->sheet ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->jdm = J->sheet && J->sideonly ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->bth = J->sheet && J->sideonly ? calloc((size_t)J->W * J->H, 1) : nullptr;
     for (size_t i = 0; i < (size_t)J->W * J->H; i++) J->face[i] = NAN;
     J->rs = calloc(J->H, sizeof *J->rs);
     X.img = *img = calloc((size_t)X.iw * X.ih * 3 + 1, 1);
+    J->pass = 1;
+    if (J->sheet && J->sideonly) {   /* pass 1: the faces of every tile, then the continuity check; the bands follow in pass 2 */
+        for (X.tz = 0; X.tz < X.nt[0] && !X.fail; X.tz++) par((int)(X.nt[1] * X.nt[2]), tile_run, &X);
+        int64_t na, nk, nr;
+        const double S = sheet_post(J, &na, &nk, &nr);
+        printf("sheet-side finder: step limit %.2f voxels; anchors %lld, joined %lld, refused %lld\n", S, (long long)na, (long long)nk, (long long)nr);
+        J->pass = 2;
+    }
     int cz = 0;
     for (X.tz = 0; X.tz < X.nt[0] && !X.fail; X.tz++) {
         par((int)(X.nt[1] * X.nt[2]), tile_run, &X);
@@ -960,6 +1091,59 @@ static int test_sheetface(void)
 }
 ULTRA_TEST(sheetface);
 
+/* the sheet-side finder on planar layers (the same set-up as sheetface): it never takes a sheet in front of the mesh (the verso of the
+   sheet in front), takes one behind the mesh up to its reach and no farther */
+static int test_sheetside(void)
+{
+    enum { B = 64 };
+    uint8_t *ct = malloc((size_t)B * B * B);
+    job J = {.ct = ct, .n = {B, B, B}, .sheet = 1, .iso = 75, .reach = 1, .tfm = NAN, .tfar = NAN};
+    const double P[3] = {32, 32, 32}, N[3] = {1, 0, 0};
+    struct { const char *name; double lay[3]; int wmax, why; double tf; } c[] = {
+        {"a sheet 1.5 voxels in front only", {-3.5, -1.5, 120}, 16, NF_DARK, NAN},
+        {"a sheet 5 voxels behind, reach 8", {5, 7, 120}, 16, 0, 4.4},
+        {"the same, reach 2", {5, 7, 120}, 4, NF_DARK, NAN},
+    };
+    int bad = 0;
+    for (size_t k = 0; k < sizeof c / sizeof *c; k++) {
+        sheet_case(ct, B, (const double (*)[3])&c[k].lay, 1);
+        int why = -1, jd = -1;
+        double tb = 0;
+        const double tf = sheet_face_w(&J, P, N, &why, &tb, c[k].wmax, 1, &jd);
+        const int ok = why == c[k].why && (fp_isnan(c[k].tf) ? fp_isnan(tf) : fabs(tf - c[k].tf) <= 0.5);
+        printf("  sheetside: %-36s tf %6.2f why %d run start %d samples %s\n", c[k].name, tf, why, jd, ok ? "ok" : "WRONG");
+        bad |= !ok;
+    }
+    free(ct);
+    return bad;
+}
+ULTRA_TEST(sheetside);
+
+/* sheet_post: anchors (runs starting within 2 voxels of the mesh) in rows 0-1 with steps of 0.001 voxel, so the measured step limit is
+   about 0.01; row 2's faces join the anchors where they differ by 0.005 (columns 0-29) and are refused where they jump by 4 (30-59);
+   a lone face in row 3 that jumps against its neighbour is refused */
+static int test_sheetpost(void)
+{
+    enum { W = 60, H = 4 };
+    float face[W * H];
+    int8_t jdm[W * H] = {0};
+    uint8_t why[W * H] = {0};
+    for (int i = 0; i < W * H; i++) face[i] = NAN;
+    for (int r = 0; r < 2; r++)
+        for (int c = 0; c < W; c++) face[r * W + c] = 1 + 0.001f * c;
+    for (int c = 0; c < W; c++) face[2 * W + c] = c < 30 ? 1 + 0.001f * c + 0.005f : 5, jdm[2 * W + c] = 10;
+    face[3 * W + W - 1] = 1, jdm[3 * W + W - 1] = 10;
+    job J = {.W = W, .H = H, .face = face, .jdm = jdm, .why = why};
+    int64_t na, nk, nr;
+    const double S = sheet_post(&J, &na, &nk, &nr);
+    int bad = na != 2 * W || nk != 30 || nr != 31 || S > 0.02;
+    for (int c = 0; c < W; c++) bad |= c < 30 ? fp_isnan(face[2 * W + c]) : !fp_isnan(face[2 * W + c]) || why[2 * W + c] != NF_UNATT;
+    bad |= !fp_isnan(face[3 * W + W - 1]) || why[3 * W + W - 1] != NF_UNATT;
+    printf("  sheetpost: step limit %.3f, anchors %lld, joined %lld, refused %lld (want 120, 30, 31)\n", S, (long long)na, (long long)nk, (long long)nr);
+    return bad;
+}
+ULTRA_TEST(sheetpost);
+
 /* --hold A and / or --zhold Z with --split: a canvas column is held when A marks it (> 127) or its mesh point (the nearest mesh node of
    the column's grid position; a missing node counts as held) lies below level-0 z Z (zhold < 0: no z rule). The train side keeps the
    columns not held, the test side only the held ones: the others get mask 0. Returns the labelled (mask > 127) columns held */
@@ -1015,6 +1199,7 @@ static int label(int argc, char **argv)
     long long zhold = -1;   /* --zhold Z: level-0 z below which a column is held (-1: none) */
     int isob = 0;           /* --iso bulk|local (sheet): 0 local */
     int contact = 0;        /* --contact none|dip (sheet) */
+    int finder = 1;         /* --finder sheet|old (--face sheet): the sheet-side finder (default) or the old one, for comparison */
     int wmap = 0;           /* --why-map 1: write the per-px reason map (u8) beside the sample */
     int fmap = 0;           /* --face-map 1: write the face map beside the sample (overlays; 4 bytes per canvas px) */
     int level = 0, reach = 0, ck = -1, linkct = 0;   /* reach 0: from the voxel size; ck -1: the canvas level from the CT level */
@@ -1039,12 +1224,13 @@ static int label(int argc, char **argv)
         else if (!strcmp(k, "--iso")) isob = !strcmp(v, "bulk") ? 1 : !strcmp(v, "local") ? 0 : -1;
         else if (!strcmp(k, "--face-map")) fmap = atoi(v) != 0;
         else if (!strcmp(k, "--why-map")) wmap = atoi(v) != 0;
+        else if (!strcmp(k, "--finder")) finder = !strcmp(v, "old") ? 0 : !strcmp(v, "sheet") ? 1 : -1;
         else if (!strcmp(k, "--contact")) contact = !strcmp(v, "dip") ? 1 : !strcmp(v, "none") ? 0 : -1;
         else if (!strcmp(k, "--link-ct")) linkct = atoi(v) != 0;
         else if (!strcmp(k, "--face")) face = v;
         else goto usage;
     }
-    if (!ct || !mesh || !labp || !mskp || !out || !normp || level < 0 || level > 5 || zhold < -1 || isob < 0 || contact < 0 || (!holdp && zhold < 0) != !split || (split && strcmp(split, "train") && strcmp(split, "test")) ||
+    if (!ct || !mesh || !labp || !mskp || !out || !normp || level < 0 || level > 5 || zhold < -1 || isob < 0 || contact < 0 || finder < 0 || (!holdp && zhold < 0) != !split || (split && strcmp(split, "train") && strcmp(split, "test")) ||
         (linkct && ctof) || ck > 8 || (strcmp(face, "ct") && strcmp(face, "mesh") && strcmp(face, "sheet")))
         goto usage;
     /* the canvas level of a published label set: the coarsest whose px is at most half a CT voxel (a canvas px of level 0 is about one voxel
@@ -1060,7 +1246,7 @@ static int label(int argc, char **argv)
     /* --face sheet: the fixed band of the mesh ink segments (lead's ruling 2026-12-02, the fragments' rule): ink / no ink on [f - 1, f + 2]
        voxels about the CT-found front face f, no ink deeper in the same sheet (band_deep [3, 16], cut per column at the back face); the
        levels are the scan's measured ones. Written from [f - 2, f + 17) */
-    if (J.sheet) J.blo = -8, J.bhi = 68, J.air = ns.air, J.pap = ns.pap, J.bulkiso = isob, J.contact = contact;
+    if (J.sheet) J.blo = -8, J.bhi = 68, J.air = ns.air, J.pap = ns.pap, J.bulkiso = isob, J.contact = contact, J.sideonly = finder;
     char p[4200];
     snprintf(p, sizeof p, "%s/meta.json", mesh);
     FILE *f = fopen(p, "rb");
@@ -1197,8 +1383,8 @@ static int label(int argc, char **argv)
     rowstat T = {0};
     for (int r = 0; r < J.H; r++) rs_add(&T, &J.rs[r]);
     printf("labelled %ld px = %.2f mm2 (ink %.2f mm2); face found %ld px = %.1f %% = %.2f mm2 (ink %.2f mm2); band voxels %ld (ink %ld); %.1f s\n"
-           "no face, mm2: profile reaches the mask (CT 0) %.2f (CT 0 at the mesh point itself %.2f), stays below iso %.2f, stays at or above iso %.2f, crossings fail the checks %.2f, farther than the segment's gap %.2f, second ply %.2f\n",
-           T.n, T.px, T.ink, T.nf, 100.0 * T.nf / (T.n ? T.n : 1), T.fpx, T.fink, nb, ni, now() - t0, T.wpx[1], T.wpx[0], T.wpx[2], T.wpx[3], T.wpx[4], T.wpx[5], T.wpx[6]);
+           "no face, mm2: profile reaches the mask (CT 0) %.2f (CT 0 at the mesh point itself %.2f), stays below iso %.2f, stays at or above iso %.2f, crossings fail the checks %.2f, farther than the segment's gap %.2f, second ply %.2f, refused by the continuity check %.2f\n",
+           T.n, T.px, T.ink, T.nf, 100.0 * T.nf / (T.n ? T.n : 1), T.fpx, T.fink, nb, ni, now() - t0, T.wpx[1], T.wpx[0], T.wpx[2], T.wpx[3], T.wpx[4], T.wpx[5], T.wpx[6], T.wpx[NF_UNATT]);
     double fq[5] = {NAN, NAN, NAN, NAN, NAN}, far2 = NAN;   /* sheet: the found face's depth t along +N from the mesh, voxels: p5 p25 p50 p75 p95; share |t| > 2 */
     if (J.sheet && J.face) {
         size_t nf = 0;
@@ -1242,8 +1428,8 @@ static int label(int argc, char **argv)
         snprintf(ex + e, sizeof ex - e, " \"band\": [-1, 2], \"band_deep\": [3, 16], \"band_rule\": \"fixed (lead 2026-12-02): ink / no ink on [f-1, f+2] about the"
                  " CT-found front face along the mesh normal under eroded ink px; no ink deeper in the same sheet up to its back face; no face: no target\","
                  " \"no_face_share\": %.5f, \"iso_source\": \"%s\", \"iso_peak\": %.2f, \"iso_gap\": %.2f, \"face_depth_p5_p25_p50_p75_p95\": [%.2f, %.2f, %.2f, %.2f, %.2f],"
-                 " \"face_depth_over_2\": %.4f,", T.px > 0 ? 1 - T.fpx / T.px : 0.0, fp_isnan(J.iso_peak) ? "bulk" : "local",
-                 fp_isnan(J.iso_peak) ? -1.0 : J.iso_peak, fp_isnan(J.iso_gap) ? -1.0 : J.iso_gap, JN(fq[0]), JN(fq[1]), JN(fq[2]), JN(fq[3]), JN(fq[4]), JN(far2));
+                 " \"face_depth_over_2\": %.4f, \"finder\": \"%s\", \"finder_reach\": %.2f, \"finder_step\": %.2f,", T.px > 0 ? 1 - T.fpx / T.px : 0.0, fp_isnan(J.iso_peak) ? "bulk" : "local",
+                 fp_isnan(J.iso_peak) ? -1.0 : J.iso_peak, fp_isnan(J.iso_gap) ? -1.0 : J.iso_gap, JN(fq[0]), JN(fq[1]), JN(fq[2]), JN(fq[3]), JN(fq[4]), JN(far2), J.sideonly ? "sheet side" : "old", J.sideonly ? J.sreach : -1.0, J.sideonly ? J.step : -1.0);
     }
     snprintf(at, sizeof at,
              "{\"tool\": \"ultra label\", \"commit\": \"%s\", \"source_url\": \"%s/%d\", \"source_local\": \"%s/%d\", \"level\": %d,"
