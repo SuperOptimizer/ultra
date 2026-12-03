@@ -1020,14 +1020,26 @@ static void blur_line(void *c_, int64_t i)   /* one pass of the normalised Gauss
             const float m = c->m[q] / 65535.f;
             den[l * X + x] = m, num[l * X + x] = c->v[q] / 256.f * m;
         }
-    float *an = malloc(X * 8), *ad = an + X;   /* the sums of an output row: taps outer, the row inner (no bounds test per tap) */
-    for (int64_t l = 0; l < L; l++) {
-        const int k0 = l < c->K ? (int)-l : -c->K, k1 = L - 1 - l < c->K ? (int)(L - 1 - l) : c->K;
-        if (X == 1) {
-            float sn = 0, sd = 0;
-            for (int k = k0; k <= k1; k++) sn += c->wk[abs(k)] * num[l + k], sd += c->wk[abs(k)] * den[l + k];
-            an[0] = sn, ad[0] = sd;
-        } else {
+    /* the sums of an output row (X > 1: taps outer, the row inner) or of the whole line (X == 1: taps outer, the line inner, each
+       tap over the outputs it reaches): no bounds test per tap; values >= 0, so rounding is + 0.5 and truncation */
+    const int64_t A = X == 1 ? L : X;
+    float *an = malloc(A * 8), *ad = an + A;
+    const float iw = 65535 / W;
+    if (X == 1) {
+        for (int64_t l = 0; l < L; l++) an[l] = c->wk[0] * num[l], ad[l] = c->wk[0] * den[l];
+        for (int k = 1; k <= c->K && k < L; k++) {
+            const float w = c->wk[k];
+            for (int64_t l = 0; l < L - k; l++) an[l] += w * num[l + k], ad[l] += w * den[l + k];   /* tap +k */
+            for (int64_t l = k; l < L; l++) an[l] += w * num[l - k], ad[l] += w * den[l - k];       /* tap -k */
+        }
+        uint16_t *v = c->v + b, *m = c->m + b;
+        for (int64_t l = 0; l < L; l++) {
+            const float sn = an[l], sd = ad[l];
+            v[l] = (uint16_t)(sd > 0 ? sn / sd * 256 + 0.5f : 0), m[l] = (uint16_t)(sd * iw + 0.5f);
+        }
+    } else
+        for (int64_t l = 0; l < L; l++) {
+            const int k0 = l < c->K ? (int)-l : -c->K, k1 = L - 1 - l < c->K ? (int)(L - 1 - l) : c->K;
             {
                 const float w = c->wk[abs(k0)], *pn = num + (l + k0) * X, *pd = den + (l + k0) * X;
                 for (int64_t x = 0; x < X; x++) an[x] = w * pn[x], ad[x] = w * pd[x];
@@ -1036,13 +1048,12 @@ static void blur_line(void *c_, int64_t i)   /* one pass of the normalised Gauss
                 const float w = c->wk[abs(k)], *pn = num + (l + k) * X, *pd = den + (l + k) * X;
                 for (int64_t x = 0; x < X; x++) an[x] += w * pn[x], ad[x] += w * pd[x];
             }
+            uint16_t *v = c->v + b + l * st, *m = c->m + b + l * st;
+            for (int64_t x = 0; x < X; x++) {
+                const float sn = an[x], sd = ad[x];
+                v[x] = (uint16_t)(sd > 0 ? sn / sd * 256 + 0.5f : 0), m[x] = (uint16_t)(sd * iw + 0.5f);
+            }
         }
-        for (int64_t x = 0; x < X; x++) {
-            const int64_t q = b + l * st + x;
-            const float sn = an[x], sd = ad[x];
-            c->v[q] = (uint16_t)lrintf(sd > 0 ? sn / sd * 256 : 0), c->m[q] = (uint16_t)lrintf(sd / W * 65535);
-        }
-    }
     free(an), free(num), free(den);
 }
 typedef struct { const sample *s; const augp *p; uint8_t *ct; const uint16_t *v; const int *n; int za; } aug_ctx;
