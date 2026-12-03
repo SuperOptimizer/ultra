@@ -29,12 +29,19 @@ enum {
 
 typedef struct { double px, ink, fpx, fink, wpx[5], zb[8][2]; int64_t n, nf; } rowstat;   /* wpx: no-face mm2 by find_face's why (1..4), [0]: CT 0 at the mesh point; zb: labelled, no-face mm2 by z eighth of the box */
 typedef struct {
-    const float *g[3]; int gw, gh; double s;       /* tifxyz x, y, z (level-0 voxels, < 0 unset); canvas px (r, c) = grid (c s, r s) */
+    const float *g[3]; int gw, gh; double s, co;   /* tifxyz x, y, z (level-0 voxels, < 0 unset); canvas px (r, c) = grid ((c + co) s, (r + co) s) */
     const uint8_t *lab, *msk; int W, H;            /* canvas */
     const uint8_t *ct; int64_t lo[3], n[3];        /* CT box at the level, origin lo */
+    int64_t wo[3], bn[3];                          /* the sample box: CT box voxel v is box voxel v + wo, the box is bn (a tile of it, or itself) */
     int level; double um0;                         /* level-0 voxel size */
     int side; double air, pap, iso;
     int reach;                                     /* --reach K (0 and 1: none): the mesh lies within K times the usual distance of the face */
+    int meshface, blo, bhi;                        /* --face mesh: the mesh is the face (t = 0, side +1 = du x dv); the band [blo, bhi) quarter-voxels */
+    int sheet;                                     /* --face sheet: the face is found in the CT about the mesh, along +du x dv (sheet_face) */
+    int bulkiso;                                   /* sheet: 1 = iso from the scan's bulk levels (--iso bulk), 0 = from the segment's own profile */
+    double iso_peak, iso_gap;                      /* sheet: the mean profile's peak near the mesh and its gap (local iso), NAN if not used */
+    double tfm;                                    /* sheet: the mean profile's front face (voxels along +N); a column's face more than 2 voxels
+                                                      from it is another sheet's (NAN: no check) */
     float *face;                                   /* per canvas px: face t, NAN = none */
     _Atomic(_Atomic uint16_t *) *work; int64_t nc[3];  /* per voxel: dist2 * 20 << 12 | ink << 8 | dep, min wins; NONE = untouched */
     rowstat *rs;
@@ -96,7 +103,7 @@ static int masked_at(const job *J, const double P[3], const double N[3], double 
 /* canvas px (r, c): point P (box coords at the level), unit normal N = side * du x dv, area in mm2; 0 when the grid cell is valid */
 static int pn(const job *J, int r, int c, double P[3], double N[3], double *mm2)
 {
-    double gu = c * J->s, gv = r * J->s;
+    double gu = (c + J->co) * J->s, gv = (r + J->co) * J->s;
     int w = J->gw, h = J->gh, c0 = (int)gu, r0 = (int)gv;
     if (gu < 0 || gv < 0 || gu > w - 1 || gv > h - 1) return -1;
     if (c0 >= w - 1) c0 = w - 2;
@@ -127,38 +134,93 @@ static double median(float *v, size_t n)
 }
 
 /* papyrus side from the mean CT profile along du x dv (t = -16 .. 16) over a subset of labelled columns; air and papyrus levels
-   = medians at -16 .. -10 and +4 .. +10 voxels on the papyrus side; iso = their midpoint */
+   = medians at -16 .. -10 and +4 .. +10 voxels on the papyrus side; iso = their midpoint. Profiles are taken with side +1 */
+typedef struct { float *v; size_t nc, cap; } lprof;
+static void lprof_col(const job *J, int r, int c, lprof *L)
+{
+    double P[3], N[3], mm2;
+    if (J->msk[(size_t)r * J->W + c] <= 127 || pn(J, r, c, P, N, &mm2)) return;
+    if (L->nc == L->cap) L->cap = L->cap ? 2 * L->cap : 1024, L->v = realloc(L->v, L->cap * 33 * sizeof *L->v);
+    for (int t = -16; t <= 16; t++) L->v[L->nc * 33 + t + 16] = tri_at(J, P, N, t * REACH(J));
+    L->nc++;
+}
+static int lstride(int64_t nm) { const int st = (int)sqrt(nm / 20000.0); return st < 1 ? 1 : st; }   /* about 20,000 columns */
+static int lprof_finish(job *J, lprof *L)
+{
+    const size_t nc = L->nc;
+    double mean[33] = {0};
+    for (size_t i = 0; i < nc; i++) for (int t = 0; t < 33; t++) mean[t] += L->v[i * 33 + t];
+    if (!nc) { free(L->v); return -1; }
+    float *a = malloc(nc * 7 * sizeof *a), *p = malloc(nc * 7 * sizeof *p);
+    double neg = 0, pos = 0;
+    for (int t = 1; t <= 16; t++) neg += mean[16 - t], pos += mean[16 + t];
+    J->side = J->sheet ? -1 : pos > neg ? 1 : -1;
+    for (size_t i = 0; i < nc; i++)
+        for (int k = 0; k < 7; k++) a[i * 7 + k] = L->v[i * 33 + 16 - J->side * (10 + k)], p[i * 7 + k] = L->v[i * 33 + 16 + J->side * (4 + k)];
+    if (!J->sheet) J->air = median(a, nc * 7), J->pap = median(p, nc * 7);   /* sheet: the scan's levels (ultra norm), set by the caller */
+    J->iso = (J->air + J->pap) / 2;
+    J->iso_peak = J->iso_gap = NAN;
+    if (J->sheet && !J->bulkiso) {
+        /* local iso: (peak + gap) / 2 of the segment's own mean profile, the peak the largest local maximum within 2 voxels of the mesh,
+           the gap the profile's minimum; a clear peak stands 10 grey levels above the gap (the levels' own sanity margin below).
+           A thin sheet at 9.6 um peaks below the scan's bulk papyrus level, so the bulk iso can sit above it (measured on 0814: peak 106,
+           gap 71, bulk iso 94.3) */
+        double pk = -1, gp = DBL_MAX;
+        for (int t = 1; t < 32; t++) {
+            const double v = mean[t] / nc;
+            gp = v < gp ? v : gp;
+            if (abs(t - 16) <= 2 && v >= mean[t - 1] / nc && v >= mean[t + 1] / nc && v > pk) pk = v;
+        }
+        gp = fmin(gp, fmin(mean[0], mean[32]) / nc);
+        if (pk > gp + 10) J->iso = (pk + gp) / 2, J->iso_peak = pk, J->iso_gap = gp;
+        printf("sheet iso: %s (peak %.1f, gap %.1f; bulk %.1f)\n", pk > gp + 10 ? "local" : "bulk, no clear peak", pk, gp, (J->air + J->pap) / 2);
+    }
+    J->tfm = NAN;
+    if (J->sheet) {
+        /* the reference face: the median over the sampled columns (about 20,000, profiles every voxel along du x dv, 3-sample mean) of each
+           column's own face, found as sheet_face does (the above-iso run within 2 voxels of the mesh, its upward crossing along side x
+           du x dv). A median of columns, not the face of the mean profile: the mean of misaligned columns is broader than any one sheet,
+           and it is flat where the sheets are packed (Paris4 at 9.6 um) */
+        float *tv = malloc(nc * sizeof *tv);
+        size_t nt = 0;
+        for (size_t i = 0; i < nc; i++) {
+            double mf[33];
+            const float *v = L->v + i * 33;
+            for (int t = 0; t < 33; t++) {
+                const int u = J->side > 0 ? t : 32 - t, u0 = u > 0 ? u - 1 : u, u1 = u < 32 ? u + 1 : u;
+                mf[t] = (v[u0] + v[u] + v[u1]) / 3.0;
+            }
+            int j = -1;
+            for (int d = 0; d <= 2 && j < 0; d++)
+                for (int sg = -1; sg <= 1 && j < 0; sg += 2)
+                    if (mf[16 + sg * d] >= J->iso) j = 16 + sg * d;
+            if (j < 0) continue;
+            while (j > 1 && mf[j - 1] >= J->iso) j--;
+            if (j > 1) tv[nt++] = (float)(REACH(J) * (j - 1 + (J->iso - mf[j - 1]) / (mf[j] - mf[j - 1]) - 16));
+        }
+        qsort(tv, nt, sizeof *tv, fcmp);
+        J->tfm = nt ? tv[nt / 2] : NAN;
+        printf("sheet: face on the sheet's du x dv side; reference face t = %.2f voxels along -du x dv (median of %zu sampled columns' faces);"
+               " columns more than 2 voxels from it count as another sheet's\n", J->tfm, nt);
+        free(tv);
+    }
+    printf("mean CT profile over %zu columns, t = -16..16 x %d voxels along du x dv:", nc, REACH(J));
+    for (int t = 0; t < 33; t++) printf(" %.0f", mean[t] / nc);
+    printf("\npapyrus side %+d, air %.1f, papyrus %.1f, iso %.1f\n", J->side, J->air, J->pap, J->iso);
+    free(a), free(p), free(L->v);
+    if (J->meshface) J->side = 1;   /* the side is du x dv's; the levels are for the record */
+    return J->meshface || J->pap > J->air + 10 ? 0 : -1;
+}
 static int levels(job *J)
 {
     int64_t nm = 0;
     for (size_t i = 0; i < (size_t)J->W * J->H; i++) nm += J->msk[i] > 127;
-    int st = (int)sqrt(nm / 20000.0);
-    st = st < 1 ? 1 : st;
-    size_t nmax = ((size_t)J->H / st + 1) * ((size_t)J->W / st + 1), nc = 0;
-    float *v = malloc(nmax * 33 * sizeof *v), *a = malloc(nmax * 7 * sizeof *a), *p = malloc(nmax * 7 * sizeof *p);
-    double mean[33] = {0}, P[3], N[3], mm2;
+    const int st = lstride(nm);
+    lprof L = {};
     J->side = 1;
     for (int r = st / 2; r < J->H; r += st)
-        for (int c = st / 2; c < J->W; c += st) {
-            if (J->msk[(size_t)r * J->W + c] <= 127 || pn(J, r, c, P, N, &mm2)) continue;
-            for (int t = -16; t <= 16; t++) mean[t + 16] += v[nc * 33 + t + 16] = tri_at(J, P, N, t * REACH(J));
-            nc++;
-        }
-    if (!nc) {
-        free(v), free(a), free(p);
-        return -1;
-    }
-    double neg = 0, pos = 0;
-    for (int t = 1; t <= 16; t++) neg += mean[16 - t], pos += mean[16 + t];
-    J->side = pos > neg ? 1 : -1;
-    for (size_t i = 0; i < nc; i++)
-        for (int k = 0; k < 7; k++) a[i * 7 + k] = v[i * 33 + 16 - J->side * (10 + k)], p[i * 7 + k] = v[i * 33 + 16 + J->side * (4 + k)];
-    J->air = median(a, nc * 7), J->pap = median(p, nc * 7), J->iso = (J->air + J->pap) / 2;
-    printf("mean CT profile over %zu columns, t = -16..16 x %d voxels along du x dv:", nc, REACH(J));
-    for (int t = 0; t < 33; t++) printf(" %.0f", mean[t] / nc);
-    printf("\npapyrus side %+d, air %.1f, papyrus %.1f, iso %.1f\n", J->side, J->air, J->pap, J->iso);
-    free(v), free(a), free(p);
-    return J->pap > J->air + 10 ? 0 : -1;
+        for (int c = st / 2; c < J->W; c += st) lprof_col(J, r, c, &L);
+    return lprof_finish(J, &L);
 }
 
 static float gk[13];
@@ -214,6 +276,53 @@ static double find_face(const job *J, const double P[3], const double N[3], int 
     return fp_isnan(tf) ? tc : tf;
 }
 
+/* --face sheet (a scroll segment's own mesh, which runs inside a sheet with sheets on both sides, so there is no air side): the profile
+   along +N (the mesh normal du x dv), sampled and smoothed as face_scan does, against the scan's iso ((air + papyrus) / 2 from its
+   ultra norm measurement, or the segment's own profile). The sheet is the run of the smoothed profile at or above iso that holds t = 0,
+   or else the nearest one reaching within one voxel of it (the mesh lies on its own scan: within a voxel of the sheet). Returns f = the
+   run's upward crossing (the front face, along +N) and *tb = its downward crossing (the back face; f + 2 where the run merges into the
+   next sheet). NAN when there is no such run (*why NF_DARK), no front face inside the profile (NF_BRIGHT, or NF_MASK at the mask), or
+   the face lies more than 2 voxels from the mean profile's (NF_OTHER) */
+static double sheet_face(const job *J, const double P[3], const double N[3], int *why, double *tb)
+{
+    const int K = REACH(J), i0 = 20;   /* sample i0: t = 0 */
+    float raw[NS], g[NS];
+    int lo = 0, hi = NS;
+    for (int i = 0; i < NS; i++) {
+        raw[i] = tri_at(J, P, N, K * (-10 + 0.5 * i));
+        if (masked_at(J, P, N, K * (-10 + 0.5 * i))) {
+            if (i == lo) lo++;
+            else if (hi == NS) hi = i;
+        }
+    }
+    for (int i = 6; i < NS - 6; i++) {
+        float v = 0;
+        for (int k = 0; k < 13; k++) v += gk[k] * raw[i + k - 6];
+        g[i] = v;
+    }
+    const int a = lo + 6 > 6 ? lo + 6 : 6, b = hi - 7 < NS - 7 ? hi - 7 : NS - 7;   /* g[i] defined on unmasked support for i in [a, b] */
+    const float iso = (float)J->iso;
+    *why = NF_DARK;
+    int j = -1;
+    for (int d = 0; d <= 4 && j < 0; d++)   /* 4 samples = 2 voxels: the tolerance of the face check */
+        for (int sg = -1; sg <= 1 && j < 0; sg += 2)
+            if (i0 + sg * d >= a && i0 + sg * d <= b && g[i0 + sg * d] >= iso) j = i0 + sg * d;
+    if (j < 0) return NAN;
+    int l = j, r = j;
+    while (l - 1 >= a && g[l - 1] >= iso) l--;
+    while (r + 1 <= b && g[r + 1] >= iso) r++;
+    if (l - 1 < a) {   /* no front face inside the profile */
+        *why = lo > 0 ? NF_MASK : NF_BRIGHT;
+        return NAN;
+    }
+    const double tf = K * (-10 + 0.5 * (l - 1) + 0.5 * (iso - g[l - 1]) / (g[l] - g[l - 1]));
+    if (!fp_isnan(J->tfm) && fabs(tf - J->tfm) > 2) { *why = NF_OTHER; return NAN; }   /* the run reaches into the neighbouring sheet */
+    *why = 0;
+    /* the back face; where the run merges into the next sheet (not closed inside the profile) the band stops at f + 2: no deep negatives */
+    *tb = r + 1 > b ? tf + 2 : K * (-10 + 0.5 * r + 0.5 * (g[r] - iso) / (g[r] - g[r + 1]));
+    return tf;
+}
+
 static _Atomic uint16_t *wchunk(job *J, size_t ci)
 {
     _Atomic uint16_t *p = atomic_load(&J->work[ci]);
@@ -225,48 +334,51 @@ static _Atomic uint16_t *wchunk(job *J, size_t ci)
     return p;
 }
 
-/* one canvas row: face per labelled px, then the band samples every 0.25 voxel along the normal; each voxel keeps the sample nearest
-   its centre, with the depth of the centre itself projected on that column's normal */
+/* one labelled canvas px: its face, then the band samples every 0.25 voxel along the normal; each voxel keeps the sample nearest its
+   centre, with the depth of the centre itself projected on that column's normal */
+static void column(const job *J, int r, int c, rowstat *S)
+{
+    size_t i = (size_t)r * J->W + c;
+    double P[3], N[3], a;
+    if (J->msk[i] <= 127 || pn(J, r, c, P, N, &a)) return;
+    int ink = J->lab[i] > 127;
+    const double zf = 8 * (P[0] + J->wo[0]) / J->bn[0];
+    const int zb = zf < 0 ? 0 : zf > 7 ? 7 : (int)zf;
+    S->n++, S->px += a, S->ink += ink * a, S->zb[zb][0] += a;
+    int why = NF_MASK;
+    double tb = INFINITY;
+    double tf = J->meshface ? (masked_at(J, P, N, 0) ? NAN : 0) : J->sheet ? sheet_face(J, P, N, &why, &tb) : find_face(J, P, N, &why);
+    if (fp_isnan(tf)) {
+        S->wpx[why] += a, S->wpx[0] += (why == NF_MASK && masked_at(J, P, N, 0)) * a, S->zb[zb][1] += a;
+        return;
+    }
+    J->face[i] = (float)tf;
+    S->nf++, S->fpx += a, S->fink += ink * a;
+    for (int k = J->blo; k < J->bhi && k * 0.25 <= tb - tf; k++) {   /* sheet: not past the sheet's back face */
+        double t = tf + k * 0.25, d2 = 0, dn = 0;
+        int64_t v[3];
+        int in = 1;
+        for (int d = 0; d < 3; d++) {
+            double q = P[d] + t * N[d];
+            const int64_t vl = (int64_t)floor(q + 0.5);
+            v[d] = vl + J->wo[d];
+            in &= v[d] >= 0 && v[d] < J->bn[d];
+            d2 += (vl - q) * (vl - q), dn += (vl - q) * N[d];
+        }
+        if (!in) continue;
+        long dep = LABEL_DEP0 + lround(k + 4 * dn);
+        dep = dep < 1 ? 1 : dep > 255 ? 255 : dep;
+        uint16_t w = (uint16_t)((int)(d2 * 20) << 12 | ink << 8 | (int)dep);
+        _Atomic uint16_t *ch = wchunk((job *)J, (size_t)(((v[0] / CH) * J->nc[1] + v[1] / CH) * J->nc[2] + v[2] / CH));
+        _Atomic uint16_t *e = &ch[((v[0] % CH) * CH + v[1] % CH) * CH + v[2] % CH];
+        uint16_t o = atomic_load_explicit(e, memory_order_relaxed);
+        while (w < o && !atomic_compare_exchange_weak_explicit(e, &o, w, memory_order_relaxed, memory_order_relaxed));
+    }
+}
 static void row(int r, void *u)
 {
     job *J = u;
-    rowstat *S = &J->rs[r];
-    for (int c = 0; c < J->W; c++) {
-        size_t i = (size_t)r * J->W + c;
-        double P[3], N[3], a;
-        J->face[i] = NAN;
-        if (J->msk[i] <= 127 || pn(J, r, c, P, N, &a)) continue;
-        int ink = J->lab[i] > 127;
-        const int zb = (int)(8 * P[0] / J->n[0]) < 0 ? 0 : (int)(8 * P[0] / J->n[0]) > 7 ? 7 : (int)(8 * P[0] / J->n[0]);
-        S->n++, S->px += a, S->ink += ink * a, S->zb[zb][0] += a;
-        int why;
-        double tf = find_face(J, P, N, &why);
-        if (fp_isnan(tf)) {
-            S->wpx[why] += a, S->wpx[0] += (why == NF_MASK && masked_at(J, P, N, 0)) * a, S->zb[zb][1] += a;
-            continue;
-        }
-        J->face[i] = (float)tf;
-        S->nf++, S->fpx += a, S->fink += ink * a;
-        for (int k = BLO; k < BHI; k++) {
-            double t = tf + k * 0.25, d2 = 0, dn = 0;
-            int64_t v[3];
-            int in = 1;
-            for (int d = 0; d < 3; d++) {
-                double q = P[d] + t * N[d];
-                v[d] = (int64_t)floor(q + 0.5);
-                in &= v[d] >= 0 && v[d] < J->n[d];
-                d2 += (v[d] - q) * (v[d] - q), dn += (v[d] - q) * N[d];
-            }
-            if (!in) continue;
-            long dep = LABEL_DEP0 + lround(k + 4 * dn);
-            dep = dep < 1 ? 1 : dep > 255 ? 255 : dep;
-            uint16_t w = (uint16_t)((int)(d2 * 20) << 12 | ink << 8 | (int)dep);
-            _Atomic uint16_t *ch = wchunk(J, (size_t)(((v[0] / CH) * J->nc[1] + v[1] / CH) * J->nc[2] + v[2] / CH));
-            _Atomic uint16_t *e = &ch[((v[0] % CH) * CH + v[1] % CH) * CH + v[2] % CH];
-            uint16_t o = atomic_load_explicit(e, memory_order_relaxed);
-            while (w < o && !atomic_compare_exchange_weak_explicit(e, &o, w, memory_order_relaxed, memory_order_relaxed));
-        }
-    }
+    for (int c = 0; c < J->W; c++) J->face[(size_t)r * J->W + c] = NAN, column(J, r, c, &J->rs[r]);
 }
 
 static uint16_t work_at(const job *J, int64_t z, int64_t y, int64_t x)
@@ -281,6 +393,8 @@ static int build(job *J)
     float gs = 0;
     for (int k = 0; k < 13; k++) gs += gk[k];
     for (int k = 0; k < 13; k++) gk[k] /= gs;
+    for (int d = 0; d < 3; d++) J->wo[d] = 0, J->bn[d] = J->n[d];
+    if (!J->bhi) J->blo = BLO, J->bhi = BHI;
     if (levels(J)) return -1;
     for (int d = 0; d < 3; d++) J->nc[d] = (J->n[d] + CH - 1) / CH;
     J->work = calloc(J->nc[0] * J->nc[1] * J->nc[2], sizeof *J->work);
@@ -345,11 +459,11 @@ static void render_row(int i, void *u)
 }
 /* slab render along the found face (+0.5 .. +2 voxels; mesh t = 0 where no face) at 4 canvas px per px: label mask outline yellow,
    no face tinted blue, ink label edges red */
-static int render_slab(job *J, const char *path)
+static int render_slab(job *J, const char *path, uint8_t *img)   /* img: rendered already (the tiled pass), or nullptr */
 {
     int w = J->W / 4, h = J->H / 4;
-    rjob R = {J, calloc((size_t)w * h * 3, 1), w};
-    par(h, render_row, &R);
+    rjob R = {J, img ? img : calloc((size_t)w * h * 3, 1), w};
+    if (!img) par(h, render_row, &R);
     uint8_t *ink = malloc((size_t)w * h), *msk = malloc((size_t)w * h);
     for (int i = 0; i < h; i++)
         for (int j = 0; j < w; j++) {
@@ -429,6 +543,186 @@ static int slices(const job *J, const char *base)
     return slice(J, 0, v[0], v[1], v[2], base, 'z') | slice(J, 1, v[1], v[0], v[2], base, 'y') | slice(J, 2, v[2], v[0], v[1], base, 'x');
 }
 
+/* ---- the tiled pass (a sample whose CT box does not fit in RAM: --ct-link) ----
+   The same columns, faces and band as build(), with the CT read per tile: a tile is a TS^3 cube of the box plus the margin M = MARGIN x reach
+   on every side (clipped to the box), which holds every sample a column whose mesh point lies in the cube reads or writes (face search
+   -10 .. +24 reach-scaled voxels, band to +24 below a face at most +19.5 reach). So each column sees exactly the CT it would see in the whole
+   box and the work is the same, up to the order of the atomic minima, which does not change their result. Tiles run a z row at a time; after
+   a row, the work chunks no later column can reach are written (sparse: chunks the band never touched stay absent, reading as ink 0 and dep
+   0 = unlabelled) and freed, so RAM holds a few chunk rows of band, not the box. TS = 512: the read amplification (1 + 2M / TS)^3 is 1.6 at
+   M = 48, and a tile buffer is 225 MB a thread */
+enum { TS = 512 };
+typedef struct {
+    job *J;
+    zarr *z, *zi, *zd;
+    int64_t M, ts, nt[3], tz, *start, nb, ni;   /* ts: the tile side (TS) */
+    uint32_t *col;
+    uint8_t *img;
+    int iw, ih, cz;
+    atomic_int fail;
+    pthread_mutex_t mu;
+} tjob;
+static void tile_box(const tjob *X, int64_t t, job *L)   /* the local job of tile t: its CT box (with margin, clipped) */
+{
+    const job *J = X->J;
+    const int64_t tc[3] = {t / (X->nt[1] * X->nt[2]), t / X->nt[2] % X->nt[1], t % X->nt[2]};
+    *L = *J;
+    for (int d = 0; d < 3; d++) {
+        int64_t a = tc[d] * X->ts - X->M, b = (tc[d] + 1) * X->ts + X->M;
+        a = a < 0 ? 0 : a, b = b > J->n[d] ? J->n[d] : b;
+        L->lo[d] = J->lo[d] + a, L->n[d] = b - a, L->wo[d] = a, L->bn[d] = J->n[d];
+    }
+}
+static uint8_t *tile_read(tjob *X, job *L)
+{
+    uint8_t *b = malloc((size_t)L->n[0] * L->n[1] * L->n[2]);
+    if (!b || zarr_read(X->z, L->lo, L->n, b)) {
+        free(b);
+        X->fail = 1;
+        return nullptr;
+    }
+    L->ct = b;
+    return b;
+}
+static void rs_add(rowstat *a, const rowstat *b)
+{
+    a->px += b->px, a->ink += b->ink, a->fpx += b->fpx, a->fink += b->fink, a->n += b->n, a->nf += b->nf;
+    for (int k = 0; k < 5; k++) a->wpx[k] += b->wpx[k];
+    for (int k = 0; k < 8; k++) a->zb[k][0] += b->zb[k][0], a->zb[k][1] += b->zb[k][1];
+}
+static void tile_run(int k, void *u)
+{
+    tjob *X = u;
+    const int64_t t = X->tz * X->nt[1] * X->nt[2] + k;
+    if (X->start[t] == X->start[t + 1] || X->fail) return;
+    job L;
+    tile_box(X, t, &L);
+    if (!tile_read(X, &L)) return;
+    rowstat S = {0};
+    for (int64_t q = X->start[t]; q < X->start[t + 1]; q++) {
+        const int r = (int)(X->col[q] / (uint32_t)L.W), c = (int)(X->col[q] % (uint32_t)L.W);
+        column(&L, r, c, &S);
+        if (r % 4 != 2 || c % 4 != 2 || r / 4 >= X->ih || c / 4 >= X->iw) continue;   /* the slab overlay's px (render_row) */
+        double P[3], N[3], a;
+        if (pn(&L, r, c, P, N, &a)) continue;
+        const size_t i = (size_t)r * L.W + c;
+        double t0 = fp_isnan(L.face[i]) ? 0 : L.face[i], g = 0;
+        for (int s = 1; s <= 4; s++) g += tri_at(&L, P, N, t0 + 0.5 * s);
+        uint8_t v = gray(g / 4), *o = X->img + ((size_t)(r / 4) * X->iw + c / 4) * 3;
+        if (fp_isnan(L.face[i])) o[0] = o[1] = v / 2, o[2] = (uint8_t)(v / 2 + 100);
+        else o[0] = o[1] = o[2] = v;
+    }
+    free((void *)L.ct);
+    pthread_mutex_lock(&X->mu);
+    rs_add(&X->J->rs[0], &S);
+    pthread_mutex_unlock(&X->mu);
+}
+static void flush_chunk(int k, void *u)   /* work chunk (cz, k) into ink and dep, then freed */
+{
+    tjob *X = u;
+    job *J = X->J;
+    const size_t ci = (size_t)X->cz * J->nc[1] * J->nc[2] + k;
+    _Atomic uint16_t *ch = atomic_load(&J->work[ci]);
+    if (!ch) return;
+    const int64_t o[3] = {(int64_t)X->cz * CH, k / J->nc[2] * CH, k % J->nc[2] * CH};
+    int64_t m[3], nb = 0, ni = 0;
+    for (int d = 0; d < 3; d++) m[d] = J->n[d] - o[d] < CH ? J->n[d] - o[d] : CH;
+    uint8_t *bi = malloc((size_t)m[0] * m[1] * m[2]), *bd = malloc((size_t)m[0] * m[1] * m[2]);
+    for (int64_t z = 0; z < m[0]; z++)
+        for (int64_t y = 0; y < m[1]; y++)
+            for (int64_t x = 0; x < m[2]; x++) {
+                const uint16_t s = ch[(z * CH + y) * CH + x];
+                const size_t q = (size_t)(z * m[1] + y) * m[2] + x;
+                bi[q] = s == NONE ? LABEL_UNK : s >> 8 & 1 ? LABEL_INK : LABEL_NO, bd[q] = s == NONE ? 0 : (uint8_t)s;
+                nb += s != NONE, ni += s != NONE && s >> 8 & 1;
+            }
+    const int bad = zarr_write(X->zi, o, m, bi) || zarr_write(X->zd, o, m, bd);
+    free(bi), free(bd), free((void *)ch);
+    atomic_store(&J->work[ci], nullptr);
+    pthread_mutex_lock(&X->mu);
+    X->nb += nb, X->ni += ni, X->fail |= bad;
+    pthread_mutex_unlock(&X->mu);
+}
+/* the tiled pass over J (box lo / n, canvas, mesh set; no CT in RAM), reading z, writing zi / zd; the slab overlay into *img (W/4 x H/4 rgb) */
+static int build_tiled(job *J, zarr *z, zarr *zi, zarr *zd, int64_t ts, uint8_t **img, int64_t *nb, int64_t *ni)
+{
+    for (int k = 0; k < 13; k++) gk[k] = (float)exp(-(k - 6) * (k - 6) / 8.0);
+    float gs = 0;
+    for (int k = 0; k < 13; k++) gs += gk[k];
+    for (int k = 0; k < 13; k++) gk[k] /= gs;
+    tjob X = {.J = J, .z = z, .zi = zi, .zd = zd, .ts = ts, .M = (int64_t)MARGIN * REACH(J), .iw = J->W / 4, .ih = J->H / 4, .mu = PTHREAD_MUTEX_INITIALIZER};
+    for (int d = 0; d < 3; d++) X.nt[d] = (J->n[d] + ts - 1) / ts, J->wo[d] = 0, J->bn[d] = J->n[d], J->nc[d] = (J->n[d] + CH - 1) / CH;
+    const int64_t nt = X.nt[0] * X.nt[1] * X.nt[2];
+    if (!J->bhi) J->blo = BLO, J->bhi = BHI;
+    /* columns by the tile of their mesh point (counting sort); the papyrus side is not known yet, and P does not depend on it */
+    J->side = 1;
+    X.start = calloc(nt + 1, sizeof *X.start);
+    int64_t ncol = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) {
+            for (int64_t t = 0; t < nt; t++) X.start[t + 1] += X.start[t];
+            X.col = malloc((size_t)(ncol ? ncol : 1) * sizeof *X.col);
+        }
+        int64_t *fillp = pass ? calloc(nt, sizeof *fillp) : nullptr;
+        for (int r = 0; r < J->H; r++)
+            for (int c = 0; c < J->W; c++) {
+                double P[3], N[3], a;
+                if (J->msk[(size_t)r * J->W + c] <= 127 || pn(J, r, c, P, N, &a)) continue;
+                int64_t t = 0;
+                for (int d = 0; d < 3; d++) {
+                    int64_t q = (int64_t)floor(P[d] / ts);
+                    t = t * X.nt[d] + (q < 0 ? 0 : q >= X.nt[d] ? X.nt[d] - 1 : q);
+                }
+                if (!pass) X.start[t + 1]++, ncol++;
+                else X.col[X.start[t] + fillp[t]++] = (uint32_t)((size_t)r * J->W + c);
+            }
+        free(fillp);
+    }
+    int64_t ne = 0;
+    for (int64_t t = 0; t < nt; t++) ne += X.start[t + 1] > X.start[t];
+    printf("tiled pass: %lld labelled columns in %lld of %lld tiles of %lld^3 (+%lld margin)\n", (long long)ncol, (long long)ne, (long long)nt, (long long)ts,
+           (long long)X.M);
+    /* levels: the subsample of levels() taken in up to 16 non-empty tiles spread evenly through the list, so the CT is not read twice
+       over (16: places enough that one wet or dark patch does not set the medians, at 16 tile reads) */
+    int64_t pick[16], np = 0, nm = 0;
+    for (int64_t t = 0, e = 0; t < nt && np < 16; t++)
+        if (X.start[t + 1] > X.start[t] && e++ * 16 >= np * ne) pick[np++] = t, nm += X.start[t + 1] - X.start[t];
+    const int st = lstride(nm);
+    lprof Lp = {};
+    for (int64_t i = 0; i < np && !X.fail; i++) {
+        job L;
+        tile_box(&X, pick[i], &L);
+        if (!tile_read(&X, &L)) break;
+        for (int64_t q = X.start[pick[i]]; q < X.start[pick[i] + 1]; q++) {
+            const int r = (int)(X.col[q] / (uint32_t)L.W), c = (int)(X.col[q] % (uint32_t)L.W);
+            if (r % st == st / 2 && c % st == st / 2) lprof_col(&L, r, c, &Lp);
+        }
+        free((void *)L.ct);
+    }
+    if (X.fail || lprof_finish(J, &Lp)) {
+        free(X.start), free(X.col);
+        return -1;
+    }
+    J->work = calloc(J->nc[0] * J->nc[1] * J->nc[2], sizeof *J->work);
+    J->face = malloc(sizeof(float) * J->W * J->H);
+    for (size_t i = 0; i < (size_t)J->W * J->H; i++) J->face[i] = NAN;
+    J->rs = calloc(J->H, sizeof *J->rs);
+    X.img = *img = calloc((size_t)X.iw * X.ih * 3 + 1, 1);
+    int cz = 0;
+    for (X.tz = 0; X.tz < X.nt[0] && !X.fail; X.tz++) {
+        par((int)(X.nt[1] * X.nt[2]), tile_run, &X);
+        /* columns of later rows write at z >= (tz + 1) TS - M - 1 */
+        const int64_t done = X.tz + 1 == X.nt[0] ? J->n[0] + CH : (X.tz + 1) * ts - X.M - 1;
+        for (; cz < J->nc[0] && (cz + 1) * (int64_t)CH <= done && !X.fail; cz++) X.cz = cz, par((int)(J->nc[1] * J->nc[2]), flush_chunk, &X);
+    }
+    free(X.start), free(X.col);
+    int64_t late = 0;   /* a chunk written to after its row was flushed: the reach bound above would be wrong */
+    for (int64_t i = 0; i < J->nc[0] * J->nc[1] * J->nc[2]; i++) late += atomic_load(&J->work[i]) != nullptr;
+    if (late) fprintf(stderr, "label: %lld work chunks touched after their row was written (bug)\n", (long long)late), X.fail = 1;
+    *nb = X.nb, *ni = X.ni;
+    return X.fail ? -1 : 0;
+}
+
 /* ---- ultra label ---- */
 static float *read_f32(const char *dir, char k, int *w, int *h)
 {
@@ -457,6 +751,33 @@ static uint8_t *read_u8(const char *p, int w, int h)
     if (t) tiff_close(t);
     if (!g) fprintf(stderr, "label: cannot read %s as a %d x %d u8 image\n", p, w, h);
     return g;
+}
+/* a canvas: a u8 TIFF of w x h, or a 2-D zarr array (a published label set's inklabels / supervision / validation: the group's level K,
+   or the array itself), whose shape sets *w, *h (both must agree with an earlier canvas: *w > 0 on entry is checked) */
+static int is_tif(const char *p)
+{
+    const size_t n = strlen(p);
+    return (n >= 4 && !strcmp(p + n - 4, ".tif")) || (n >= 5 && !strcmp(p + n - 5, ".tiff"));
+}
+static uint8_t *read_canvas(const char *p, int K, int *w, int *h)
+{
+    if (is_tif(p)) return read_u8(p, *w, *h);
+    char a[4200];
+    json *g = zarr_attrs(p);
+    const int grp = g && json_get(g, "ome") != nullptr;   /* an OME multiscales group: its level K */
+    json_free(g);
+    snprintf(a, sizeof a, grp ? "%s/%d" : "%s", p, K);
+    zarr *z = zarr_open(a, nullptr, 0);
+    const int64_t *sh = z ? zarr_shape(z) : nullptr;
+    uint8_t *b = nullptr;
+    if (sh && sh[0] == 1 && sh[1] < INT_MAX && sh[2] < INT_MAX && (*w <= 0 || (sh[2] == *w && sh[1] == *h))) {
+        *w = (int)sh[2], *h = (int)sh[1];
+        b = malloc((size_t)sh[1] * sh[2]);
+        if (zarr_read(z, (int64_t[3]){0, 0, 0}, sh, b)) free(b), b = nullptr;
+    }
+    zarr_close(z);
+    if (!b) fprintf(stderr, "label: cannot read %s as a 2-D u8 canvas%s\n", a, *w > 0 ? " of the label's size" : "");
+    return b;
 }
 static void read_line(const char *p, char *out, size_t cap)
 {
@@ -515,10 +836,100 @@ static int write_labels(const job *J, zarr *zi, zarr *zd)
 
 static int target_of(const char *normp, const char *source, norm_scan *ns);
 static int set_target(const char *sp, const char *normp, const norm_scan *ns);
+/* square erosion of the ink canvas (lab > 127) by r px under the mask: a labelled ink px whose (2r+1)^2 neighbourhood is not all ink
+   gets mask 0. Returns how many were dropped */
+static int64_t erode_ink(const uint8_t *lab, uint8_t *msk, int W, int H, int r)
+{
+    uint8_t *h = malloc((size_t)W * H);
+    int64_t n = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int all = 1;
+            for (int d = -r; d <= r && all; d++) all = x + d >= 0 && x + d < W && lab[(size_t)y * W + x + d] > 127;
+            h[(size_t)y * W + x] = (uint8_t)all;
+        }
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const size_t i = (size_t)y * W + x;
+            if (lab[i] <= 127 || msk[i] <= 127) continue;
+            int all = 1;
+            for (int d = -r; d <= r && all; d++) all = y + d >= 0 && y + d < H && h[(size_t)(y + d) * W + x];
+            if (!all) msk[i] = 0, n++;
+        }
+    free(h);
+    return n;
+}
+static int test_erode(void)
+{
+    uint8_t lab[49] = {0}, msk[49];
+    memset(msk, 255, sizeof msk);
+    for (int y = 1; y < 6; y++)
+        for (int x = 1; x < 6; x++) lab[y * 7 + x] = 255;   /* a 5 x 5 ink square in a 7 x 7 canvas */
+    const int64_t n = erode_ink(lab, msk, 7, 7, 1);
+    int kept = 0, bad = 0;
+    for (int i = 0; i < 49; i++) kept += lab[i] > 127 && msk[i] > 127, bad |= lab[i] <= 127 && msk[i] <= 127;
+    printf("  erode: 25 ink px, %lld dropped, %d kept (the 3 x 3 core); non-ink untouched: %s\n", (long long)n, kept, bad ? "NO" : "yes");
+    return n != 16 || kept != 9 || bad;
+}
+ULTRA_TEST(erode);
+
+/* --hold A and / or --zhold Z with --split: a canvas column is held when A marks it (> 127) or its mesh point (the nearest mesh node of
+   the column's grid position; a missing node counts as held) lies below level-0 z Z (zhold < 0: no z rule). The train side keeps the
+   columns not held, the test side only the held ones: the others get mask 0. Returns the labelled (mask > 127) columns held */
+static int64_t hold_cols(const job *J, const uint8_t *hold, long long zhold, int train, uint8_t *msk)
+{
+    int64_t n = 0;
+    for (size_t i = 0; (hold || zhold >= 0) && i < (size_t)J->W * J->H; i++) {
+        int in = hold && hold[i] > 127;
+        if (!in && zhold >= 0) {
+            const long gx = lrint(((double)(i % (size_t)J->W) + J->co) * J->s), gy = lrint(((double)(i / (size_t)J->W) + J->co) * J->s);
+            const float mz = gx >= 0 && gy >= 0 && gx < J->gw && gy < J->gh ? J->g[2][(size_t)gy * J->gw + gx] : -1;
+            in = !(mz >= 0) || mz < (float)zhold;
+        }
+        n += msk[i] > 127 && in;
+        if (train ? in : !in) msk[i] = 0;
+    }
+    return n;
+}
+/* zhold: a 3 x 3 mesh (scale 0.5: a 5 x 5 canvas) whose z rises by row 100, 200, 300; Z = 200 holds rows of z 100 and a missing node */
+static int test_zhold(void)
+{
+    float x[9] = {0}, y[9] = {0}, z[9] = {100, 100, 100, 200, 200, -1, 300, 300, 300};
+    job J = {.g = {x, y, z}, .gw = 3, .gh = 3, .s = 0.5, .co = 0, .W = 5, .H = 5};
+    uint8_t m[25], h[25] = {0};
+    int bad = 0;
+    for (int side = 0; side < 2; side++) {
+        memset(m, 255, sizeof m);
+        const int64_t n = hold_cols(&J, nullptr, 200, side, m);
+        int kept = 0, ok = 1;
+        for (int i = 0; i < 25; i++) {
+            const int r = i / 5, c = i % 5;
+            const long gx = lrint(c * 0.5), gy = lrint(r * 0.5);
+            const float mz = z[gy * 3 + gx];
+            const int in = !(mz >= 0) || mz < 200;
+            kept += m[i] > 127;
+            ok &= (m[i] > 127) == (side ? !in : in);
+        }
+        printf("  zhold %s side: %d of 25 columns kept, %lld held\n", side ? "train" : "test", kept, (long long)n);
+        bad |= !ok || n != (side ? 25 - kept : kept);
+    }
+    /* with --hold as well: a column marked in A is held whatever its z */
+    memset(m, 255, sizeof m);
+    h[24] = 255;   /* row 4 -> node row 2 (z 300): kept by z, held by A */
+    hold_cols(&J, h, 200, 1, m);
+    bad |= m[24] != 0 || m[23] == 0;
+    return bad;
+}
+ULTRA_TEST(zhold);
+
 static int label(int argc, char **argv)
 {
-    const char *ct = nullptr, *mesh = nullptr, *labp = nullptr, *mskp = nullptr, *out = nullptr, *normp = nullptr;
-    int level = 0, reach = 0;   /* reach 0: from the voxel size */
+    const char *ct = nullptr, *mesh = nullptr, *labp = nullptr, *mskp = nullptr, *out = nullptr, *normp = nullptr, *holdp = nullptr, *split = nullptr;
+    long long zhold = -1;   /* --zhold Z: level-0 z below which a column is held (-1: none) */
+    int isob = 0;           /* --iso bulk|local (sheet): 0 local */
+    int fmap = 0;           /* --face-map 1: write the face map beside the sample (overlays; 4 bytes per canvas px) */
+    int level = 0, reach = 0, ck = -1, linkct = 0;   /* reach 0: from the voxel size; ck -1: the canvas level from the CT level */
+    const char *face = "ct";
     const char *ctof = nullptr;
     for (int i = 1; i < argc; i += 2) {
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -532,13 +943,33 @@ static int label(int argc, char **argv)
         else if (!strcmp(k, "--reach")) reach = atoi(v) > 1 ? atoi(v) : 1;
         else if (!strcmp(k, "--ct-of")) ctof = v;
         else if (!strcmp(k, "--norm")) normp = v;
+        else if (!strcmp(k, "--canvas-level")) ck = atoi(v);
+        else if (!strcmp(k, "--hold")) holdp = v;
+        else if (!strcmp(k, "--split")) split = v;
+        else if (!strcmp(k, "--zhold")) zhold = atoll(v) >= 0 ? atoll(v) : -2;
+        else if (!strcmp(k, "--iso")) isob = !strcmp(v, "bulk") ? 1 : !strcmp(v, "local") ? 0 : -1;
+        else if (!strcmp(k, "--face-map")) fmap = atoi(v) != 0;
+        else if (!strcmp(k, "--link-ct")) linkct = atoi(v) != 0;
+        else if (!strcmp(k, "--face")) face = v;
         else goto usage;
     }
-    if (!ct || !mesh || !labp || !mskp || !out || !normp || level < 0 || level > 5) goto usage;
+    if (!ct || !mesh || !labp || !mskp || !out || !normp || level < 0 || level > 5 || zhold < -1 || isob < 0 || (!holdp && zhold < 0) != !split || (split && strcmp(split, "train") && strcmp(split, "test")) ||
+        (linkct && ctof) || ck > 8 || (strcmp(face, "ct") && strcmp(face, "mesh") && strcmp(face, "sheet")))
+        goto usage;
+    /* the canvas level of a published label set: the coarsest whose px is at most half a CT voxel (a canvas px of level 0 is about one voxel
+       of the label scan's level 0), so that a voxel centre lies within 0.35 voxel of some column and the band has no holes (Algorithm 5) */
+    if (ck < 0) ck = level > 0 ? level - 1 : 0;
     norm_scan ns;
     if (target_of(normp, ct, &ns)) return 1;
     double t0 = now();
-    job J = {.level = level, .reach = reach};
+    /* --face mesh (a scroll segment: the mesh follows the middle of a sheet with sheets on both sides, so there is no air side for the face
+       search): the band is +-16 voxels about the mesh, the reach of the levels profile, and ultra audit finds where along it the ink is */
+    job J = {.level = level, .reach = reach, .meshface = !strcmp(face, "mesh"), .sheet = !strcmp(face, "sheet")};
+    if (J.meshface) J.blo = -64, J.bhi = 64;
+    /* --face sheet: the fixed band of the mesh ink segments (lead's ruling 2026-12-02, the fragments' rule): ink / no ink on [f - 1, f + 2]
+       voxels about the CT-found front face f, no ink deeper in the same sheet (band_deep [3, 16], cut per column at the back face); the
+       levels are the scan's measured ones. Written from [f - 2, f + 17) */
+    if (J.sheet) J.blo = -8, J.bhi = 68, J.air = ns.air, J.pap = ns.pap, J.bulkiso = isob;
     char p[4200];
     snprintf(p, sizeof p, "%s/meta.json", mesh);
     FILE *f = fopen(p, "rb");
@@ -562,8 +993,21 @@ static int label(int argc, char **argv)
     }
     J.g[0] = g[0], J.g[1] = g[1], J.g[2] = g[2], J.gw = gw, J.gh = gh;
     J.W = (int)nearbyint((gw - 1) / J.s) + 1, J.H = (int)nearbyint((gh - 1) / J.s) + 1;
-    uint8_t *lab = read_u8(labp, J.W, J.H), *msk = read_u8(mskp, J.W, J.H);
-    if (!lab || !msk) return 1;
+    if (!is_tif(labp)) J.W = J.H = 0;   /* a zarr canvas: its own shape */
+    uint8_t *lab = read_canvas(labp, ck, &J.W, &J.H), *msk = lab ? read_canvas(mskp, ck, &J.W, &J.H) : nullptr, *hold = msk && holdp ? read_canvas(holdp, ck, &J.W, &J.H) : nullptr;
+    if (!lab || !msk || (holdp && !hold)) return 1;
+    if (!is_tif(labp)) {   /* canvas level ck: px (r, c) covers level-0 px [c 2^ck, (c + 1) 2^ck), centre c 2^ck + (2^ck - 1) / 2 */
+        J.s *= 1 << ck, J.co = (1 - 1.0 / (1 << ck)) / 2;
+    } else ck = 0;
+    int64_t nheld = 0;
+    nheld = hold_cols(&J, hold, zhold, split && !strcmp(split, "train"), msk);
+    if (hold || zhold >= 0)
+        printf("--hold %s --zhold %lld: %lld labelled px held; this is the %s side\n", holdp ? holdp : "-", (long long)zhold, (long long)nheld, split);
+    free(hold);
+    if (J.sheet) {   /* ink px are eroded by one CT voxel (2^level / 2^ck canvas px): the ring they lose gets weight 0 (mask 0) */
+        const int64_t dropped = erode_ink(lab, msk, J.W, J.H, (1 << level) >> ck > 0 ? (1 << level) >> ck : 1);
+        printf("ink eroded by %d canvas px: %lld labelled ink px lose their target\n", (1 << level) >> ck > 0 ? (1 << level) >> ck : 1, (long long)dropped);
+    }
     J.lab = lab, J.msk = msk;
     char url[4200], energy[16] = "unknown", mirror[4400];
     snprintf(url, sizeof url, "%s", ct);
@@ -602,60 +1046,112 @@ static int label(int argc, char **argv)
            J.lo[0], J.lo[1], J.lo[2], J.n[0], J.n[1], J.n[2], nv / 1e9, J.W, J.H);
     printf("face search reach %d (8.64 um / voxel size, or --reach)\n", reach);
     char ctlink[4200] = "";
-    if (ctof) {   /* another label on the same mesh piece: this sample's ct is that sample's (same level, same box), linked, not written again */
-        char a[4300], zt[65536];
-        snprintf(a, sizeof a, "%s/.zattrs", ctof);
-        FILE *zf = fopen(a, "rb");
-        const size_t zn = zf ? fread(zt, 1, sizeof zt - 1, zf) : 0;
-        if (zf) fclose(zf);
-        json *zj = json_parse(zt, zn);
-        const json *bx = json_get(zj, "box");
-        int same = zj && (int)json_num(json_get(zj, "level"), -1) == level;
-        for (int d = 0; d < 3 && same; d++)
-            same = (int64_t)json_num(json_at(json_at(bx, d), 0), -1) == J.lo[d] && (int64_t)json_num(json_at(json_at(bx, d), 1), -1) == J.lo[d] + J.n[d];
-        json_free(zj);
-        snprintf(a, sizeof a, "%s/ct", ctof);
-        if (!same || !realpath(a, ctlink)) {
-            fprintf(stderr, "label: --ct-of %s: not a sample of this level and box (the same mesh piece is needed)\n", ctof);
+    uint8_t *ctb = nullptr, *img = nullptr;
+    int64_t nb = 0, ni = 0;
+    const int ch[3] = {CH, CH, CH};
+    if (linkct) {   /* the tiled pass: ct is a link to the scan's level (attribute ct_origin), ink and dep sparse */
+        char lp[4300];
+        snprintf(lp, sizeof lp, "%s/%d", url, level);
+        if (!realpath(lp, ctlink)) {
+            fprintf(stderr, "label: --link-ct: %s is not a local array\n", lp);
             return 1;
         }
-    }
-    uint8_t *ctb = malloc(nv);
-    if (!ctb || zarr_read(z, J.lo, J.n, ctb)) {
-        fprintf(stderr, "label: CT read failed\n");
-        return 1;
-    }
-    J.ct = ctb;
-    zarr_close(z);
-    printf("read CT %.1f s\n", now() - t0);
-    if (build(&J)) {
-        fprintf(stderr, "label: no labelled column / no papyrus contrast\n");
-        return 1;
+        snprintf(p, sizeof p, "%s/ink", out);
+        zarr *zi = zarr_create(p, 0, J.n, ch, 1, um, nullptr), *zd = nullptr;
+        snprintf(p, sizeof p, "%s/dep", out);
+        if (zi) zd = zarr_create(p, 0, J.n, ch, 1, um, nullptr);
+        snprintf(p, sizeof p, "%s/ct", out);
+        int bad = !zi || !zd || symlink(ctlink, p);
+        if (bad) fprintf(stderr, "label: cannot create %s\n", out);
+        else if (build_tiled(&J, z, zi, zd, TS, &img, &nb, &ni)) bad = 1, fprintf(stderr, "label: tiled pass failed (CT read, no labelled column or no papyrus contrast)\n");
+        zarr_close(zi), zarr_close(zd), zarr_close(z);
+        if (bad) return 1;
+    } else {
+        if (ctof) {   /* another label on the same mesh piece: this sample's ct is that sample's (same level, same box), linked, not written again */
+            char a[4300], zt[65536];
+            snprintf(a, sizeof a, "%s/.zattrs", ctof);
+            FILE *zf = fopen(a, "rb");
+            const size_t zn = zf ? fread(zt, 1, sizeof zt - 1, zf) : 0;
+            if (zf) fclose(zf);
+            json *zj = json_parse(zt, zn);
+            const json *bx = json_get(zj, "box");
+            int same = zj && (int)json_num(json_get(zj, "level"), -1) == level;
+            for (int d = 0; d < 3 && same; d++)
+                same = (int64_t)json_num(json_at(json_at(bx, d), 0), -1) == J.lo[d] && (int64_t)json_num(json_at(json_at(bx, d), 1), -1) == J.lo[d] + J.n[d];
+            json_free(zj);
+            snprintf(a, sizeof a, "%s/ct", ctof);
+            if (!same || !realpath(a, ctlink)) {
+                fprintf(stderr, "label: --ct-of %s: not a sample of this level and box (the same mesh piece is needed)\n", ctof);
+                return 1;
+            }
+        }
+        ctb = malloc(nv);
+        if (!ctb || zarr_read(z, J.lo, J.n, ctb)) {
+            fprintf(stderr, "label: CT read failed\n");
+            return 1;
+        }
+        J.ct = ctb;
+        zarr_close(z);
+        printf("read CT %.1f s\n", now() - t0);
+        if (build(&J)) {
+            fprintf(stderr, "label: no labelled column / no papyrus contrast\n");
+            return 1;
+        }
+        for (int64_t c = 0; c < J.nc[0] * J.nc[1] * J.nc[2]; c++)
+            for (size_t i = 0; J.work[c] && i < (size_t)CH * CH * CH; i++) {
+                uint16_t s = J.work[c][i];
+                nb += s != NONE, ni += s != NONE && s >> 8 & 1;
+            }
     }
     rowstat T = {0};
-    for (int r = 0; r < J.H; r++) {
-        T.n += J.rs[r].n, T.nf += J.rs[r].nf, T.px += J.rs[r].px, T.ink += J.rs[r].ink, T.fpx += J.rs[r].fpx, T.fink += J.rs[r].fink;
-        for (int k = 0; k < 8; k++) T.wpx[k % 5] += k < 5 ? J.rs[r].wpx[k] : 0, T.zb[k][0] += J.rs[r].zb[k][0], T.zb[k][1] += J.rs[r].zb[k][1];
-    }
-    int64_t nb = 0, ni = 0;
-    for (int64_t c = 0; c < J.nc[0] * J.nc[1] * J.nc[2]; c++)
-        for (size_t i = 0; J.work[c] && i < (size_t)CH * CH * CH; i++) {
-            uint16_t s = J.work[c][i];
-            nb += s != NONE, ni += s != NONE && s >> 8 & 1;
-        }
+    for (int r = 0; r < J.H; r++) rs_add(&T, &J.rs[r]);
     printf("labelled %ld px = %.2f mm2 (ink %.2f mm2); face found %ld px = %.1f %% = %.2f mm2 (ink %.2f mm2); band voxels %ld (ink %ld); %.1f s\n"
            "no face, mm2: profile reaches the mask (CT 0) %.2f (CT 0 at the mesh point itself %.2f), stays below iso %.2f, stays at or above iso %.2f, crossings fail the checks %.2f\n",
            T.n, T.px, T.ink, T.nf, 100.0 * T.nf / (T.n ? T.n : 1), T.fpx, T.fink, nb, ni, now() - t0, T.wpx[1], T.wpx[0], T.wpx[2], T.wpx[3], T.wpx[4]);
+    double fq[5] = {NAN, NAN, NAN, NAN, NAN}, far2 = NAN;   /* sheet: the found face's depth t along +N from the mesh, voxels: p5 p25 p50 p75 p95; share |t| > 2 */
+    if (J.sheet && J.face) {
+        size_t nf = 0;
+        for (size_t i = 0; i < (size_t)J.W * J.H; i++) nf += !fp_isnan(J.face[i]);
+        float *fv = malloc((nf ? nf : 1) * sizeof *fv);
+        size_t k = 0, nfar = 0;
+        for (size_t i = 0; i < (size_t)J.W * J.H; i++)
+            if (!fp_isnan(J.face[i])) fv[k++] = J.face[i], nfar += fabsf(J.face[i]) > 2;
+        qsort(fv, nf, sizeof *fv, fcmp);
+        for (int q = 0; q < 5 && nf; q++) fq[q] = fv[(size_t)((double)(nf - 1) * (const double[5]){0.05, 0.25, 0.5, 0.75, 0.95}[q])];
+        far2 = nf ? (double)nfar / nf : NAN;
+        printf("face depth along +N from the mesh (voxels), %zu px: p5 %.2f p25 %.2f p50 %.2f p75 %.2f p95 %.2f; |t| > 2: %.2f %%\n", nf, fq[0], fq[1], fq[2],
+               fq[3], fq[4], 100 * far2);
+        char fp[4300];   /* the face map, for overlays: f32 per canvas px (NAN: no face), row-major */
+        snprintf(fp, sizeof fp, "%.4000s_face_%dx%d.f32", out, J.W, J.H);
+        FILE *ff = fmap ? fopen(fp, "wb") : nullptr;
+        if (ff) fwrite(J.face, sizeof *J.face, (size_t)J.W * J.H, ff), fclose(ff);
+        free(fv);
+    }
     printf("no face share by z eighth of the box (level-L z from %ld):", J.lo[0]);
     for (int k = 0; k < 8; k++) printf(" %ld: %.1f %% of %.1f mm2;", J.lo[0] + k * J.n[0] / 8, 100 * T.zb[k][1] / (T.zb[k][0] > 0 ? T.zb[k][0] : 1), T.zb[k][0]);
     printf("\n");
-    char at[20000], cm[64];
+    char at[24000], cm[64], ex[6000] = "";
     commit(cm, sizeof cm);
     int64_t s0 = 1 << level;
+    if (linkct || ck || holdp || zhold >= 0 || J.meshface)   /* the tiled form and published label sets: where ct is read from, the canvas level, the held columns */
+        snprintf(ex, sizeof ex, "\"canvas_level\": %d, \"hold\": \"%s\", \"zhold\": %lld, \"split\": \"%s\", \"face\": \"%s\",", ck, holdp ? holdp : "", zhold, split ? split : "", face);
+    if (linkct) {
+        const size_t e = strlen(ex);
+        snprintf(ex + e, sizeof ex - e, " \"ct_origin\": [%ld, %ld, %ld],", J.lo[0], J.lo[1], J.lo[2]);
+    }
+#define JN(v) (fp_isnan(v) ? -1.0 : (v))   /* JSON has no NaN */
+    if (J.sheet) {
+        const size_t e = strlen(ex);
+        snprintf(ex + e, sizeof ex - e, " \"band\": [-1, 2], \"band_deep\": [3, 16], \"band_rule\": \"fixed (lead 2026-12-02): ink / no ink on [f-1, f+2] about the"
+                 " CT-found front face along the mesh normal under eroded ink px; no ink deeper in the same sheet up to its back face; no face: no target\","
+                 " \"no_face_share\": %.5f, \"iso_source\": \"%s\", \"iso_peak\": %.2f, \"iso_gap\": %.2f, \"face_depth_p5_p25_p50_p75_p95\": [%.2f, %.2f, %.2f, %.2f, %.2f],"
+                 " \"face_depth_over_2\": %.4f,", T.px > 0 ? 1 - T.fpx / T.px : 0.0, fp_isnan(J.iso_peak) ? "bulk" : "local",
+                 fp_isnan(J.iso_peak) ? -1.0 : J.iso_peak, fp_isnan(J.iso_gap) ? -1.0 : J.iso_gap, JN(fq[0]), JN(fq[1]), JN(fq[2]), JN(fq[3]), JN(fq[4]), JN(far2));
+    }
     snprintf(at, sizeof at,
              "{\"tool\": \"ultra label\", \"commit\": \"%s\", \"source_url\": \"%s/%d\", \"source_local\": \"%s/%d\", \"level\": %d,"
              " \"box\": [[%ld, %ld], [%ld, %ld], [%ld, %ld]], \"box_level0\": [[%ld, %ld], [%ld, %ld], [%ld, %ld]], \"voxel_size_um\": %.15g,"
-             " \"energy_kev\": \"%s\", \"mesh\": \"%s\", \"label\": \"%s\", \"mask\": \"%s\", \"labelled_mm2\": %.4f, \"ink_mm2\": %.4f,"
+             " \"energy_kev\": \"%s\", \"mesh\": \"%s\", \"label\": \"%s\", \"mask\": \"%s\", %s \"labelled_mm2\": %.4f, \"ink_mm2\": %.4f,"
              " \"face_mm2\": %.4f, \"face_ink_mm2\": %.4f, \"face_share\": %.5f, \"papyrus_side\": %d, \"air\": %.2f, \"papyrus\": %.2f,"
               " \"iso\": %.2f, \"no_face_mask_mm2\": %.4f, \"band_voxels\": [%d, %d],"
              " \"band_voxel_count\": %ld, \"band_ink_voxel_count\": %ld,"
@@ -663,37 +1159,39 @@ static int label(int argc, char **argv)
              " papyrus face along the mesh normal (voxels, + into papyrus), 0 = no face\"}}",
              cm, mirror, level, url, level, level, J.lo[0], J.lo[0] + J.n[0], J.lo[1], J.lo[1] + J.n[1], J.lo[2], J.lo[2] + J.n[2],
              J.lo[0] * s0, (J.lo[0] + J.n[0]) * s0, J.lo[1] * s0, (J.lo[1] + J.n[1]) * s0, J.lo[2] * s0, (J.lo[2] + J.n[2]) * s0, um, energy,
-             mesh, labp, mskp, T.px, T.ink, T.fpx, T.fink, T.px > 0 ? T.fpx / T.px : 0.0, J.side, J.air, J.pap, J.iso, T.wpx[1], BLO / 4,
-             BHI / 4, nb, ni);
+             mesh, labp, mskp, ex, T.px, T.ink, T.fpx, T.fink, T.px > 0 ? T.fpx / T.px : 0.0, J.side, J.air, J.pap, J.iso, T.wpx[1], J.blo / 4,
+             J.bhi / 4, nb, ni);
     int rc = zarr_group_create(out, 0, at) || set_target(out, normp, &ns);
-    const int ch[3] = {CH, CH, CH};
-    zarr *zc, *zi, *zd;
-    snprintf(p, sizeof p, "%s/ct", out);
-    if (*ctlink) zc = nullptr, rc = rc || symlink(ctlink, p);
-    else zc = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
-    snprintf(p, sizeof p, "%s/ink", out), zi = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
-    snprintf(p, sizeof p, "%s/dep", out), zd = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
-    rc = rc || (!*ctlink && (!zc || zarr_write(zc, (int64_t[3]){0, 0, 0}, J.n, ctb))) || !zi || !zd || write_labels(&J, zi, zd);
-    if (zc) zarr_close(zc);
-    zarr_close(zi), zarr_close(zd);
+    if (!linkct) {
+        zarr *zc, *zi, *zd;
+        snprintf(p, sizeof p, "%s/ct", out);
+        if (*ctlink) zc = nullptr, rc = rc || symlink(ctlink, p);
+        else zc = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
+        snprintf(p, sizeof p, "%s/ink", out), zi = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
+        snprintf(p, sizeof p, "%s/dep", out), zd = rc ? nullptr : zarr_create(p, 0, J.n, ch, 1, um, nullptr);
+        rc = rc || (!*ctlink && (!zc || zarr_write(zc, (int64_t[3]){0, 0, 0}, J.n, ctb))) || !zi || !zd || write_labels(&J, zi, zd);
+        if (zc) zarr_close(zc);
+        zarr_close(zi), zarr_close(zd);
+    }
     printf("%s %s%s%s, %.1f s\n", rc ? "FAILED writing" : "wrote", out, *ctlink ? ", ct linked to " : "", ctlink, now() - t0);
     char base[4200];
     snprintf(base, sizeof base, "%s", out);
     if (strlen(base) > 5 && !strcmp(base + strlen(base) - 5, ".zarr")) base[strlen(base) - 5] = 0;
     snprintf(p, sizeof p, "%s_slab.png", base);
-    rc |= render_slab(&J, p) || slices(&J, base);
-    printf("overlays %s_{slab,z,zc,y,yc,x,xc}.png, %.1f s\n", base, now() - t0);
+    rc |= linkct ? render_slab(&J, p, img) : render_slab(&J, p, nullptr) || slices(&J, base);
+    printf("overlays %s_%s.png, %.1f s\n", base, linkct ? "slab" : "{slab,z,zc,y,yc,x,xc}", now() - t0);
     unbuild(&J);
     free(ctb), free(lab), free(msk), free(g[0]), free(g[1]), free(g[2]);
     return rc;
 usage:
-    fprintf(stderr, "usage: ultra label --ct VOLUME.zarr --mesh TIFXYZ --label TIF --mask TIF --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr]\n");
+    fprintf(stderr, "usage: ultra label --ct VOLUME.zarr --mesh TIFXYZ --label TIF|ZARR --mask TIF|ZARR --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K]\n"
+                    "       [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--face-map 1]\n");
     return 2;
 }
-ULTRA_CMD(label, label, "training sample from a registered fragment label: label --ct ZARR --mesh TIFXYZ --label TIF --mask TIF --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr]");
+ULTRA_CMD(label, label, "training sample from a registered fragment label or a published segment label set: label --ct ZARR --mesh TIFXYZ --label TIF|ZARR --mask TIF|ZARR --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--face-map 1]");
 
 /* ---- ultra audit: raw-CT AUC of ink vs no-ink voxels per 1-voxel depth bin from the found face ---- */
-enum { AB0 = -6, AB1 = 12, NAB = AB1 - AB0 + 1 };
+enum { AB0 = -16, AB1 = 16, NAB = AB1 - AB0 + 1, FB0 = -6, FB1 = 12 };   /* depth bins; FB0..FB1: those of a CT-found face */
 static double auc(const uint64_t *a, const uint64_t *b)   /* P(ink CT > no-ink CT), ties 1/2 */
 {
     double na = 0, nb = 0, s = 0, below = 0;
@@ -709,11 +1207,11 @@ static double hmean(const uint64_t *a)
 }
 /* the label band: the run of depth bins around the AUC peak whose excess over 1/2 is at least half the peak's (full width at half maximum,
    no tuned number) */
-static void band_of(const double *A, int pk, int *lo, int *hi)
+static void band_of(const double *A, int pk, int k0, int k1, int *lo, int *hi)   /* within bins k0..k1 */
 {
     const double half = 0.5 + (A[pk] - 0.5) / 2;
-    for (*lo = pk; *lo > 0 && A[*lo - 1] >= half;) --*lo;
-    for (*hi = pk; *hi < NAB - 1 && A[*hi + 1] >= half;) ++*hi;
+    for (*lo = pk; *lo > k0 && A[*lo - 1] >= half;) --*lo;
+    for (*hi = pk; *hi < k1 && A[*hi + 1] >= half;) ++*hi;
 }
 /* attributes "key": value (JSON text) into the sample group's .zattrs, each replacing an earlier one */
 static int set_attrs(const char *sp, int n, const char *const *key, const char *const *val)
@@ -848,37 +1346,51 @@ static int audit(int argc, char **argv)
         snprintf(p, sizeof p, "%s/%s", sp, (const char *[]){"ct", "ink", "dep"}[k]);
         if (!(z[k] = zarr_open(p, nullptr, 0))) return 1;
     }
-    const int64_t *n = zarr_shape(z[0]);
-    size_t sl = (size_t)CH * n[1] * n[2];
+    json *at = zarr_attrs(sp);
+    const json *cj = json_get(at, "ct_origin");
+    int64_t co[3] = {};   /* ultra label --link-ct: ct is the scan's level, the box at ct_origin */
+    for (int d = 0; d < 3 && cj && cj->n == 3; d++) co[d] = (int64_t)json_num(json_at(cj, d), 0);
+    const int64_t *n = zarr_shape(z[1]);
+    enum { AT = 1024 };   /* read in boxes of CH x AT x AT */
+    size_t sl = (size_t)CH * AT * AT;
     uint8_t *b[3] = {malloc(sl), malloc(sl), malloc(sl)};
     uint64_t(*h)[2][256] = calloc(NAB, sizeof *h);
     int rc = 0;
-    for (int64_t z0 = 0; !rc && z0 < n[0]; z0 += CH) {
-        int64_t lo[3] = {z0, 0, 0}, bn[3] = {n[0] - z0 < CH ? n[0] - z0 : CH, n[1], n[2]};
-        for (int k = 0; k < 3 && !rc; k++) rc = zarr_read(z[k], lo, bn, b[k]);
-        for (size_t i = 0, e = (size_t)bn[0] * n[1] * n[2]; !rc && i < e; i++) {
-            if (!b[2][i] || b[1][i] == LABEL_UNK) continue;
-            int q = b[2][i] - LABEL_DEP0, k = (q + 2 + 4 * 64) / 4 - 64;
-            if (k >= AB0 && k <= AB1) h[k - AB0][b[1][i] == LABEL_INK][b[0][i]]++;
-        }
-    }
+    for (int64_t z0 = 0; !rc && z0 < n[0]; z0 += CH)
+        for (int64_t y0 = 0; !rc && y0 < n[1]; y0 += AT)
+            for (int64_t x0 = 0; !rc && x0 < n[2]; x0 += AT) {
+                int64_t lo[3] = {z0, y0, x0}, bn[3] = {n[0] - z0 < CH ? n[0] - z0 : CH, n[1] - y0 < AT ? n[1] - y0 : AT, n[2] - x0 < AT ? n[2] - x0 : AT};
+                const size_t e = (size_t)bn[0] * bn[1] * bn[2];
+                rc = zarr_read(z[2], lo, bn, b[2]);
+                size_t any = 0;
+                for (size_t i = 0; !rc && i < e && !any; i++) any = b[2][i];
+                if (rc || !any) continue;   /* no band here (a sparse sample's absent chunks) */
+                rc = zarr_read(z[1], lo, bn, b[1]) || zarr_read(z[0], (int64_t[3]){z0 + co[0], y0 + co[1], x0 + co[2]}, bn, b[0]);
+                for (size_t i = 0; !rc && i < e; i++) {
+                    if (!b[2][i] || b[1][i] == LABEL_UNK) continue;
+                    int q = b[2][i] - LABEL_DEP0, k = (q + 2 + 4 * 64) / 4 - 64;
+                    if (k >= AB0 && k <= AB1) h[k - AB0][b[1][i] == LABEL_INK][b[0][i]]++;
+                }
+            }
     for (int k = 0; k < 3; k++) zarr_close(z[k]);
     if (rc) {
         fprintf(stderr, "audit: read failed\n");
+        json_free(at);
         return 1;
     }
-    printf("band audit %s: raw CT, ink vs no-ink voxels by depth below the found face (1-voxel bins, dep quarter-voxels [4k-2, 4k+1])\n", sp);
-    printf("%6s %12s %12s %9s %9s %7s\n", "depth", "n_no_ink", "n_ink", "mean_no", "mean_ink", "AUC");
-    double A[NAB];
-    /* DLS samples (docs/LABEL.md, "DLS fragments"): the peak is looked for at the surface only, depths 0 .. the ESRF samples' band depth (+3 voxels of
-       9.362 um) in this sample's voxels, because a traced label that follows the thick parts of a thin sheet has its largest AUC deep below the face */
-    json *at = zarr_attrs(sp);
     const char *src = json_str(json_get(at, "source_url"), "");
     const double sum = json_num(json_get(at, "voxel_size_um"), 0);
-    const int surf = strstr(src, "/volumes/dls-") && sum > 0, k0 = surf ? -AB0 : 0, k1 = surf ? (int)ceil(3 * 9.362 / sum) - AB0 : NAB - 1;
+    /* a CT-found face: the bins FB0..FB1 (the band lies below the face); --face mesh: all of them (the ink may be on either side of the mesh) */
+    const int mf = !strcmp(json_str(json_get(at, "face"), "ct"), "mesh"), surf = strstr(src, "/volumes/dls-") && sum > 0;
+    const int k0 = mf ? 0 : surf ? -AB0 : FB0 - AB0, k1 = mf ? NAB - 1 : surf && (int)ceil(3 * 9.362 / sum) < FB1 ? (int)ceil(3 * 9.362 / sum) - AB0 : FB1 - AB0;
     json_free(at);
+    printf("band audit %s: raw CT, ink vs no-ink voxels by depth below the %s (1-voxel bins, dep quarter-voxels [4k-2, 4k+1])\n", sp, mf ? "mesh" : "found face");
+    printf("%6s %12s %12s %9s %9s %7s\n", "depth", "n_no_ink", "n_ink", "mean_no", "mean_ink", "AUC");
+    double A[NAB] = {};
+    /* DLS samples (docs/LABEL.md, "DLS fragments"): the peak is looked for at the surface only, depths 0 .. the ESRF samples' band depth (+3 voxels of
+       9.362 um) in this sample's voxels, because a traced label that follows the thick parts of a thin sheet has its largest AUC deep below the face */
     int pk = k0;
-    for (int k = 0; k < NAB; k++) {
+    for (int k = mf ? 0 : FB0 - AB0; k <= (mf ? NAB - 1 : FB1 - AB0); k++) {   /* the rows printed before the bins widened, for a face from the CT */
         uint64_t a = 0, c = 0;
         for (int v = 0; v < 256; v++) a += h[k][1][v], c += h[k][0][v];
         A[k] = auc(h[k][1], h[k][0]);
@@ -887,13 +1399,63 @@ static int audit(int argc, char **argv)
     }
     free(h), free(b[0]), free(b[1]), free(b[2]);
     int lo, hi;
-    band_of(A, pk, &lo, &hi);
+    band_of(A, pk, k0, k1, &lo, &hi);
     printf("label band: depth %+d .. %+d voxels (AUC excess over 1/2 at least half its peak %.4f at %+d); written to %s/.zattrs \"band\"\n", lo + AB0,
            hi + AB0, A[pk], pk + AB0, sp);
     if (fixed) printf("label band given: depth %+d .. %+d voxels written instead\n", fb[0], fb[1]);
     return fixed ? set_band(sp, fb[0], fb[1]) : set_band(sp, lo + AB0, hi + AB0);
 }
 ULTRA_CMD(audit, audit, "band audit of a training sample: audit --sample SAMPLE.zarr [--band LO:HI]");
+
+#include <ftw.h>
+static int lrm_cb(const char *p, const struct stat *st, int f, struct FTW *w) { (void)st, (void)w; return f == FTW_DP ? rmdir(p) : unlink(p); }
+/* the tiled pass (tiles of 32 voxels, 27 of them, against the margin 48) gives the whole-box pass's side, iso, faces and band, voxel for voxel,
+   written as the sparse ink / dep arrays */
+static int test_tiled(const job *J, const uint8_t *ct, int B)
+{
+    char d[96], p[160];
+    snprintf(d, sizeof d, "/tmp/ultra_test_tiled.%d", (int)getpid());
+    const int64_t n[3] = {B, B, B};
+    const int ch[3] = {32, 32, 32};
+    snprintf(p, sizeof p, "%s/ct", d);
+    zarr *zc = zarr_create(p, 0, n, ch, 0, 8, nullptr);
+    int bad = !zc || zarr_write(zc, (int64_t[3]){0, 0, 0}, n, ct);
+    zarr_close(zc);
+    zarr *z = nullptr, *zi = nullptr, *zd = nullptr;
+    if (!bad) z = zarr_open(p, nullptr, 0);
+    snprintf(p, sizeof p, "%s/ink", d), zi = zarr_create(p, 0, n, (const int[3]){CH, CH, CH}, 1, 8, nullptr);
+    snprintf(p, sizeof p, "%s/dep", d), zd = zarr_create(p, 0, n, (const int[3]){CH, CH, CH}, 1, 8, nullptr);
+    job T = {.g = {J->g[0], J->g[1], J->g[2]}, .gw = J->gw, .gh = J->gh, .s = J->s, .W = J->W, .H = J->H, .lab = J->lab, .msk = J->msk,
+             .n = {B, B, B}, .um0 = J->um0};
+    uint8_t *img = nullptr;
+    int64_t nb = 0, ni = 0;
+    bad = bad || !z || !zi || !zd || build_tiled(&T, z, zi, zd, 32, &img, &nb, &ni);
+    zarr_close(zi), zarr_close(zd), zarr_close(z);
+    int64_t diff = 0, nw = 0, fd = 0;
+    uint8_t *bi = malloc((size_t)B * B * B), *bd = malloc((size_t)B * B * B);
+    if (!bad) {
+        snprintf(p, sizeof p, "%s/ink", d), zi = zarr_open(p, nullptr, 0);
+        snprintf(p, sizeof p, "%s/dep", d), zd = zarr_open(p, nullptr, 0);
+        bad = !zi || !zd || zarr_read(zi, (int64_t[3]){0, 0, 0}, n, bi) || zarr_read(zd, (int64_t[3]){0, 0, 0}, n, bd);
+        zarr_close(zi), zarr_close(zd);
+        for (int64_t z0 = 0; !bad && z0 < B; z0++)
+            for (int64_t y = 0; y < B; y++)
+                for (int64_t x = 0; x < B; x++) {
+                    const uint16_t s = work_at(J, z0, y, x);
+                    const size_t q = (size_t)(z0 * B + y) * B + x;
+                    nw += s != NONE;
+                    diff += s == NONE ? bd[q] != 0 : bd[q] != (uint8_t)s || bi[q] != (s >> 8 & 1 ? LABEL_INK : LABEL_NO);
+                }
+        for (int i = 0; i < J->W * J->H; i++) fd += !(fp_isnan(J->face[i]) && fp_isnan(T.face[i])) && J->face[i] != T.face[i];
+    }
+    printf("label test, tiled: side %+d iso %.2f; %lld band voxels (%lld written), %lld differ from the whole-box pass; faces differing %lld\n", T.side, T.iso,
+           (long long)nw, (long long)nb, (long long)diff, (long long)fd);
+    bad = bad || T.side != J->side || T.iso != J->iso || diff || fd || nb != nw;
+    if (T.work) unbuild(&T);
+    free(img), free(bi), free(bd);
+    nftw(d, lrm_cb, 16, FTW_DEPTH | FTW_PHYS);
+    return bad;
+}
 
 /* analytic tilted plane: CT step at sd = 0 (tanh), mesh 3 voxels into the air with du x dv pointing to the air; dep must equal the
    signed distance to within a quarter voxel, the band must be filled over sd in [-8, 24) under the mask, nothing elsewhere */
@@ -948,6 +1510,7 @@ int test_label(void)
     printf("label test: side %+d iso %.2f; faces %ld / %ld px; written %ld voxels, dep max error %.3f voxel, >1/4: %ld, holes %ld, "
            "outside the band %ld, wrong ink %ld\n", J.side, J.iso, nface, nlab, nw, emax, wrong, holes, extra, inkbad);
     bad |= nface != nlab || nlab != 37 * 41 || wrong || holes || extra || inkbad || nw < 10000;
+    bad |= test_tiled(&J, ct, B);
     /* the face search stops at the mask: CT 0 right in front of the face (sd < -1) leaves no face; CT 0 deep in the papyrus (sd > 6) does
        not matter */
     for (int cs = 0; cs < 2; cs++) {
@@ -973,7 +1536,7 @@ int test_label(void)
         free(m);
     }
     int lo, hi;
-    band_of((const double[NAB]){0.51, 0.5, 0.49, 0.44, 0.40, 0.46, 0.57, 0.59, 0.56, 0.54, 0.54, 0.6}, 7, &lo, &hi);
+    band_of((const double[NAB]){0.51, 0.5, 0.49, 0.44, 0.40, 0.46, 0.57, 0.59, 0.56, 0.54, 0.54, 0.6}, 7, 0, NAB - 1, &lo, &hi);
     bad |= lo != 6 || hi != 8;
     unbuild(&J);
     free(ct), free(g[0]), free(g[1]), free(g[2]);
@@ -1027,3 +1590,43 @@ static int test_target(void)
     return bad;
 }
 ULTRA_TEST(target);
+
+/* ---- segstat: what a published segment's canvas arrays hold (inklabels, supervision, validation at one pyramid level), to decide how
+   they become targets: value histograms and the overlaps of ink, supervision and validation, in canvas px of that level ---- */
+static int segstat(int argc, char **argv)
+{
+    const char *dir = nullptr;
+    int lv = 2;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--labels")) dir = argv[i + 1];
+        else if (!strcmp(argv[i], "--level")) lv = atoi(argv[i + 1]);
+        else { fprintf(stderr, "segstat: unknown %s\n", argv[i]); return 1; }
+    }
+    if (!dir) { fprintf(stderr, "usage: ultra segstat --labels DIR (holding inklabels.zarr, supervision.zarr, validation.zarr) [--level K]\n"); return 1; }
+    const char *nm[3] = {"inklabels", "supervision", "validation"};
+    zarr *z[3] = {};
+    uint8_t *a[3] = {};
+    int64_t sh[3] = {};
+    for (int k = 0; k < 3; k++) {
+        char p[1024];
+        snprintf(p, sizeof p, "%s/%s.zarr/%d", dir, nm[k], lv);
+        if (!(z[k] = zarr_open(p, nullptr, 0))) { if (k < 2) { fprintf(stderr, "segstat: %s: cannot open\n", p); return 1; } continue; }
+        const int64_t *s = zarr_shape(z[k]);
+        if (!k) memcpy(sh, s, sizeof sh);
+        else if (s[1] != sh[1] || s[2] != sh[2]) { fprintf(stderr, "segstat: %s: shape differs from inklabels\n", p); return 1; }
+        a[k] = malloc((size_t)(sh[1] * sh[2]));
+        if (zarr_read(z[k], (int64_t[3]){0, 0, 0}, (int64_t[3]){1, sh[1], sh[2]}, a[k])) { fprintf(stderr, "segstat: %s: read failed\n", p); return 1; }
+        int64_t h[256] = {};
+        for (int64_t v = 0; v < sh[1] * sh[2]; v++) h[a[k][v]]++;
+        printf("%s level %d (%lld x %lld px):", nm[k], lv, (long long)sh[1], (long long)sh[2]);
+        for (int b = 0; b < 256; b++) if (h[b]) printf(" %d:%lld", b, (long long)h[b]);
+        printf("\n");
+    }
+    int64_t c[8] = {};   /* by (ink, supervision, validation) > 127 */
+    for (int64_t v = 0; v < sh[1] * sh[2]; v++) c[(a[0][v] > 127) | (a[1][v] > 127) << 1 | (a[2] && a[2][v] > 127) << 2]++;
+    printf("px by ink / supervision / validation (> 127):\n");
+    for (int i = 0; i < 8; i++) printf("  %s %s %s %lld\n", i & 1 ? "ink" : "---", i & 2 ? "sup" : "---", i & 4 ? "val" : "---", (long long)c[i]);
+    for (int k = 0; k < 3; k++) free(a[k]), zarr_close(z[k]);
+    return 0;
+}
+ULTRA_CMD(segstat, segstat, "a published segment's canvas arrays: segstat --labels DIR (inklabels.zarr, supervision.zarr, validation.zarr) [--level K]");

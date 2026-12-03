@@ -55,6 +55,7 @@ typedef struct {
     char *path;                    /* the sample group as the cfg names it */
     int level;                     /* a volume pair's level of its CT volume (attribute "level"; 0 without) */
     char *teacher;                 /* a soft sample's "soft_fine" attribute (the probability volume ultra xfer read), for the manifest */
+    int deep[2];                   /* "band_deep" (ultra label --face sheet): labelled voxels at these depths are {papyrus} whatever the label; deep[1] < deep[0]: none */
     int test, ax, tvoid, rvoid, band[2], ec[3], en[3];   /* ec: evaluation crop per axis, en: its window (ec padded to 32) */
     int64_t ex_lo, ex_hi, hold_lo, hold_hi, lab_lo[3], lab_hi[3];   /* along ax: eval zone [hold_lo, hold_hi), no training in [ex_lo, ex_hi): both the whole
                                                                        sample for a test sample, both empty (0, 0) for a training sample */
@@ -322,12 +323,14 @@ static void kind_row(void *c_, int64_t zy)   /* row (z, y) of the box: kinds fro
     const box *b = c->b;
     const int64_t R = s->rvoid, *m = b->m, P1 = m[1] + 2 * R, P2 = m[2] + 2 * R, z = zy / m[1], y = zy % m[1];
     const int64_t pb = ((z + R) * P1 + y + R) * P2 + R, ob = zy * m[2], b2 = 4 * s->band[0] - 2, b3 = 4 * s->band[1] + 1;
+    const int64_t d2 = 4 * s->deep[0] - 2, d3 = 4 * s->deep[1] + 1;
     const int R2 = s->rvoid * s->rvoid;
     for (int64_t x = 0; x < m[2]; x++) {
         const int ct = c->cp[pb + x], ink = b->ink ? b->ink[ob + x] : LABEL_UNK, dep = b->dep ? b->dep[ob + x] : 0, q = dep - LABEL_DEP0;
         b->ct[ob + x] = (uint8_t)ct;
         b->kind[ob + x] = !ct ? T_IGN
                         : ink != LABEL_UNK && dep && q >= b2 && q <= b3 ? (ink == LABEL_INK ? T_INK : T_PAP)
+                        : ink != LABEL_UNK && dep && q >= d2 && q <= d3 ? T_PAP
                         : ct < s->tvoid ? (c->d[pb + x] > R2 ? T_VOID : T_IGN)
                         : T_MAT;
         /* a soft target counts on the band voxels of live CT, the voxels a hard label counts on; anywhere else the byte is cleared and the
@@ -585,7 +588,7 @@ static uint64_t cache_key(const sample *s, const char *path)
         if (realpath(p, rp)) droot = strlen(rp), nftw(rp, dsig_cb, 16, FTW_PHYS);
         k = rng(&k) ^ dsig;
     }
-    const int64_t v[] = {s->crc, s->test, s->ec[0], s->ec[1], s->ec[2], s->tvoid, s->rvoid, s->band[0], s->band[1], BS, SPLIT_MODE, s->z[3] != nullptr, SOFT_U,
+    const int64_t v[] = {s->crc, s->test, s->ec[0], s->ec[1], s->ec[2], s->tvoid, s->rvoid, s->band[0], s->band[1], s->deep[0], s->deep[1], BS, SPLIT_MODE, s->z[3] != nullptr, SOFT_U,
                          s->vol, s->kt[0], s->kt[1], s->test ? s->zr[0] : 0, s->test ? s->zr[1] : 0};   /* a training pair's table is the whole volume's */
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) k = rng(&k) ^ (uint64_t)v[i];
     return k;
@@ -678,6 +681,9 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
     for (int i = 0; i < 6 && hasbox; i++) s->box[i] = json_num(json_at(json_at(b, i / 2), i % 2), 0);
     for (int i = 0; i < 2 && hasband; i++) s->band[i] = (int)json_num(json_at(bd, i), 0);
     const int saw = attrs_saw(a);   /* the target or its teacher saw reserved data */
+    const json *dd = json_get(a, "band_deep");
+    s->deep[0] = 1, s->deep[1] = 0;
+    for (int i = 0; i < 2 && dd && dd->n == 2; i++) s->deep[i] = (int)json_num(json_at(dd, i), 0);
     json_free(a);
     if (s->source) {   /* the object is the path component before "/volumes/" */
         const char *v = strstr(s->source, "/volumes/");
@@ -1414,6 +1420,35 @@ static int brute_kind(int z, int y, int x)   /* the target rule, brute force on 
             }
     return T_VOID;
 }
+/* band_deep (ultra label --face sheet): labelled voxels 4..6 voxels deep are {papyrus} whatever the label; the band and everything
+   else as before (the planted sample, its whole box against the brute-force rule extended by the deep band) */
+static int test_deep(void)
+{
+    syn_rm();
+    CHECK(!data_synth(SYN, SRC, 0));
+    cfg *c = tcfg(SYN, "");
+    data *d = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d && d->ns == 1);
+    sample s2 = d->s[0];
+    s2.deep[0] = 4, s2.deep[1] = 6;
+    box b;
+    box_read(&s2, (int64_t[3]){0, 0, 0}, (int64_t[3]){SZ, SY, SX}, &b);
+    int64_t bad = 0, nd = 0;
+    for (int z = 0; z < SZ; z++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SX; x++) {
+                const int dd = z - sface(x), lab = y >= 4 && y < 60 && dd >= -8 && dd < 24, ct = sct(z, y, x);
+                const int k = ct && lab && dd >= 4 && dd <= 6 ? T_PAP : brute_kind(z, y, x);
+                nd += ct && lab && dd >= 4 && dd <= 6;
+                bad += b.kind[((size_t)z * SY + y) * SX + x] != k;
+            }
+    box_free(&b);
+    printf("  deep band 4..6: %lld voxels {papyrus}, mismatches %lld\n", (long long)nd, (long long)bad);
+    data_close(d), cfg_free(c), syn_rm();
+    return bad || !nd;
+}
+ULTRA_TEST(deep);
+
 static int test_targets(void)
 {
     syn_rm();
