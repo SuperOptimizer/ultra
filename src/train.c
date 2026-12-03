@@ -50,15 +50,20 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     const double t00 = now();
     ckpt *rk = resume ? ckpt_read(resume) : nullptr;
     if (resume && !rk) { fprintf(stderr, "train: cannot read checkpoint %s\n", resume); return 1; }
-    /* the reserved switch before any data is opened (its limits follow the mode, the SSL loader's included); a resumed checkpoint's
-       saw_reserved carries over or is refused */
-    if (reserved_begin(c, rk ? ckpt_key(rk, "saw_reserved") : nullptr, nullptr)) { ckpt_free(rk); return 1; }
     /* the metrics stream (mon.h): the manifest, the schema of this run (what is n/a and why), then a record per log row, monitor row,
        introspection step, eval and event. Opened before the data so that a failed start ends the stream with its reason */
     const int tgt = c->w_tgt || (!c->w_sd && !c->w_mgm);   /* labelled windows: data_open below */
     mon *mo = mon_open(out, c, rk ? atoi(ckpt_key(rk, "step")) : 0, resume, gpu, targc, targv);
     mon_def_train(mo, c->w_sd, c->w_mgm, tgt, gpu);   /* the schema record is written after ssl_train_open: ssl-d's watch declares its keys there */
 #define FAIL_START(why) do { mon_end(mo, 0, 1, why); mon_close(mo); } while (0)
+    /* the reserved switch before any data is opened (its limits follow the mode, the SSL loader's included), its line on stdout and in the
+       stream; a resumed checkpoint's saw_reserved carries over or is refused; run.json's saw_reserved follows every checkpoint */
+    if (reserved_begin(c, rk ? ckpt_key(rk, "saw_reserved") : nullptr, mo)) {
+        ckpt_free(rk);
+        FAIL_START("reserved refuse: the resumed checkpoint saw reserved regions");
+        return 1;
+    }
+    mon_reserved(mo, reserved_saw());
     /* the labelled windows (w_tgt); a run of self-distillation alone has none */
     data *d = tgt ? data_open(c, n) : nullptr;
     if (!d && tgt) { ckpt_free(rk); FAIL_START("data_open failed"); return 1; }
@@ -187,6 +192,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         if (done % c->ckpt_every == 0 || done == c->steps) {
             const double tc = now();
             if (save(m, d, st, c, done, out)) { fprintf(stderr, "train: cannot write the checkpoint\n"); mon_end(mo, done, 1, "cannot write the checkpoint"); mon_close(mo); return 1; }
+            mon_reserved(mo, reserved_saw());   /* run.json says what the checkpoint says */
             mon_event(mo, done, "ckpt", "ckpt.bin written in %.1f s", now() - tc);
         }
     }
@@ -422,7 +428,8 @@ static int test_train(void)
 ULTRA_TEST(train);
 
 /* The reserved switch through training (data.h): a sample reaching PHerc0125's reserved third trains under `reserved allow` (the default) and its
-   checkpoint says saw_reserved 1 (its 64-deep box from z 13886 reaches the limit 13894), and is refused under `reserved refuse`; a clean sample's checkpoint says 0; resuming from a saw_reserved
+   checkpoint and run.json say saw_reserved 1 and the stream carries the allow line (its 64-deep box from z 13886 reaches the limit 13894),
+   and is refused under `reserved refuse`; a clean sample's checkpoint says 0; resuming from a saw_reserved
    checkpoint is refused under refuse and carries the flag under allow. One step each. */
 static char rs[64], rc[64], ra[64], rb[64], rr[64];
 static void test_train_reserved_clean(void) { rmrf(rs), rmrf(rc), rmrf(ra), rmrf(rb), rmrf(rr); }
@@ -434,6 +441,25 @@ static int saw_of(const char *dir)   /* the checkpoint's saw_reserved, -1 if non
     const char *v = k ? ckpt_key(k, "saw_reserved") : nullptr;
     const int s = v ? atoi(v) : -1;
     ckpt_free(k);
+    return s;
+}
+static int run_saw(const char *dir)   /* run.json's saw_reserved, -1 if none; and +10 when metrics.jsonl carries the allow line */
+{
+    char p[128], b[1 << 16];
+    snprintf(p, sizeof p, "%s/run.json", dir);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    b[fread(b, 1, sizeof b - 1, f)] = 0;
+    fclose(f);
+    const char *k = strstr(b, "\"saw_reserved\":");
+    int s = k ? k[15] - '0' : -1;
+    snprintf(p, sizeof p, "%s/metrics.jsonl", dir);
+    if ((f = fopen(p, "r"))) {
+        int line = 0;
+        while (fgets(b, sizeof b, f)) line |= strstr(b, "RESERVED REGIONS ALLOWED") != nullptr;
+        fclose(f);
+        s += 10 * line;
+    }
     return s;
 }
 static int test_train_reserved(void)
@@ -451,7 +477,7 @@ static int test_train_reserved(void)
     int r[6];
     snprintf(t, sizeof t, "sample %s train\nsteps 1\n%s", rs, common);   /* reserved allow by default */
     cfg *c = cfg_parse(t);
-    r[0] = c && !train_run(c, n, ra, nullptr, -1) && saw_of(ra) == 1;
+    r[0] = c && !train_run(c, n, ra, nullptr, -1) && saw_of(ra) == 1 && run_saw(ra) == 11;   /* run.json 1, the allow line in the stream */
     cfg_free(c);
     snprintf(t, sizeof t, "sample %s train\nsteps 1\nreserved refuse\n%s", rs, common);
     c = cfg_parse(t);
@@ -459,7 +485,7 @@ static int test_train_reserved(void)
     cfg_free(c);
     snprintf(t, sizeof t, "sample %s train\nsteps 1\n%s", rc, common);
     c = cfg_parse(t);
-    r[2] = c && !train_run(c, n, rb, nullptr, -1) && saw_of(rb) == 0;
+    r[2] = c && !train_run(c, n, rb, nullptr, -1) && saw_of(rb) == 0 && run_saw(rb) == 10;   /* allow, nothing seen: run.json 0 */
     cfg_free(c);
     snprintf(p, sizeof p, "%s/ckpt.bin", ra);   /* resume the saw_reserved run on the clean sample */
     snprintf(t, sizeof t, "sample %s train\nsteps 2\nreserved refuse\n%s", rc, common);
@@ -468,7 +494,7 @@ static int test_train_reserved(void)
     cfg_free(c);
     snprintf(t, sizeof t, "sample %s train\nsteps 2\n%s", rc, common);
     c = cfg_parse(t);
-    r[4] = c && !train_run(c, n, ra, p, -1) && saw_of(ra) == 1;
+    r[4] = c && !train_run(c, n, ra, p, -1) && saw_of(ra) == 1 && run_saw(ra) % 10 == 1;
     /* the checkpoint's manifest names it */
     ckpt *k = ckpt_read(p);
     r[5] = k && atoi(ckpt_key(k, "step")) == 2;
