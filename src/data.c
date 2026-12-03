@@ -11,6 +11,7 @@
 #include <math.h>
 #include "fp.h"
 #include <pthread.h>
+#include <sys/resource.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -903,15 +904,35 @@ static void gather(const sample *s, const box *b, const int n[3], const int lim[
             const int64_t rb = (c0 - b->lo[P[0]]) * st[P[0]] + (c1 - b->lo[P[1]]) * st[P[1]];
             const size_t ob = ((size_t)i0 * n[1] + i1) * n[2];
             const int rz = za == 0 ? (c0 >= zlo && c0 < zhi) == inside : za == 1 ? (c1 >= zlo && c1 < zhi) == inside : 1;
-            for (int i2 = 0; i2 < lim[2]; i2++) {
-                const int64_t c2 = base[2] + dir[2] * i2;
-                if (c2 < 0 || c2 >= S[P[2]]) continue;
-                const int64_t sv = rb + (c2 - b->lo[P[2]]) * st[P[2]];
-                w->ct[ob + i2] = b->ct[sv];
-                if (!rz || (za == 2 && (c2 >= zlo && c2 < zhi) != inside)) { w->kind[ob + i2] = T_OUT; continue; }
-                w->kind[ob + i2] = b->kind[sv];
-                if (b->soft) w->soft[ob + i2] = b->soft[sv];
-                if (ext) w->ink[ob + i2] = b->ink[sv], w->dep[ob + i2] = b->dep[sv];
+            /* the row: output i2 reads source c2 = base + dir i2, inside the sample for i2 in [a0, a1); along the zone axis the voxels of
+               [k0, k1) are in the zone (c2 in [zlo, zhi)). Plain strided copies over those ranges */
+            const int64_t B2 = base[2], S2 = S[P[2]], ss = dir[2] * st[P[2]], sv0 = rb + (B2 - b->lo[P[2]]) * st[P[2]];
+            const int64_t a0 = dir[2] > 0 ? (B2 < 0 ? -B2 : 0) : (B2 - S2 + 1 > 0 ? B2 - S2 + 1 : 0);
+            int64_t a1 = dir[2] > 0 ? S2 - B2 : B2 + 1;
+            if (a1 > lim[2]) a1 = lim[2];
+            if (a0 >= a1) continue;
+            int64_t k0 = a0, k1 = a1;   /* the in-zone part of [a0, a1) along a zone axis 2 */
+            if (za == 2) {
+                const int64_t e0 = dir[2] > 0 ? zlo - B2 : B2 - zhi + 1, e1 = dir[2] > 0 ? zhi - B2 : B2 - zlo + 1;
+                k0 = e0 > a0 ? e0 : a0, k0 = k0 < a1 ? k0 : a1;
+                k1 = e1 > k0 ? e1 : k0, k1 = k1 < a1 ? k1 : a1;
+            }
+            uint8_t *oc = w->ct + ob, *ok = w->kind + ob;
+            const uint8_t *bc = b->ct + sv0, *bk = b->kind + sv0;
+            for (int64_t i2 = a0; i2 < a1; i2++) oc[i2] = bc[i2 * ss];
+            /* the kinds' ranges: [a0, k0) and [k1, a1) are out of the zone along axis 2, [k0, k1) in it (all of [a0, a1) unless za == 2) */
+            const int in2 = za != 2 || inside;   /* do voxels of [k0, k1) take the source kind (with rz) */
+            for (int r = 0; r < 3; r++) {
+                const int64_t f = r == 0 ? a0 : r == 1 ? k0 : k1, t = r == 0 ? k0 : r == 1 ? k1 : a1;
+                const int take = rz && (r == 1 ? in2 : za == 2 && !inside);
+                if (!take) { for (int64_t i2 = f; i2 < t; i2++) ok[i2] = T_OUT; continue; }
+                for (int64_t i2 = f; i2 < t; i2++) ok[i2] = bk[i2 * ss];
+                if (b->soft) { uint8_t *os = w->soft + ob; const uint8_t *bs = b->soft + sv0; for (int64_t i2 = f; i2 < t; i2++) os[i2] = bs[i2 * ss]; }
+                if (ext) {
+                    uint8_t *oi = w->ink + ob, *od = w->dep + ob;
+                    const uint8_t *bi = b->ink + sv0, *bd = b->dep + sv0;
+                    for (int64_t i2 = f; i2 < t; i2++) oi[i2] = bi[i2 * ss], od[i2] = bd[i2 * ss];
+                }
             }
         }
     }
@@ -999,15 +1020,30 @@ static void blur_line(void *c_, int64_t i)   /* one pass of the normalised Gauss
             const float m = c->m[q] / 65535.f;
             den[l * X + x] = m, num[l * X + x] = c->v[q] / 256.f * m;
         }
-    for (int64_t l = 0; l < L; l++)
-        for (int64_t x = 0; x < X; x++) {
+    float *an = malloc(X * 8), *ad = an + X;   /* the sums of an output row: taps outer, the row inner (no bounds test per tap) */
+    for (int64_t l = 0; l < L; l++) {
+        const int k0 = l < c->K ? (int)-l : -c->K, k1 = L - 1 - l < c->K ? (int)(L - 1 - l) : c->K;
+        if (X == 1) {
             float sn = 0, sd = 0;
-            for (int k = -c->K; k <= c->K; k++)
-                if (l + k >= 0 && l + k < L) sn += c->wk[abs(k)] * num[(l + k) * X + x], sd += c->wk[abs(k)] * den[(l + k) * X + x];
+            for (int k = k0; k <= k1; k++) sn += c->wk[abs(k)] * num[l + k], sd += c->wk[abs(k)] * den[l + k];
+            an[0] = sn, ad[0] = sd;
+        } else {
+            {
+                const float w = c->wk[abs(k0)], *pn = num + (l + k0) * X, *pd = den + (l + k0) * X;
+                for (int64_t x = 0; x < X; x++) an[x] = w * pn[x], ad[x] = w * pd[x];
+            }
+            for (int k = k0 + 1; k <= k1; k++) {
+                const float w = c->wk[abs(k)], *pn = num + (l + k) * X, *pd = den + (l + k) * X;
+                for (int64_t x = 0; x < X; x++) an[x] += w * pn[x], ad[x] += w * pd[x];
+            }
+        }
+        for (int64_t x = 0; x < X; x++) {
             const int64_t q = b + l * st + x;
+            const float sn = an[x], sd = ad[x];
             c->v[q] = (uint16_t)lrintf(sd > 0 ? sn / sd * 256 : 0), c->m[q] = (uint16_t)lrintf(sd / W * 65535);
         }
-    free(num), free(den);
+    }
+    free(an), free(num), free(den);
 }
 typedef struct { const sample *s; const augp *p; uint8_t *ct; const uint16_t *v; const int *n; int za; } aug_ctx;
 static void aug_plane(void *c_, int64_t z)
@@ -1221,6 +1257,48 @@ usage:
     fprintf(stderr, "usage: ultra windows --cfg FILE [--count N] [--side S]\n");
     return 2;
 }
+/* ---- ultra winbench: the training loader's throughput (windows with targets and augmentation, as train gets them) ---- */
+static int cmd_winbench(int argc, char **argv)
+{
+    const char *cf = nullptr;
+    int nw = 32, th = 8, side = WIN;
+    for (int i = 1; i < argc; i += 2) {
+        if (i + 1 >= argc) goto usage;
+        if (!strcmp(argv[i], "--cfg")) cf = argv[i + 1];
+        else if (!strcmp(argv[i], "--count")) nw = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--threads")) th = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--side")) side = atoi(argv[i + 1]);
+        else goto usage;
+    }
+    if (!cf || nw < 1 || th < 1) goto usage;
+    cfg *c = cfg_load(cf);
+    data *d = c ? data_open(c, (int[3]){side, side, side}) : nullptr;
+    if (!d) return 1;
+    struct rusage u0, u1;
+    getrusage(RUSAGE_SELF, &u0);
+    const double t0 = now();
+    loader *l = loader_open(d, 0, th, th + 1);
+    double t1 = 0;
+    for (int i = 0; i < nw; i++) {
+        win w = {};
+        loader_next(l, &w);
+        if (!i) t1 = now();
+        win_free(&w);
+    }
+    const double t2 = now();
+    getrusage(RUSAGE_SELF, &u1);
+    const double cpu = (double)(u1.ru_utime.tv_sec - u0.ru_utime.tv_sec) + 1e-6 * (double)(u1.ru_utime.tv_usec - u0.ru_utime.tv_usec);
+    printf("winbench: %d windows of %d^3 on %d threads: first after %.2f s, then %.3f s per window (%.2f windows / s); %.2f CPU s per window (user, the loader's threads)\n", nw, side, th,
+           t1 - t0, (t2 - t1) / (nw > 1 ? nw - 1 : 1), (nw > 1 ? nw - 1 : 1) / (t2 - t1), cpu / nw);
+    loader_close(l);
+    data_close(d);
+    cfg_free(c);
+    return 0;
+usage:
+    fprintf(stderr, "usage: ultra winbench --cfg FILE [--count N] [--threads T] [--side S]\n");
+    return 2;
+}
+ULTRA_CMD(winbench, cmd_winbench, "winbench --cfg FILE [--count N] [--threads T] [--side S]: the training loader's windows per second (targets and augmentation included)");
 ULTRA_CMD(windows, cmd_windows, "windows --cfg FILE [--count N] [--side S]: class weights and the make-up of training windows per sample");
 
 /* ---- ultra pairstat: where a volume pair's teacher puts its ink, by the kinds the CT gives (docs/DATA.md 9) ---- */
@@ -2404,3 +2482,119 @@ static int test_symmetry(void)
     return 0;
 }
 ULTRA_TEST(symmetry);
+static void gather_ref(const sample *s, const box *b, const int n[3], const int lim[3], int perm, int flip, int64_t zlo, int64_t zhi, int inside, int ext, win *w)
+{
+    const size_t V = (size_t)n[0] * n[1] * n[2];
+    w->ct = calloc(V, 1), w->kind = calloc(V, 1), w->soft = b->soft ? calloc(V, 1) : nullptr;
+    ext = ext && b->ink && b->dep;   /* a volume pair has neither */
+    if (ext) w->ink = malloc(V), memset(w->ink, LABEL_UNK, V), w->dep = calloc(V, 1);
+    memcpy(w->n, n, sizeof w->n);
+    const int *P = perms[perm];
+    const int64_t *S = s->S, st[3] = {b->m[1] * b->m[2], b->m[2], 1};
+    int64_t base[3];
+    int dir[3], za = 0;
+    for (int a = 0; a < 3; a++) dir[a] = flip >> a & 1 ? -1 : 1, base[a] = b->lo[P[a]] + (dir[a] < 0 ? lim[a] - 1 : 0), za = P[a] == s->ax ? a : za;
+    for (int i0 = 0; i0 < lim[0]; i0++) {
+        const int64_t c0 = base[0] + dir[0] * i0;
+        if (c0 < 0 || c0 >= S[P[0]]) continue;
+        for (int i1 = 0; i1 < lim[1]; i1++) {
+            const int64_t c1 = base[1] + dir[1] * i1;
+            if (c1 < 0 || c1 >= S[P[1]]) continue;
+            const int64_t rb = (c0 - b->lo[P[0]]) * st[P[0]] + (c1 - b->lo[P[1]]) * st[P[1]];
+            const size_t ob = ((size_t)i0 * n[1] + i1) * n[2];
+            const int rz = za == 0 ? (c0 >= zlo && c0 < zhi) == inside : za == 1 ? (c1 >= zlo && c1 < zhi) == inside : 1;
+            for (int i2 = 0; i2 < lim[2]; i2++) {
+                const int64_t c2 = base[2] + dir[2] * i2;
+                if (c2 < 0 || c2 >= S[P[2]]) continue;
+                const int64_t sv = rb + (c2 - b->lo[P[2]]) * st[P[2]];
+                w->ct[ob + i2] = b->ct[sv];
+                if (!rz || (za == 2 && (c2 >= zlo && c2 < zhi) != inside)) { w->kind[ob + i2] = T_OUT; continue; }
+                w->kind[ob + i2] = b->kind[sv];
+                if (b->soft) w->soft[ob + i2] = b->soft[sv];
+                if (ext) w->ink[ob + i2] = b->ink[sv], w->dep[ob + i2] = b->dep[sv];
+            }
+        }
+    }
+}
+/* gather's row copies against the per-voxel form: every symmetry, the zone axis on each output axis (sample ax 0..2), in and out of the
+   zone, a box partly outside the sample, soft and ext arrays */
+static int test_gathers(void)
+{
+    enum { S0 = 9, S1 = 7, S2 = 8 };
+    sample s = {.S = {S0, S1, S2}};
+    const int64_t V = (int64_t)S0 * S1 * S2;
+    box b = {.lo = {-2, 1, -1}, .m = {S0 + 3, S1 - 1, S2 + 2}};
+    const int64_t BV = b.m[0] * b.m[1] * b.m[2];
+    b.ct = malloc(BV), b.kind = malloc(BV), b.ink = malloc(BV), b.dep = malloc(BV), b.soft = malloc(BV);
+    for (int64_t v = 0; v < BV; v++) b.ct[v] = (uint8_t)(v * 7 + 1), b.kind[v] = (uint8_t)(1 + v % 5), b.ink[v] = (uint8_t)(v * 3), b.dep[v] = (uint8_t)(v + 9), b.soft[v] = (uint8_t)(v * 11);
+    (void)V;
+    int bad = 0, cases = 0;
+    const int n[3] = {9, 9, 9};
+    for (int ax = 0; ax < 3; ax++)
+        for (int perm = 0; perm < 6; perm++)
+            for (int flip = 0; flip < 8; flip++)
+                for (int inside = 0; inside < 2; inside++) {
+                    s.ax = ax;
+                    int lim[3];
+                    for (int a = 0; a < 3; a++) lim[a] = (int)b.m[perms[perm][a]];
+                    for (int a = 0; a < 3; a++) if (lim[a] > n[a]) lim[a] = n[a];
+                    win w1 = {}, w2 = {};
+                    gather(&s, &b, n, lim, perm, flip, 2, 6, inside, 1, &w1);
+                    gather_ref(&s, &b, n, lim, perm, flip, 2, 6, inside, 1, &w2);
+                    const size_t N = (size_t)n[0] * n[1] * n[2];
+                    bad += memcmp(w1.ct, w2.ct, N) || memcmp(w1.kind, w2.kind, N) || memcmp(w1.soft, w2.soft, N) || memcmp(w1.ink, w2.ink, N) || memcmp(w1.dep, w2.dep, N);
+                    cases++;
+                    win_free(&w1), win_free(&w2);
+                }
+    box_free(&b);
+    printf("  gather: %d of %d cases differ from the per-voxel form\n", bad, cases);
+    return bad;
+}
+ULTRA_TEST(gathers);
+static void blur_line_ref(void *c_, int64_t i)   /* one pass of the normalised Gaussian along ax: value (x256) and mask mass (x65535) */
+{
+    const blur_ctx *c = c_;
+    const int64_t n1 = c->n[1], n2 = c->n[2], L = c->n[c->ax], st = c->ax == 2 ? 1 : c->ax == 1 ? n2 : n1 * n2, X = c->ax == 2 ? 1 : n2,
+                  b = c->ax == 2 ? i * n2 : c->ax == 1 ? i * n1 * n2 : i * n2;
+    float *num = malloc(L * X * 4), *den = malloc(L * X * 4), W = c->wk[0];
+    for (int k = 1; k <= c->K; k++) W += 2 * c->wk[k];
+    for (int64_t l = 0; l < L; l++)
+        for (int64_t x = 0; x < X; x++) {
+            const int64_t q = b + l * st + x;
+            const float m = c->m[q] / 65535.f;
+            den[l * X + x] = m, num[l * X + x] = c->v[q] / 256.f * m;
+        }
+    for (int64_t l = 0; l < L; l++)
+        for (int64_t x = 0; x < X; x++) {
+            float sn = 0, sd = 0;
+            for (int k = -c->K; k <= c->K; k++)
+                if (l + k >= 0 && l + k < L) sn += c->wk[abs(k)] * num[(l + k) * X + x], sd += c->wk[abs(k)] * den[(l + k) * X + x];
+            const int64_t q = b + l * st + x;
+            c->v[q] = (uint16_t)lrintf(sd > 0 ? sn / sd * 256 : 0), c->m[q] = (uint16_t)lrintf(sd / W * 65535);
+        }
+    free(num), free(den);
+}
+/* blur_line against the per-voxel form on every axis, odd sides, masked voxels, radii 1 .. 6: values within one unit of 1/256 */
+static int test_blurline(void)
+{
+    const int n[3] = {13, 9, 11};
+    const size_t V = (size_t)n[0] * n[1] * n[2];
+    uint16_t *v1 = malloc(V * 2), *m1 = malloc(V * 2), *v2 = malloc(V * 2), *m2 = malloc(V * 2);
+    uint64_t r = 7;
+    int bad = 0;
+    for (int K = 1; K <= 6; K++) {
+        float wk[64];
+        for (int k = 0; k <= K; k++) wk[k] = (float)exp(-k * k / (2.0 * K * K / 4));
+        for (size_t q = 0; q < V; q++) { const int c = (int)(rng(&r) % 256); v1[q] = v2[q] = (uint16_t)(c << 8), m1[q] = m2[q] = c < 30 ? 0 : 65535; }
+        for (int a = 2; a >= 0; a--) {
+            blur_ctx b1 = {v1, m1, n, a, K, wk}, b2 = {v2, m2, n, a, K, wk};
+            const int64_t lines = a == 2 ? (int64_t)n[0] * n[1] : a == 1 ? n[0] : n[1];
+            for (int64_t i = 0; i < lines; i++) blur_line(&b1, i), blur_line_ref(&b2, i);
+        }
+        for (size_t q = 0; q < V; q++) bad += abs(v1[q] - v2[q]) > 1 || abs(m1[q] - m2[q]) > 1;
+    }
+    printf("  blur_line: %d voxels differ by more than one unit\n", bad);
+    free(v1), free(m1), free(v2), free(m2);
+    return bad;
+}
+ULTRA_TEST(blurline);
