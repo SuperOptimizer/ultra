@@ -717,6 +717,7 @@ int ssl_train_monitor(ssl_train *t, int step)
     mon_put(mo, "mon", "mon.tent_g", m.tent_g), mon_put(mo, "mon", "mon.tent_d", m.tent_d), mon_put(mo, "mon", "mon.un_g", m.un_g), mon_put(mo, "mon", "mon.un_d", m.un_d);
     mon_put(mo, "mon", "mon.held_g", (double)m.held_g), mon_put(mo, "mon", "mon.held_d", (double)m.held_d), mon_put(mo, "mon", "mon.probe_g", m.probe_g), mon_put(mo, "mon", "mon.probe_d", m.probe_d);
     mon_put(mo, "mon", "mon.norel", (double)m.norel);
+    mon_put(mo, "mon", "mon.koleo_clip", (double)m.koleo_clip), mon_put(mo, "mon", "mon.koleo_n", (double)m.koleo_n), mon_put(mo, "mon", "mon.tok_empty", (double)m.tok_empty);
     mon_put(mo, "mon", "grad.raw.global", m.rms[SSL_GLOBAL]), mon_put(mo, "mon", "grad.raw.dense", m.rms[SSL_DENSE]), mon_put(mo, "mon", "grad.raw.mgm", m.rms[SSL_MGM]);
     mon_put(mo, "mon", "grad.scale.global", m.scale[SSL_GLOBAL]), mon_put(mo, "mon", "grad.scale.dense", m.scale[SSL_DENSE]), mon_put(mo, "mon", "grad.scale.mgm", m.scale[SSL_MGM]);
     mon_put(mo, "mon", "mon.loss.dino", t->mn ? t->md / t->mn : NAN), mon_put(mo, "mon", "mon.loss.koleo", m.loss[1]);

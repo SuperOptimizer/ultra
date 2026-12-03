@@ -53,6 +53,10 @@ const hrule health_rules[] = {
                    "docs/SSL.md 'Heads' step: derived from the backbone') got no r from the trainer, so heads and teacher did not move. warn "
                    "on any norel > 0; fail when norel equals the read's whole interval for SSL_UN_READS reads in a row (the heads never train; "
                    "the guard's own persistence count, so one stalled read is not taken for a frozen head)"},
+    {"tokens", "w_sd: the global tokens are well formed. warn on any mon.tok_empty > 0 (a token pooled over no cell: the loader should "
+               "never cut such a crop); warn when mon.koleo_clip > 0 (KoLeo rows with a neighbour closer than SSL_KOLEO_FLOOR: tokens "
+               "merging) for SSL_UN_READS reads in a row. The baseline is 0 clipped rows in sslrun's healthy and collapsed runs (0 of 4,792), "
+               "so any clipping is outside everything observed; koleo_clip / koleo_n (or the rows derived from count.koleo_tok) is reported"},
     {"balancer", "each ON loss's raw gradient RMS is non-zero, and with the balancer's scale logged its gradient after the balancer "
                  "(raw x scale; 1 by design) is within [0.5, 2] after 200 steps: otherwise the loss is on but contributes (almost) nothing, "
                  "or dominates"},
@@ -593,6 +597,42 @@ static void r_hstep(const mrun *r, hcheck *c)
     if (any) ev(c, "%d reads with norel > 0, %.0f steps in all", any, tot);
 }
 
+static void r_tokens(const mrun *r, hcheck *c)
+{
+    if (!r->w_sd) { c->v = H_NA; snprintf(c->msg, sizeof c->msg, "w_sd = 0: no global tokens"); return; }
+    const mseries *te = on(r, "mon.tok_empty"), *kc = on(r, "mon.koleo_clip"), *kn = on(r, "mon.koleo_n"), *kt = on(r, "count.koleo_tok");
+    if (!te && !kc) { c->v = H_NA; snprintf(c->msg, sizeof c->msg, "no token counters (mon.tok_empty, mon.koleo_clip): an ssl_head without them"); return; }
+    c->v = H_OK;
+    snprintf(c->msg, sizeof c->msg, "no empty tokens, no steady near-duplicate KoLeo neighbours");
+    long tot = 0;
+    for (int i = 0; te && i < te->n; i++)
+        if (te->st[i] == MS_VAL && te->v[i] > 0) {
+            if (!tot) set(c, H_WARN, te->step[i], "the two-view loader's crop placement: a global crop over skipped (zero) cells only", "%.0f empty global tokens in the read at step %d", te->v[i], te->step[i]);
+            tot += (long)te->v[i];
+        }
+    if (tot) ev(c, "empty tokens %ld in all; ", tot);
+    int run = 0, prev = -1;
+    double last = NAN;
+    for (int i = 0; kc && i < kc->n; i++) {
+        if (kc->st[i] != MS_VAL) { prev = kc->step[i]; continue; }
+        const int iv = kc->step[i] - (prev >= 0 ? prev : 0);
+        prev = kc->step[i];
+        double rows = NAN;
+        for (int j = 0; kn && j < kn->n; j++) if (kn->step[j] == kc->step[i] && kn->st[j] == MS_VAL) rows = kn->v[j];
+        if (!fp_isfinite(rows) && kt) {   /* the read's rows from the step records: their per-step mean x the steps of the read */
+            double sum = 0;
+            int m = 0;
+            for (int j = 0; j < kt->n; j++) if (kt->st[j] == MS_VAL && kt->step[j] > kc->step[i] - iv && kt->step[j] <= kc->step[i]) sum += kt->v[j], m++;
+            if (m) rows = sum / m * iv;
+        }
+        last = rows > 0 ? kc->v[i] / rows : NAN;
+        run = kc->v[i] > 0 ? run + 1 : 0;   /* measured baseline: 0 clipped rows (sslrun, healthy and collapsed) */
+        if (run >= SSL_UN_READS) set(c, H_WARN, kc->step[i], "KoLeo weight and emb_std: global embeddings are merging",
+                                     "KoLeo rows with a near-duplicate neighbour in %d reads in a row (%.0f in the last, %.2f%% of its rows; baseline 0)", run, kc->v[i], 100 * last);
+    }
+    if (fp_isfinite(last)) ev(c, "near-duplicate KoLeo share %.3f%% at the last read (%s rows)", 100 * last, kn ? "logged" : "derived");
+}
+
 static void r_balancer(const mrun *r, hcheck *c)
 {
     c->v = H_NA;
@@ -807,7 +847,7 @@ static void r_shortcuts(const mrun *r, hcheck *c)
 }
 
 typedef void (*rulefn)(const mrun *, hcheck *);
-static const rulefn fns[] = {r_state, r_nonfinite, r_gaps, r_dead, r_consistency, r_trend, r_collapse, r_usage, r_teach, r_hold, r_hstep, r_balancer, r_loader, r_throughput, r_memory, r_fp4, r_eval, r_shortcuts};
+static const rulefn fns[] = {r_state, r_nonfinite, r_gaps, r_dead, r_consistency, r_trend, r_collapse, r_usage, r_teach, r_hold, r_hstep, r_tokens, r_balancer, r_loader, r_throughput, r_memory, r_fp4, r_eval, r_shortcuts};
 static_assert(sizeof fns / sizeof *fns == sizeof health_rules / sizeof *health_rules, "one function per rule");
 
 int health_eval(const mrun *r, hcheck *out)
@@ -1028,6 +1068,8 @@ typedef struct {
     int mgm0;              /* mon.loss.mgm always 0 (the mgm1 case) */
     int dino3;             /* mon.loss.dino 3x loss.dino */
     int diverge, flat, chance;   /* loss.mgm rises / never falls / stays at log 16 */
+    int tokens;            /* 1 empty tokens at read 4; 2 a steady 3 % near-duplicate KoLeo share from read 3, rows derived (no koleo_n);
+                              3 the same with koleo_n logged (6 of 150 rows: 4 %) */
     int norel;             /* heads without r: 1 seven steps of read 5, 2 every step from read 3 */
     int upto;              /* the stream stops at this step (a live run), the cfg still saying steps; 0: steps */
     int hold;              /* the guard holds the global head: 1 recovering (sslhold: 0.9994 falling 0.0055 a read, reads 2-9 of a 3,000-step
@@ -1133,6 +1175,10 @@ static void synth_run(const char *dir, const synth *x)
             mon_put(m, "mon", "mon.held_g", held ? 100 : 0), mon_put(m, "mon", "mon.held_d", 0);
             mon_put(m, "mon", "mon.probe_g", opens), mon_put(m, "mon", "mon.probe_d", 0);
             /* norel: 1 a few steps of one read without r; 2 no r at all from read 3 on */
+            /* tokens: 1 a few empty tokens in read 4; 2 3 % near-duplicate KoLeo rows from read 3 (2 tokens a step: 200 rows a read) */
+            mon_put(m, "mon", "mon.tok_empty", x->tokens == 1 && rd == 4 ? 3 : 0);
+            mon_put(m, "mon", "mon.koleo_clip", x->tokens >= 2 ? (rd >= 3 ? 6 : 0) : rd == 2 ? 1 : 0);   /* one clipped row in one read: below the persistence count, ok */
+            if (x->tokens != 2) mon_put(m, "mon", "mon.koleo_n", x->tokens == 3 ? 150 : 200);   /* 2: not logged (an older ssl_head): rows derived */
             mon_put(m, "mon", "mon.r_backbone", 1e-3 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "mon.norel", x->norel == 1 && rd == 5 ? 7 : x->norel == 2 && rd >= 3 ? 100 : 0);
             if (held || probe) mon_put(m, "mon", "mon.tent_g", (x->hold == 1 || x->hold == 4 ? 0.9994 - 0.0055 * (rd - 2) : 1.0) * log(kg));
@@ -1280,7 +1326,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1291,9 +1337,9 @@ static int test_health(void)
     cs[0].x.end = 1, cs[1].x.end = 2, cs[2].x.end = 3, cs[3].x.nan_at = 500, cs[4].x.gap = 1, cs[5].x.mgm0 = 1, cs[6].x.mgm0 = 1, cs[7].x.dino3 = 1;
     cs[8].x.diverge = 1, cs[9].x.flat = 1, cs[10].x.chance = 1, cs[11].x.emb = 1, cs[12].x.emb = 2, cs[13].x.ent = 1, cs[14].x.ent = 2, cs[15].x.ent = 3, cs[16].x.teach = 1, cs[17].x.teach = 2, cs[18].x.teach = 3, cs[19].x.teach = 4, cs[20].x.teach = 5, cs[21].x.hold = 1, cs[21].x.steps = 3000, cs[21].x.upto = 900, cs[21].x.end = 4, cs[22].x.hold = 2, cs[23].x.hold = 1, cs[23].x.steps = 3000, cs[24].x.hold = 3, cs[25].x.hold = 4, cs[25].x.steps = 3000, cs[25].x.upto = 800, cs[25].x.end = 4;
     cs[26].x.hold = 4, cs[26].x.steps = 3000, cs[26].x.upto = 900, cs[26].x.end = 4, cs[27].x.hold = 4, cs[27].x.steps = 3000;
-    cs[28].x.norel = 1, cs[29].x.norel = 2, cs[30].x.agree = 1, cs[31].x.trip = 1;
-    cs[32].x.raw0 = 1, cs[33].x.wait = 0.4, cs[34].x.wait = 0.7, cs[35].x.bad = 1, cs[36].x.slow = 2, cs[37].x.slow = 4, cs[38].x.mem = 0.4, cs[39].x.mem = 0.1;
-    cs[40].x.fp4 = 1, cs[41].x.fp4 = 2, cs[42].x.fp4 = 3, cs[43].x.fp4 = 4, cs[44].x.fp4 = 5, cs[45].x.eval = 1, cs[46].x.eval = 2, cs[47].x.sid_z = 4, cs[48].x.sid_z = 6, cs[49].x.erank = 1;
+    cs[28].x.norel = 1, cs[29].x.norel = 2, cs[30].x.tokens = 1, cs[31].x.tokens = 2, cs[32].x.tokens = 3, cs[33].x.agree = 1, cs[34].x.trip = 1;
+    cs[35].x.raw0 = 1, cs[36].x.wait = 0.4, cs[37].x.wait = 0.7, cs[38].x.bad = 1, cs[39].x.slow = 2, cs[40].x.slow = 4, cs[41].x.mem = 0.4, cs[42].x.mem = 0.1;
+    cs[43].x.fp4 = 1, cs[44].x.fp4 = 2, cs[45].x.fp4 = 3, cs[46].x.fp4 = 4, cs[47].x.fp4 = 5, cs[48].x.eval = 1, cs[49].x.eval = 2, cs[50].x.sid_z = 4, cs[51].x.sid_z = 6, cs[52].x.erank = 1;
     int fired = 0;
     for (int i = 0; i < NC; i++) {
         synth_eval(root, cs[i].name, &cs[i].x, c);
