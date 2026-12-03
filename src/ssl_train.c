@@ -28,6 +28,7 @@ void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t 
 #include "ultra.h"
 #include "gpu.h"
 #include "fp.h"
+#include "mon.h"
 #include <cuda_runtime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -602,6 +603,16 @@ void ssl_train_log(ssl_train *t, int step, const ssl_stats *s, int ns, double se
             s->sp_s[2] ? s->sp_s[0] / s->sp_s[2] : NAN, s->sp_s[2] ? s->sp_s[1] / s->sp_s[2] : NAN, s->sp_t[2] ? s->sp_t[0] / s->sp_t[2] : NAN, s->sp_t[2] ? s->sp_t[1] / s->sp_t[2] : NAN);
     fflush(t->log);
     fflush(t->man);
+    /* the stream's step record (train.c writes it): the same means as ssl.tsv; keys of losses that are off are n/a in the schema, and
+       mon_put drops them */
+    mon *mo = t->ms;
+    mon_put(mo, "step", "loss.dino", s->dino / d), mon_put(mo, "step", "loss.ibot", s->ibot / d), mon_put(mo, "step", "loss.mgm", s->mgm / d);
+    mon_put(mo, "step", "ssl.places", s->places / d), mon_put(mo, "step", "ssl.arenas", s->arenas / d), mon_put(mo, "step", "loader.bad_draws", s->bad);
+    mon_put(mo, "step", "loader.ssl_wait_share", sec > 0 ? s->wait / sec : NAN);
+    mon_put(mo, "step", "count.mgm_vox", s->mgm_vox / d), mon_put(mo, "step", "count.ibot_rows", s->ibot_rows / d);
+    mon_put(mo, "step", "count.dino_pairs", s->dino_pairs / d), mon_put(mo, "step", "count.koleo_tok", s->koleo_tok / d), mon_put(mo, "step", "skip.heads", s->head_skips);
+    mon_put(mo, "step", "d3.spread_s", s->sp_s[2] ? s->sp_s[0] / s->sp_s[2] : NAN), mon_put(mo, "step", "d3.rms_s", s->sp_s[2] ? s->sp_s[1] / s->sp_s[2] : NAN);
+    mon_put(mo, "step", "d3.spread_t", s->sp_t[2] ? s->sp_t[0] / s->sp_t[2] : NAN), mon_put(mo, "step", "d3.rms_t", s->sp_t[2] ? s->sp_t[1] / s->sp_t[2] : NAN);
 }
 
 int ssl_train_monitor(ssl_train *t, int step)
@@ -619,6 +630,23 @@ int ssl_train_monitor(ssl_train *t, int step)
     t->sg = sg, t->sd = sd, t->nmon++;
     fprintf(t->mon, "%d\t%.4f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.4f\t%.4f\t%.3e\t%.3e\t%.3e\t%.5f\t%.5f\t%.5f\t%d\t%d\t%d\t%d\t%d\t%.3e\n", step, m.emb_std, m.ent_g, m.ent_g_t, m.ent_g_max,
             m.ent_d, m.ent_d_t, m.ent_d_max, m.agree, m.koleo_nn, m.rms[SSL_GLOBAL], m.rms[SSL_DENSE], m.rms[SSL_MGM], t->mn ? t->md / t->mn : 0, t->mni ? t->mi / t->mni : 0, t->mnm ? t->mm / t->mnm : 0, t->mn, t->mni, t->mnm, trip, raw, t->rn ? t->rsum / t->rn : 0);
+    /* the stream's monitor record: every ssl_mon field the catalog names; keys of losses that are off are n/a and dropped */
+    mon *mo = t->ms;
+    mon_put(mo, "mon", "mon.emb_std", m.emb_std), mon_put(mo, "mon", "mon.agree", m.agree), mon_put(mo, "mon", "mon.koleo_nn", m.koleo_nn);
+    mon_put(mo, "mon", "mon.ent_g", m.ent_g), mon_put(mo, "mon", "mon.ent_g_t", m.ent_g_t), mon_put(mo, "mon", "mon.ent_g_max", m.ent_g_max);
+    mon_put(mo, "mon", "mon.ent_d", m.ent_d), mon_put(mo, "mon", "mon.ent_d_t", m.ent_d_t), mon_put(mo, "mon", "mon.ent_d_max", m.ent_d_max);
+    mon_put(mo, "mon", "mon.ent_g_v", m.ent_g_v), mon_put(mo, "mon", "mon.ent_d_v", m.ent_d_v), mon_put(mo, "mon", "mon.ent_g_tv", m.ent_g_tv), mon_put(mo, "mon", "mon.ent_d_tv", m.ent_d_tv);
+    mon_put(mo, "mon", "mon.n_g", (double)m.n_g), mon_put(mo, "mon", "mon.n_d", (double)m.n_d), mon_put(mo, "mon", "mon.k_g", m.k_g), mon_put(mo, "mon", "mon.k_d", m.k_d);
+    mon_put(mo, "mon", "mon.tent_g", m.tent_g), mon_put(mo, "mon", "mon.tent_d", m.tent_d), mon_put(mo, "mon", "mon.un_g", m.un_g), mon_put(mo, "mon", "mon.un_d", m.un_d);
+    mon_put(mo, "mon", "mon.held_g", (double)m.held_g), mon_put(mo, "mon", "mon.held_d", (double)m.held_d), mon_put(mo, "mon", "mon.probe_g", m.probe_g), mon_put(mo, "mon", "mon.probe_d", m.probe_d);
+    mon_put(mo, "mon", "mon.norel", (double)m.norel);
+    mon_put(mo, "mon", "grad.raw.global", m.rms[SSL_GLOBAL]), mon_put(mo, "mon", "grad.raw.dense", m.rms[SSL_DENSE]), mon_put(mo, "mon", "grad.raw.mgm", m.rms[SSL_MGM]);
+    mon_put(mo, "mon", "grad.scale.global", m.scale[SSL_GLOBAL]), mon_put(mo, "mon", "grad.scale.dense", m.scale[SSL_DENSE]), mon_put(mo, "mon", "grad.scale.mgm", m.scale[SSL_MGM]);
+    mon_put(mo, "mon", "mon.loss.dino", t->mn ? t->md / t->mn : NAN), mon_put(mo, "mon", "mon.loss.koleo", m.loss[1]);
+    mon_put(mo, "mon", "mon.loss.ibot", t->mni ? t->mi / t->mni : NAN), mon_put(mo, "mon", "mon.loss.mgm", t->mnm ? t->mm / t->mnm : NAN);
+    mon_put(mo, "mon", "mon.r_backbone", t->rn ? t->rsum / t->rn : NAN);
+    mon_put(mo, "mon", "mon.trip", trip), mon_put(mo, "mon", "mon.trip_raw", raw);
+    mon_row(mo, "mon", step);
     t->rsum = 0, t->rn = 0;
     t->md = t->mi = t->mm = 0, t->mn = t->mni = t->mnm = 0;
     fflush(t->mon);
@@ -671,26 +699,39 @@ static void synth(ssld_sample *s, int p, uint64_t *z)
         }
     }
 }
-static int sstep(int dev, size_t maxvox, int mgm, ssl_stats *st, int *moved)
+/* the test setup shared by sstep, sslmon and ssl-d's tests: a small ssl_train on a fresh net (seed 5, places 2, taps 5 and 3, small
+   heads), the teacher equal to the student; sd / mgm the switches, w_koleo the KoLeo weight, mo a metrics stream or nullptr. The caller
+   closes it with ssl_train_close and net_close(*m). No files are open (log, man, mon): a test that calls ssl_train_log / monitor opens them */
+static ssl_train *stest_open(int dev, size_t maxvox, int sd, int mgm, float w_koleo, struct mon *mo, net **m)
 {
     cfg *c = cfg_parse("seed 5\n");
-    c->w_sd = 1, c->w_mgm = mgm, c->places = 2;
-    net *m = net_open_k(dev, 5, mgm ? REF_ROW_SURF : REF_K);
+    c->w_sd = sd, c->w_mgm = mgm, c->places = 2;
+    *m = net_open_k(dev, 5, mgm ? REF_ROW_SURF : REF_K);
     ssl_train *t = calloc(1, sizeof *t);
     t->c = *c;
-    t->g = net_gnet(m);
+    t->c.text = nullptr;   /* the copy keeps the scalars; the parsed text goes with c */
+    cfg_free(c);
+    t->g = net_gnet(*m);
     t->K = t->g->r->K;
     t->taps = 1 << 5 | 1 << 3;
     gnet_taps(t->g, t->taps);
     ssl_cfg sc = ssl_defaults();
     sc.max_slot = 4, sc.max_tok = 8, sc.hid = 256, sc.kg = 256, sc.kd = 512, sc.dq = 0;
-    sc.w_koleo = 0;   /* KoLeo's neighbours are the tokens of one call (ssl_head.h): they depend on the packing by design */
+    sc.w_koleo = w_koleo;
     t->s = ssl_open(&sc, dev, 5);
     gteacher_update(t->g, 0.f);
     t->maxvox = maxvox;
     bufs(t);
     relbufs(t);
     t->rel = sc.rel;
+    t->ms = mo;
+    return t;
+}
+static int sstep(int dev, size_t maxvox, int mgm, ssl_stats *st, int *moved)
+{
+    net *m;
+    /* w_koleo 0: KoLeo's neighbours are the tokens of one call (ssl_head.h): they depend on the packing by design */
+    ssl_train *t = stest_open(dev, maxvox, 1, mgm, 0.f, nullptr, &m);
     ssld_sample sm[2];
     uint64_t z = 99;
     for (int p = 0; p < 2; p++) synth(&sm[p], p, &z);
@@ -711,7 +752,6 @@ static int sstep(int dev, size_t maxvox, int mgm, ssl_stats *st, int *moved)
     for (int p = 0; p < 2; p++) ssld_free(&sm[p]);
     ssl_train_close(t);
     net_close(m);
-    cfg_free(c);
     return r;
 }
 static int test_ssltrain(void)
@@ -894,3 +934,82 @@ static int cmd_sslmapcheck(int argc, char **argv)
     return 0;
 }
 ULTRA_CMD(sslmapcheck, cmd_sslmapcheck, "sslmapcheck [--draws N] [--corpus_root DIR] [--index FILE]: the two views' tissue at mapped tokens agrees");
+
+/* ---------------- sslmon: every stream metric of the self-distillation part is filled while its loss is on (docs/MONITOR.md) ----------------
+   Four steps on the synthetic draws with w_sd = w_mgm = 1 and a metrics stream attached (stest_open); ssl_train_log and ssl_train_monitor
+   after each. Every key they put that is not n/a must be in every record (no gap) and finite where a value exists; the losses, gradients,
+   entropies and feature spreads must change between records (a constant 0 is how mgm1's monitor MGM read). Counters, flags, maxima and
+   variances may be constant by design and are only checked for presence. */
+#include "mstream.h"
+#include <ftw.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static int rmcb2(const char *p, const struct stat *, int, struct FTW *) { return remove(p); }
+static int test_sslmon(void)
+{
+    GPU_TEST_DEV(dev);
+    char dir[128];
+    snprintf(dir, sizeof dir, "/tmp/ultra_test_sslmon.%d", (int)getpid());
+    mkdir(dir, 0777);
+    cfg *c = cfg_parse("seed 5\nw_sd 1\nw_mgm 1\nw_tgt 0\nplaces 2\nrows 19\n");
+    char *argv[] = {(char *)"ultra", (char *)"test", (char *)"sslmon"};
+    mon *mo = mon_open(dir, c, 0, nullptr, dev, 3, argv);
+    mon_def_train(mo, 1, 1, 0, dev);
+    mon_schema(mo);
+    net *m;
+    ssl_train *t = stest_open(dev, (size_t)1 << 24, 1, 1, ssl_defaults().w_koleo, mo, &m);
+    char p[256];
+    snprintf(p, sizeof p, "%s/ssl.tsv", dir), t->log = fopen(p, "w");
+    snprintf(p, sizeof p, "%s/ssl_manifest.tsv", dir), t->man = fopen(p, "w");
+    snprintf(p, sizeof p, "%s/ssl_mon.tsv", dir), t->mon = fopen(p, "w");
+    uint64_t z = 99;
+    int r = 0;
+    for (int s = 1; s <= 4 && !r; s++) {
+        ssld_sample sm[2];
+        for (int q = 0; q < 2; q++) synth(&sm[q], q + s, &z);
+        ssl_stats st = {};
+        gnet_grad_accum(t->g, GA_BEGIN);
+        r = run(t, sm, 2, (uint64_t)s, 0, &st);
+        gnet_grad_accum(t->g, GA_END);
+        ssl_train_snap(t);
+        gnet_apply(t->g);
+        st.head_skips += ssl_train_after(t);
+        ssl_train_log(t, s, &st, 1, 1.0);
+        mon_row(mo, "step", s);
+        ssl_train_monitor(t, s);
+        for (int q = 0; q < 2; q++) ssld_free(&sm[q]);
+    }
+    mon_end(mo, 4, 0, "test");
+    mon_close(mo);
+    ssl_train_close(t);
+    net_close(m);
+    mrun *R = mrun_load(dir);
+    int bad = r || !R, checked = 0;
+    /* what ssl_train puts: the whole "mon" record, and these parts of the "step" record (the rest is train.c's) */
+    static const char *const step_keys[] = {"loss.", "ssl.", "count.", "d3.", "loader.bad_draws", "loader.ssl_wait_share", "skip.heads"};
+    /* must change from read to read */
+    static const char *const vary[] = {"loss.dino", "loss.ibot", "loss.mgm", "mon.loss.dino", "mon.loss.ibot", "mon.loss.mgm", "grad.raw.", "mon.emb_std",
+                                       "mon.koleo_nn", "mon.tent_", "d3.", "mon.r_backbone"};
+    for (int i = 0; R && i < R->ns; i++) {
+        const mseries *s = &R->s[i];
+        if (s->na || !s->kind || !strcmp(s->key, "loss.tgt")) continue;
+        int mine = !strcmp(s->kind, "mon");
+        for (size_t k = 0; k < sizeof step_keys / sizeof *step_keys; k++) mine |= !strcmp(s->kind, "step") && !strncmp(s->key, step_keys[k], strlen(step_keys[k]));
+        if (!mine) continue;
+        int must = 0;
+        for (size_t k = 0; k < sizeof vary / sizeof *vary; k++) must |= !strncmp(s->key, vary[k], strlen(vary[k]));
+        int gaps = 0, nonfin = 0, same = 1;
+        for (int k = 0; k < s->n; k++) gaps += s->st[k] == MS_GAP, nonfin += s->st[k] == MS_NONFINITE, same &= k == 0 || s->v[k] == s->v[0];
+        const int fail = s->n != 4 || gaps || nonfin || (must && same);
+        checked++;
+        if (fail) printf("  %s: %d points, %d gaps, %d non-finite, %s (first %g)\n", s->key, s->n, gaps, nonfin, same ? "constant" : "varies", s->n ? s->v[0] : NAN);
+        bad |= fail;
+    }
+    printf("  %d stream metrics of the self-distillation part checked over 4 steps: %s\n", checked, bad ? "SOME EMPTY, NON-FINITE OR CONSTANT" : "every one filled, the moving ones moving");
+    bad |= checked < 40;
+    mrun_free(R);
+    cfg_free(c);
+    nftw(dir, rmcb2, 16, FTW_DEPTH | FTW_PHYS);
+    return bad;
+}
+ULTRA_TEST(sslmon);

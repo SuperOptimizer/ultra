@@ -5,6 +5,9 @@
 #include "ssl_train.h"
 #include "ssl_head.h"
 #include "ref.h"
+#include "mon.h"
+#include "intro.h"
+#include <cuda_runtime_api.h>
 #include <math.h>
 #include "fp.h"
 #include <stdlib.h>
@@ -18,6 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 
+static int targc;   /* the command line, for the run manifest (mon.h) */
+static char **targv;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
 static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int step, const char *out)
@@ -48,22 +53,31 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     /* the reserved switch before any data is opened (its limits follow the mode, the SSL loader's included); a resumed checkpoint's
        saw_reserved carries over or is refused */
     if (reserved_begin(c, rk ? ckpt_key(rk, "saw_reserved") : nullptr, nullptr)) { ckpt_free(rk); return 1; }
+    /* the metrics stream (mon.h): the manifest, the schema of this run (what is n/a and why), then a record per log row, monitor row,
+       introspection step, eval and event. Opened before the data so that a failed start ends the stream with its reason */
+    const int tgt = c->w_tgt || (!c->w_sd && !c->w_mgm);   /* labelled windows: data_open below */
+    mon *mo = mon_open(out, c, rk ? atoi(ckpt_key(rk, "step")) : 0, resume, gpu, targc, targv);
+    mon_def_train(mo, c->w_sd, c->w_mgm, tgt, gpu);
+    mon_schema(mo);
+#define FAIL_START(why) do { mon_end(mo, 0, 1, why); mon_close(mo); } while (0)
     /* the labelled windows (w_tgt); a run of self-distillation alone has none */
-    data *d = c->w_tgt || (!c->w_sd && !c->w_mgm) ? data_open(c, n) : nullptr;
-    if (!d && (c->w_tgt || (!c->w_sd && !c->w_mgm))) { ckpt_free(rk); return 1; }
+    data *d = tgt ? data_open(c, n) : nullptr;
+    if (!d && tgt) { ckpt_free(rk); FAIL_START("data_open failed"); return 1; }
     const double topen = now() - t00;
-    if (c->w_mgm && c->rows < REF_ROW_GREY + SSL_BINS) { fprintf(stderr, "train: w_mgm needs the grey row group: rows %d or more\n", REF_ROW_GREY + SSL_BINS); data_close(d); ckpt_free(rk); return 1; }
+    if (c->w_mgm && c->rows < REF_ROW_GREY + SSL_BINS) { fprintf(stderr, "train: w_mgm needs the grey row group: rows %d or more\n", REF_ROW_GREY + SSL_BINS); data_close(d); ckpt_free(rk); FAIL_START("w_mgm needs rows 19 or more"); return 1; }
     net *m = net_open_k(gpu, c->seed, c->rows);
-    if (!m) { data_close(d); ckpt_free(rk); return 1; }
+    if (!m) { data_close(d); ckpt_free(rk); FAIL_START("net_open failed"); return 1; }
     net_opt(m, c->opt);
     int step = 0;
     if (rk) {
         net_load(m, rk);
         step = atoi(ckpt_key(rk, "step"));
     }
-    ssl_train *st = ssl_train_open(c, m, out, rk, nullptr);   /* w_sd / w_mgm: the self-distillation part of every step */
+    ssl_train *st = ssl_train_open(c, m, out, rk, mo);   /* w_sd / w_mgm: the self-distillation part of every step; it puts into the stream too */
     ckpt_free(rk);
-    if (!st && (c->w_sd || c->w_mgm)) return 1;
+    if (!st && (c->w_sd || c->w_mgm)) { FAIL_START("ssl_train_open failed"); return 1; }
+#undef FAIL_START
+    intro *io = c->intro_every > 0 ? intro_open(net_gnet(m)) : nullptr;   /* GPU only (net_gnet is nullptr on the CPU) */
     char p[1100];
     snprintf(p, sizeof p, "%s/log.tsv", out);
     FILE *log = fopen(p, step ? "a" : "w");
@@ -82,6 +96,8 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     double t0 = now(), w0 = 0, lsum = 0, vox = 0;
     int nl = 0, bad = 0, ns = 0;
     for (int s = step; s < c->steps; s++) {
+        const int in = io && mon_intro_due(mo, s + 1);
+        if (in) intro_begin(io);
         if (acc) net_accum(m, 0);
         for (int k = 0; k < na; k++) {
             win w = {};
@@ -90,14 +106,19 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             /* the rounding draws of an arena: its own stream of the step (arena 0: the step's, as with one window) */
             const double loss = net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40);
             if (fp_isfinite(loss)) lsum += loss, nl++;
-            else bad++;
+            else if (bad++ < 4) mon_event(mo, s + 1, "nonfinite", "labelled window %d of step %d (window %llu): loss %g", k, s, (unsigned long long)((uint64_t)s * na + k), loss);
             vox += (double)w.n[0] * w.n[1] * w.n[2];
             win_free(&w);
             if (acc) net_accum(m, 1);
         }
         if (st) {   /* its arenas add their own gradients (GA_ADD); they follow the labelled windows in the step's rounding draws */
             ssl_stats one;
-            if (ssl_train_step(st, (uint64_t)s, na, &one)) { fprintf(stderr, "train: the two-view loader failed at step %d\n", s); return 1; }
+            if (ssl_train_step(st, (uint64_t)s, na, &one)) {
+                fprintf(stderr, "train: the two-view loader failed at step %d\n", s);
+                mon_end(mo, s, 1, "the two-view loader failed");
+                mon_close(mo);
+                return 1;
+            }
             ss.dino += one.dino, ss.ibot += one.ibot, ss.mgm += one.mgm, ss.places += one.places, ss.arenas += one.arenas, ss.bad += one.bad, ss.wait += one.wait;
             vox += one.vox;
             ss.mgm_vox += one.mgm_vox, ss.ibot_rows += one.ibot_rows, ss.dino_pairs += one.dino_pairs, ss.koleo_tok += one.koleo_tok;
@@ -106,24 +127,45 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         }
         if (acc) net_accum(m, 2);
         if (st) ssl_train_snap(st);
+        if (in) intro_pre_apply(io);   /* the gradient summed over all arenas is final here (after GA_END) */
         net_apply(m);
         if (st) ss.head_skips += ssl_train_after(st);
         const int done = s + 1;
+        if (in) intro_post_apply(io), intro_write(io, mo, done);
+        else intro_ms(io);
         ns++;
         if (done % c->log_every == 0 || done == c->steps) {
             const double t = now(), wt = l ? loader_wait(l) : 0;
             fprintf(log, "%d\t%.6f\t%.3f\t%.4f\t%.2f\t%d\n", done, nl ? lsum / nl : NAN, (t - t0) / ns, vox / (t - t0) * 1e-6, 100 * (wt - w0) / (t - t0), bad);
             fflush(log);
+            /* the step record: this loop's values, ssl_train_log's (it puts its own), the device's memory and time split */
+            mon_put(mo, "step", "loss.tgt", nl ? lsum / nl : NAN);   /* every window non-finite: NaN, which health reports */
+            mon_put(mo, "step", "time.step_s", (t - t0) / ns);
+            mon_put(mo, "step", "thru.mvox_s", vox / (t - t0) * 1e-6);
+            mon_put(mo, "step", "loader.wait_share", (wt - w0) / (t - t0));
+            mon_put(mo, "step", "nonfinite.tgt", bad);
+            if (gpu >= 0) {
+                size_t fr = 0, tot = 0;
+                if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) mon_put(mo, "step", "dev.mem_free_gb", fr * 1e-9), mon_put(mo, "step", "dev.mem_total_gb", tot * 1e-9);
+            }
+            intro_put_ms(io, mo);
             if (st) ssl_train_log(st, done, &ss, ns, t - t0), ss = (ssl_stats){};
+            mon_row(mo, "step", done);
             t0 = t, w0 = wt, lsum = 0, nl = 0, vox = 0, bad = 0, ns = 0;
         }
         /* the collapse monitors (docs/SSL.md 6). A trip stops the run before this step's checkpoint: the last one written is the last good
            one, from which the run continues with w_sd 0 (the MGM + targets fallback) */
         if (st && done % c->mon_every == 0) {
             const int trip = ssl_train_monitor(st, done);
-            if (trip && !c->trip_stop) fprintf(stderr, "train: collapse monitor bits %#x at step %d (trip_stop 0: continuing)\n", trip, done);
-            else if (trip) {
+            if (trip && !c->trip_stop) {
+                fprintf(stderr, "train: collapse monitor bits %#x at step %d (trip_stop 0: continuing)\n", trip, done);
+                mon_event(mo, done, "trip", "collapse monitor bits %#x (trip_stop 0: continuing)", trip);
+            } else if (trip) {
                 fprintf(stderr, "train: collapse monitor tripped at step %d (bits %#x, ssl_mon.tsv); resume from the last checkpoint with w_sd 0\n", done, trip);
+                mon_event(mo, done, "trip", "collapse monitor bits %#x; resume from the last checkpoint with w_sd 0", trip);
+                mon_end(mo, done, 3, "collapse monitor tripped");
+                mon_close(mo);
+                intro_close(io);
                 if (l) loader_close(l);
                 ssl_train_close(st);
                 fclose(log), fclose(ev);
@@ -136,10 +178,21 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             const evalres r = eval_run(m, d, 0);
             fprintf(ev, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\n", done, r.auc, r.ap, r.npos, r.nneg, r.void_mass, r.void_mean, r.pfrac, r.ce);
             fflush(ev);
+            mon_put(mo, "eval", "eval.auc", r.auc), mon_put(mo, "eval", "eval.ap", r.ap), mon_put(mo, "eval", "eval.ink_vox", r.npos);
+            mon_put(mo, "eval", "eval.papyrus_vox", r.nneg), mon_put(mo, "eval", "eval.void_mass", r.void_mass), mon_put(mo, "eval", "eval.void_mean", r.void_mean);
+            mon_put(mo, "eval", "eval.pfrac", r.pfrac), mon_put(mo, "eval", "eval.ce", r.ce);
+            mon_row(mo, "eval", done);
             t0 = now(), w0 = l ? loader_wait(l) : 0;
         }
-        if ((done % c->ckpt_every == 0 || done == c->steps) && save(m, d, st, c, done, out)) { fprintf(stderr, "train: cannot write the checkpoint\n"); return 1; }
+        if (done % c->ckpt_every == 0 || done == c->steps) {
+            const double tc = now();
+            if (save(m, d, st, c, done, out)) { fprintf(stderr, "train: cannot write the checkpoint\n"); mon_end(mo, done, 1, "cannot write the checkpoint"); mon_close(mo); return 1; }
+            mon_event(mo, done, "ckpt", "ckpt.bin written in %.1f s", now() - tc);
+        }
     }
+    mon_end(mo, c->steps, 0, "finished");
+    mon_close(mo);
+    intro_close(io);
     if (l) loader_close(l);
     ssl_train_close(st);
     fclose(log);
@@ -267,6 +320,7 @@ static int cmd_train(int argc, char **argv)
     if (train_lock(lock) < 0) return 1;
     cfg *c = cfg_load(cfgp);
     if (!c) return 1;
+    targc = argc, targv = argv;
     const int r = train_run(c, (int[3]){win, win, win}, out, resume, gpu);
     cfg_free(c);
     return r;

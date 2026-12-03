@@ -1100,6 +1100,8 @@ static void synth_run(const char *dir, const synth *x)
         mon_put(m, "step", "count.mgm_vox", 4e6 + 1e5 * hn(&z)), mon_put(m, "step", "count.ibot_rows", 1800 + 50 * hn(&z));
         mon_put(m, "step", "count.dino_pairs", 18), mon_put(m, "step", "count.koleo_tok", 2);
         mon_put(m, "step", "nonfinite.tgt", 0), mon_put(m, "step", "skip.heads", 0);
+        mon_put(m, "step", "d3.spread_s", 0.8 + 0.01 * hn(&z)), mon_put(m, "step", "d3.rms_s", 1.1 + 0.01 * hn(&z));
+        mon_put(m, "step", "d3.spread_t", 0.7 + 0.01 * hn(&z)), mon_put(m, "step", "d3.rms_t", 1.0 + 0.01 * hn(&z));
         mon_put(m, "step", "dev.mem_free_gb", x->mem > 0 ? 4 - (4 - x->mem) * u : 4), mon_put(m, "step", "dev.mem_total_gb", 16);
         mon_put(m, "step", "dev.ms.fwd", 300 + 5 * hn(&z)), mon_put(m, "step", "dev.ms.bwd", 400 + 5 * hn(&z)), mon_put(m, "step", "dev.ms.wgrad", 200 + 5 * hn(&z)), mon_put(m, "step", "dev.ms.other", 50 + hn(&z));
         mon_row(m, "step", s);
@@ -1131,6 +1133,7 @@ static void synth_run(const char *dir, const synth *x)
             mon_put(m, "mon", "mon.held_g", held ? 100 : 0), mon_put(m, "mon", "mon.held_d", 0);
             mon_put(m, "mon", "mon.probe_g", opens), mon_put(m, "mon", "mon.probe_d", 0);
             /* norel: 1 a few steps of one read without r; 2 no r at all from read 3 on */
+            mon_put(m, "mon", "mon.r_backbone", 1e-3 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "mon.norel", x->norel == 1 && rd == 5 ? 7 : x->norel == 2 && rd >= 3 ? 100 : 0);
             if (held || probe) mon_put(m, "mon", "mon.tent_g", (x->hold == 1 || x->hold == 4 ? 0.9994 - 0.0055 * (rd - 2) : 1.0) * log(kg));
             else mon_put(m, "mon", "mon.tent_g", (bad ? 0.9975 : x->teach == 4 ? 0.876 : x->teach == 5 ? 0.90 : 0.75 + 0.01 * hn(&z)) * log(kg)), mon_put(m, "mon", "mon.tent_d", (0.7 + 0.01 * hn(&z)) * log(kd));
@@ -1171,6 +1174,7 @@ static void synth_run(const char *dir, const synth *x)
                 const double auc = x->eval == 1 ? 0.9 - 0.2 * u : 0.7 + 0.2 * u;
                 mon_put(m, "eval", "eval.auc", auc), mon_put(m, "eval", "eval.ap", auc - 0.1), mon_put(m, "eval", "eval.ink_vox", 1e5), mon_put(m, "eval", "eval.papyrus_vox", 1e6);
                 mon_put(m, "eval", "eval.void_mass", 0.01), mon_put(m, "eval", "eval.void_mean", 0.01);
+                mon_put(m, "eval", "eval.pfrac", auc - 0.3), mon_put(m, "eval", "eval.ce", 0.3 + 0.01 * hn(&z));
                 mon_row(m, "eval", s);
             }
             if (x->sid_z > 0 || x->erank) {
