@@ -991,14 +991,15 @@ ULTRA_CMD(grungs, grungs, "GPU training memory and time per rung of the recomput
 /* inference in z-slabs (gnet_infer_slab) gives gnet_infer's probabilities to the bit (the forward rounds to nearest, and every kept
    plane's convs see the same inputs as in the window), with the planted mask, for slabs of 8, 32 and 48 planes and one slab; the
    device memory model against the window's */
-static int test_ginfslab(void)
+static int ginfslab(int dev, int sv)
 {
-    GPU_TEST_DEV(dev);
     const int n[3] = {160, 64, 64};
     enum { V = 160 * 64 * 64 };
     static uint8_t ct[V], set[V], wt[V], p0[3 * V], p1[3 * V];
     window(n, 7, ct, set, wt);
     net *m = net_open(dev, 11);
+    net_set_spec(m, sv);   /* spec_var 2: stride-2 e_la (dead taps skipped) */
+    printf(" spec_var %d\n", sv);
     gnet *g = net_gnet(m);
     gnet_infer(g, nullptr, ct, n, p0);
     int bad = 0;
@@ -1017,6 +1018,11 @@ static int test_ginfslab(void)
     net_close(m);
     return bad;
 }
+static int test_ginfslab(void)
+{
+    GPU_TEST_DEV(dev);
+    return ginfslab(dev, 0) | ginfslab(dev, 2);
+}
 ULTRA_TEST(ginfslab);
 
 /* training in z-slabs (gnet_grad_slab) against gnet_grad on the window, with the planted mask, for slabs of 16 and 48 planes and
@@ -1029,14 +1035,15 @@ static double gdist(const float *a, const float *b, size_t n)
     for (size_t k = 0; k < n; k++) d += (double)(a[k] - b[k]) * (a[k] - b[k]), s += (double)b[k] * b[k];
     return s > 0 ? sqrt(d / s) : sqrt(d);
 }
-static int test_gtrainslab(void)
+static int gtrainslab(int dev, int sv)
 {
-    GPU_TEST_DEV(dev);
     const int n[3] = {128, 64, 64};
     enum { V = 128 * 64 * 64 };
     static uint8_t ct[V], set[V], wt[V];
     window(n, 7, ct, set, wt);
     ref *r = ref_open(REF_FP4, 1, 0);
+    r->spec = sv;   /* spec_var 2: stride-2 e_la (dead taps skipped), before the first pack */
+    printf(" spec_var %d\n", sv);
     gnet *g = gnet_open(r, dev);
     gnet_opt(g, 2, r->p, r->p);
     const size_t np = r->np;
@@ -1077,6 +1084,11 @@ static int test_gtrainslab(void)
     gnet_close(g);
     ref_close(r);
     return bad;
+}
+static int test_gtrainslab(void)
+{
+    GPU_TEST_DEV(dev);
+    return gtrainslab(dev, 0) | gtrainslab(dev, 2);
 }
 ULTRA_TEST(gtrainslab);
 
