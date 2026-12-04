@@ -84,6 +84,7 @@ static double gaus(uint64_t *s)
 }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 static int identity(const eq_filter *e) { return e->g == 1 && e->o == 0 && e->sb < 0.05 && e->c == 0; }
+static int test_noiseless;   /* tests: every view drawn without noise (the plan sets it, so ssld_load's second plan keeps it) */
 
 /* ---- the held-out list: scans and scrolls that stay out of training whole, as yardsticks (docs/SSL.md, "Ink target order" 2 and "Yardsticks,
    ranked" 2; the leave-one-scroll-out scroll, "Ink target order" 3). Matched like the reserved table, by scroll directory and volume id in the
@@ -843,10 +844,96 @@ static void box_place(const svol *v, const ssld_shape *sh, const int64_t cs[3], 
         if (bo[a] < 0) bo[a] = 0;
     }
 }
-static void view_offsets(ssld_view *w, const ssld_shape *sh, const int64_t bo[3], uint64_t *r)
+/* Where the data is, inside a box: live voxels (not 0) per block of SSLD_TOK^3 on the box's token grid, as a summed-area table, so the live
+   voxels of any crop on that grid are one query. From the voxels read (ssld_load: exact) or, before any read, from the non-mask table (the
+   plan alone: each block takes its level-5 cell's share; the stores' coarse levels can mark data where level 0 has none, so ssld_load plans
+   the views again from the voxels). A crop's offset is drawn among the token-grid offsets in the box in proportion to its live voxels: a crop
+   with none is never drawn, and nothing here is a hand-set share. */
+typedef struct { int nb; double *sat; } livegrid;   /* nb blocks a side; sat: (nb + 1)^3, sat[0][*][*] = 0 */
+static double *lg_at(const livegrid *L, int a, int b, int c) { return L->sat + ((size_t)a * (L->nb + 1) + (size_t)b) * (L->nb + 1) + (size_t)c; }
+static void lg_finish(livegrid *L)   /* the blocks' counts at [1..nb] into inclusive prefix sums */
 {
-    const uint64_t span = (uint64_t)((sh->box - w->n) / SSLD_TOK) + 1;   /* offsets on the token grid: the tokens of two views coincide */
-    for (int a = 0; a < 3; a++) w->o[a] = bo[a] + SSLD_TOK * (int64_t)(rng(r) % span);
+    const int N = L->nb;
+    for (int a = 1; a <= N; a++)
+        for (int b = 1; b <= N; b++)
+            for (int c = 1; c <= N; c++)
+                *lg_at(L, a, b, c) += *lg_at(L, a - 1, b, c) + *lg_at(L, a, b - 1, c) + *lg_at(L, a, b, c - 1) - *lg_at(L, a - 1, b - 1, c) - *lg_at(L, a - 1, b, c - 1) -
+                                      *lg_at(L, a, b - 1, c - 1) + *lg_at(L, a - 1, b - 1, c - 1);
+}
+static int lg_init(livegrid *L, int box)
+{
+    L->nb = box / SSLD_TOK;
+    L->sat = calloc((size_t)(L->nb + 1) * (L->nb + 1) * (L->nb + 1), sizeof *L->sat);
+    return L->sat ? 0 : -1;
+}
+/* the plan's guess: each block the live voxels its level-5 cell's fill says */
+static int lg_table(livegrid *L, const svol *v, const int64_t bo[3], int box)
+{
+    if (lg_init(L, box)) return -1;
+    const double B3 = SSLD_TOK * SSLD_TOK * SSLD_TOK / 255.0;
+    for (int a = 0; a < L->nb; a++)
+        for (int b = 0; b < L->nb; b++)
+            for (int c = 0; c < L->nb; c++) {
+                const double q[3] = {bo[0] + a * SSLD_TOK + SSLD_TOK / 2.0, bo[1] + b * SSLD_TOK + SSLD_TOK / 2.0, bo[2] + c * SSLD_TOK + SSLD_TOK / 2.0};
+                *lg_at(L, a + 1, b + 1, c + 1) = fill_at(v, q) * B3;
+            }
+    lg_finish(L);
+    return 0;
+}
+/* exact: the voxels read (region at vo of sides vm; outside it nothing is live) */
+static int lg_vox(livegrid *L, const int64_t bo[3], int box, const uint8_t *vox, const int64_t vo[3], const int64_t vm[3])
+{
+    if (lg_init(L, box)) return -1;
+    for (int64_t z = 0; z < box; z++) {
+        const int64_t sz = bo[0] + z - vo[0];
+        if (sz < 0 || sz >= vm[0]) continue;
+        for (int64_t y = 0; y < box; y++) {
+            const int64_t sy = bo[1] + y - vo[1];
+            if (sy < 0 || sy >= vm[1]) continue;
+            const uint8_t *p = vox + ((size_t)sz * (size_t)vm[1] + (size_t)sy) * (size_t)vm[2];
+            double *row = lg_at(L, (int)(z / SSLD_TOK) + 1, (int)(y / SSLD_TOK) + 1, 1);
+            for (int64_t x = 0; x < box; x++) {
+                const int64_t sx = bo[2] + x - vo[2];
+                if (sx >= 0 && sx < vm[2] && p[sx]) row[x / SSLD_TOK] += 1;
+            }
+        }
+    }
+    lg_finish(L);
+    return 0;
+}
+static double lg_sum(const livegrid *L, const int q[3], int m)   /* live voxels of the crop at blocks q .. q + m */
+{
+    const int a0 = q[0], b0 = q[1], c0 = q[2], a1 = q[0] + m, b1 = q[1] + m, c1 = q[2] + m;
+    return *lg_at(L, a1, b1, c1) - *lg_at(L, a0, b1, c1) - *lg_at(L, a1, b0, c1) - *lg_at(L, a1, b1, c0) + *lg_at(L, a0, b0, c1) + *lg_at(L, a0, b1, c0) +
+           *lg_at(L, a1, b0, c0) - *lg_at(L, a0, b0, c0);
+}
+/* w's offset on the token grid inside the box: in proportion to its crop's live voxels (L), uniform without L or when the box has none.
+   Returns the crop's live share (1 without L) */
+static double view_offsets(ssld_view *w, const ssld_shape *sh, const int64_t bo[3], uint64_t *r, const livegrid *L)
+{
+    const int span = (sh->box - w->n) / SSLD_TOK + 1, m = w->n / SSLD_TOK;   /* offsets on the token grid: the tokens of two views coincide */
+    double tot = 0;
+    if (L) {
+        for (int a = 0; a < span; a++)
+            for (int b = 0; b < span; b++)
+                for (int c = 0; c < span; c++) tot += lg_sum(L, (const int[3]){a, b, c}, m);
+    }
+    if (!(tot > 0)) {
+        for (int a = 0; a < 3; a++) w->o[a] = bo[a] + SSLD_TOK * (int64_t)(rng(r) % (uint64_t)span);
+        return L ? 0 : 1;
+    }
+    double u = unif(r) * tot;
+    int q[3] = {span - 1, span - 1, span - 1};
+    double got = 0;
+    for (int a = 0; a < span && u >= 0; a++)
+        for (int b = 0; b < span && u >= 0; b++)
+            for (int c = 0; c < span && u >= 0; c++) {
+                const double x = lg_sum(L, (const int[3]){a, b, c}, m);
+                if (x > 0 && (u -= x) < 0) q[0] = a, q[1] = b, q[2] = c, got = x;
+            }
+    if (!(got > 0)) got = lg_sum(L, q, m);   /* rounding at the end of the sum: the last offset */
+    for (int a = 0; a < 3; a++) w->o[a] = bo[a] + SSLD_TOK * q[a];
+    return got / ((double)w->n * w->n * w->n);
 }
 /* pairs: valid[t] for the tokens of global 1 (resampled from the other scan): each of its 8 corners maps into the other scan at least one voxel
    inside it and below its z limit (the trilinear neighbours exist), in a level-5 cell at least half non-mask. The corners are the token lattice
@@ -899,14 +986,18 @@ static int tok_data(const svol *v, const ssld_view *w, int64_t t)
 }
 
 /* ---- the draw ---- */
-int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
+static int plan_k(const ssld_src *S, uint64_t i, int k, const uint8_t *vox, const int64_t vo[3], const int64_t vm[3], ssld_sample *s);
+int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s) { return plan_k(S, i, 0, nullptr, nullptr, nullptr, s); }
+/* try k of draw i: k = 0 is the draw itself; k > 0 another stream of the same (seed, i), for a draw placed again (ssld_draw) */
+static int plan_k(const ssld_src *S, uint64_t i, int k, const uint8_t *vox, const int64_t vo[3], const int64_t vm[3], ssld_sample *s)
 {
-    *s = (ssld_sample){.seed = S->o.seed, .i = i};
+    *s = (ssld_sample){.seed = S->o.seed, .i = i, .replaced = k};
     const int lng = S->o.long_every > 0 && i % (uint64_t)S->o.long_every == (uint64_t)S->o.long_every - 1;
     const int pair = !lng && S->npr > 0 && S->o.pair_every > 0 && i % (uint64_t)S->o.pair_every == (uint64_t)S->o.pair_every - 1;
     const ssld_shape *sh = lng ? &S->lng : &S->std;
     uint64_t r = S->o.seed * 0x9e3779b97f4a7c15ull ^ i * 0xd6e8feb86659fd93ull;
     r = rng(&r) ^ i;
+    if (k) r ^= (uint64_t)k * 0xa24baed4963ee407ull, r = rng(&r);
     const spair *pp = nullptr;
     int an = -1;   /* pairs: the volume the cell is drawn from (the smaller scan, whose data the other mostly covers) */
     if (pair) {
@@ -944,21 +1035,26 @@ int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
         snprintf(s->src.ct, sizeof s->src.ct, "%s", v->path);
         s->src.level = s->src.tgt_level = v->level, s->src.kind = WK_NONE;   /* tgt_level = level always (docs/SSL.md 4b) */
         for (int a = 0; a < 3; a++) s->src.box[2 * a] = bo[a], s->src.box[2 * a + 1] = bo[a] + sh->box;
+        /* where the data is in the box: from the voxels when ssld_load has them (a pair reads only global 0's region: the table), else the table */
+        livegrid LG = {};
+        const int lgok = !(vox && !pair ? lg_vox(&LG, bo, sh->box, vox, vo, vm) : lg_table(&LG, v, bo, sh->box));
+        s->live_min = 1;
         for (int j = 0; j < s->nv; j++) {
             ssld_view *w = &s->v[j];
             w->global = j < s->ng, w->n = w->global ? sh->global : sh->local;
-            view_offsets(w, sh, bo, &r);
+            s->live_min = fmin(s->live_min, view_offsets(w, sh, bo, &r, lgok ? &LG : nullptr));
             w->perm = (int)(rng(&r) % 6), w->flip = (int)(rng(&r) % 8);
             for (int a = 0; a < 3; a++) w->shift[a] = unif(&r) - 0.5;
             const svol *lv = pair && j == 1 ? &S->v[s->ovol] : v;
             look_draw(lv, &r, w);   /* a pair's second global has the other scan's look */
+            if (test_noiseless) w->noise = 0;
             w->air = lv->lev[0], w->pap = lv->lev[1], w->blur = lv == v ? v->blur : pair_blur(lv, v);
         }
         /* the cell map between the first two globals, then the masks: the scorable tokens (mapped, SSLD_EDGE from every face of both, with data
            by the level-5 fill table (tok_data), and for a pair inside the other scan's data) steer them; a pair with no scorable token has the second global's offsets redrawn (docs/SSL.md,
            "Changes after the first measurements" 2) */
         for (int k = 0; k < 64 && !ns; k++) {
-            if (k) s->redraw_off++, view_offsets(&s->v[1], sh, bo, &r);
+            if (k) s->redraw_off++, view_offsets(&s->v[1], sh, bo, &r, lgok ? &LG : nullptr);
             if (pair) {
                 const int T1 = s->v[1].n / SSLD_TOK;
                 if (!s->valid) s->valid = malloc((size_t)T1 * T1 * T1);
@@ -976,6 +1072,7 @@ int ssld_plan(const ssld_src *S, uint64_t i, ssld_sample *s)
                 }
             }
         }
+        free(LG.sat);
     }
     if (pair && !ns) return -1;
     for (int j = 0; j < s->ng; j++) {
@@ -1016,8 +1113,8 @@ void ssld_free(ssld_sample *s)
 }
 int ssld_manifest(const ssld_sample *s, char *line, size_t n)
 {
-    int k = snprintf(line, n, "ssl\t%llu\t%llu\t%s\t%d\t%ld %ld %ld\t%d\t%d %d", (unsigned long long)s->i, (unsigned long long)s->seed, s->src.ct, s->src.level,
-                     (long)s->src.box[0], (long)s->src.box[2], (long)s->src.box[4], (int)(s->src.box[1] - s->src.box[0]), s->redraw_off, s->redraw_mask);
+    int k = snprintf(line, n, "ssl\t%llu\t%llu\t%s\t%d\t%ld %ld %ld\t%d\t%d %d %d %.3f", (unsigned long long)s->i, (unsigned long long)s->seed, s->src.ct, s->src.level,
+                     (long)s->src.box[0], (long)s->src.box[2], (long)s->src.box[4], (int)(s->src.box[1] - s->src.box[0]), s->redraw_off, s->redraw_mask, s->replaced, s->live_min);
     if (!s->pair || k < 0 || (size_t)k >= n) return k;
     /* the record's name from the two volumes' ids: <moving id>_to_<fixed id> under <xforms>/<scroll>/transforms (the head names xforms) */
     const char *g = strrchr(s->src.ct, '/'), *o = strrchr(s->src2.ct, '/');
@@ -1446,6 +1543,35 @@ static void score_data(ssld_sample *s)
         s->nscore[a] = n;
     }
 }
+/* a crop the net can pool: one live voxel (not 0) is enough, since the net skips a level-5 cell only when every voxel is 0 and a token pooled
+   over no cell is fix1's tok_empty. Offsets are drawn by live voxels, so this fails only for a box with none (ssld_draw places it again).
+   views_gpu: no view on the host; the crop's voxels in the region it is cut from (raw, or a pair's raw1) are the view's zeros */
+static int view_live(const ssld_sample *s, const ssld_view *w)
+{
+    const uint8_t *p = w->ref ? w->ref : w->ct;
+    if (p) {
+        const size_t V = (size_t)w->n * w->n * w->n;
+        for (size_t k = 0; k < V; k++) if (p[k]) return 1;
+        return 0;
+    }
+    const uint8_t *r = w->src ? s->raw1 : s->raw;
+    const int64_t *ro = w->src ? s->raw1_o : s->raw_o, *rm = w->src ? s->raw1_m : s->raw_m;
+    if (!r) return 1;
+    for (int64_t z = 0; z < w->n; z++) {
+        const int64_t a = w->o[0] + z - ro[0];
+        if (a < 0 || a >= rm[0]) continue;
+        for (int64_t y = 0; y < w->n; y++) {
+            const int64_t b = w->o[1] + y - ro[1];
+            if (b < 0 || b >= rm[1]) continue;
+            const uint8_t *q = r + ((size_t)a * (size_t)rm[1] + (size_t)b) * (size_t)rm[2];
+            for (int64_t x = 0; x < w->n; x++) {
+                const int64_t c = w->o[2] + x - ro[2];
+                if (c >= 0 && c < rm[2] && q[c]) return 1;
+            }
+        }
+    }
+    return 0;
+}
 /* what ssld_load reads for a draw: the box and SSLD_PAD of context, cut to the volume and to its z limit. A pair cuts only global 0 from the
    box's volume (global 1 is the other scan's, and a pair has no locals), so it reads that view and its context, not the whole box */
 static void read_range(const svol *v, const ssld_sample *s, int64_t lo[3], int64_t n[3])
@@ -1474,24 +1600,40 @@ int ssld_load(const ssld_src *S, ssld_sample *s)
     const size_t BN = (size_t)b.m[0] * (size_t)b.m[1] * (size_t)b.m[2];
     b.v = S->o.views_gpu ? malloc(BN) : scratch(SCR_BOX, BN);   /* views_gpu: the sample keeps it (raw) for the device */
     if (!b.v || !v->z) { if (S->o.views_gpu) free(b.v); return -1; }
-    if (S->o.views_gpu) {
-        s->raw = b.v;
-        for (int k = 0; k < 3; k++) s->raw_o[k] = b.o[k], s->raw_m[k] = b.m[k];
-    }
     if (b.o[0] + b.m[0] > v->rlim) {   /* only under ALLOW (zlim > rlim): the draw saw what REFUSE keeps out */
         snprintf(why, sizeof why, "draw %llu reads z %ld..%ld of %s at level %d, past the reserved limit %ld", (unsigned long long)s->i, (long)b.o[0],
                  (long)(b.o[0] + b.m[0]), v->path, v->level, (long)v->rlim);
         data_saw_mark(why);
     }
     int rc = norm_read(v->z, v->path, v->level, b.o, b.m, b.v);
+    if (!rc && !s->pair) {   /* the views again, placed by the voxels read (the box and every draw before the views are the same: one stream) */
+        const uint64_t i = s->i;
+        const int k = s->replaced;
+        ssld_free(s);
+        rc = plan_k(S, i, k, b.v, b.o, b.m, s);
+    }
+    if (S->o.views_gpu) {   /* the region goes with the sample (made on the device by ssl_views), after the plan that frees the sample */
+        s->raw = b.v;
+        for (int a = 0; a < 3; a++) s->raw_o[a] = b.o[a], s->raw_m[a] = b.m[a];
+    }
     if (!rc) rc = views_make(S, &b, &v->eq, s);
     if (!rc) score_data(s);
+    for (int j = 0; j < s->nv && !rc; j++) if (!view_live(s, &s->v[j])) rc = SSLD_EMPTY;   /* only when the whole box is empty */
     return rc;
+}
+int ssld_draw_k(const ssld_src *S, uint64_t i, int k, ssld_sample *s)
+{
+    const int rc = plan_k(S, i, k, nullptr, nullptr, nullptr, s);
+    return rc ? rc : ssld_load(S, s);
 }
 int ssld_draw(const ssld_src *S, uint64_t i, ssld_sample *s)
 {
-    const int rc = ssld_plan(S, i, s);
-    return rc ? rc : ssld_load(S, s);
+    int rc = SSLD_EMPTY;
+    for (int k = 0; k <= SSLD_REPLACE && rc == SSLD_EMPTY; k++) {
+        if (k) ssld_free(s);
+        rc = ssld_draw_k(S, i, k, s);
+    }
+    return rc;
 }
 
 /* ---- loader: draws in order, made ahead by threads ---- */
@@ -1696,7 +1838,9 @@ static int ssld_main(int argc, char **argv)
         ssld_loader *l = ssld_loader_open(S, first, threads, cap > 0 ? cap : threads + 2);
         const double t0 = now();
         double vox = 0, first_t = 0, tdev = 0;
-        int bad = 0, crops = 0;
+        int bad = 0, crops = 0, empty = 0, placed = 0;
+        double lmin = 0, lsum = 0;
+        long lq = 0, ln = 0;
         for (int i = 0; i < bench; i++) {
             ssld_sample s;
             char line[700];
@@ -1705,6 +1849,17 @@ static int ssld_main(int argc, char **argv)
             ssld_manifest(&s, line, sizeof line);
             if (mf) fprintf(mf, "%s\n", line);
             for (int j = 0; j < s.nv; j++) vox += (double)s.v[j].n * s.v[j].n * s.v[j].n, crops++;
+            for (int j = 0; j < s.nv; j++) {   /* each crop's live share: from ct on the host path (views_gpu: view_live checks the region) */
+                empty += !view_live(&s, &s.v[j]);
+                if (!s.v[j].ct) continue;
+                const size_t Vj = (size_t)s.v[j].n * s.v[j].n * s.v[j].n;
+                size_t lv = 0;
+                for (size_t q = 0; q < Vj; q++) lv += s.v[j].ct[q] != 0;
+                const double sh = (double)lv / (double)Vj;
+                lsum += sh, lq += sh < 0.25, ln++;
+            }
+            lmin += s.live_min;
+            placed += s.replaced > 0;
             if (sv) {
                 const double td = now();
                 for (int j = 0; j < s.nv; j++) bad += sviews_host(sv, &s, j, nullptr, nullptr, nullptr) != 0;
@@ -1714,8 +1869,10 @@ static int ssld_main(int argc, char **argv)
             ssld_free(&s);
         }
         const double dt = now() - t0;
-        printf("%d draws (%d crops, %.3g voxels) on %d threads in %.1f s: %.2f draws / s, %.2f s per draw, first after %.1f s; %d failed", bench, crops, vox, threads, dt,
-               bench / dt, dt / bench, first_t, bad);
+        printf("%d draws (%d crops, %.3g voxels) on %d threads in %.1f s: %.2f draws / s, %.2f s per draw, first after %.1f s; %d failed; %d crops without a live "
+               "voxel, %d draws placed again, mean smallest crop live share %.3f", bench, crops, vox, threads, dt, bench / dt, dt / bench, first_t, bad, empty, placed,
+               lmin / bench);
+        if (ln) printf("; crops live %.3f on average, %.3f of them under a quarter", lsum / ln, (double)lq / ln);
         if (sv) printf("; views on device %d: %.1f ms per draw (upload and kernels, synchronised)", vgpu, 1e3 * tdev / bench);
         printf("\n");
         sviews_close(sv);
@@ -2297,8 +2454,8 @@ int test_ssld_draw(void)
             for (int j = 0; j < i; j++) bad += sum[j] == sum[i];
             char line[700], want[700];
             ssld_manifest(&s, line, sizeof line);
-            snprintf(want, sizeof want, "ssl\t%d\t9\t%s\t0\t%ld %ld %ld\t%d\t%d %d", i, g, (long)s.src.box[0], (long)s.src.box[2], (long)s.src.box[4], i % 5 == 4 ? 128 : 96,
-                     s.redraw_off, s.redraw_mask);
+            snprintf(want, sizeof want, "ssl\t%d\t9\t%s\t0\t%ld %ld %ld\t%d\t%d %d %d %.3f", i, g, (long)s.src.box[0], (long)s.src.box[2], (long)s.src.box[4], i % 5 == 4 ? 128 : 96,
+                     s.redraw_off, s.redraw_mask, s.replaced, s.live_min);
             bad += strcmp(line, want) != 0;
             /* the two globals: unmasked teacher views of one place. Through the cell map their token means agree (same material), voxel by voxel
                the views are not copies of each other (own look, shift, noise) */
@@ -2764,6 +2921,7 @@ int test_gviews(void)
             for (int i = 0; i < ND && !bad; i++) {
                 ssld_sample a, b;
                 if (ssld_plan(Sc, (uint64_t)i, &a) || ssld_plan(Sg, (uint64_t)i, &b)) { bad++; break; }
+                test_noiseless = !nz;   /* ssld_load plans the views again: the flag keeps them noiseless */
                 for (int j = 0; j < a.nv && !nz; j++) a.v[j].noise = b.v[j].noise = 0;
                 if (ssld_load(Sc, &a) || ssld_load(Sg, &b)) { bad++, ssld_free(&a), ssld_free(&b); break; }
                 for (int j = 0; j < a.nv; j++) {
@@ -2791,6 +2949,7 @@ int test_gviews(void)
                 ssld_free(&a), ssld_free(&b);
             }
     }
+    test_noiseless = 0;
     ssld_close(Sc), ssld_close(Sg);
     /* pairs: global 1 cut from the other scan's resampled region (raw1); the synthetic pair of ssld_pair, noise off */
     long long pvox = 0, pdiff = 0, pbig = 0;
@@ -2843,3 +3002,57 @@ int test_gviews(void)
     return bad != 0;
 }
 ULTRA_TEST(gviews);
+/* No crop comes out empty: a store whose level 0 was zeroed over a slab after its pyramid was built (its level 5 still says data there, as the
+   desk's ufsm-path stores do near their masks: PHerc0846A level 5 29 % real over a box where level 0 is 0), so the non-mask table places
+   boxes in nothing. Every crop (globals and locals) of 40 draws has a live voxel (offsets drawn by live voxels; boxes with none placed again), and
+   the manifest line carries the count and the smallest live share. */
+int test_ssld_noempty(void)
+{
+    enum { SZ = 224, SY = 256, ND = 40 };
+    char d[96], g[400], roots[200], q[500];
+    snprintf(d, sizeof d, "/tmp/ultra_ssld_noempty_%d", (int)getpid());
+    snprintf(roots, sizeof roots, "%s/a", d);
+    snprintf(g, sizeof g, "%s/PHercTEST6/volumes/20250101000000-9.000um-masked.zarr", roots);
+    mkdir(d, 0700), mkdir(roots, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST6", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST6/volumes", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/0", g);
+    int bad = zarr_group_create(g, 0, nullptr);
+    const int64_t sh[3] = {SZ, SY, SY};
+    zarr *z = bad ? nullptr : zarr_create(q, 0, sh, (const int[3]){32, 32, 32}, 0, 9, nullptr);
+    uint8_t *vol = malloc((size_t)SZ * SY * SY);
+    uint64_t r = 29;
+    for (size_t k = 0; k < (size_t)SZ * SY * SY; k++) vol[k] = (uint8_t)(60 + (rng(&r) & 63));
+    bad = bad || !z || zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
+    if (z) zarr_close(z);
+    bad = bad || zarr_pyramid(g, 6);
+    /* level 0 zeroed over x < 160 after the pyramid: level 5 keeps saying data there */
+    for (int zz = 0; zz < SZ; zz++)
+        for (int y = 0; y < SY; y++) memset(vol + ((size_t)zz * SY + y) * SY, 0, 160);
+    z = bad ? nullptr : zarr_open(q, nullptr, 0);
+    bad = bad || !z || zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
+    if (z) zarr_close(z);
+    free(vol);
+    ssld_opt o = {.roots = roots, .held = "", .seed = 17, .std = {160, 128, 2, 32, 2, 0}, .threads = 1};
+    ssld_src *S = bad ? nullptr : ssld_open(&o);
+    bad += !S;
+    int empty = 0, replaced = 0, drawn = 0, inline_ok = 0;
+    double lowest = 1;
+    for (int i = 0; i < ND && S; i++) {
+        ssld_sample s;
+        if (ssld_draw(S, (uint64_t)i, &s)) { bad++; ssld_free(&s); continue; }
+        drawn++, replaced += s.replaced > 0;
+        for (int j = 0; j < s.nv; j++) empty += !view_live(&s, &s.v[j]), lowest = fmin(lowest, s.live_min);
+        char line[700], want[16];
+        ssld_manifest(&s, line, sizeof line), snprintf(want, sizeof want, " %d", s.replaced);
+        inline_ok += strstr(line, want) != nullptr;
+        ssld_free(&s);
+    }
+    ssld_close(S);
+    rm_tree(d);
+    bad += drawn != ND || empty || inline_ok != ND || !(lowest > 0);
+    printf("ssld_noempty: %d draws, %d crops (globals and locals) without a live voxel (must be 0), smallest crop live share %.3f, %d draws placed again, "
+           "the manifest carries the count in %d\n", drawn, empty, lowest, replaced, inline_ok);
+    return bad != 0;
+}
+ULTRA_TEST(ssld_noempty);

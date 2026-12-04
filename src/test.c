@@ -37,4 +37,4 @@ usage:
     fprintf(stderr, "usage: ultra test [name] [--gpu N]\n");
     return 2;
 }
-ULTRA_CMD(test, run_tests, "run all tests or one: test [name] [--gpu N] (N: the CUDA device the GPU tests use; default 1 when there are two, else 0)");
+ULTRA_CMD(test, run_tests, "run all tests or one: test [name] [--gpu N] (N: the CUDA device the GPU tests use; without it they skip: no default card)");

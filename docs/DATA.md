@@ -483,6 +483,16 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   with no scored token is redrawn (at most 16 times), and a pair with no scorable token has the second global's offsets redrawn (at most 64 times).
   Measured (`ssld_edge`, 400 draws): 1,882 scored tokens per 224^3 pair (1,136 with uniform placement), 30 % of masked tokens scored where the overlap
   allows at most 35 %, no masked global without one; 512^3 pairs 81,111.
+- **Crops placed where the data is** (2026-12-03, fix1's `mon.tok_empty`: about 11 % of the student's global tokens pooled over no cell). The
+  desk's stores do not agree with themselves across levels near their masks: over the box of draw 5201 (PHerc0846A 9.362 um, z 634 y 1241
+  x 6838) level 0 is 0 everywhere while level 2 is 0.2 % real, level 3 0.3 %, level 4 8 % and level 5 29 %, so the non-mask table (level 5)
+  placed boxes and crops in nothing: on fix1's settings 23-30 of 400 globals and about 11 % of locals had no real voxel. Now every crop's
+  offset (globals and locals) is drawn among the token-grid offsets in the box in proportion to its live voxels (not 0): `ssld_load` reads
+  the box, counts live voxels per 8^3 block (a summed-area table) and plans the views again on the same stream (the box and everything
+  before the views are unchanged); the plan alone (`--plan`, tests) uses the table for the same weights. No share is hand-set: a crop
+  with no live voxel is never drawn, one with few rarely. A box with no live voxel at all (`SSLD_EMPTY`) is placed again on the stream
+  (i, k), k <= 16. The manifest line ends `<offset redraws> <mask redraws> <times placed again> <smallest crop live share>`; `ssld_draw_k`
+  remakes try k. A pair's global 1 keeps its other-scan validity (its offsets are weighted by the grid scan's table). Test `ssld_noempty`.
 - **Out, per view:** `ct` (student input), and for globals `tch` (unmasked: teacher input), `ref` (no look, shift or noise: the masked grey model's
   target), `mask`. **Cell map** `map[a][t]`: the token of the other global at the same physical place, exact because offsets are multiples of the
   token; `score[a][t]`: masked, mapped, 32 voxels from every face of both views, and data in both: the plan keeps tokens whose

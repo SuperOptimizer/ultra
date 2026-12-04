@@ -128,13 +128,20 @@ __global__ void ssl_scatter_k(const float *__restrict__ DX, const int *__restric
 
 /* ---- the head's element-wise pieces ---- */
 /* a = A + b: H = gelu(a), A = gelu'(a) (what the backward needs of a) */
+/* A += b (the pre-activation is kept: the backward takes gelu' from it and recomputes gelu, so no activation buffer outlives the
+   call), Hh = gelu(A) into a scratch the backward reuses (D1 / D2) */
 __global__ void ssl_act_k(float *__restrict__ A, const float *__restrict__ b, float *__restrict__ Hh, size_t n, int C)
 {
     const size_t t = TID;
     if (t >= n) return;
-    const float a = A[t] + b[t % C], ph = 0.5f * (1.f + erff(a * 0.70710678f));
-    Hh[t] = a * ph;
-    A[t] = ph + a * expf(-0.5f * a * a) * 0.39894228f;
+    const float a = A[t] + b[t % C];
+    A[t] = a;
+    Hh[t] = a * 0.5f * (1.f + erff(a * 0.70710678f));
+}
+__global__ void ssl_gelu_k(const float *__restrict__ A, float *__restrict__ Hh, size_t n)
+{
+    const size_t t = TID;
+    if (t < n) { const float a = A[t]; Hh[t] = a * 0.5f * (1.f + erff(a * 0.70710678f)); }
 }
 /* thread per row: y = Y + b (stored), r = sqrt(|y|^2 + 1e-24), Z = y / r */
 __global__ void ssl_norm_k(float *__restrict__ Y, const float *__restrict__ b, int n, int E, float *__restrict__ Z, float *__restrict__ R)
@@ -184,7 +191,8 @@ __global__ void ssl_dact_k(float *__restrict__ D, const float *__restrict__ A, i
     const size_t t = TID;
     if (t >= (size_t)C * n) return;
     const size_t j = t / n, i = t - j * n;
-    D[t] *= A[i * C + j];
+    const float a = A[i * C + j];
+    D[t] *= 0.5f * (1.f + erff(a * 0.70710678f)) + a * expf(-0.5f * a * a) * 0.39894228f;   /* gelu'(a) */
 }
 __global__ void ssl_add_k(float *__restrict__ G, const float *__restrict__ S, size_t n)
 {
@@ -231,52 +239,63 @@ __global__ void ssl_ema_k(float *__restrict__ T, const float *__restrict__ P, si
 
 /* ---- the dense head's targets and loss ---- */
 /* block per teacher row: Q = exp((l - 1) / tt); the usage count of the row's largest logit */
-__global__ void __launch_bounds__(256) ssl_texp_k(const float *__restrict__ L, float *__restrict__ Q, int K, float itt, int *__restrict__ hist)
+/* the dense Sinkhorn matrix Q is stored as bf16 (fp32's exponent range: exp((l - 1) / tt) reaches e^-50, below fp16's; 8 mantissa
+   bits); every product and sum on it is fp32. qld / qst read and write either storage (the global queue's Q stays fp32) */
+__device__ __forceinline__ float qld(const float *p, size_t i) { return p[i]; }
+__device__ __forceinline__ float qld(const uint16_t *p, size_t i) { return __uint_as_float((unsigned)p[i] << 16); }
+__device__ __forceinline__ void qst(float *p, size_t i, float x) { p[i] = x; }
+__device__ __forceinline__ void qst(uint16_t *p, size_t i, float x)
+{
+    unsigned u = __float_as_uint(x);
+    u += 0x7fffu + (u >> 16 & 1u);   /* round to nearest even (no NaN reaches it: E and Q are finite) */
+    p[i] = (uint16_t)(u >> 16);
+}
+__global__ void __launch_bounds__(256) ssl_texp_k(const float *__restrict__ L, uint16_t *__restrict__ Q, int K, float itt, int *__restrict__ hist)
 {
     __shared__ float sh[8];
     __shared__ int si[8];
     const float *l = L + (size_t)blockIdx.x * K;
-    float *q = Q + (size_t)blockIdx.x * K;
+    uint16_t *q = Q + (size_t)blockIdx.x * K;
     float m = -3.4028235e38f;
     int am = 0x7fffffff;
     for (int k = threadIdx.x; k < K; k += 256) {
         const float x = l[k];
         if (x > m) { m = x; am = k; }
-        q[k] = expf((x - 1.f) * itt);
+        qst(q, k, expf((x - 1.f) * itt));
     }
     blk_max(m, &am, sh, si);
     if (!threadIdx.x && am < K) atomicAdd(hist + am, 1);
 }
 /* block per step row of Q after Sinkhorn: the usage count of the row's largest target */
-__global__ void __launch_bounds__(256) ssl_qarg_k(const float *__restrict__ Q, int K, int *__restrict__ hist)
+__global__ void __launch_bounds__(256) ssl_qarg_k(const uint16_t *__restrict__ Q, int K, int *__restrict__ hist)
 {
     __shared__ float sh[8];
     __shared__ int si[8];
-    const float *q = Q + (size_t)blockIdx.x * K;
+    const uint16_t *q = Q + (size_t)blockIdx.x * K;
     float m = -3.4028235e38f;
     int am = 0x7fffffff;
-    for (int k = threadIdx.x; k < K; k += 256) if (q[k] > m) { m = q[k]; am = k; }
+    for (int k = threadIdx.x; k < K; k += 256) { const float x = qld(q, k); if (x > m) { m = x; am = k; } }
     blk_max(m, &am, sh, si);
     if (!threadIdx.x && am < K) atomicAdd(hist + am, 1);
 }
 /* block per step row of Q after Sinkhorn: out += its entropy, log S - sum q log q / S (S its sum) */
-__global__ void __launch_bounds__(256) ssl_qent_k(const float *__restrict__ Q, int K, double *__restrict__ out)
+__global__ void __launch_bounds__(256) ssl_qent_k(const uint16_t *__restrict__ Q, int K, double *__restrict__ out)
 {
     __shared__ float sh[8];
-    const float *q = Q + (size_t)blockIdx.x * K;
+    const uint16_t *q = Q + (size_t)blockIdx.x * K;
     float a = 0.f, b = 0.f;
-    for (int k = threadIdx.x; k < K; k += 256) { const float x = q[k]; a += x; if (x > 0.f) b += x * logf(x); }
+    for (int k = threadIdx.x; k < K; k += 256) { const float x = qld(q, k); a += x; if (x > 0.f) b += x * logf(x); }
     const float S = blk_sum(a, sh), T = blk_sum(b, sh);
     if (!threadIdx.x && S > 0.f) atomicAdd(out, (double)(logf(S) - T / S));
 }
 /* out[k] += sum over the block's rows of u_i E[i][k]; grid (columns / 256, rows / RS) */
 enum { RS = 64 };
-__global__ void ssl_colsum_k(const float *__restrict__ Eq, const float *__restrict__ u, int N, int K, double *__restrict__ out)
+template <typename T> __global__ void ssl_colsum_k(const T *__restrict__ Eq, const float *__restrict__ u, int N, int K, double *__restrict__ out)
 {
     const int k = blockIdx.x * 256 + threadIdx.x, i0 = blockIdx.y * RS, i1 = min(N, i0 + RS);
     if (k >= K) return;
     float a = 0.f;
-    for (int i = i0; i < i1; i++) a += u[i] * Eq[(size_t)i * K + k];
+    for (int i = i0; i < i1; i++) a += u[i] * qld(Eq, (size_t)i * K + k);
     atomicAdd(out + k, (double)a);
 }
 __global__ void ssl_vfin_k(double *__restrict__ cs, int K, float *__restrict__ v)
@@ -287,24 +306,29 @@ __global__ void ssl_vfin_k(double *__restrict__ cs, int K, float *__restrict__ v
     cs[k] = 0;
 }
 /* block per row: u_i = 1 / (N sum_k E[i][k] v_k) (v nullptr: 1) */
-__global__ void __launch_bounds__(256) ssl_rowu_k(const float *__restrict__ Eq, const float *__restrict__ v, int N, int K, float *__restrict__ u)
+template <typename T> __global__ void __launch_bounds__(256) ssl_rowu_k(const T *__restrict__ Eq, const float *__restrict__ v, int N, int K, float *__restrict__ u)
 {
     __shared__ float sh[8];
-    const float *e = Eq + (size_t)blockIdx.x * K;
+    const T *e = Eq + (size_t)blockIdx.x * K;
     float a = 0.f;
-    for (int k = threadIdx.x; k < K; k += 256) a += e[k] * (v ? v[k] : 1.f);
+    for (int k = threadIdx.x; k < K; k += 256) a += qld(e, k) * (v ? v[k] : 1.f);
     const float r = blk_sum(a, sh);
     if (!threadIdx.x) u[blockIdx.x] = r > 0.f ? 1.f / ((float)N * r) : 0.f;
 }
 /* Q = Nt u E v on the first n rows (Nt: the rows Sinkhorn ran over, the queue's included) */
-__global__ void ssl_qfin_k(float *__restrict__ Eq, const float *__restrict__ u, const float *__restrict__ v, int n, int Nt, int K)
+template <typename T> __global__ void ssl_qfin_k(T *__restrict__ Eq, const float *__restrict__ u, const float *__restrict__ v, int n, int Nt, int K)
 {
     const size_t t = TID;
     if (t >= (size_t)n * K) return;
     const size_t i = t / K, k = t - i * K;
-    Eq[t] *= (float)Nt * u[i] * (v ? v[k] : 1.f);
+    qst(Eq, t, qld(Eq, t) * (float)Nt * u[i] * (v ? v[k] : 1.f));
 }
 /* the queue's rows: E = exp((l - 1) / tt) in place */
+__global__ void ssl_qexpc_k(const float *__restrict__ S, uint16_t *__restrict__ Q, size_t n, float itt)   /* queue rows' logits -> bf16 E */
+{
+    const size_t t = TID;
+    if (t < n) qst(Q, t, expf((S[t] - 1.f) * itt));
+}
 __global__ void ssl_qexp_k(float *__restrict__ Q, size_t n, float itt)
 {
     const size_t t = TID;
@@ -315,23 +339,25 @@ __global__ void ssl_fill_k(float *__restrict__ x, size_t n, float a)
     const size_t t = TID;
     if (t < n) x[t] = a;
 }
-/* block per student token i: p = softmax(L[i] / ts), q = Q[row[i]]: loss -sum q log p, dL/dl = (sum(q) p - q) / ts into the
-   transposed LT [K][n16]; acc[0] += the loss, acc[1] += (argmax p == argmax q). Padded rows (i >= n): zero gradient */
-__global__ void __launch_bounds__(256) ssl_dloss_k(const float *__restrict__ L, const float *__restrict__ Q, const int *__restrict__ row, int n, int n16, int K,
-                                               float its, float *__restrict__ LT, double *__restrict__ acc, float *__restrict__ tl)
+/* block per student token i: p = softmax(L[i] / ts), q = Q[row[i]]: loss -sum q log p, dL/dl = (sum(q) p - q) / ts into L's own row
+   (in place: each element is read before its thread writes it; the logits are not needed after); acc[0] += the loss, acc[1] +=
+   (argmax p == argmax q). Padded rows (i >= n): zero gradient */
+__global__ void __launch_bounds__(256) ssl_dloss_k(float *L, const uint16_t *__restrict__ Q, const int *__restrict__ row, int n, int K,
+                                               float its, double *__restrict__ acc, float *__restrict__ tl)
 {
     __shared__ float sh[8];
     __shared__ int si[8];
     const int i = blockIdx.x;
     if (i >= n) {
-        for (int k = threadIdx.x; k < K; k += 256) LT[(size_t)k * n16 + i] = 0.f;
+        for (int k = threadIdx.x; k < K; k += 256) L[(size_t)i * K + k] = 0.f;
         return;
     }
-    const float *l = L + (size_t)i * K, *q = Q + (size_t)row[i] * K;
+    float *l = L + (size_t)i * K;
+    const uint16_t *q = Q + (size_t)row[i] * K;
     float m = -3.4028235e38f, qm = -3.4028235e38f, sq = 0.f;
     int am = 0x7fffffff, aq = 0x7fffffff;
     for (int k = threadIdx.x; k < K; k += 256) {
-        const float x = l[k], y = q[k];
+        const float x = l[k], y = qld(q, k);
         if (x > m) { m = x; am = k; }
         if (y > qm) { qm = y; aq = k; }
         sq += y;
@@ -344,9 +370,9 @@ __global__ void __launch_bounds__(256) ssl_dloss_k(const float *__restrict__ L, 
     const float lz = logf(blk_sum(z, sh));
     float loss = 0.f;
     for (int k = threadIdx.x; k < K; k += 256) {
-        const float lp = (l[k] - m) * its - lz, y = q[k];
+        const float lp = (l[k] - m) * its - lz, y = qld(q, k);
         loss -= y * lp;
-        LT[(size_t)k * n16 + i] = (sq * expf(lp) - y) * its;
+        l[k] = (sq * expf(lp) - y) * its;
     }
     loss = blk_sum(loss, sh);
     if (!threadIdx.x) {
@@ -491,7 +517,8 @@ struct sslg {
     gopt *go[2];                     /* one optimiser per head (the guard holds one head at a time) */
     float *P, *T, *G, *EM, *PB;      /* PB: rel, the masters before the optimiser's step */
     double *RS;                      /* rel: per tensor the reference's and the step's sums of squares */
-    float *X, *A1, *H1, *A2, *H2, *Y, *Z, *R, *Wn, *vn, *L, *LT, *D1, *D2, *DY, *DZ, *DZX, *DX, *WT, *SC, *Q, *XT, *U, *VV;
+    float *X, *A1, *A2, *Y, *Z, *R, *Wn, *vn, *L, *D1, *D2, *DY, *DZ, *DZX, *DX, *WT, *SC, *XT, *U, *VV;
+    uint16_t *Q;                     /* the dense Sinkhorn matrix [NQ + dq][kd], bf16 (qld / qst) */
     float *GQ, *GQP, *GQQ, *GU;      /* global queue: ring [gq][emb]; the step's teacher global embeddings by slot; Sinkhorn's E [slots + gq][kg]; u */
     float *DQ, *DQP;                 /* the dense queue's ring [dq][emb]; this step's teacher rows [NQ][emb] (pushed by ssl_apply) */
     float *TL;                       /* the last dense call's per-token iBOT [NR] (ssl_tok_losses) */
@@ -521,16 +548,16 @@ static size_t plan(sslg *d, char *base)
     TAKE(d->P, float, d->np); TAKE(d->T, float, d->np); TAKE(d->G, float, d->np); TAKE(d->EM, float, d->np);
     TAKE(d->PB, float, c->rel ? d->np : 0); TAKE(d->RS, double, 4 * SSL_NT);
     TAKE(d->X, float, NR * CM);
-    TAKE(d->A1, float, NR * H); TAKE(d->H1, float, NR * H); TAKE(d->A2, float, NR * H); TAKE(d->H2, float, NR * H);
+    TAKE(d->A1, float, NR * H); TAKE(d->A2, float, NR * H);   /* pre-activations; gelu of them lives in D1 / D2 for a while */
     TAKE(d->Y, float, NR * E); TAKE(d->Z, float, NR * E); TAKE(d->R, float, NR);
     TAKE(d->Wn, float, KM * E); TAKE(d->vn, float, KM);
-    TAKE(d->L, float, nl); TAKE(d->LT, float, nl);
+    TAKE(d->L, float, nl);   /* the logits, then the gradient at them in place (no transposed copy: bwd reads it as it is) */
     TAKE(d->D1, float, NR * H); TAKE(d->D2, float, NR * H);
     TAKE(d->DY, float, NR * E); TAKE(d->DZ, float, NR * E); TAKE(d->DZX, float, (size_t)nrg * E); TAKE(d->DX, float, NR * CM);
     TAKE(d->WT, float, mx(mx(E * KM, H * E), mx(H * H, CM * H)));
     TAKE(d->SC, float, mx(mx(KM * E, E * H), mx(H * H, H * CM)));
     /* Q: the step's rows, then the queue's (Sinkhorn runs over both; the targets are the first rows) */
-    TAKE(d->Q, float, ((size_t)d->NQ + c->dq) * c->kd); TAKE(d->XT, float, (size_t)d->NQ * c->cd);
+    TAKE(d->Q, uint16_t, ((size_t)d->NQ + c->dq) * c->kd); TAKE(d->XT, float, (size_t)d->NQ * c->cd);
     TAKE(d->U, float, NR + c->dq); TAKE(d->VV, float, KM);
     {
         const size_t G = (size_t)c->gq, ns = (size_t)p16(c->max_slot);
@@ -643,35 +670,39 @@ static void fwd(sslg *d, int h, const float *P, const float *X, int n16, float *
     size_t o[SSL_NT + 1];
     ssl_lay(c, h, o);
     gopt_mm(X, P + o[SSL_W1], nullptr, d->A1, n16, H, ci, 1, 1.f, 0.f);
-    ssl_act_k<<<nblk((size_t)n16 * H), 256>>>(d->A1, P + o[SSL_B1], d->H1, (size_t)n16 * H, H);
-    gopt_mm(d->H1, P + o[SSL_W2], nullptr, d->A2, n16, H, H, 1, 1.f, 0.f);
-    ssl_act_k<<<nblk((size_t)n16 * H), 256>>>(d->A2, P + o[SSL_B2], d->H2, (size_t)n16 * H, H);
-    gopt_mm(d->H2, P + o[SSL_W3], nullptr, d->Y, n16, E, H, 1, 1.f, 0.f);
+    ssl_act_k<<<nblk((size_t)n16 * H), 256>>>(d->A1, P + o[SSL_B1], d->D1, (size_t)n16 * H, H);   /* h1 in D1 */
+    gopt_mm(d->D1, P + o[SSL_W2], nullptr, d->A2, n16, H, H, 1, 1.f, 0.f);
+    ssl_act_k<<<nblk((size_t)n16 * H), 256>>>(d->A2, P + o[SSL_B2], d->D2, (size_t)n16 * H, H);   /* h2 in D2 */
+    gopt_mm(d->D2, P + o[SSL_W3], nullptr, d->Y, n16, E, H, 1, 1.f, 0.f);
     ssl_norm_k<<<nblk(n16), 256>>>(d->Y, P + o[SSL_B3], n16, E, d->Z, d->R);
     if (!L) return;
     ssl_norm_k<<<nblk(K), 256>>>((float *)(P + o[SSL_V]), nullptr, K, E, d->Wn, d->vn);
     gopt_mm(d->Z, d->Wn, nullptr, L, n16, K, E, 1, 1.f, 0.f);
 }
-/* the backward of fwd: LT [K][n16] the gradient at the logits, dzx [E][n16] a further gradient at z (or nullptr); G += nm x the
-   parameter gradient; DX [ci][n16] = the gradient at the input (not yet times nm) */
+/* the backward of fwd: L [n16][K] the gradient at the logits (in fwd's layout), dzx [E][n16] a further gradient at z (or nullptr);
+   G += nm x the parameter gradient; DX [ci][n16] = the gradient at the input (not yet times nm). DZ holds z^T first, then dz^T */
 static void bwd(sslg *d, int h, const float *P, const float *X, int n16, float nm, const float *dzx)
 {
     const ssl_cfg *c = &d->c;
     const int ci = ssl_cin(c, h), K = ssl_k(c, h), H = c->hid, E = c->emb;
     size_t o[SSL_NT + 1];
     ssl_lay(c, h, o);
-    gopt_mm(d->LT, d->Z, nullptr, d->SC, K, E, n16, 0, nm, 0.f);                       /* dwn = dl^T z */
+    ssl_tr_k<<<nblk((size_t)n16 * E), 256>>>(d->Z, n16, E, d->DZ);                     /* z^T */
+    gopt_mm(d->DZ, d->L, nullptr, d->WT, E, K, n16, 0, nm, 0.f);                       /* dwn^T = z^T dl */
+    ssl_tr_k<<<nblk((size_t)E * K), 256>>>(d->WT, E, K, d->SC);                        /* dwn [K][E] */
     ssl_wnb_k<<<nblk(K), 256>>>(d->SC, d->Wn, d->vn, K, E, d->G + o[SSL_V]);
     ssl_tr_k<<<nblk((size_t)K * E), 256>>>(d->Wn, K, E, d->WT);
-    gopt_mm(d->WT, d->LT, dzx, d->DZ, E, n16, K, 0, 1.f, dzx ? 1.f : 0.f);             /* dz^T = wn^T dl^T (+ dzx) */
+    gopt_mm(d->WT, d->L, dzx, d->DZ, E, n16, K, 1, 1.f, dzx ? 1.f : 0.f);             /* dz^T = wn^T dl^T (+ dzx): dl as [n16][K] */
     ssl_normb_k<<<nblk(n16), 256>>>(d->DZ, d->Z, d->R, n16, E, d->DY);
-    gopt_mm(d->DY, d->H2, nullptr, d->SC, E, H, n16, 0, nm, 0.f);                      /* dW3 */
+    ssl_gelu_k<<<nblk((size_t)n16 * H), 256>>>(d->A2, d->D2, (size_t)n16 * H);       /* h2 again (D2 is free until dh1) */
+    gopt_mm(d->DY, d->D2, nullptr, d->SC, E, H, n16, 0, nm, 0.f);                      /* dW3 */
     ssl_add_k<<<nblk((size_t)E * H), 256>>>(d->G + o[SSL_W3], d->SC, (size_t)E * H);
     ssl_rsum_k<<<E, 256>>>(d->DY, n16, nm, d->G + o[SSL_B3]);
     ssl_tr_k<<<nblk((size_t)E * H), 256>>>(P + o[SSL_W3], E, H, d->WT);
     gopt_mm(d->WT, d->DY, nullptr, d->D1, H, n16, E, 0, 1.f, 0.f);                     /* dh2^T */
     ssl_dact_k<<<nblk((size_t)H * n16), 256>>>(d->D1, d->A2, H, n16);
-    gopt_mm(d->D1, d->H1, nullptr, d->SC, H, H, n16, 0, nm, 0.f);                      /* dW2 */
+    ssl_gelu_k<<<nblk((size_t)n16 * H), 256>>>(d->A1, d->D2, (size_t)n16 * H);       /* h1 again, into D2 until dh1 overwrites it */
+    gopt_mm(d->D1, d->D2, nullptr, d->SC, H, H, n16, 0, nm, 0.f);                      /* dW2 */
     ssl_add_k<<<nblk((size_t)H * H), 256>>>(d->G + o[SSL_W2], d->SC, (size_t)H * H);
     ssl_rsum_k<<<H, 256>>>(d->D1, n16, nm, d->G + o[SSL_B2]);
     ssl_tr_k<<<nblk((size_t)H * H), 256>>>(P + o[SSL_W2], H, H, d->WT);
@@ -767,8 +798,11 @@ ULTRA_C void sslg_teacher_end(ssl *s)
         s->ndpend = N;
     }
     if (M) {         /* the queue's rows after the step's: earlier embeddings against this step's teacher prototypes (fwd's Wn) */
-        gopt_mm(d->DQ, d->Wn, nullptr, d->Q + (size_t)N * K, M, K, E, 1, 1.f, 0.f);
-        ssl_qexp_k<<<nblk((size_t)M * K), 256>>>(d->Q + (size_t)N * K, (size_t)M * K, itt);
+        for (int j0 = 0; j0 < M; j0 += d->NQ) {   /* the logits into L (free after ssl_texp_k), NQ rows at a time, then bf16 E */
+            const int mj = M - j0 < d->NQ ? M - j0 : d->NQ;
+            gopt_mm(d->DQ + (size_t)j0 * E, d->Wn, nullptr, d->L, mj, K, E, 1, 1.f, 0.f);
+            ssl_qexpc_k<<<nblk((size_t)mj * K), 256>>>(d->L, d->Q + (size_t)(N + j0) * K, (size_t)mj * K, itt);
+        }
     }
     GPU_CK(cudaMemsetAsync(d->cs, 0, (size_t)K * 8, 0));
     if (s->c.sk_iters) ssl_fill_k<<<nblk(Nt), 256>>>(d->U, Nt, 1.f);   /* u = 1 */
@@ -784,7 +818,11 @@ ULTRA_C void sslg_teacher_end(ssl *s)
 }
 ULTRA_C int sslg_targets(ssl *s, float *q)
 {
-    gpu_down(q, s->d->Q, (size_t)s->nrow * s->c.kd * 4);
+    const size_t n = (size_t)s->nrow * s->c.kd;
+    uint16_t *b = (uint16_t *)malloc(n * 2);
+    gpu_down(b, s->d->Q, n * 2);
+    for (size_t i = 0; i < n; i++) { const uint32_t u = (uint32_t)b[i] << 16; memcpy(q + i, &u, 4); }   /* bf16 -> fp32 */
+    free(b);
     return s->nrow;
 }
 ULTRA_C double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const int n5[3], const ssl_tok *tok, int nt, float *gtap5)
@@ -811,11 +849,11 @@ ULTRA_C double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5
     free(hc);
     memset(hl, 0, (size_t)n16 * K * 4);
     memset(hz, 0, (size_t)n16 * E * 4);
-    for (int i = 0; i < nt; i++) {   /* transposed, the padded rows zero */
-        for (int k = 0; k < K; k++) hl[(size_t)k * n16 + i] = (float)dl[(size_t)i * K + k];
+    for (int i = 0; i < nt; i++) {   /* dz transposed, the padded rows zero */
+        for (int k = 0; k < K; k++) hl[(size_t)i * K + k] = (float)dl[(size_t)i * K + k];   /* dl in the logits' layout */
         for (int e = 0; e < E; e++) hz[(size_t)e * n16 + i] = (float)dz[(size_t)i * E + e];
     }
-    gpu_up(d->LT, hl, (size_t)n16 * K * 4);
+    gpu_up(d->L, hl, (size_t)n16 * K * 4);
     gpu_up(d->DZX, hz, (size_t)n16 * E * 4);
     const float nm = 1.f / (float)(s->npair > 0 ? s->npair : 1);
     bwd(d, 0, d->P, d->X, n16, nm, d->DZX);
@@ -834,7 +872,7 @@ ULTRA_C double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const in
     ssl_gather_k<<<nblk((size_t)n16 * C), 256>>>(tap3, d->idx, n, n16, C, d->X);
     fwd(d, 1, d->P, d->X, n16, d->L);
     GPU_CK(cudaMemsetAsync(d->sc, 0, NSC * 8, 0));
-    ssl_dloss_k<<<n16, 256>>>(d->L, d->Q, d->idx + d->NR, n, n16, K, 1.f / s->c.ts, d->LT, d->sc + 1, d->TL);
+    ssl_dloss_k<<<n16, 256>>>(d->L, d->Q, d->idx + d->NR, n, K, 1.f / s->c.ts, d->sc + 1, d->TL);
     const float nm = 1.f / (float)s->nrow;
     bwd(d, 1, d->P, d->X, n16, nm, nullptr);
     GPU_CK(cudaMemsetAsync(gtap3, 0, V3 * C * 4, 0));

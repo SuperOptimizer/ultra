@@ -64,6 +64,8 @@ struct sslw {
     double t_probe, pv[11];
     int pstep;                   /* the step of a probe computed but not yet written (-1: none) */
     int last_step, last_q;
+    float *zprev;                /* the teacher's global unit embeddings of the held set at the previous q read (staleness) */
+    int zprev_step;
     double last_wall;
     /* per source: sums and counts per volume and kind */
     int nvol;
@@ -454,6 +456,7 @@ static void held_open(sslw *w, const char *cache)
 
 /* ---------------- open / close ---------------- */
 static void prec(sslw *, int step);
+static void qrec(sslw *, int step, int emit);
 static const char *const QKEYS[][3] = {   /* kind q: key, unit, what */
     {"q.erank_global", "1", "RankMe of the teacher's global-head unit embeddings on the held set"},
     {"q.erank_global_max", "1", "min(n, d) of q.erank_global"},
@@ -464,6 +467,9 @@ static const char *const QKEYS[][3] = {   /* kind q: key, unit, what */
     {"q.scroll_id_acc", "1", "scroll identity from the pooled bottleneck, nearest class mean, leave-one-draw-out accuracy"},
     {"q.scroll_id_chance", "1", "the largest scroll's share of the held set"},
     {"q.scroll_id_se", "1", "binomial SE of q.scroll_id_acc over the held draws"},
+    {"q.stale_cos", "1", "staleness: mean cosine of each held crop's teacher global embedding with the previous read (the first: the run's start)"},
+    {"q.stale_cos_se", "1", "SE of q.stale_cos over the held crops"},
+    {"q.stale_steps", "count", "steps between the two reads of q.stale_cos"},
 };
 static const char *const PKEYS[][3] = {   /* kind probe */
     {"q.ink_auc", "1", "Paris4 ink, frozen inference-EMA features, arm all, 78 keV test boxes: AUC over all pairs"},
@@ -526,12 +532,13 @@ sslw *sslw_open(int every, int draws, const char *spec, int w_sd, gnet *g, ssl *
     /* the stream's declarations */
     if (m) {
         const char *naq = !w_sd ? "no teacher with w_sd = 0" : nullptr, *nap = !w->probe ? "no probe spec (cfg watch)" : nullptr;
-        for (size_t i = 0; i < sizeof QKEYS / sizeof *QKEYS; i++) mon_def(m, "q", QKEYS[i][0], QKEYS[i][1], QKEYS[i][2], naq ? naq : i >= 6 && w->ncls < 2 ? "the held set has one scroll" : nullptr);
+        for (size_t i = 0; i < sizeof QKEYS / sizeof *QKEYS; i++) mon_def(m, "q", QKEYS[i][0], QKEYS[i][1], QKEYS[i][2], naq ? naq : i >= 6 && i < 9 && w->ncls < 2 ? "the held set has one scroll" : nullptr);
         for (size_t i = 0; i < sizeof PKEYS / sizeof *PKEYS; i++)
             mon_def(m, "probe", PKEYS[i][0], PKEYS[i][1], PKEYS[i][2], nap ? nap : i >= 4 && i < 8 && !w->x137.nb ? "no 137 keV boxes in the probe spec" : nullptr);
     }
     /* the baseline: the probe of the net as it starts (untrained, or the resumed one), written with the first records */
     if (w->probe) { prec(w, step0); w->last_probe = step0; }
+    qrec(w, step0, 0);   /* the staleness reference of the first q record: the teacher as the run starts */
     fprintf(stderr, "sslw: q every %d steps; probe %s (%d fit, %d test, %d 137 keV boxes of %d^3, %d voxels each)\n", every, w->probe ? "on" : "off", w->fit.nb,
             w->test.nb, w->x137.nb, w->fit.side, w->per_box);
     return w;
@@ -540,7 +547,7 @@ void sslw_close(sslw *w)
 {
     if (!w) return;
     for (int i = 0; i < w->nh; i++) free(w->hct[i]);
-    free(w->hct); free(w->hn); free(w->hvol); free(w->hcls); free(w->hgrp);
+    free(w->hct); free(w->hn); free(w->hvol); free(w->hcls); free(w->hgrp); free(w->zprev);
     pset_close(&w->fit); pset_close(&w->test); pset_close(&w->x137);
     if (w->dtap) GPU_CK(cudaFree(w->dtap));
     if (w->dmk) GPU_CK(cudaFree(w->dmk));
@@ -552,7 +559,8 @@ void sslw_close(sslw *w)
 
 /* ---------------- the records ---------------- */
 /* kind q: RankMe of the teacher's global, dense and pooled-bottleneck features, and the scroll-ID probe, on the held set */
-static void qrec(sslw *w, int step)
+/* emit 0: the embeddings only (sslw_open: the staleness reference of the first record) */
+static void qrec(sslw *w, int step, int emit)
 {
     if (!w->g || !w->g->dT || !w->nh) return;
     const ssl_cfg *c = &w->s->c;
@@ -595,6 +603,20 @@ static void qrec(sslw *w, int step)
     float *zg = malloc(sizeof(float) * (size_t)w->nh * E), *zd = malloc(sizeof(float) * (size_t)(nd ? nd : 1) * E);
     ssl_embed(w->s, 0, 1, xg, w->nh, zg);
     if (nd) ssl_embed(w->s, 1, 1, xd, nd, zd);
+    /* staleness: the cosine of each held crop's teacher global embedding (unit vectors) with its previous read */
+    double cs = 0, cq = 0;
+    if (w->zprev)
+        for (int i = 0; i < w->nh; i++) {
+            double d = 0;
+            for (int e = 0; e < E; e++) d += (double)zg[(size_t)i * E + e] * w->zprev[(size_t)i * E + e];
+            cs += d, cq += d * d;
+        }
+    const double cm = cs / w->nh, cse = w->nh > 1 ? sqrt(fmax(cq / w->nh - cm * cm, 0) / (w->nh - 1)) : NAN;
+    const int dsteps = step - w->zprev_step, had = w->zprev != nullptr;
+    if (!w->zprev) w->zprev = malloc(sizeof(float) * (size_t)w->nh * E);
+    memcpy(w->zprev, zg, sizeof(float) * (size_t)w->nh * E);
+    w->zprev_step = step;
+    if (!emit) { free(xg); free(xd); free(zg); free(zd); return; }
     double ch, se;
     const double acc = sslw_ncm(xg, w->nh, C5, w->hcls, w->hgrp, &ch, &se);
     if (w->m) {
@@ -603,6 +625,7 @@ static void qrec(sslw *w, int step)
         mon_put(m, "q", "q.erank_dense", nd ? sslw_rankme(zd, nd, E) : NAN), mon_put(m, "q", "q.erank_dense_max", nd < E ? nd : E);
         mon_put(m, "q", "q.erank_bb", sslw_rankme(xg, w->nh, C5)), mon_put(m, "q", "q.erank_bb_max", w->nh < C5 ? w->nh : C5);
         if (!mon_na(m, "q.scroll_id_acc")) mon_put(m, "q", "q.scroll_id_acc", acc), mon_put(m, "q", "q.scroll_id_chance", ch), mon_put(m, "q", "q.scroll_id_se", se);
+        if (had) mon_put(m, "q", "q.stale_cos", cm), mon_put(m, "q", "q.stale_cos_se", cse), mon_put(m, "q", "q.stale_steps", dsteps);
         mon_row(m, "q", step);
     }
     free(xg); free(xd); free(zg); free(zd);
@@ -705,7 +728,7 @@ void sslw_monitor(sslw *w, int step)
     if (w->last_step >= 0 && step > w->last_step) t_step = (t0 - w->last_wall) / (double)(step - w->last_step);
     srec(w, step);
     const int due = w->last_q < 0 || step / w->every != w->last_q / w->every;
-    if (due) { qrec(w, step); w->last_q = step; }
+    if (due) { qrec(w, step, 1); w->last_q = step; }
     if (w->probe) {
         if (!w->N && fp_isfinite(t_step) && t_step > 0) {   /* N from the first probe's cost and the steps' time */
             const double k = ceil(w->t_probe / (WALL_SHARE * t_step * w->every));

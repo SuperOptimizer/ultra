@@ -1696,7 +1696,8 @@ static int test_gsslfull(void)
     printf("  last step: loss global %.4f, dense %.4f (log K = %.4f), MGM %.4f (log 16 = %.4f); Sinkhorn at full size with the queue: worst |token sum - 1| %.1e, worst |the step's prototype mass x K / N - 1| %.1e; usage entropy dense %.2f of %.2f, agreement %.4f\n",
            lg_, ld_, log((double)c.kd), lm_, log(16.0), rowe, cole, m.ent_d, m.ent_d_max, m.agree);
     CHECK(fp_isfinite(lg_) && fp_isfinite(ld_) && fp_lt(fabs(lm_ - log(16.0)), 1e-3), "losses off");
-    CHECK(fp_lt(rowe, 1e-4), "a token's target does not sum to 1 at full size (%.1e)", rowe);
+    /* Q is stored as bf16 (ssl_head.cu qst): each entry carries a relative rounding of at most 2^-9, so a row of it sums to 1 within 2^-9 */
+    CHECK(fp_lt(rowe, 0x1p-9), "a token's target does not sum to 1 within bf16's 2^-9 at full size (%.1e)", rowe);
     GPU_CK(cudaFree(t5)); GPU_CK(cudaFree(t3)); GPU_CK(cudaFree(g5)); GPU_CK(cudaFree(g3)); GPU_CK(cudaFree(s5)); GPU_CK(cudaFree(s3));
     GPU_CK(cudaFree(lg)); GPU_CK(cudaFree(tg)); GPU_CK(cudaFree(mk));
     free(h5); free(h3); free(cell); free(row); free(htg); free(hmk); free(Q);

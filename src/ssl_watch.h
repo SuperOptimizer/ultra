@@ -4,6 +4,8 @@
        q.erank_global, q.erank_dense, q.erank_bb: RankMe (exp of the entropy of the normalised singular values, Garrido et al. 2023)
          of the teacher head's unit embeddings of the global tokens and of fixed d_3 cells, and of the pooled bottleneck itself (the
          backbone before any head); q.erank_*_max = min(n, d), what each can reach;
+       q.stale_cos, q.stale_cos_se, q.stale_steps: the mean cosine of each held crop's teacher global embedding with the previous
+         read (the first record: with the teacher as the run started) and the steps between (staleness of the global targets);
        q.scroll_id_acc, q.scroll_id_chance, q.scroll_id_se: a scroll-identity shortcut probe on the pooled bottleneck: nearest class
          mean on standardised features, leave-one-draw-out (both crops of a draw out together); chance = the largest class's share;
          SE binomial over the draws;

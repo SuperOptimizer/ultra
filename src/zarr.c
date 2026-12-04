@@ -15,6 +15,13 @@
 #include <zstd.h>
 #include "../third_party/volcomp.h"
 
+/* blosc zstd level of every u8 array written: 3 (measured on a 0.8 Gvox p_ink box: 5 took 52-70 s of CPU for 268 MB, 3 18 s for
+   277 MB, 1 8-9 s for 292 MB); the metadata names the same level */
+#define ZCLEVEL 3
+#define ZSTR2(x) #x
+#define ZSTR(x) ZSTR2(x)
+#define ZCLEVEL_S ZSTR(ZCLEVEL)
+
 enum { RAW, BLOSC, ZSTD, VOLCOMP };
 static const char *codec_name[] = {"raw", "blosc", "zstd", "volcomp"};
 
@@ -552,7 +559,7 @@ static int store(zarr *z, const int64_t c[3], const uint8_t *t, size_t cv)
     if (i == cv) return unlink(k) && errno != ENOENT ? -1 : 0;
     if (z->codec == RAW) return write_file(k, t, cv);
     uint8_t *e = malloc(cv + BLOSC_MAX_OVERHEAD);
-    int n = blosc_compress_ctx(5, BLOSC_SHUFFLE, 1, cv, t, e, cv + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
+    int n = blosc_compress_ctx(ZCLEVEL, BLOSC_SHUFFLE, 1, cv, t, e, cv + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
     int r = n > 0 ? write_file(k, e, (size_t)n) : -1;
     free(e);
     return r;
@@ -690,13 +697,13 @@ zarr *zarr_create(const char *path, int v3, const int64_t s[3], const int c[3], 
                  " \"chunk_key_encoding\": {\"name\": \"default\", \"configuration\": {\"separator\": \"/\"}}, \"fill_value\": 0,\n"
                  " \"codecs\": [{\"name\": \"bytes\"}%s], \"dimension_names\": [\"z\", \"y\", \"x\"], \"attributes\": %s}\n",
                  (long long)s[0], (long long)s[1], (long long)s[2], c[0], c[1], c[2],
-                 blosc ? ", {\"name\": \"blosc\", \"configuration\": {\"cname\": \"zstd\", \"clevel\": 5, \"shuffle\": \"shuffle\", \"typesize\": 1, \"blocksize\": 0}}" : "",
+                 blosc ? ", {\"name\": \"blosc\", \"configuration\": {\"cname\": \"zstd\", \"clevel\": " ZCLEVEL_S ", \"shuffle\": \"shuffle\", \"typesize\": 1, \"blocksize\": 0}}" : "",
                  a);
     else
         snprintf(m, sizeof m,
                  "{\"chunks\": [%d, %d, %d], \"compressor\": %s, \"dimension_separator\": \"/\", \"dtype\": \"|u1\", \"fill_value\": 0,"
                  " \"filters\": null, \"order\": \"C\", \"shape\": [%lld, %lld, %lld], \"zarr_format\": 2}\n",
-                 c[0], c[1], c[2], blosc ? "{\"blocksize\": 0, \"clevel\": 5, \"cname\": \"zstd\", \"id\": \"blosc\", \"shuffle\": 1}" : "null",
+                 c[0], c[1], c[2], blosc ? "{\"blocksize\": 0, \"clevel\": " ZCLEVEL_S ", \"cname\": \"zstd\", \"id\": \"blosc\", \"shuffle\": 1}" : "null",
                  (long long)s[0], (long long)s[1], (long long)s[2]);
     r = put_text(path, v3 ? "zarr.json" : ".zarray", m);
     if (!r && !v3 && strcmp(a, "{}")) r = put_text(path, ".zattrs", a);

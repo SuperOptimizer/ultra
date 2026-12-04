@@ -106,7 +106,7 @@ say "built in $(( $(date +%s) - t )) s with mcc $REV, -j$NJ"
 "${S[@]}" '/root/build/ultra threads' | tee -a "$L/summary.txt"
 if [ $TEST = 1 ]; then
   t=$(date +%s)
-  "${S[@]}" 'cd /root && timeout 3600 /root/build/ultra test' > "$L/test.log" 2>&1; rc=$?
+  "${S[@]}" 'cd /root && timeout 3600 /root/build/ultra test --gpu 0' > "$L/test.log" 2>&1; rc=$?
   say "ultra test rc $rc in $(( $(date +%s) - t )) s: $(tail -1 "$L/test.log")"
   grep -E '^(FAIL|SKIP) ' "$L/test.log" | tr '\n' ' ' | sed 's/^/  /' | tee -a "$L/summary.txt"; echo | tee -a "$L/summary.txt"
 fi

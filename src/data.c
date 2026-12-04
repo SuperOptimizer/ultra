@@ -275,19 +275,24 @@ typedef struct { int64_t lo[3], m[3]; uint8_t *ct, *kind, *ink, *dep, *soft; } b
 static void box_free(box *b) { free(b->ct), free(b->kind), free(b->ink), free(b->dep), free(b->soft); }
 
 typedef struct { const sample *s; const uint8_t *ct; uint8_t *d; int64_t P[3]; int ax; } edt_ctx;
+/* along x: the same min-plus as edt_yz over a row of 0 (material) / 255 bytes, so that it is byte lanes too (the scan for the last
+   material voxel either side was a branch a voxel, 5 % of loader CPU) */
 static void edt_x(void *c_, int64_t zy)
 {
     const edt_ctx *c = c_;
-    const int64_t X = c->P[2], R1 = c->s->rvoid + 1;
-    const uint8_t *ct = c->ct + zy * X;
-    uint8_t *d = c->d + zy * X;
-    int64_t last = -R1;
-    for (int64_t x = 0; x < X; x++) { if (ct[x] >= c->s->tvoid) last = x; d[x] = (uint8_t)(x - last < R1 ? x - last : R1); }
-    last = X - 1 + R1;
-    for (int64_t x = X - 1; x >= 0; x--) {
-        if (ct[x] >= c->s->tvoid) last = x;
-        const int64_t e = last - x < d[x] ? last - x : d[x];
-        d[x] = (uint8_t)(e * e);
+    const int64_t X = c->P[2], R = c->s->rvoid;
+    const uint8_t *ct = c->ct + zy * X, cap = (uint8_t)((R + 1) * (R + 1));
+    const int tv = c->s->tvoid;
+    uint8_t *d = c->d + zy * X, m[X];
+    for (int64_t x = 0; x < X; x++) m[x] = (uint8_t)(-(ct[x] < tv)), d[x] = cap;   /* 255 off material */
+    for (int64_t k = -R; k <= R; k++) {
+        const unsigned kk = (unsigned)(k * k);
+        const int64_t x0 = k < 0 ? -k : 0, x1 = k > 0 ? X - k : X;
+        for (int64_t x = x0; x < x1; x++) {
+            const unsigned v = m[x + k] + kk;
+            const uint8_t u = (uint8_t)(v > 255 ? 255 : v);
+            d[x] = u < d[x] ? u : d[x];
+        }
     }
 }
 /* along y (one z plane, i = z) or z (one y row of planes, i = y): rows of X contiguous voxels, L rows at stride st */
@@ -316,7 +321,18 @@ static void edt_yz(void *c_, int64_t i)
     }
     free(t);
 }
-typedef struct { const sample *s; const uint8_t *cp, *d; box *b; } kind_ctx;
+/* general: no fast path (the test); kt, st, mt: a volume pair's tables (kind_tables) */
+typedef struct { const sample *s; const uint8_t *cp, *d; box *b; int general; uint8_t kt[512], st[256], mt[256]; } kind_ctx;
+static void kind_tables(kind_ctx *k)   /* kt[ct | far << 8]: the kind of a CT value, far: no material within R_void; st: the soft byte on
+                                          material; mt: 255 on material CT values, else 0 */
+{
+    const int tv = k->s->tvoid;
+    for (int ct = 0; ct < 256; ct++) {
+        for (int far = 0; far < 2; far++) k->kt[ct | far << 8] = (uint8_t)(!ct ? T_IGN : ct < tv ? (far ? T_VOID : T_IGN) : T_MAT);
+        k->mt[ct] = ct && ct >= tv ? 255 : 0;
+        k->st[ct] = (uint8_t)(1 + (ct * SOFT_U + 127) / 255);
+    }
+}
 static void kind_row(void *c_, int64_t zy)   /* row (z, y) of the box: kinds from the padded CT and distances */
 {
     const kind_ctx *c = c_;
@@ -326,6 +342,15 @@ static void kind_row(void *c_, int64_t zy)   /* row (z, y) of the box: kinds fro
     const int64_t pb = ((z + R) * P1 + y + R) * P2 + R, ob = zy * m[2], b2 = 4 * s->band[0] - 2, b3 = 4 * s->band[1] + 1;
     const int64_t d2 = 4 * s->deep[0] - 2, d3 = 4 * s->deep[1] + 1;
     const int R2 = s->rvoid * s->rvoid;
+    if (s->vol && !b->ink && !b->dep && !c->general) {   /* a volume pair: kinds from the CT alone, the soft byte through a table */
+        const uint8_t *restrict cp = c->cp + pb, *restrict dd = c->d + pb, *restrict kt = c->kt, *restrict st = c->st, *restrict mt = c->mt;
+        uint8_t *restrict kd = b->kind + ob, *restrict sf = b->soft ? b->soft + ob : nullptr;
+        const int64_t n = m[2];
+        memcpy(b->ct + ob, cp, (size_t)n);
+        for (int64_t x = 0; x < n; x++) kd[x] = kt[cp[x] | (dd[x] > R2) << 8];
+        if (sf) for (int64_t x = 0; x < n; x++) sf[x] = st[sf[x]] & mt[cp[x]];
+        return;
+    }
     for (int64_t x = 0; x < m[2]; x++) {
         const int ct = c->cp[pb + x], ink = b->ink ? b->ink[ob + x] : LABEL_UNK, dep = b->dep ? b->dep[ob + x] : 0, q = dep - LABEL_DEP0;
         b->ct[ob + x] = (uint8_t)ct;
@@ -357,6 +382,7 @@ static void box_read(const sample *s, const int64_t lo[3], const int64_t m[3], b
     e.ax = 1, par(P[0], edt_yz, &e);
     e.ax = 0, par(P[1], edt_yz, &e);
     kind_ctx k = {s, cp, d, b};
+    kind_tables(&k);
     par(m[0] * m[1], kind_row, &k);
     free(cp), free(d);
 }
@@ -883,6 +909,57 @@ static const int perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 
    the output extent lim <= n): ct and kind, zero (mask) outside the sample and at output positions >= lim; kinds only inside (inside = 1) or
    only outside (0) the zone [zlo, zhi) along the sample's axis, T_OUT elsewhere; soft targets with the kinds (0 where the kind is T_OUT);
    ext: ink / dep too (128 / 0 outside the zone) */
+/* one plane i0 of the output: plain strided copies (the planes run on every core: a permuted source is a cache miss a voxel, and the
+   window's other steps already use them all) */
+typedef struct { const sample *s; const box *b; const int *n, *lim, *P; int64_t st[3], base[3], zlo, zhi; int dir[3], za, inside, ext; win *w; } gather_ctx;
+static void gather_plane(void *c_, int64_t i0)
+{
+    const gather_ctx *g = c_;
+    const sample *s = g->s;
+    const box *b = g->b;
+    const int *n = g->n, *lim = g->lim, *P = g->P, *dir = g->dir, za = g->za, inside = g->inside, ext = g->ext;
+    const int64_t *S = s->S, *st = g->st, *base = g->base, zlo = g->zlo, zhi = g->zhi;
+    win *w = g->w;
+    const int64_t c0 = base[0] + dir[0] * i0;
+    if (c0 < 0 || c0 >= S[P[0]]) return;
+    for (int i1 = 0; i1 < lim[1]; i1++) {
+        const int64_t c1 = base[1] + dir[1] * i1;
+        if (c1 < 0 || c1 >= S[P[1]]) continue;
+        const int64_t rb = (c0 - b->lo[P[0]]) * st[P[0]] + (c1 - b->lo[P[1]]) * st[P[1]];
+        const size_t ob = ((size_t)i0 * n[1] + i1) * n[2];
+        const int rz = za == 0 ? (c0 >= zlo && c0 < zhi) == inside : za == 1 ? (c1 >= zlo && c1 < zhi) == inside : 1;
+        /* the row: output i2 reads source c2 = base + dir i2, inside the sample for i2 in [a0, a1); along the zone axis the voxels of
+           [k0, k1) are in the zone (c2 in [zlo, zhi)). Plain strided copies over those ranges */
+        const int64_t B2 = base[2], S2 = S[P[2]], ss = dir[2] * st[P[2]], sv0 = rb + (B2 - b->lo[P[2]]) * st[P[2]];
+        const int64_t a0 = dir[2] > 0 ? (B2 < 0 ? -B2 : 0) : (B2 - S2 + 1 > 0 ? B2 - S2 + 1 : 0);
+        int64_t a1 = dir[2] > 0 ? S2 - B2 : B2 + 1;
+        if (a1 > lim[2]) a1 = lim[2];
+        if (a0 >= a1) continue;
+        int64_t k0 = a0, k1 = a1;   /* the in-zone part of [a0, a1) along a zone axis 2 */
+        if (za == 2) {
+            const int64_t e0 = dir[2] > 0 ? zlo - B2 : B2 - zhi + 1, e1 = dir[2] > 0 ? zhi - B2 : B2 - zlo + 1;
+            k0 = e0 > a0 ? e0 : a0, k0 = k0 < a1 ? k0 : a1;
+            k1 = e1 > k0 ? e1 : k0, k1 = k1 < a1 ? k1 : a1;
+        }
+        uint8_t *oc = w->ct + ob, *ok = w->kind + ob;
+        const uint8_t *bc = b->ct + sv0, *bk = b->kind + sv0;
+        for (int64_t i2 = a0; i2 < a1; i2++) oc[i2] = bc[i2 * ss];
+        /* the kinds' ranges: [a0, k0) and [k1, a1) are out of the zone along axis 2, [k0, k1) in it (all of [a0, a1) unless za == 2) */
+        const int in2 = za != 2 || inside;   /* do voxels of [k0, k1) take the source kind (with rz) */
+        for (int r = 0; r < 3; r++) {
+            const int64_t f = r == 0 ? a0 : r == 1 ? k0 : k1, t = r == 0 ? k0 : r == 1 ? k1 : a1;
+            const int take = rz && (r == 1 ? in2 : za == 2 && !inside);
+            if (!take) { for (int64_t i2 = f; i2 < t; i2++) ok[i2] = T_OUT; continue; }
+            for (int64_t i2 = f; i2 < t; i2++) ok[i2] = bk[i2 * ss];
+            if (b->soft) { uint8_t *os = w->soft + ob; const uint8_t *bs = b->soft + sv0; for (int64_t i2 = f; i2 < t; i2++) os[i2] = bs[i2 * ss]; }
+            if (ext) {
+                uint8_t *oi = w->ink + ob, *od = w->dep + ob;
+                const uint8_t *bi = b->ink + sv0, *bd = b->dep + sv0;
+                for (int64_t i2 = f; i2 < t; i2++) oi[i2] = bi[i2 * ss], od[i2] = bd[i2 * ss];
+            }
+        }
+    }
+}
 static void gather(const sample *s, const box *b, const int n[3], const int lim[3], int perm, int flip, int64_t zlo, int64_t zhi, int inside, int ext, win *w)
 {
     const size_t V = (size_t)n[0] * n[1] * n[2];
@@ -890,52 +967,10 @@ static void gather(const sample *s, const box *b, const int n[3], const int lim[
     ext = ext && b->ink && b->dep;   /* a volume pair has neither */
     if (ext) w->ink = malloc(V), memset(w->ink, LABEL_UNK, V), w->dep = calloc(V, 1);
     memcpy(w->n, n, sizeof w->n);
-    const int *P = perms[perm];
-    const int64_t *S = s->S, st[3] = {b->m[1] * b->m[2], b->m[2], 1};
-    int64_t base[3];
-    int dir[3], za = 0;
-    for (int a = 0; a < 3; a++) dir[a] = flip >> a & 1 ? -1 : 1, base[a] = b->lo[P[a]] + (dir[a] < 0 ? lim[a] - 1 : 0), za = P[a] == s->ax ? a : za;
-    for (int i0 = 0; i0 < lim[0]; i0++) {
-        const int64_t c0 = base[0] + dir[0] * i0;
-        if (c0 < 0 || c0 >= S[P[0]]) continue;
-        for (int i1 = 0; i1 < lim[1]; i1++) {
-            const int64_t c1 = base[1] + dir[1] * i1;
-            if (c1 < 0 || c1 >= S[P[1]]) continue;
-            const int64_t rb = (c0 - b->lo[P[0]]) * st[P[0]] + (c1 - b->lo[P[1]]) * st[P[1]];
-            const size_t ob = ((size_t)i0 * n[1] + i1) * n[2];
-            const int rz = za == 0 ? (c0 >= zlo && c0 < zhi) == inside : za == 1 ? (c1 >= zlo && c1 < zhi) == inside : 1;
-            /* the row: output i2 reads source c2 = base + dir i2, inside the sample for i2 in [a0, a1); along the zone axis the voxels of
-               [k0, k1) are in the zone (c2 in [zlo, zhi)). Plain strided copies over those ranges */
-            const int64_t B2 = base[2], S2 = S[P[2]], ss = dir[2] * st[P[2]], sv0 = rb + (B2 - b->lo[P[2]]) * st[P[2]];
-            const int64_t a0 = dir[2] > 0 ? (B2 < 0 ? -B2 : 0) : (B2 - S2 + 1 > 0 ? B2 - S2 + 1 : 0);
-            int64_t a1 = dir[2] > 0 ? S2 - B2 : B2 + 1;
-            if (a1 > lim[2]) a1 = lim[2];
-            if (a0 >= a1) continue;
-            int64_t k0 = a0, k1 = a1;   /* the in-zone part of [a0, a1) along a zone axis 2 */
-            if (za == 2) {
-                const int64_t e0 = dir[2] > 0 ? zlo - B2 : B2 - zhi + 1, e1 = dir[2] > 0 ? zhi - B2 : B2 - zlo + 1;
-                k0 = e0 > a0 ? e0 : a0, k0 = k0 < a1 ? k0 : a1;
-                k1 = e1 > k0 ? e1 : k0, k1 = k1 < a1 ? k1 : a1;
-            }
-            uint8_t *oc = w->ct + ob, *ok = w->kind + ob;
-            const uint8_t *bc = b->ct + sv0, *bk = b->kind + sv0;
-            for (int64_t i2 = a0; i2 < a1; i2++) oc[i2] = bc[i2 * ss];
-            /* the kinds' ranges: [a0, k0) and [k1, a1) are out of the zone along axis 2, [k0, k1) in it (all of [a0, a1) unless za == 2) */
-            const int in2 = za != 2 || inside;   /* do voxels of [k0, k1) take the source kind (with rz) */
-            for (int r = 0; r < 3; r++) {
-                const int64_t f = r == 0 ? a0 : r == 1 ? k0 : k1, t = r == 0 ? k0 : r == 1 ? k1 : a1;
-                const int take = rz && (r == 1 ? in2 : za == 2 && !inside);
-                if (!take) { for (int64_t i2 = f; i2 < t; i2++) ok[i2] = T_OUT; continue; }
-                for (int64_t i2 = f; i2 < t; i2++) ok[i2] = bk[i2 * ss];
-                if (b->soft) { uint8_t *os = w->soft + ob; const uint8_t *bs = b->soft + sv0; for (int64_t i2 = f; i2 < t; i2++) os[i2] = bs[i2 * ss]; }
-                if (ext) {
-                    uint8_t *oi = w->ink + ob, *od = w->dep + ob;
-                    const uint8_t *bi = b->ink + sv0, *bd = b->dep + sv0;
-                    for (int64_t i2 = f; i2 < t; i2++) oi[i2] = bi[i2 * ss], od[i2] = bd[i2 * ss];
-                }
-            }
-        }
-    }
+    gather_ctx g = {s, b, n, lim, perms[perm], {b->m[1] * b->m[2], b->m[2], 1}, {0, 0, 0}, zlo, zhi, {0, 0, 0}, 0, inside, ext, w};
+    for (int a = 0; a < 3; a++)
+        g.dir[a] = flip >> a & 1 ? -1 : 1, g.base[a] = b->lo[g.P[a]] + (g.dir[a] < 0 ? lim[a] - 1 : 0), g.za = g.P[a] == s->ax ? a : g.za;
+    par(lim[0], gather_plane, &g);
 }
 static void cut(const sample *s, const int64_t o[3], const int n[3], const int lim[3], int perm, int flip, int64_t zlo, int64_t zhi, int inside, int ext, win *w)
 {
@@ -2660,3 +2695,52 @@ static int test_blurline(void)
     return bad;
 }
 ULTRA_TEST(blurline);
+
+/* the distances (edt_x, edt_yz) against the brute-force minimum of dz^2 + dy^2 + dx^2 over material in the cube |d| <= R, capped at (R + 1)^2,
+   at radii 0 .. 9 and thresholds 0, 1, 100, 256; and a volume pair's fast kind_row against the general one: same CT, kinds and soft bytes */
+static int test_kindfast(void)
+{
+    const int64_t m[3] = {7, 9, 23};
+    uint64_t r = 11;
+    int bad = 0, badk = 0;
+    for (int R = 0; R <= 9; R++)
+        for (int ti = 0; ti < 4; ti++) {
+            const int tv = (int[]){0, 1, 100, 256}[ti];
+            const int64_t P[3] = {m[0] + 2 * R, m[1] + 2 * R, m[2] + 2 * R}, PV = P[0] * P[1] * P[2], V = m[0] * m[1] * m[2];
+            uint8_t *cp = malloc(PV), *d = malloc(PV);
+            for (int64_t q = 0; q < PV; q++) { const uint64_t u = rng(&r) % 100; cp[q] = (uint8_t)(u < 10 ? 0 : u < 85 ? rng(&r) % 100 : 100 + rng(&r) % 156); }
+            sample sm = {.vol = 1, .tvoid = tv, .rvoid = R, .band = {1, 0}, .deep = {1, 0}};
+            edt_ctx e = {&sm, cp, d, {P[0], P[1], P[2]}, 0};
+            for (int64_t i = 0; i < P[0] * P[1]; i++) edt_x(&e, i);
+            e.ax = 1;
+            for (int64_t i = 0; i < P[0]; i++) edt_yz(&e, i);
+            e.ax = 0;
+            for (int64_t i = 0; i < P[1]; i++) edt_yz(&e, i);
+            const int cap = (R + 1) * (R + 1);
+            for (int64_t z = 0; z < P[0]; z++)
+                for (int64_t y = 0; y < P[1]; y++)
+                    for (int64_t x = 0; x < P[2]; x++) {
+                        int best = cap;
+                        for (int dz = -R; dz <= R; dz++)
+                            for (int dy = -R; dy <= R; dy++)
+                                for (int dx = -R; dx <= R; dx++) {
+                                    const int64_t zz = z + dz, yy = y + dy, xx = x + dx;
+                                    if (zz < 0 || yy < 0 || xx < 0 || zz >= P[0] || yy >= P[1] || xx >= P[2] || cp[(zz * P[1] + yy) * P[2] + xx] < tv) continue;
+                                    const int v = dz * dz + dy * dy + dx * dx;
+                                    best = v < best ? v : best;
+                                }
+                        bad += d[(z * P[1] + y) * P[2] + x] != best;
+                    }
+            box b1 = {.m = {m[0], m[1], m[2]}, .ct = malloc(V), .kind = malloc(V), .soft = malloc(V)}, b2 = b1;
+            b2.ct = malloc(V), b2.kind = malloc(V), b2.soft = malloc(V);
+            for (int64_t q = 0; q < V; q++) b1.soft[q] = b2.soft[q] = (uint8_t)rng(&r);
+            kind_ctx k1 = {&sm, cp, d, &b1, 0}, k2 = {&sm, cp, d, &b2, 1};
+            kind_tables(&k1);
+            for (int64_t i = 0; i < m[0] * m[1]; i++) kind_row(&k1, i), kind_row(&k2, i);
+            badk += memcmp(b1.ct, b2.ct, V) || memcmp(b1.kind, b2.kind, V) || memcmp(b1.soft, b2.soft, V);
+            box_free(&b1), box_free(&b2), free(cp), free(d);
+        }
+    printf("  edt: %d voxels differ from the brute-force distance; kind_row: %d boxes differ between the volume-pair path and the general one\n", bad, badk);
+    return bad || badk;
+}
+ULTRA_TEST(kindfast);

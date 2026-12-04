@@ -85,6 +85,8 @@ typedef struct {
     uint8_t *score[2];
     int nscore[2];
     int redraw_off, redraw_mask;   /* times the second global's offsets were redrawn (no scorable token) and a masked global's masks (none scored) */
+    int replaced;                  /* ssld_draw: times the draw was placed again because a crop came out with no live voxel (SSLD_EMPTY: the whole box) */
+    double live_min;               /* the smallest live share (voxels not 0) among the crops: offsets are drawn in proportion to their live voxels */
     int cut_data;                  /* scored tokens ssld_load took out: under half their voxels data (non-zero ref) in one of the two views */
     /* a registered pair (cross-scan views): the box and every view lie on the grid of volume `vol` at its level; global 1 is the other scan,
        volume `ovol`, resampled (trilinear) onto that grid through registration record `rec`; locals are cut from `vol`. gside: 0 = the grid is
@@ -120,13 +122,18 @@ double ssld_blur_max(const ssld_src *);   /* the largest view blur the run can d
 const char *ssld_pair(const ssld_src *, int k, int *mov, int *fix, double *p);
 
 int ssld_plan(const ssld_src *, uint64_t i, ssld_sample *);    /* geometry, looks, masks and the cell map; no voxel is read. 0 ok */
-int ssld_load(const ssld_src *, ssld_sample *);                /* reads the box and makes the views. 0 ok, -1 read error, -2 refused by the guard */
-int ssld_draw(const ssld_src *, uint64_t i, ssld_sample *);    /* both */
+int ssld_load(const ssld_src *, ssld_sample *);                /* reads the box and makes the views. 0 ok, -1 read error, -2 refused by the guard,
+                                                                  SSLD_EMPTY a crop has no live voxel (only when the whole box has none) */
+/* both; a draw whose box comes out empty (the stores' coarse levels mark data where level 0 has none, so the non-mask table can place a box
+   in nothing) is planned again on the stream (i, k), k = 1 .. SSLD_REPLACE, and records k in `replaced` (the manifest has it) */
+int ssld_draw(const ssld_src *, uint64_t i, ssld_sample *);
+int ssld_draw_k(const ssld_src *, uint64_t i, int k, ssld_sample *);   /* the plan and load of try k alone (remaking a manifest line) */
+enum { SSLD_EMPTY = -4, SSLD_REPLACE = 16 };
 void ssld_free(ssld_sample *);
 /* token t of view a -> token of view b at the same physical place, -1 outside b (any two views of one draw) */
 void ssld_cellmap(const ssld_view *a, const ssld_view *b, int32_t *map);
 /* "ssl\t<i>\t<seed>\t<volume>\t<level>\t<z0> <y0> <x0>\t<side>\t<redraws>": with the corpus index, everything needed to remake the draw */
-int ssld_manifest(const ssld_sample *, char *line, size_t n);   /* ... "\t<offset redraws> <mask redraws>"; a pair adds
+int ssld_manifest(const ssld_sample *, char *line, size_t n);   /* ... "\t<offset redraws> <mask redraws> <times placed again> <smallest crop live share>"; a pair adds
    "\tpair\t<other volume>\t<its level>\t<record>\t<gside>\t<z0 z1 y0 y1 x0 x1 read from the other volume>" */
 /* the manifest's first line: "ssld_head\tseed S\theld LIST\texclude LIST\teq FILE\tlong_every N\tcorpus_root DIR\tpair_every N\txforms DIR\tpair_mask M" (the held-out list in force) */
 int ssld_manifest_head(const ssld_src *, char *line, size_t n);

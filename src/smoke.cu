@@ -33,12 +33,15 @@ static int smoke(int dev)
     return 0;
 }
 
-ULTRA_C int test_gpu0(void) { return gpu_test_dev() < 0 ? ULTRA_SKIP : smoke(0); }
-ULTRA_C int test_gpu1(void)
+/* device k's smoke test runs when --gpu k names it */
+static int smoke_on(int k)
 {
-    const int n = gpu_count();
-    if (n < 2) { printf("  skip: %d CUDA device(s), gpu1 needs two\n", n); return ULTRA_SKIP; }
-    return smoke(1);
+    const int d = gpu_test_dev();
+    if (d < 0) return ULTRA_SKIP;
+    if (d != k) { printf("  skip: gpu%d runs with --gpu %d\n", k, k); return ULTRA_SKIP; }
+    return smoke(k);
 }
+ULTRA_C int test_gpu0(void) { return smoke_on(0); }
+ULTRA_C int test_gpu1(void) { return smoke_on(1); }
 ULTRA_TEST(gpu0);
 ULTRA_TEST(gpu1);

@@ -16,7 +16,7 @@
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 static uint64_t rs;
 static double ur(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (double)(rs >> 11) * 0x1p-53 - 0.5; }
-static int dev(void) { return gpu_test_dev(); }   /* --gpu N, else 1 with two GPUs, else 0; -1: none */
+static int dev(void) { return gpu_test_dev(); }   /* --gpu N; -1: none given, or no such device */
 static void *dnew(size_t bytes) { void *p; GPU_CK(cudaMalloc(&p, bytes)); return p; }
 static double rel(const float *a, const float *b, const float *base, size_t n)   /* |a - b| / |b - base| (L2; base nullptr: |b|) */
 {

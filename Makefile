@@ -1,6 +1,6 @@
 # ultra: one binary, built by microc's mcc with microc's make. No configure step.
 #   make            build/ultra
-#   make check      build/ultra test
+#   make check      build/ultra test (GPU tests: make check GPU=N, the card to use; none without it)
 #   make MCC=/path/to/mcc B=/some/build/dir
 MCC  ?= $(HOME)/.local/mcc/mcc
 # mcudahw beside mcc: <mcc dir>/cuda (the hostfs image: /usr/mcc, /usr/cuda; the desk: ~/.local/mcc-<rev>, the image's /usr)
@@ -46,7 +46,7 @@ $(B)/mon.o: CFLAGS += -DULTRA_GIT='"$(ULTRA_GIT)"'
 $(B)/mon.o: $(B)/gitrev
 
 check: $(B)/ultra
-	$(B)/ultra test
+	$(B)/ultra test $(if $(GPU),--gpu $(GPU))
 clean:
 	rm -rf $(B)
 .PHONY: check clean

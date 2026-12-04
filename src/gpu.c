@@ -28,7 +28,11 @@ int gpu_test_dev(void)
         printf("  skip: --gpu %d, and there are %d CUDA devices\n", test_dev, n);
         return -1;
     }
-    return test_dev >= 0 ? test_dev : n > 1 ? 1 : 0;
+    if (test_dev < 0) {   /* no default card: the desk's cards belong to the runs on them (a test there broke a run's start, 2026-12-03) */
+        printf("  skip: a GPU test runs only on the card named by --gpu N\n");
+        return -1;
+    }
+    return test_dev;
 }
 
 void gpu_open(int dev, size_t arena_bytes)

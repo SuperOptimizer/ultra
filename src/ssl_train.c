@@ -1428,23 +1428,23 @@ ULTRA_TEST(sslmon);
    places (draws of volumes 0, 1, 0) go through the trainer's mappings (src_global, src_dense, src_mgm) as run() calls them; the
    src record of metrics.jsonl must hold both sources, named scroll.scanid, with the hand-computed means and counts */
 static int rmcb(const char *p, const struct stat *, int, struct FTW *) { return remove(p); }
-static int test_sslwsrc(void)
+static const char *const WSCROLL[2] = {"PHercTESTA", "PHercTESTB"}, *const WID[2] = {"20250101000000", "20250202000000"};
+/* a corpus of two scrolls, one synthetic 9 um volume each, under d/a, opened by the loader (index d/ssl.index); run dir d/run */
+static ssld_src *wcorpus(const char *d)
 {
-    enum { SZ = 160, SY = 192, P = 3 };
-    char d[96], roots[128], g[2][300], ix[160], run[160];
-    snprintf(d, sizeof d, "/tmp/ultra_sslwsrc_%d", (int)getpid());
+    enum { SZ = 160, SY = 192 };
+    char roots[128], g[300], ix[160], run[160];
     snprintf(roots, sizeof roots, "%s/a", d), snprintf(ix, sizeof ix, "%s/ssl.index", d), snprintf(run, sizeof run, "%s/run", d);
-    static const char *const scroll[2] = {"PHercTESTA", "PHercTESTB"}, *const id[2] = {"20250101000000", "20250202000000"};
     mkdir(d, 0700), mkdir(roots, 0700), mkdir(run, 0700);
     int bad = 0;
     uint8_t *vol = malloc((size_t)SZ * SY * SY);
     for (int k = 0; k < 2 && !bad; k++) {
         char q[300], p0[320];
-        snprintf(q, sizeof q, "%s/%s", roots, scroll[k]), mkdir(q, 0700);
-        snprintf(q, sizeof q, "%s/%s/volumes", roots, scroll[k]), mkdir(q, 0700);
-        snprintf(g[k], sizeof g[k], "%s/%s/volumes/%s-9.000um-masked.zarr", roots, scroll[k], id[k]);
-        zarr_group_create(g[k], 0, nullptr);
-        snprintf(p0, sizeof p0, "%s/0", g[k]);
+        snprintf(q, sizeof q, "%s/%s", roots, WSCROLL[k]), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/%s/volumes", roots, WSCROLL[k]), mkdir(q, 0700);
+        snprintf(g, sizeof g, "%s/%s/volumes/%s-9.000um-masked.zarr", roots, WSCROLL[k], WID[k]);
+        zarr_group_create(g, 0, nullptr);
+        snprintf(p0, sizeof p0, "%s/0", g);
         const int64_t sh[3] = {SZ, SY, SY};
         zarr *z = zarr_create(p0, 0, sh, (const int[3]){64, 64, 64}, 0, 9, nullptr);
         for (int zz = 0; zz < SZ; zz++)
@@ -1455,12 +1455,23 @@ static int test_sslwsrc(void)
                 }
         bad |= !z || zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
         if (z) zarr_close(z);
-        bad |= zarr_pyramid(g[k], 6) != 0;
+        bad |= zarr_pyramid(g, 6) != 0;
     }
     free(vol);
     ssld_opt o = {.roots = roots, .index = ix, .seed = 9, .std = {96, 64, 2, 32, 3, 0}, .lng = {128, 128, 2, 0, 0, 1}, .threads = 2, .held = ""};
     ssld_src *S = bad ? nullptr : ssld_open(&o);
-    bad |= !S || ssld_nvol(S) != 2;
+    if (S && ssld_nvol(S) != 2) { ssld_close(S); S = nullptr; }
+    return S;
+}
+static int test_sslwsrc(void)
+{
+    enum { P = 3 };
+    char d[96], run[160];
+    snprintf(d, sizeof d, "/tmp/ultra_sslwsrc_%d", (int)getpid());
+    snprintf(run, sizeof run, "%s/run", d);
+    static const char *const *scroll = WSCROLL, *const *id = WID;
+    ssld_src *S = wcorpus(d);
+    int bad = !S;
     cfg *c = cfg_parse("seed 1\nw_sd 0\nw_mgm 1\nw_tgt 0\n");
     mon *m = S && c ? mon_open(run, c, 0, nullptr, -1, 0, nullptr) : nullptr;
     sslw *w = m ? sslw_open(100, 4, nullptr, 0, nullptr, nullptr, S, m, 0) : nullptr;
@@ -1660,3 +1671,71 @@ static int test_sslbalstep(void)
     return !(worst < 0.15);
 }
 ULTRA_TEST(sslbalstep);
+
+/* gsslwq (GPU): the watch's q record on the device, the staleness keys in particular. The two-scroll corpus, a random-init net with its
+   teacher (= the student) and small heads; sslw_open takes the reference read. At step 100 nothing has moved: q.stale_cos is 1 (the same
+   forwards), stale_steps 100. Then the heads' teacher is moved (each value scaled by 1 + 0.5 u, u in [-1, 1]): at step 200 the cosine
+   must fall below 1 by many SE; the ranks are finite and within their caps */
+static int test_gsslwq(void)
+{
+    GPU_TEST_DEV(dev);
+    char d[96], run[160];
+    snprintf(d, sizeof d, "/tmp/ultra_gsslwq_%d", (int)getpid());
+    snprintf(run, sizeof run, "%s/run", d);
+    ssld_src *S = wcorpus(d);
+    int bad = !S;
+    cfg *c = cfg_parse("seed 5\nw_sd 1\nw_mgm 0\nw_tgt 0\n");
+    net *nt = S ? net_open_k(dev, 5, REF_K) : nullptr;
+    gnet *g = nt ? net_gnet(nt) : nullptr;
+    ssl *s = nullptr;
+    if (g) {
+        gteacher_update(g, 0.f);
+        ssl_cfg sc = ssl_defaults();
+        sc.hid = 256, sc.kg = 256, sc.kd = 512, sc.dq = 0;
+        s = ssl_open(&sc, dev, 5);
+    }
+    mon *m = s && c ? mon_open(run, c, 0, nullptr, dev, 0, nullptr) : nullptr;
+    sslw *w = m ? sslw_open(100, 8, nullptr, 1, g, s, S, m, 0) : nullptr;
+    bad |= !w;
+    if (w) {
+        sslw_monitor(w, 100);
+        const size_t np = ssl_np(s);
+        float *t = ssl_teacher(s);
+        uint64_t z = 7;
+        for (size_t i = 0; i < np; i++) { z = z * 6364136223846793005ull + 1442695040888963407ull; t[i] *= (float)(1 + 0.5 * ((double)(z >> 11) / 4503599627370496.0 - 1)); }
+        ssl_sync(s);
+        sslw_monitor(w, 200);
+    }
+    sslw_close(w);
+    mon_close(m);
+    char mp[200];
+    snprintf(mp, sizeof mp, "%s/metrics.jsonl", run);
+    FILE *f = fopen(mp, "r");
+    char *line = nullptr;
+    size_t cap = 0;
+    double cs[2] = {NAN, NAN}, se[2] = {NAN, NAN}, st[2] = {NAN, NAN}, rg[2] = {NAN, NAN}, rgm[2] = {NAN, NAN}, rb[2] = {NAN, NAN};
+    int nq = 0;
+    while (f && getline(&line, &cap, f) > 0) {
+        if (!strstr(line, "\"kind\":\"q\",\"step\"")) continue;
+        json *j = json_parse(line, strlen(line));
+        if (j && nq < 2) {
+            cs[nq] = json_num(json_get(j, "q.stale_cos"), NAN), se[nq] = json_num(json_get(j, "q.stale_cos_se"), NAN), st[nq] = json_num(json_get(j, "q.stale_steps"), NAN);
+            rg[nq] = json_num(json_get(j, "q.erank_global"), NAN), rgm[nq] = json_num(json_get(j, "q.erank_global_max"), NAN), rb[nq] = json_num(json_get(j, "q.erank_bb"), NAN);
+        }
+        json_free(j);
+        nq++;
+    }
+    free(line);
+    if (f) fclose(f);
+    printf("  %d q records; unchanged teacher: stale_cos %.7f +- %.2e over %.0f steps; moved heads: %.5f +- %.5f over %.0f steps; erank_global %.2f / %.2f of %.0f, erank_bb %.2f\n",
+           nq, cs[0], se[0], st[0], cs[1], se[1], st[1], rg[0], rg[1], rgm[0], rb[0]);
+    bad |= nq != 2 || !fp_le(fabs(cs[0] - 1), 1e-5) || st[0] != 100 || st[1] != 100;
+    bad |= !(cs[1] < 1 - 5 * se[1]) || !(se[1] > 0) || !(rg[0] >= 1 && rg[0] <= rgm[0]) || !(rb[0] >= 1);
+    if (S) ssld_close(S);
+    ssl_close(s);
+    net_close(nt);
+    cfg_free(c);
+    nftw(d, rmcb, 8, FTW_DEPTH | FTW_PHYS);
+    return bad;
+}
+ULTRA_TEST(gsslwq);
