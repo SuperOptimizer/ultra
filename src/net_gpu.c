@@ -359,6 +359,25 @@ void gnet_taps(gnet *g, int levels)
     if (levels & ~0x3e) { fprintf(stderr, "gnet_taps: gradients enter at levels 1..5 (bits 1..5), not %#x\n", levels); abort(); }
     g->tapm = levels;
 }
+/* a forward's ct into the window: from the host, or from the device under gnet_fwd_dev / gteacher_fwd_dev */
+static void ct_in(gnet *g, const uint8_t *ct, size_t V)
+{
+    if (g->ct_dev) GPU_CK(cudaMemcpyAsync(g->ct, ct, V, cudaMemcpyDeviceToDevice, 0));
+    else gpu_up(g->ct, ct, V);
+}
+void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int lev);
+void gnet_fwd_dev(gnet *g, const float *P, const uint8_t *d_ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int lev)
+{
+    g->ct_dev = 1;
+    gnet_fwd(g, P, d_ct, set, wt, n, step, lev);
+    g->ct_dev = 0;
+}
+void gteacher_fwd_dev(gnet *g, const uint8_t *d_ct, const int n[3], int lev)
+{
+    g->ct_dev = 1;
+    gteacher_fwd(g, d_ct, n, lev);
+    g->ct_dev = 0;
+}
 void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int lev)
 {
     ref *r = g->r;
@@ -388,7 +407,7 @@ void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, co
         gpu_up(g->w, g->hw, 2 * wpack_woff(r, REF_NCONV));   /* w and wb are adjacent on both sides */
         gpu_up(g->bias, g->hb, wpack_boff(r, REF_NCONV) * 4);
     }
-    gpu_up(g->ct, ct, V);
+    ct_in(g, ct, V);
     if (full && set && wt) {   /* none: a caller's head loss only (gnet_gz) */
         gpu_up(g->set, set, V);
         gpu_up(g->wt, wt, V);
@@ -634,7 +653,7 @@ void gteacher_fwd(gnet *g, const uint8_t *ct, const int n[3], int lev)
         tick(g, NG_PACK);
     }
     g->wok = 2;
-    gpu_up(g->ct, ct, vol(n));
+    ct_in(g, ct, vol(n));
     tick(g, NG_UP);
     gmask(g);
     tick(g, NG_ELEM);

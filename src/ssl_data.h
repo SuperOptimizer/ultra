@@ -41,6 +41,8 @@ typedef struct {
     int pair_every;
     const char *xforms;     /* directory holding <scroll>/transforms/<moving id>_to_<fixed id> registration records; nullptr: SSLD_XFORMS */
     int pair_mask;          /* pairs: block masks on the globals as in a standard draw; 0: no masks (the views differ by scan, not by masking) */
+    int views_gpu;          /* 1: ssld_load reads the voxels but makes no view (ct, tch, ref stay nullptr; raw and each view's base and seed are
+                               kept): the views are made on the device by ssl_views (cfg `ssl_views gpu`). 0: on the host, as always */
 } ssld_opt;
 #define SSLD_XFORMS "/vesuvius/nas/volcomp"
 
@@ -64,6 +66,11 @@ typedef struct {
     uint8_t *tch;           /* globals: the same view unmasked (teacher input; equals ct when not masked) */
     uint8_t *ref;           /* globals: the window without this view's look, shift and noise (the masked grey model's target) */
     uint8_t *mask;          /* globals: (n / SSLD_TOK)^3, 1 = masked token (ssld_plan) */
+    /* views_gpu: what the device needs to make the view (the host path computes the same from them): the region it is cut from (0: the
+       sample's raw, 1: raw1, a pair's resampled other scan), that region's equalisation (ref's filter), and the noise stream */
+    int src;
+    eq_filter base;
+    uint64_t h;
 } ssld_view;
 
 typedef struct {
@@ -87,6 +94,10 @@ typedef struct {
     int pair, ovol, rec, gside;
     uint8_t *valid;
     wdesc src2;
+    /* views_gpu: the voxels the views are cut from, on the grid of `vol` at its level (outside them: unknown, 0). raw: what ssld_load read
+       (the box and its context); raw1: a pair's other scan resampled onto the grid about global 1 */
+    uint8_t *raw, *raw1;
+    int64_t raw_o[3], raw_m[3], raw1_o[3], raw1_m[3];
 } ssld_sample;
 
 extern const int ssld_perm[6][3];

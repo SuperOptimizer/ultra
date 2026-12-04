@@ -522,6 +522,17 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   are read for it even without pairs, and `ssld_load` refuses a box past the volume's limit. On the desk corpus the one such partner is
   PHerc1203's 2.403 um scan: through its record (fixed z = 0.2566 moving z + 7935, level 0) its whole extent lies below the GP plane (it maps
   to GP z 7935..11821, the plane is 12652), so nothing changes and its table limit (2523 at level 2) stays, conservative. Test `ssld_pair_gp`.
+- **Views on the device** (`src/ssl_views.cu`, option `views_gpu` / `ultra ssl --views gpu --gpu G`; the host path stays the default).
+  The loader then reads, plans and scores as before (score_data counts the region's real voxels, which are ref's) but makes no view: the sample
+  keeps `raw` (the box and its context) and, for a pair, `raw1` (the other scan resampled about global 1), and every view keeps its source,
+  base filter and noise seed. `sviews_put` makes view j on the device, straight into the caller's device arenas: the cube cut from the region,
+  the look (normalised Gaussian over the known voxels, unsharp, gain and offset), the three Catmull-Rom shifts, the symmetry, white noise
+  (a counter hash per voxel: the same distribution as the host's row stream, not the same draws) and one rounding; the fill from a
+  256-bin histogram; ct, tch and ref in one call. `view_make` is the reference (`ultra test gviews --gpu 0`: without noise 1.6e8 voxels,
+  3.5e-7 differ by one grey level and none by more, with and without equalisation constants; pairs exact; with noise the difference has
+  sqrt 2 times the view's noise spread, 0.999..1.005). Measured on the desk (8 loader threads, local copy, load 30-45): 3.2-3.3 draws / s
+  on the host path against 19-20 with the views on card 0, and about 2.9 against 0.64 CPU-seconds a draw (open included); the device spends
+  about 40 ms a draw (the region's upload and the kernels). The trainer's use (device arenas instead of host ones) is ssl_train's.
 - **Descriptor** (`src/wdesc.h`): `{ct, level, box, tgt, tgt_level, kind}`; this loader fills ct, level, box, tgt_level = level, tgt = "" and
   `kind` = `WK_NONE`. Manifest: a header line
   `ssld_head seed S held LIST exclude LIST eq FILE long_every N corpus_root DIR pair_every N xforms DIR pair_mask M` (the held-out list in force), then per draw

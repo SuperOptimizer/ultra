@@ -4,6 +4,7 @@
 #include "norm.h"
 #include "ultra.h"
 #include "zarr.h"
+#include "ssl_views.h"
 #include "xreg.h"
 #include <dirent.h>
 #include <math.h>
@@ -1010,7 +1011,7 @@ void ssld_free(ssld_sample *s)
         free(w->ct), free(w->ref), free(w->mask);
     }
     for (int a = 0; a < 2; a++) free(s->map[a]), free(s->score[a]);
-    free(s->valid);
+    free(s->valid), free(s->raw), free(s->raw1);
     *s = (ssld_sample){};
 }
 int ssld_manifest(const ssld_sample *s, char *line, size_t n)
@@ -1365,6 +1366,14 @@ static int pair_view(const ssld_src *S, ssld_sample *s, uint64_t h)
         }
     }
     free(L), free(row);
+    w->src = 1, w->base = o->eq, w->h = h;
+    if (!rc && S->o.views_gpu) {   /* the device makes the view: keep the resampled region */
+        const size_t MM3 = (size_t)M * M * M;
+        if (!(s->raw1 = malloc(MM3))) return -1;
+        memcpy(s->raw1, rs, MM3);
+        for (int k = 0; k < 3; k++) s->raw1_o[k] = ro[k], s->raw1_m[k] = M;
+        return 0;
+    }
     if (!rc) {
         const sbuf rb = {rs, {ro[0], ro[1], ro[2]}, {M, M, M}};
         rc = view_make(&rb, &o->eq, w, h);
@@ -1375,7 +1384,12 @@ static int views_make(const ssld_src *S, const sbuf *b, const eq_filter *base, s
 {
     for (int j = 0; j < s->nv; j++) {
         uint64_t h = s->seed * 0xa0761d6478bd642full ^ s->i * 0xe7037ed1a0b428dbull ^ (uint64_t)(j + 1) * 0x8ebc6af09c88c6e3ull;
-        const int rc = s->pair && j == 1 ? pair_view(S, s, rng(&h)) : view_make(b, base, &s->v[j], rng(&h));
+        const uint64_t hj = rng(&h);
+        if (s->pair && j == 1) { const int rc = pair_view(S, s, hj); if (rc) return rc; continue; }
+        ssld_view *w = &s->v[j];
+        w->src = 0, w->base = *base, w->h = hj;
+        if (S && S->o.views_gpu) continue;   /* made on the device (ssl_views) */
+        const int rc = view_make(b, base, w, hj);
         if (rc) return rc;
     }
     return 0;
@@ -1395,16 +1409,38 @@ static int tok_nz(const ssld_view *w, int64_t t)
 /* a scored token must have data in both views: at least half its voxels non-zero in each view's ref (the masked grey model scores the
    non-zero voxels of the same tokens, so a token iBOT scores always carries MGM's too). The plan's fill-table guess (tok_data) misses the
    mask's edges inside a half-filled cell and the parts of a pair's second global outside the other scan; this cuts them */
+/* the same count from the region the view is cut from (views_gpu: no ref on the host). ref's zeros are the region's: its filter keeps 0 at 0
+   and never makes a real voxel 0, and ref has no shift */
+static int tok_nz_raw(const ssld_sample *s, const ssld_view *w, int64_t t)
+{
+    const int T = w->n / SSLD_TOK, *P = ssld_perm[w->perm], c[3] = {(int)(t / ((int64_t)T * T)), (int)(t / T % T), (int)(t % T)};
+    const uint8_t *r = w->src ? s->raw1 : s->raw;
+    const int64_t *ro = w->src ? s->raw1_o : s->raw_o, *rm = w->src ? s->raw1_m : s->raw_m;
+    if (!r) return 0;
+    int nz = 0;
+    for (int z = 0; z < SSLD_TOK; z++)
+        for (int y = 0; y < SSLD_TOK; y++)
+            for (int x = 0; x < SSLD_TOK; x++) {
+                const int i[3] = {c[0] * SSLD_TOK + z, c[1] * SSLD_TOK + y, c[2] * SSLD_TOK + x};
+                int64_t v[3];
+                for (int a = 0; a < 3; a++) v[P[a]] = w->o[P[a]] + (w->flip >> a & 1 ? w->n - 1 - i[a] : i[a]) - ro[P[a]];
+                if (v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= rm[0] || v[1] >= rm[1] || v[2] >= rm[2]) continue;
+                nz += r[(v[0] * rm[1] + v[1]) * rm[2] + v[2]] != 0;
+            }
+    return nz;
+}
 static void score_data(ssld_sample *s)
 {
     for (int a = 0; a < 2; a++) {
         const ssld_view *x = &s->v[a], *y = &s->v[1 - a];
-        if (!x->ref || !y->ref || !s->score[a]) continue;
+        const int host = x->ref && y->ref, dev = !host && s->raw;
+        if ((!host && !dev) || !s->score[a]) continue;
         const int T = x->n / SSLD_TOK, H = SSLD_TOK * SSLD_TOK * SSLD_TOK / 2;
         int n = 0;
         for (int64_t t = 0; t < (int64_t)T * T * T; t++) {
             if (!s->score[a][t]) continue;
-            if (tok_nz(x, t) < H || tok_nz(y, s->map[a][t]) < H) s->score[a][t] = 0, s->cut_data++;
+            const int nx = host ? tok_nz(x, t) : tok_nz_raw(s, x, t), ny = host ? tok_nz(y, s->map[a][t]) : tok_nz_raw(s, y, s->map[a][t]);
+            if (nx < H || ny < H) s->score[a][t] = 0, s->cut_data++;
             else n++;
         }
         s->nscore[a] = n;
@@ -1435,8 +1471,13 @@ int ssld_load(const ssld_src *S, ssld_sample *s)
         if (!quiet_refusal) fprintf(stderr, "ssl: draw %llu refused: %s\n", (unsigned long long)s->i, b.m[0] <= 0 ? "empty box" : why);
         return -2;
     }
-    b.v = scratch(SCR_BOX, (size_t)b.m[0] * (size_t)b.m[1] * (size_t)b.m[2]);
-    if (!b.v || !v->z) return -1;
+    const size_t BN = (size_t)b.m[0] * (size_t)b.m[1] * (size_t)b.m[2];
+    b.v = S->o.views_gpu ? malloc(BN) : scratch(SCR_BOX, BN);   /* views_gpu: the sample keeps it (raw) for the device */
+    if (!b.v || !v->z) { if (S->o.views_gpu) free(b.v); return -1; }
+    if (S->o.views_gpu) {
+        s->raw = b.v;
+        for (int k = 0; k < 3; k++) s->raw_o[k] = b.o[k], s->raw_m[k] = b.m[k];
+    }
     if (b.o[0] + b.m[0] > v->rlim) {   /* only under ALLOW (zlim > rlim): the draw saw what REFUSE keeps out */
         snprintf(why, sizeof why, "draw %llu reads z %ld..%ld of %s at level %d, past the reserved limit %ld", (unsigned long long)s->i, (long)b.o[0],
                  (long)(b.o[0] + b.m[0]), v->path, v->level, (long)v->rlim);
@@ -1525,7 +1566,7 @@ static int ssld_main(int argc, char **argv)
 {
     ssld_opt o = {.roots = "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .norm_dir = "/vesuvius/ultra/norm", .seed = 1};
     const char *manifest = nullptr;
-    int list = 0, bench = 0, threads = 4, plan = 0, cap = 0, verify = 0;
+    int list = 0, bench = 0, threads = 4, plan = 0, cap = 0, verify = 0, vgpu = 0;
     uint64_t first = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--list")) { list = 1; continue; }
@@ -1542,6 +1583,8 @@ static int ssld_main(int argc, char **argv)
         else if (!strcmp(argv[i], "--pair-every")) o.pair_every = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--xforms")) o.xforms = argv[++i];
         else if (!strcmp(argv[i], "--pair-mask")) o.pair_mask = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--views") && i + 1 < argc && (!strcmp(argv[i + 1], "cpu") || !strcmp(argv[i + 1], "gpu"))) o.views_gpu = argv[++i][0] == 'g';
+        else if (!strcmp(argv[i], "--gpu")) vgpu = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench")) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--plan")) plan = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first")) first = strtoull(argv[++i], nullptr, 10);
@@ -1556,7 +1599,7 @@ static int ssld_main(int argc, char **argv)
                         "    [--pair-every K [--xforms DIR] [--pair-mask 0|1]]   every K-th draw a registered pair (two scans of one place)\n"
                         "    --list                      the volumes found, their level, non-mask non-reserved voxels and draw probability (and the pairs)\n"
                         "    --plan N                    N draws without reading voxels: volumes drawn, masked and scored tokens\n"
-                        "    --bench N [--threads T] [--cap C] [--first I] [--manifest FILE]   N draws through the loader: draws per second\n"
+                        "    --bench N [--threads T] [--cap C] [--first I] [--manifest FILE] [--views cpu|gpu [--gpu G]]   N draws through the loader: draws per second\n"
                         "    --verify K                  each local copy against its root: K random 128^3 boxes of the level and level 5, byte for byte\n");
         return 1;
     }
@@ -1647,9 +1690,12 @@ static int ssld_main(int argc, char **argv)
             ssld_manifest_head(S, head, sizeof head), fprintf(mf, "%s\n", head);
             for (int k = 0; k < S->npr; k++) ssld_manifest_pair(S, k, head, sizeof head), fprintf(mf, "%s\n", head);
         }
+        /* --views gpu: the loader reads and plans, and every view is made on device vgpu (into a scratch view, not downloaded) */
+        sviews *sv = o.views_gpu ? sviews_open(vgpu) : nullptr;
+        if (o.views_gpu && !sv) { fprintf(stderr, "ssl: --views gpu needs a device (--gpu %d)\n", vgpu); ssld_close(S); return 1; }
         ssld_loader *l = ssld_loader_open(S, first, threads, cap > 0 ? cap : threads + 2);
         const double t0 = now();
-        double vox = 0, first_t = 0;
+        double vox = 0, first_t = 0, tdev = 0;
         int bad = 0, crops = 0;
         for (int i = 0; i < bench; i++) {
             ssld_sample s;
@@ -1659,11 +1705,20 @@ static int ssld_main(int argc, char **argv)
             ssld_manifest(&s, line, sizeof line);
             if (mf) fprintf(mf, "%s\n", line);
             for (int j = 0; j < s.nv; j++) vox += (double)s.v[j].n * s.v[j].n * s.v[j].n, crops++;
+            if (sv) {
+                const double td = now();
+                for (int j = 0; j < s.nv; j++) bad += sviews_host(sv, &s, j, nullptr, nullptr, nullptr) != 0;
+                sviews_sync();
+                tdev += now() - td;
+            }
             ssld_free(&s);
         }
         const double dt = now() - t0;
-        printf("%d draws (%d crops, %.3g voxels) on %d threads in %.1f s: %.2f draws / s, %.2f s per draw, first after %.1f s; %d failed\n", bench, crops, vox, threads, dt,
+        printf("%d draws (%d crops, %.3g voxels) on %d threads in %.1f s: %.2f draws / s, %.2f s per draw, first after %.1f s; %d failed", bench, crops, vox, threads, dt,
                bench / dt, dt / bench, first_t, bad);
+        if (sv) printf("; views on device %d: %.1f ms per draw (upload and kernels, synchronised)", vgpu, 1e3 * tdev / bench);
+        printf("\n");
+        sviews_close(sv);
         ssld_loader_close(l);
         if (mf) fclose(mf);
     }
@@ -2660,3 +2715,131 @@ int test_ssld_scoredata(void)
     return bad != 0;
 }
 ULTRA_TEST(ssld_scoredata);
+
+/* The device views (ssl_views.cu) against view_make. One store with a mask side; the same plans loaded on the host and, with views_gpu, made on
+   the device. Without noise ct, tch and ref agree within one grey level, and almost every voxel exactly (fp32 sums in another order can flip a
+   rounding); with noise the differences have the spread of two independent noises of the view's sigma. Twice: the scan without equalisation
+   (ref is the region itself) and with constants that blur, sharpen (unsharp), scale and shift (ref through the base filter). --gpu 0 on the desk. */
+#include "gpu.h"
+#include "ssl_views.h"
+int test_gviews(void)
+{
+    GPU_TEST_DEV(dev);
+    sviews *V = sviews_open(dev);
+    if (!V) return 1;
+    enum { SZ = 224, SY = 288, ND = 6 };
+    char d[96], g[400], roots[200], q[500];
+    snprintf(d, sizeof d, "/tmp/ultra_gviews_%d", (int)getpid());
+    snprintf(roots, sizeof roots, "%s/a", d);
+    snprintf(g, sizeof g, "%s/PHercTEST5/volumes/20250101000000-9.000um-masked.zarr", roots);
+    mkdir(d, 0700), mkdir(roots, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST5", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/PHercTEST5/volumes", roots), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/0", g);
+    int bad = zarr_group_create(g, 0, nullptr);
+    const int64_t sh[3] = {SZ, SY, SY};
+    zarr *z = bad ? nullptr : zarr_create(q, 0, sh, (const int[3]){64, 64, 64}, 0, 9, nullptr);
+    uint8_t *vol = malloc((size_t)SZ * SY * SY);
+    uint64_t r = 23;
+    for (int zz = 0; zz < SZ; zz++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SY; x++) {
+                const double m = fmod(0.8 * zz + 0.5 * y + 0.33 * x, 24);
+                vol[((size_t)zz * SY + y) * SY + x] = hypot(y - SY / 2., x - SY / 2.) > 0.95 * SY / 2 || x < SY / 2 - 60 ? 0 : (uint8_t)lrint((m > 8 && m < 16 ? 140 : 56) + 2 * gaus(&r));
+            }
+    bad = bad || !z || zarr_write(z, (int64_t[3]){0, 0, 0}, sh, vol);
+    if (z) zarr_close(z);
+    free(vol);
+    bad = bad || zarr_pyramid(g, 6);
+    ssld_opt oc = {.roots = roots, .held = "", .seed = 31, .std = {160, 128, 2, 64, 2, 0}, .threads = 1}, og = oc;
+    og.views_gpu = 1;
+    ssld_src *Sc = bad ? nullptr : ssld_open(&oc), *Sg = bad ? nullptr : ssld_open(&og);
+    bad += !Sc || !Sg;
+    static const eq_filter EQ = {1.1, -3, 0.8, 0.6, 1.6};
+    long long nvox = 0, ndiff = 0, nbig = 0, views = 0;
+    double sratio_lo = 1e9, sratio_hi = 0, mean_hi = 0;
+    for (int c = 0; c < 2 && !bad; c++) {
+        Sc->v[0].eq = Sg->v[0].eq = c ? EQ : EQ_IDENTITY;
+        for (int nz = 0; nz < 2 && !bad; nz++)
+            for (int i = 0; i < ND && !bad; i++) {
+                ssld_sample a, b;
+                if (ssld_plan(Sc, (uint64_t)i, &a) || ssld_plan(Sg, (uint64_t)i, &b)) { bad++; break; }
+                for (int j = 0; j < a.nv && !nz; j++) a.v[j].noise = b.v[j].noise = 0;
+                if (ssld_load(Sc, &a) || ssld_load(Sg, &b)) { bad++, ssld_free(&a), ssld_free(&b); break; }
+                for (int j = 0; j < a.nv; j++) {
+                    const ssld_view *w = &a.v[j];
+                    const size_t Vn = (size_t)w->n * w->n * w->n;
+                    uint8_t *ct = malloc(Vn), *tch = malloc(Vn), *ref = malloc(Vn);
+                    if (sviews_host(V, &b, j, ct, w->global ? tch : nullptr, w->global ? ref : nullptr)) { bad++; free(ct), free(tch), free(ref); break; }
+                    const uint8_t *hc[3] = {w->ct, w->global ? w->tch : nullptr, w->global ? w->ref : nullptr}, *gc[3] = {ct, tch, ref};
+                    views++;
+                    if (!nz) {   /* exact up to a flipped rounding */
+                        for (int k = 0; k < 3; k++)
+                            for (size_t x = 0; hc[k] && x < Vn; x++) {
+                                const int dd = abs((int)hc[k][x] - (int)gc[k][x]);
+                                nvox++, ndiff += dd != 0, nbig += dd > 1;
+                            }
+                    } else if (w->noise > 0.3) {   /* the unmasked view: two independent noises of sigma w->noise */
+                        const uint8_t *h1 = w->global ? w->tch : w->ct, *g1 = w->global ? tch : ct;
+                        double s1 = 0, s2 = 0, k = 0;
+                        for (size_t x = 0; x < Vn; x++) if (h1[x] && g1[x] > 1 && g1[x] < 255) { const double dd = (double)g1[x] - h1[x]; s1 += dd, s2 += dd * dd, k++; }
+                        const double mean = s1 / k, sd = sqrt(s2 / k - mean * mean), want = sqrt(2 * (w->noise * w->noise + round_var(w->noise)));   /* each side rounded once */
+                        sratio_lo = fmin(sratio_lo, sd / want), sratio_hi = fmax(sratio_hi, sd / want), mean_hi = fmax(mean_hi, fabs(mean));
+                    }
+                    free(ct), free(tch), free(ref);
+                }
+                ssld_free(&a), ssld_free(&b);
+            }
+    }
+    ssld_close(Sc), ssld_close(Sg);
+    /* pairs: global 1 cut from the other scan's resampled region (raw1); the synthetic pair of ssld_pair, noise off */
+    long long pvox = 0, pdiff = 0, pbig = 0;
+    {
+        char pr[200], px[200], pf[400], pm[400], rd[600];
+        snprintf(pr, sizeof pr, "%s/p", d), snprintf(px, sizeof px, "%s/x", d);
+        mkdir(pr, 0700), mkdir(px, 0700);
+        snprintf(q, sizeof q, "%s/PHercTEST3", pr), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/PHercTEST3/volumes", pr), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/PHercTEST3", px), mkdir(q, 0700);
+        snprintf(q, sizeof q, "%s/PHercTEST3/transforms", px), mkdir(q, 0700);
+        snprintf(rd, sizeof rd, "%s/PHercTEST3/transforms/20250202000000_to_20250101000000", px), mkdir(rd, 0700);
+        snprintf(pf, sizeof pf, "%s/PHercTEST3/volumes/20250101000000-9.000um-masked.zarr", pr);
+        snprintf(pm, sizeof pm, "%s/PHercTEST3/volumes/20250202000000-4.500um-masked.zarr", pr);
+        bad += bad ? 0 : pair_store(pf, 256, 0) || pair_store(pm, 384, 1);
+        snprintf(q, sizeof q, "%s/transform.json", rd);
+        FILE *f = fopen(q, "w");
+        if (f) fprintf(f, "{\"transformation_matrix\": [[0.5, 0, 0, %g], [0, 0.5, 0, %g], [0, 0, 0.5, %g]]}\n", PAIR_T[0], PAIR_T[1], PAIR_T[2]), fclose(f); else bad++;
+        ssld_opt pc = {.roots = pr, .xforms = px, .held = "", .seed = 8, .std = {128, 96, 2, 32, 2, 0}, .pair_every = 1, .threads = 1}, pg = pc;
+        pg.views_gpu = 1;
+        ssld_src *Pc = bad ? nullptr : ssld_open(&pc), *Pg = bad ? nullptr : ssld_open(&pg);
+        bad += !Pc || !Pg;
+        for (int i = 0; i < ND && !bad; i++) {
+            ssld_sample a, b;
+            if (ssld_plan(Pc, (uint64_t)i, &a) || ssld_plan(Pg, (uint64_t)i, &b)) { bad++; break; }
+            for (int j = 0; j < a.nv; j++) a.v[j].noise = b.v[j].noise = 0;
+            if (ssld_load(Pc, &a) || ssld_load(Pg, &b) || !b.raw1) { bad++, ssld_free(&a), ssld_free(&b); break; }
+            for (int j = 0; j < a.nv; j++) {
+                const ssld_view *w = &a.v[j];
+                const size_t Vn = (size_t)w->n * w->n * w->n;
+                uint8_t *ct = malloc(Vn), *tch = malloc(Vn), *ref = malloc(Vn);
+                if (sviews_host(V, &b, j, ct, tch, ref)) bad++;
+                const uint8_t *hc[3] = {w->ct, w->tch, w->ref}, *gc[3] = {ct, tch, ref};
+                for (int k = 0; k < 3 && !bad; k++)
+                    for (size_t x = 0; x < Vn; x++) { const int dd = abs((int)hc[k][x] - (int)gc[k][x]); pvox++, pdiff += dd != 0, pbig += dd > 1; }
+                free(ct), free(tch), free(ref);
+            }
+            ssld_free(&a), ssld_free(&b);
+        }
+        ssld_close(Pc), ssld_close(Pg);
+    }
+    bad += !pvox || pbig != 0 || (double)pdiff / (double)(pvox ? pvox : 1) > 0.01;
+    printf("gviews: pairs, without noise %lld voxels compared, %.2e differ by one grey level, %lld by more\n", pvox, pvox ? (double)pdiff / pvox : 1.0, pbig);
+    sviews_close(V);
+    rm_tree(d);
+    const double fdiff = nvox ? (double)ndiff / nvox : 1;
+    bad += nbig != 0 || fdiff > 0.01 || sratio_lo < 0.85 || sratio_hi > 1.15 || mean_hi > 0.15;
+    printf("gviews: %lld views; without noise %lld voxels compared, %.2e differ by one grey level, %lld by more; with noise the difference's sd is "
+           "%.3f..%.3f of sqrt 2 sigma, |mean| at most %.3f\n", views, nvox, fdiff, nbig, sratio_lo, sratio_hi, mean_hi);
+    return bad != 0;
+}
+ULTRA_TEST(gviews);

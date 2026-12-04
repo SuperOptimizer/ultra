@@ -574,6 +574,43 @@ static int test_gteacher(void)
 }
 ULTRA_TEST(gteacher);
 
+/* gfwddev: the forwards with ct on the device (ssl_views' arenas) are the forwards with ct from the host: the same head loss of a whole
+   gnet_fwd, and the same teacher taps at levels 3 and 5, bit for bit (the window is the same bytes, only copied from elsewhere) */
+static int test_gfwddev(void)
+{
+    GPU_TEST_DEV(dev);
+    const int n[3] = {64, 32, 32};
+    const size_t V = vol(n);
+    uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V), *dct = dmal(V);
+    ref *r = ref_open(REF_FP4, 23, 0);
+    mixp(r, 9);
+    gnet *g = gnet_open(r, dev);
+    gnet_opt(g, 2, r->p, r->p);
+    gteacher_update(g, TEMA);
+    window(n, 61, ct, set, wt);
+    gpu_up(dct, ct, V);
+    gnet_fwd(g, nullptr, ct, set, wt, n, 5, -1);
+    const double l1 = gnet_bwd(g);
+    gnet_fwd_dev(g, nullptr, dct, set, wt, n, 5, -1);
+    const double l2 = gnet_bwd(g);
+    int bad = l1 != l2 || !(l1 > 0);
+    for (int l = 5; l >= 3; l -= 2) {
+        gteacher_fwd(g, ct, n, l);
+        float *a = htap(g, l);
+        gteacher_fwd_dev(g, dct, n, l);
+        float *b = htap(g, l);
+        bad |= memcmp(a, b, cells(n, l) * gnet_tap_ch(g, l) * 4) != 0;
+        free(a), free(b);
+    }
+    printf("  device ct: head loss %.9f against %.9f from the host; teacher taps 3 and 5 %s\n", l2, l1, bad ? "DIFFER" : "identical");
+    gnet_close(g);
+    ref_close(r);
+    GPU_CK(cudaFree(dct));
+    free(ct), free(set), free(wt);
+    return bad;
+}
+ULTRA_TEST(gfwddev);
+
 /* ---------------- sbench: the parts of a self-distillation step against a plain step ---------------- */
 static int sbench(int argc, char **argv)
 {

@@ -49,6 +49,7 @@ typedef struct gnet {
     int tapm, tgon[6], fset;              /* gnet_taps; tap gradients handed in since the forward */
     uint8_t *tg[6];                 /* training layout: the tap gradient of level l (MX4, the channels of d_l) */
     int gzon;                       /* gnet_gz: the caller wrote dL/dlogits, gnet_bwd computes no head loss */
+    int ct_dev;                     /* gnet_fwd_dev / gteacher_fwd_dev: the forward's ct is a device pointer (copied on the device) */
     int fst, last, flev;            /* the forward held: 0 none, 1 gnet_fwd's (gnet_bwd follows), 2 the teacher's; its last conv; the level it stopped at (0: none) */
     const float *fP;                /* gnet_fwd's P and step, for gnet_bwd */
     uint64_t fstep;
@@ -126,6 +127,9 @@ void gnet_grad_accum(gnet *, int op);
    teacher update; then gnet_tap / gnet_tap_mask. Nothing of the student is touched except the arena (a held gnet_fwd is lost) */
 void gteacher_update(gnet *, float rate);
 void gteacher_fwd(gnet *, const uint8_t *ct, const int n[3], int lev);
+/* the same forwards with ct already on the device (ssl_views: views made into device arenas); set and wt of gnet_fwd_dev stay host */
+void gnet_fwd_dev(gnet *, const float *P, const uint8_t *d_ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int lev);
+void gteacher_fwd_dev(gnet *, const uint8_t *d_ct, const int n[3], int lev);
 void gteacher_up(gnet *, const float *t);                /* checkpoints */
 void gteacher_down(gnet *, float *t);
 /* the GPU net of a net (net.c), nullptr on the CPU path: for the self-distillation step (ssl_train.c) */
