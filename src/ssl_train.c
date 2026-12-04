@@ -82,7 +82,7 @@ struct ssl_train {
     size_t roff[REF_NCONV], rlen[REF_NCONV];
     double *cen0;          /* the centre at the previous monitor read */
     double avail;          /* device bytes for an arena (the budget of ssl_train_open) */
-    int best_seen;         /* the step of the last ink probe looked at; the best probe's AUC so far */
+    int best_seen, mstep;  /* the step of the last ink probe looked at, of the last monitor read; the best probe's AUC so far */
     double best_auc;
     int keep;              /* gnet_keep: the levels readable after a teacher forward (3, 5; every level when the watch reads features) */
     int said;
@@ -1097,12 +1097,14 @@ int ssl_train_best(ssl_train *t, int *step, double *auc, double *auc137)
     const int s = sslw_probe_last(t->w, auc, auc137);
     if (s < 0 || s == t->best_seen) return 0;
     t->best_seen = s;
+    if (s != t->mstep) return 0;   /* a probe of other weights (the watch's baseline at open: the resumed checkpoint itself) */
     if (!(*auc > t->best_auc)) return 0;
     t->best_auc = *auc, *step = s;
     return 1;
 }
 int ssl_train_monitor(ssl_train *t, int step)
 {
+    t->mstep = step;
     ssl_mon m = {};
     ssl_monitor(t->s, &m);
     /* DINO's centre of the global teacher logits: its spread over the prototypes and its RMS move since the previous read */
