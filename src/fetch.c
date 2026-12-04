@@ -8,7 +8,9 @@ static int fetch(int argc, char **argv)
 {
     const char *in = nullptr, *out = nullptr, *lv = nullptr;
     int64_t r[3][2] = {{0, -1}, {0, -1}, {0, -1}};
+    int keep = 0;   /* --keep-origin: the copy keeps the source's coordinates (shape up to the box's end, zero outside the box) */
     for (int i = 1; i < argc; i += 2) {
+        if (!strcmp(argv[i], "--keep-origin")) { keep = 1, i--; continue; }
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
         int ax = !strcmp(k, "--z") ? 0 : !strcmp(k, "--y") ? 1 : !strcmp(k, "--x") ? 2 : -1;
         if (!v) goto usage;
@@ -56,11 +58,13 @@ static int fetch(int argc, char **argv)
         char at[4600];
         snprintf(at, sizeof at, "{\"source\": \"%s\", \"box\": [[%ld, %ld], [%ld, %ld], [%ld, %ld]]}", url, r[0][0], r[0][1], r[1][0], r[1][1],
                  r[2][0], r[2][1]);
-        zarr *o = zarr_create(out, 0, n, (const int[3]){128, 128, 128}, 1, zarr_voxel_um(z), at);
+        const int64_t sh[3] = {keep ? r[0][1] : n[0], keep ? r[1][1] : n[1], keep ? r[2][1] : n[2]};
+        zarr *o = zarr_create(out, 0, sh, (const int[3]){128, 128, 128}, 1, zarr_voxel_um(z), at);
         uint8_t *b = o ? malloc((size_t)128 * n[1] * n[2]) : nullptr;
         rc = !b;
         for (int64_t z0 = 0; !rc && z0 < n[0]; z0 += 128) {
-            int64_t sl[3] = {lo[0] + z0, lo[1], lo[2]}, sn[3] = {n[0] - z0 < 128 ? n[0] - z0 : 128, n[1], n[2]}, dl[3] = {z0, 0, 0};
+            int64_t sl[3] = {lo[0] + z0, lo[1], lo[2]}, sn[3] = {n[0] - z0 < 128 ? n[0] - z0 : 128, n[1], n[2]};
+            const int64_t dl[3] = {keep ? lo[0] + z0 : z0, keep ? lo[1] : 0, keep ? lo[2] : 0};
             rc = zarr_read(z, sl, sn, b) || zarr_write(o, dl, sn, b);
         }
         free(b);
@@ -70,7 +74,7 @@ static int fetch(int argc, char **argv)
     zarr_close(z);
     return rc;
 usage:
-    fprintf(stderr, "usage: ultra fetch --in URL|PATH [--level L] [--z A:B --y A:B --x A:B] [--out DIR.zarr]\n");
+    fprintf(stderr, "usage: ultra fetch --in URL|PATH [--level L] [--z A:B --y A:B --x A:B] [--out DIR.zarr] [--keep-origin]\n");
     return 2;
 }
 ULTRA_CMD(fetch, fetch, "array info, optionally a box copied to a local zarr: fetch --in URL|PATH [--level L] [--z A:B ...] [--out DIR.zarr]");
