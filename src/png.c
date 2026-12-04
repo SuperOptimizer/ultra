@@ -1,4 +1,5 @@
 #include "png.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +20,7 @@ uint8_t *png_read(const char *path, int *w, int *h, int *ch)
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     rewind(f);
-    uint8_t *buf = malloc((size_t)n + 1), *raw = nullptr, *out = nullptr;
+    uint8_t *buf = n >= 0 ? malloc((size_t)n + 1) : nullptr, *raw = nullptr, *out = nullptr;
     if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(buf); return nullptr; }
     fclose(f);
     if (n < 33 || memcmp(buf, "\x89PNG\r\n\x1a\n", 8) || memcmp(buf + 12, "IHDR", 4)) goto fail;
@@ -28,7 +29,10 @@ uint8_t *png_read(const char *path, int *w, int *h, int *ch)
     int nc = ct == 0 || ct == 3 ? 1 : ct == 4 ? 2 : ct == 2 ? 3 : ct == 6 ? 4 : 0;
     int bpp = nc * depth / 8 ? nc * depth / 8 : 1;
     if (!nc || buf[28] || !W || !H || (depth != 8 && !((ct == 0 || ct == 3) && (depth == 1 || depth == 2 || depth == 4)) && !(depth == 16 && ct == 0))) goto fail;
+    /* W, H < 2^31 (the PNG limit, and the int outputs); the row bytes, the filtered image and the output must fit a size_t */
+    if (W > INT32_MAX || H > INT32_MAX) goto fail;
     size_t stride = ((size_t)W * nc * depth + 7) / 8;
+    if (stride + 1 > SIZE_MAX / H || (size_t)W * H > SIZE_MAX / (size_t)nc) goto fail;
     raw = malloc((stride + 1) * H);
     if (!raw) goto fail;
     z_stream z = {0};

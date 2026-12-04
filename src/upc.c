@@ -1,6 +1,7 @@
 /* Reader for the projection containers (.upc) written by the ingest (format: ultra docs/PCODEC.md, "Container .upc"; this is the
    float-decoding half of src/proj.c unpack, reading whole frames or row bands; used by the reconstruction project). "UPF1" | u32 text length | text header | u64 zl | zstd HDF5 skeleton | u32 nf |
-   u64 frame offsets[nf] | u32 frame CRC-32s[nf] | u64 stream length | pcodec stream | u32 CRC-32 of everything before | "UPFE". */
+   u64 frame offsets[nf] | u32 frame CRC-32s[nf] | u64 stream length | pcodec stream | u32 CRC-32 of everything before | "UPFE". Since 2026-12-04 the text header's last line is
+   "hcrc <8 hex digits>": CRC-32 of the text before that line and of the bytes from the skeleton length through the stream length. */
 #include "upc.h"
 #include "pcodec.h"
 #include <stdio.h>
@@ -53,29 +54,67 @@ uint8_t *upc_skeleton(const uint8_t *c, size_t n, size_t *len)
     return s;
 }
 
-/* no container CRC here: the pcodec stream checks its header CRC and each decoded frame's CRC, which cover every byte the decode reads;
-   the container CRC would be a second pass over the whole file */
-int upc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1)
+/* the container's layout up to the pcodec stream: tl, nf, and the offsets of the stream length (*pel) and the stream (*ps). 0 / -1 */
+static int layout(const uint8_t *c, size_t n, uint32_t *tl, uint32_t *nf, size_t *pel, size_t *ps)
 {
-    memset(F, 0, sizeof *F);
     if (n < 16 || memcmp(c, "UPF1", 4) || memcmp(c + n - 4, "UPFE", 4)) return -1;
-    uint32_t tl, nf;
-    uint64_t zl, el;
-    memcpy(&tl, c + 4, 4);
-    if (tl > n - 16) return -1;
-    size_t p = 8 + tl;
+    uint64_t zl;
+    memcpy(tl, c + 4, 4);
+    if (*tl > n - 16) return -1;
+    size_t p = 8 + *tl;
     memcpy(&zl, c + p, 8), p += 8;
     if (zl > n - p || n - p - zl < 4) return -1;
     p += zl;
-    memcpy(&nf, c + p, 4), p += 4;
-    if ((uint64_t)nf * 12 + 8 > n - p) return -1;
-    p += (size_t)nf * 12;
-    memcpy(&el, c + p, 8), p += 8;
+    memcpy(nf, c + p, 4), p += 4;
+    if ((uint64_t)*nf * 12 + 8 > n - p) return -1;
+    p += (size_t)*nf * 12;
+    *pel = p, *ps = p + 8;
+    return 0;
+}
+
+uint32_t upc_hcrc_of(const uint8_t *c, size_t tl, size_t ps)
+{
+    const uint32_t h = (uint32_t)crc32(0, c + 8, (uInt)(tl - UPC_HCRC_LINE));
+    return (uint32_t)crc32(h, c + 8 + tl, (uInt)(ps - 8 - tl));
+}
+
+int upc_hcrc(const uint8_t *c, size_t n)
+{
+    uint32_t tl, nf;
+    size_t pel, ps;
+    if (layout(c, n, &tl, &nf, &pel, &ps)) return -1;
+    if (tl < UPC_HCRC_LINE) return 0;
+    const uint8_t *l = c + 8 + tl - UPC_HCRC_LINE;
+    if (memcmp(l, "hcrc ", 5)) return 0;   /* a container from before the header CRC */
+    if ((tl > UPC_HCRC_LINE && l[-1] != '\n') || l[UPC_HCRC_LINE - 1] != '\n') return -1;
+    uint32_t v = 0;
+    for (int i = 5; i < 13; i++) {
+        const int d = l[i] >= '0' && l[i] <= '9' ? l[i] - '0' : l[i] >= 'a' && l[i] <= 'f' ? l[i] - 'a' + 10 : -1;
+        if (d < 0) return -1;
+        v = v << 4 | (uint32_t)d;
+    }
+    return v == upc_hcrc_of(c, tl, ps) ? 1 : -1;
+}
+
+/* The header CRC (upc_hcrc) covers the text header, skeleton and frame tables in microseconds; the pcodec stream checks its own header
+   CRC and each decoded frame's CRC. A container from before the header CRC has only the whole-container CRC, a second pass over the file:
+   checked on a whole decode (measured on a 97.6 MB PHerc0306B container: 0.6 % of the decode), not on a band or a frame prefix (3.7 % of a
+   64-row band); `ultra unproj --check 1` verifies such a container whole. */
+int upc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1)
+{
+    memset(F, 0, sizeof *F);
+    uint32_t tl, nf;
+    uint64_t el;
+    size_t pel, p;
+    const int hc = upc_hcrc(c, n);
+    if (layout(c, n, &tl, &nf, &pel, &p) || hc < 0) return -1;
+    memcpy(&el, c + pel, 8);
     float step;
     int H, W, nn;
     if (!nf || el > n - p || pc_info(c + p, el, &H, &W, &nn, &step) || nn != (int)nf) return -1;
     if (upto <= 0 || upto > nn) upto = nn;
     const int band = r1 > r0;
+    if (!hc && !band && upto == nn && !container_ok(c, n)) return -1;
     if (band && (r0 < 0 || r1 > H)) return -1;
     const int rows = band ? r1 - r0 : H;
     F->f = malloc((size_t)upto * rows * W * sizeof(float));
@@ -108,3 +147,81 @@ int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
     free(c);
     return rc;
 }
+
+/* ---------- tests ---------- */
+#include "ultra.h"
+#include <math.h>
+#include <time.h>
+
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+
+/* A real container from before the header CRC (decodes, upc_hcrc 0) and the same rewritten with one: decodes to the same floats, and a
+   flipped bit in the text header, the skeleton or the frame tables is refused (in the old form only by a whole decode). Prints the decode times (full and a 64-row band) with and
+   without the header check and what a whole-container CRC pass would cost. */
+#define UPC_SAMPLE "/data/recon-upc-cache/~home~forrest~nas~ultra-proj~PHerc0306B~HA~SCROLLS_TA_HEL_4.320um_1.0m_116keV_binmean_2_PHerc0306B_HA_0001~scan0005~det3_0654.h5.upc"
+int test_upc_hcrc(void)
+{
+    size_t n;
+    uint8_t *c = load(UPC_SAMPLE, &n);
+    if (!c) { printf("  skip: %s absent\n", UPC_SAMPLE); return ULTRA_SKIP; }
+    uint32_t tl, nf, tl2, v;
+    size_t pel, ps;
+    int bad = layout(c, n, &tl, &nf, &pel, &ps) || upc_hcrc(c, n) != 0;
+    /* the new form: text + "hcrc xxxxxxxx\n", the rest shifted, the whole-container CRC recomputed */
+    const size_t m = n + UPC_HCRC_LINE;
+    uint8_t *d = malloc(m);
+    tl2 = tl + UPC_HCRC_LINE;
+    memcpy(d, c, 4), memcpy(d + 4, &tl2, 4), memcpy(d + 8, c + 8, tl), memcpy(d + 8 + tl2, c + 8 + tl, n - 8 - tl);
+    char hx[16];
+    snprintf(hx, sizeof hx, "hcrc %08x\n", upc_hcrc_of(d, tl2, ps + UPC_HCRC_LINE));
+    memcpy(d + 8 + tl, hx, UPC_HCRC_LINE);
+    v = (uint32_t)crc32(0, d, (uInt)(m - 8)), memcpy(d + m - 8, &v, 4);
+    bad |= upc_hcrc(d, m) != 1;
+    double t[2][2] = {{1e9, 1e9}, {1e9, 1e9}}, tc = 1e9;
+    for (int rep = 0; rep < 3; rep++)
+        for (int k = 0; k < 2; k++) {
+            upc_frames F, G;
+            double t0 = now_s();
+            bad |= upc_decode(k ? d : c, k ? m : n, &F, 0, 0, 0);
+            double t1 = now_s();
+            bad |= upc_decode(k ? d : c, k ? m : n, &G, 0, 100, 164);
+            double t2 = now_s();
+            if (!rep && k) {   /* the same floats as the original's */
+                upc_frames R;
+                bad |= upc_decode(c, n, &R, 0, 0, 0) || R.n != F.n || memcmp(R.f, F.f, (size_t)F.n * F.H * F.W * sizeof(float));
+                free(R.f);
+            }
+            free(F.f), free(G.f);
+            t[k][0] = fmin(t[k][0], t1 - t0), t[k][1] = fmin(t[k][1], t2 - t1);
+            if (k) {
+                t0 = now_s();
+                v ^= (uint32_t)crc32(0, d, (uInt)(m - 8));
+                tc = fmin(tc, now_s() - t0);
+            }
+        }
+    const size_t flip[] = {9, 8 + tl / 2, 8 + tl2 + 20, 8 + tl2 + 1000, ps + UPC_HCRC_LINE - 30, ps + UPC_HCRC_LINE - 3};   /* text, skeleton, tables, el */
+    for (size_t i = 0; i < sizeof flip / sizeof *flip; i++) {
+        upc_frames F;
+        d[flip[i]] ^= 0x10;
+        const int r = upc_decode(d, m, &F, 0, 0, 0);
+        if (!r) free(F.f);
+        bad |= r != -1 || upc_hcrc(d, m) != -1;
+        d[flip[i]] ^= 0x10;
+    }
+    {   /* the old form: a flipped text byte is refused by a whole decode (the whole-container CRC), not by a band */
+        upc_frames F;
+        c[9] ^= 0x10;
+        int r = upc_decode(c, n, &F, 0, 0, 0);
+        if (!r) free(F.f);
+        bad |= r != -1;
+        r = upc_decode(c, n, &F, 0, 100, 164);
+        if (!r) free(F.f);
+        bad |= r != 0;
+        c[9] ^= 0x10;
+    }
+    printf("  upc_hcrc: %zu bytes; full decode %.3f s old form, %.3f s with the header check; 64-row band %.3f / %.3f s; a whole-container "
+           "CRC pass would be %.4f s (%.1f %% / %.1f %%) [%x]\n", n, t[0][0], t[1][0], t[0][1], t[1][1], tc, 100 * tc / t[0][0], 100 * tc / t[0][1], v);
+    free(c), free(d);
+    return bad;
+}
+ULTRA_TEST(upc_hcrc);

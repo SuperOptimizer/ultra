@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <pthread.h>
 #include "gpu.h"
 #ifdef __cplusplus
 #define ULTRA_C extern "C"
@@ -50,6 +51,9 @@ ULTRA_C int pair_make(const char *ct, const char *soft, const char *ct_tab, cons
    A test returns ULTRA_SKIP when what it needs is absent (no GPU, no input file); it prints why on one line first. */
 #define ULTRA_SKIP 77
 ULTRA_C int ultra_threads(void);   /* worker threads: affinity mask and cgroup CPU quota, not the host's CPU count (threads.c) */
+/* pthread_create, or a message naming what (the caller) and abort: a worker that was never started would leave its share of the work
+   undone and the join on its id undefined (threads.c) */
+ULTRA_C void ultra_spawn(pthread_t *t, void *(*fn)(void *), void *arg, const char *what);
 typedef struct { const char *name; int (*fn)(void); } ultra_test;
 typedef struct { const char *name; int (*fn)(int, char **); const char *help; } ultra_cmd;
 #define ULTRA_TEST(n) \

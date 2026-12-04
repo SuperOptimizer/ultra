@@ -76,7 +76,7 @@ static void par(int n, void (*fn)(int, void *), void *u)
     pthread_t t[64];
     int nt = ultra_threads();
     nt = nt < 1 ? 1 : nt > 64 ? 64 : nt;
-    for (int i = 0; i < nt; i++) pthread_create(&t[i], nullptr, pmain, &j);
+    for (int i = 0; i < nt; i++) ultra_spawn(&t[i], pmain, &j, "label");
     for (int i = 0; i < nt; i++) pthread_join(t[i], nullptr);
 }
 static double now(void)

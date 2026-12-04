@@ -203,9 +203,9 @@ opt *opt_open(int kind, const opt_seg *seg, int nseg, size_t n, uint64_t seed)
     for (int s = 0; s < nseg; s++) if (seg[s].matrix && (size_t)seg[s].co > np) np = seg[s].co;
     o->part = malloc(np * sizeof(double));   /* partial sums: per piece, 6 per probe chunk, or per matrix row */
     pool *P = &o->P; const long nc = ultra_threads();
-    P->nth = opt_threads > 0 ? opt_threads : nc < 1 ? 1 : nc > 256 ? 256 : (int)nc;
+    P->nth = opt_threads > 0 ? (opt_threads > 256 ? 256 : opt_threads) : nc < 1 ? 1 : nc > 256 ? 256 : (int)nc;
     pthread_mutex_init(&P->mu, nullptr); pthread_cond_init(&P->go, nullptr); pthread_cond_init(&P->done, nullptr);
-    for (int i = 1; i < P->nth; i++) pthread_create(&P->th[i], nullptr, pool_main, P);
+    for (int i = 1; i < P->nth; i++) ultra_spawn(&P->th[i], pool_main, P, "opt");
     return o;
 }
 void opt_lr(opt *o, double lr) { o->lr = lr; }

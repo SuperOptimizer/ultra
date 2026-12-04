@@ -90,3 +90,90 @@ int test_json(void)
     return 0;
 }
 ULTRA_TEST(json);
+
+/* ---- crafted TIFFs: a short strip, a truncated or short strip table, a BigTIFF entry count that wraps are errors, not zeros ---- */
+#include <zlib.h>
+typedef struct { uint16_t tag, type; uint32_t count, val; } tent;
+static size_t mk_tiff(uint8_t *b, const tent *e, int ne, const uint8_t *data, size_t dn)   /* little-endian, one IFD at 8, data after it */
+{
+    size_t p = 8, d = 8 + 2 + 12 * (size_t)ne + 4;
+    memcpy(b, "II*\0", 4);
+    uint32_t v = 8;
+    memcpy(b + 4, &v, 4);
+    uint16_t n16 = (uint16_t)ne;
+    memcpy(b + p, &n16, 2), p += 2;
+    for (int i = 0; i < ne; i++) {
+        memcpy(b + p, &e[i].tag, 2), memcpy(b + p + 2, &e[i].type, 2), memcpy(b + p + 4, &e[i].count, 4);
+        v = e[i].val == 0xFFFFFFFFu ? (uint32_t)d : e[i].val;   /* 0xFFFFFFFF: the data's offset */
+        memcpy(b + p + 8, &v, 4), p += 12;
+    }
+    memset(b + p, 0, 4);
+    memcpy(b + d, data, dn);
+    return d + dn;
+}
+
+int test_tiff_bad(void)
+{
+    uint8_t px[16], z[64], b[512], out[16];
+    for (int i = 0; i < 16; i++) px[i] = (uint8_t)(i * 9 + 1);
+    uLongf zn = sizeof z, zs = sizeof z;
+    CHECK(compress(z, &zn, px, 16) == Z_OK && compress(z + 32, &zs, px, 10) == Z_OK && zs <= 32);
+    /* {w, h, bits, compression, strip offsets, rows per strip, byte counts} */
+#define T(comp, cnt, rps, ocount) {{256, 3, 1, 4}, {257, 3, 1, 4}, {258, 3, 1, 8}, {259, 3, 1, comp}, {273, 4, ocount, 0xFFFFFFFFu}, {278, 3, 1, rps}, {279, 4, 1, cnt}}
+    const struct { tent e[7]; const uint8_t *d; size_t dn; int open_ok, read_ok; const char *what; } cs[] = {
+        {T(1, 16, 4, 1), px, 16, 1, 1, "uncompressed"},
+        {T(1, 10, 4, 1), px, 16, 1, 0, "uncompressed, byte count 10 of 16"},
+        {T(8, 0, 4, 1), z, 0, 1, 1, "deflate"},
+        {T(8, 0, 4, 1), z + 32, 0, 1, 0, "deflate of 10 of 16 bytes"},
+        {T(1, 16, 2, 1), px, 16, 0, 0, "2 rows per strip, 1 strip"},
+        {T(1, 16, 4, 2), px, 4, 0, 0, "2 strip offsets past the end, 1 byte count"},
+    };
+    for (size_t i = 0; i < sizeof cs / sizeof *cs; i++) {
+        tent e[7];
+        memcpy(e, cs[i].e, sizeof e);
+        const uint8_t *d = cs[i].d;
+        size_t dn = cs[i].dn;
+        if (d == z || d == z + 32) dn = d == z ? zn : zs, e[6].val = (uint32_t)dn;
+        const size_t n = mk_tiff(b, e, 7, d, dn);
+        tiff *t = tiff_open_mem(b, n);
+        int r = t ? tiff_read_page(t, 0, memset(out, 0xee, 16)) : -1;
+        printf("  tiff_bad: %s: open %s, read %s%s%s\n", cs[i].what, t ? "ok" : "refused", t ? (r ? "refused" : "ok") : "-", t && !r ? "" : ": ",
+               t && !r ? "" : tiff_error());
+        CHECK(!!t == cs[i].open_ok && (!t || !r == cs[i].read_ok));
+        if (t && !r) CHECK(!memcmp(out, px, 16));
+        tiff_close(t);
+    }
+#undef T
+    /* BigTIFF whose entry count times 20 wraps */
+    memset(b, 0, 64);
+    memcpy(b, "II+\0\x08\0\0\0", 8);
+    b[8] = 16;
+    const uint64_t ne = 0xCCCCCCCCCCCCCCCDull;   /* x 20 = 4 (mod 2^64) */
+    memcpy(b + 16, &ne, 8);
+    CHECK(!tiff_open_mem(b, 64));
+    return 0;
+}
+ULTRA_TEST(tiff_bad);
+
+/* a PNG header whose size wraps a size_t, and JSON nested past the depth limit: refused, no crash */
+int test_io_limits(void)
+{
+    const char *p = "/tmp/ultra_test_big.png";
+    static const uint8_t png[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                  8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0, 0, 0, 0};
+    FILE *f = fopen(p, "wb");
+    CHECK(f && fwrite(png, 1, sizeof png, f) == sizeof png && !fclose(f));
+    int w, h, ch;
+    CHECK(!png_read(p, &w, &h, &ch));
+    remove(p);
+    enum { D = 100000 };
+    char *s = malloc(2 * D);
+    for (int i = 0; i < D; i++) s[i] = '[', s[2 * D - 1 - i] = ']';
+    CHECK(!json_parse(s, 2 * D));
+    json *j = json_parse(s + D - 200, 400);   /* 200 deep: fine */
+    CHECK(j && j->type == J_ARR);
+    json_free(j);
+    free(s);
+    return 0;
+}
+ULTRA_TEST(io_limits);

@@ -2,5 +2,6 @@
 #include <stdint.h>
 
 /* Whole object of an https:// / http:// URL or a local path into *out (malloc'd, caller frees).
-   Returns its length; -2 absent (404/403, no such file); -1 error (an HTML body counts as an error). */
+   Returns its length; -2 absent (HTTP 404, or no such local file: ENOENT / ENOTDIR, which a caller reading under a root it opened
+   must tell apart from that root having gone); -1 error (403, an empty or HTML body, 5xx / 429 / transport errors after retries). */
 int64_t http_get(const char *url_or_path, uint8_t **out);

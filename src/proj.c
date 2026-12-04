@@ -205,7 +205,7 @@ static int list(const char *prefix, obj **out)
 }
 
 /* ---------------- container ----------------
-   "UPF1" | u32 text bytes | text ("key value" lines: source, size, etag, kind, step) | u64 skeleton bytes | skeleton: zstd of the source
+   "UPF1" | u32 text bytes | text ("key value" lines: source, size, etag, kind, step, hcrc: the header CRC of upc.h, last) | u64 skeleton bytes | skeleton: zstd of the source
    file with the frames' bytes cut out (kind file: the whole file) | u32 n | u64 frame offset[n] | u32 CRC-32 of each source frame[n] |
    u64 stream bytes | pcodec stream | u32 CRC-32 of everything before | "UPFE" */
 typedef struct { uint8_t *b; size_t n, cap; } wbuf;
@@ -231,7 +231,7 @@ static int pack(const obj *o, const uint8_t *b, int kind, float step, const pc_n
     const int n = ok ? (int)D.dim[0] : 0;
     const float st = kind == K_PROJ && step > 0 ? step : 0;
     char text[4096];
-    const int tl = snprintf(text, sizeof text, "source %s\nsize %ld\netag %s\nkind %s\nstep %g\n", o->key, (long)o->size, o->etag, KIND[kind], st);
+    const int tl = snprintf(text, sizeof text, "source %s\nsize %ld\netag %s\nkind %s\nstep %g\nhcrc 00000000\n", o->key, (long)o->size, o->etag, KIND[kind], st);
     w->n = 0;
     put(w, "UPF1", 4), put32(w, (uint32_t)tl), put(w, text, (size_t)tl);
     /* skeleton */
@@ -252,16 +252,24 @@ static int pack(const obj *o, const uint8_t *b, int kind, float step, const pc_n
     put32(w, (uint32_t)n);
     for (int f = 0; f < n; f++) put64(w, D.frame[f]);
     for (int f = 0; f < n; f++) put32(w, (uint32_t)crc32(0, b + D.frame[f], (uInt)D.fbytes));
+    uint8_t *e = nullptr;
+    size_t el = 0;
     if (n) {
         const uint16_t **fp = malloc(sizeof *fp * n);
         for (int f = 0; f < n; f++) fp[f] = (const uint16_t *)(b + D.frame[f]);
         const int H = (int)D.dim[1], W = (int)D.dim[2];
-        uint8_t *e = malloc(pc_bound(H, W, n));
+        e = malloc(pc_bound(H, W, n));
         const double t0 = now();
-        const size_t el = pc_encode(fp, n, H, W, st, m, e);
+        el = pc_encode(fp, n, H, W, st, m, e);
         *t_enc += now() - t0;
-        put64(w, el), put(w, e, el), free(e), free(fp);
-    } else put64(w, 0);
+        free(fp);
+    }
+    put64(w, el);
+    char hx[9];   /* the header CRC into the text's last line (upc.h) */
+    snprintf(hx, sizeof hx, "%08x", upc_hcrc_of(w->b, (size_t)tl, w->n));
+    memcpy(w->b + 8 + tl - 9, hx, 8);
+    if (el) put(w, e, el);
+    free(e);
     put32(w, (uint32_t)crc32(0, w->b, (uInt)w->n)), put(w, "UPFE", 4);
     return kind;
 }
@@ -813,6 +821,33 @@ static int test_proj_md5(void)
     return 0;
 }
 ULTRA_TEST(proj_md5);
+
+/* the header CRC as pack writes it: a file stored whole carries a valid one, unpack still reads it, and a flipped byte of the text
+   header or the skeleton fails it */
+static int test_proj_hcrc(void)
+{
+    const size_t n = 100000;
+    uint8_t *b = malloc(n);
+    for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(i * 2654435761u >> 20);
+    const obj o = {"PHercX/a/master.h5", (int64_t)n, "0123456789abcdef0123456789abcdef"};
+    wbuf w = {};
+    double te = 0;
+    uint8_t *r = nullptr;
+    size_t rn = 0;
+    int ll = 0;
+    CHECK(pack(&o, b, K_FILE, 0, nullptr, &w, &te) == K_FILE && upc_hcrc(w.b, w.n) == 1);
+    CHECK(!unpack(w.b, w.n, &r, &rn, &ll, nullptr, nullptr, nullptr, nullptr) && rn == n && !memcmp(r, b, n));
+    free(r);
+    const size_t at[2] = {12, w.n / 2};   /* the text header's source key, the skeleton */
+    for (int k = 0; k < 2; k++) {
+        w.b[at[k]] ^= 1;
+        CHECK(upc_hcrc(w.b, w.n) == -1);
+        w.b[at[k]] ^= 1;
+    }
+    free(w.b), free(b);
+    return 0;
+}
+ULTRA_TEST(proj_hcrc);
 
 /* the sample acquisition files on the desk, if present: the HDF5 reader against libhdf5's chunk offsets (recorded), and container round
    trips (lossless byte-exact with the ETag, lossy within the cell).

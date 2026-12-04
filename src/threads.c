@@ -1,4 +1,6 @@
 #include "ultra.h"
+#include <errno.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,3 +76,11 @@ static int threads_cmd(int argc, char **argv)
     return 0;
 }
 ULTRA_CMD(threads, threads_cmd, "worker threads this process uses: affinity mask and cgroup CPU quota, not the host's CPU count");
+
+void ultra_spawn(pthread_t *t, void *(*fn)(void *), void *arg, const char *what)
+{
+    const int e = pthread_create(t, nullptr, fn, arg);
+    if (!e) return;
+    fprintf(stderr, "%s: cannot create a thread: %s\n", what, strerror(e));
+    abort();
+}

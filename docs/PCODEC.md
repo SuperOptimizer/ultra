@@ -139,9 +139,16 @@ thread of encode + verify, 8 threads handle ~400 MB/s, above what the link measu
   - The decoder outputs f32 (the unbiased cell values) and/or u16 (rounded). The u16 rounding adds a per-cell error of up to 1/2 ADU.
   - Reconstructions should read f32.
 - **Container `.upc`** (`proj.c`), one per bucket object:
-  - "UPF1"; a text header (source key, size, ETag, kind dark / flat / proj / file, step).
+  - "UPF1"; a text header (source key, size, ETag, kind dark / flat / proj / file, step; since 2026-12-04 a last line `hcrc`, the
+    header CRC below).
   - The HDF5 skeleton, zstd -19: the source file with the frame bytes cut out (~47 KB per det3 file, all of the file's metadata).
-  - Frame file offsets, a CRC-32 of each source frame, the pcodec stream, a CRC-32 of everything, "UPFE".
+  - Frame file offsets, a CRC-32 of each source frame, the pcodec stream, a CRC-32 of everything before it, "UPFE".
+  - What checks what: `ultra unproj` and the skeleton reader (`upc_skeleton`) verify the whole-container CRC. The float reader
+    (`upc_decode`, `upc.c`) does not make that second pass over the file (0.6 % of a whole decode of a 97.6 MB container, 3.7 % of a
+    64-row band); it checks the header CRC (`hcrc`: CRC-32 of the text before that line and of the bytes from the skeleton length
+    through the stream length, microseconds), and the pcodec stream checks its own header CRC and each decoded frame's CRC. A container
+    written before the header CRC is checked by its whole-container CRC on a whole decode only; a band or frame-prefix read of one does
+    not verify its text header, skeleton or frame tables (`ultra unproj --in X.upc --check 1` verifies one whole).
   - `ultra unproj` rebuilds the source file. For darks and flats the bytes are the source's and the S3 ETag is verified. For
     lossy projections the rebuilt file is not the original: the HDF5 layout and metadata are the source's but the frames are the
     decoded values rounded to u16, so `unproj` refuses to write it without `--lossy 1` and labels it. `--f32` writes the float decode
@@ -191,7 +198,11 @@ thread of encode + verify, 8 threads handle ~400 MB/s, above what the link measu
 - `pcodec_noise`: the noise model on synthetic darks and flats with beam drift.
 - `proj_md5`: RFC 1321 vectors, multipart ETag.
 - `proj_sample` (skipped unless ULTRA_PROJ_SAMPLES names the directory with the sample files): the reader's frame offsets against libhdf5's; a sample file's ETag; container
-  round trip lossless byte-exact and lossy within the cell (u16 rounding allowed); a corrupt container refused.
+  round trip lossless byte-exact and lossy within the cell (u16 rounding allowed); a corrupt container refused by `unproj`'s
+  whole-container CRC.
+- `upc_hcrc` (skipped without the PHerc0306B container in /data/recon-upc-cache): an old-form container decodes, the same rewritten with
+  a header CRC decodes to the same floats; bit flips in its text header, skeleton, frame tables and stream length are refused by
+  `upc_decode`; in the old form a flipped text byte is refused by a whole decode, not by a band.
 
 ## Predictions
 

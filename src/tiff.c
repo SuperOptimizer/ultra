@@ -1,5 +1,6 @@
 #include "tiff.h"
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,15 +42,27 @@ static uint64_t rd_off(const tiff *t, size_t o) { return t->big ? rd64(t, o) : r
 static uint64_t rd_cnt(const tiff *t, size_t o) { return t->big ? rd64(t, o) : rd32(t, o); }
 static size_t entry_size(const tiff *t) { return t->big ? 20 : 12; }
 
-/* read tag value i (as uint64) from an entry at offset e */
+/* where the values of the entry at offset e lie: *data, count values of *ts bytes; 0 if they all lie in the file, else -1 */
+static int tag_span(const tiff *t, size_t e, size_t *data, uint64_t *count, int *ts) {
+    const uint16_t type = rd16(t, e + 2);
+    *count = rd_cnt(t, e + 4);
+    *ts = type < 19 && type_size[type] ? type_size[type] : 1;
+    const size_t inl = t->big ? 8 : 4, voff = t->big ? 12 : 8;
+    if (*count > t->n / (uint64_t)*ts) return -1;
+    const size_t bytes = (size_t)*count * (size_t)*ts;
+    *data = bytes <= inl ? e + voff : (size_t)rd_off(t, e + voff);
+    return *data > t->n || bytes > t->n - *data ? -1 : 0;
+}
+
+/* read tag value i (as uint64) from an entry at offset e; 0 past the entry's values or the file (parse_ifd checks the strip tables
+   with tag_span first) */
 static uint64_t tag_val(const tiff *t, size_t e, uint32_t i) {
-    uint16_t type = rd16(t, e + 2);
-    uint64_t count = rd_cnt(t, e + 4);
-    int ts = type < 19 ? type_size[type] : 1;
-    size_t inl = t->big ? 8 : 4, voff = t->big ? 12 : 8;
-    size_t data = (size_t)count * ts <= inl ? e + voff : (size_t)rd_off(t, e + voff);
-    size_t o = data + (size_t)i * ts;
-    if (o + ts > t->n) return 0;
+    const uint16_t type = rd16(t, e + 2);
+    size_t data;
+    uint64_t count;
+    int ts;
+    if (tag_span(t, e, &data, &count, &ts) || i >= count) return 0;
+    const size_t o = data + (size_t)i * ts;
     switch (type) {
     case 3: return rd16(t, o);
     case 4: return rd32(t, o);
@@ -63,7 +76,7 @@ static int parse_ifd(tiff *t, size_t off, page *pg) {
     size_t hdr = t->big ? 8 : 2;
     if (off + hdr > t->n) return fail("ifd offset out of range");
     uint64_t ne = t->big ? rd64(t, off) : rd16(t, off);
-    if (off + hdr + ne * entry_size(t) + (t->big ? 8 : 4) > t->n) return fail("ifd truncated");
+    if (ne > (t->n - off - hdr) / entry_size(t) || off + hdr + ne * entry_size(t) + (t->big ? 8 : 4) > t->n) return fail("ifd truncated");
     pg->p.bits = 8; pg->p.spp = 1; pg->p.fmt = 1; pg->compression = 1; pg->predictor = 1; pg->planar = 1; pg->rows_per_strip = 0xFFFFFFFFu;
     size_t so = 0, sc = 0, to = 0, tc = 0; uint32_t nso = 0, nto = 0;
     for (uint64_t i = 0; i < ne; i++) {
@@ -74,9 +87,10 @@ static int parse_ifd(tiff *t, size_t off, page *pg) {
         case 257: pg->p.h = (int)tag_val(t, e, 0); break;
         case 258: pg->p.bits = (int)tag_val(t, e, 0); break;
         case 259: pg->compression = (int)tag_val(t, e, 0); break;
-        case 270: { uint16_t type = rd16(t, e + 2); int ts = type < 19 ? type_size[type] : 1; size_t inl = t->big ? 8 : 4, voff = t->big ? 12 : 8; size_t data = (size_t)count * ts <= inl ? e + voff : (size_t)rd_off(t, e + voff);
-                    if (data + count <= t->n) { pg->description = malloc(count + 1); memcpy(pg->description, t->buf + data, count); pg->description[count] = 0; } break; }
-        case 273: so = e; nso = (uint32_t)count; break;
+        case 270: { size_t data; uint64_t c; int ts;
+                    if (!pg->description && !tag_span(t, e, &data, &c, &ts) && ts == 1 && (pg->description = malloc(c + 1))) { memcpy(pg->description, t->buf + data, c); pg->description[c] = 0; }
+                    break; }
+        case 273: so = e; if (count > UINT32_MAX) return fail("%llu strips", (unsigned long long)count); nso = (uint32_t)count; break;
         case 277: pg->p.spp = (int)tag_val(t, e, 0); break;
         case 278: pg->rows_per_strip = (uint32_t)tag_val(t, e, 0); break;
         case 279: sc = e; break;
@@ -84,7 +98,7 @@ static int parse_ifd(tiff *t, size_t off, page *pg) {
         case 317: pg->predictor = (int)tag_val(t, e, 0); break;
         case 322: pg->tile_w = (uint32_t)tag_val(t, e, 0); break;
         case 323: pg->tile_h = (uint32_t)tag_val(t, e, 0); break;
-        case 324: to = e; nto = (uint32_t)count; break;
+        case 324: to = e; if (count > UINT32_MAX) return fail("%llu tiles", (unsigned long long)count); nto = (uint32_t)count; break;
         case 325: tc = e; break;
         case 339: pg->p.fmt = (int)tag_val(t, e, 0); break;
         }
@@ -95,8 +109,26 @@ static int parse_ifd(tiff *t, size_t off, page *pg) {
     else if (!so) return fail("no strip/tile offsets");
     else pg->nstrips = nso;
     if (!sc) return fail("no byte counts");
+    if (pg->p.w <= 0 || pg->p.h <= 0 || pg->p.spp <= 0 || pg->p.spp > 64) return fail("image %d x %d x %d", pg->p.w, pg->p.h, pg->p.spp);
+    /* the strip / tile tables: within the file, as many counts as offsets, and enough blocks to cover the image (a strip a table lacks
+       would read as zeros or as whatever the caller's buffer held) */
+    size_t d0, d1;
+    uint64_t c0, c1;
+    int ts0, ts1;
+    if (tag_span(t, so, &d0, &c0, &ts0) || tag_span(t, sc, &d1, &c1, &ts1)) return fail("strip table past the end of the file");
+    if (c1 != c0) return fail("%llu strip offsets, %llu byte counts", (unsigned long long)c0, (unsigned long long)c1);
+    uint64_t want;
+    if (to) {
+        if (!pg->tile_w || !pg->tile_h || pg->tile_w > 65536 || pg->tile_h > 65536) return fail("tile size %u x %u", pg->tile_w, pg->tile_h);
+        want = ((uint64_t)pg->p.w + pg->tile_w - 1) / pg->tile_w * (((uint64_t)pg->p.h + pg->tile_h - 1) / pg->tile_h);
+    } else {
+        if (!pg->rows_per_strip) return fail("rows per strip 0");
+        want = ((uint64_t)pg->p.h + pg->rows_per_strip - 1) / pg->rows_per_strip;
+    }
+    if (pg->nstrips < want) return fail("%u strips or tiles for an image of %llu", pg->nstrips, (unsigned long long)want);
     pg->offsets = malloc(pg->nstrips * sizeof(uint64_t));
     pg->counts = malloc(pg->nstrips * sizeof(uint64_t));
+    if (!pg->offsets || !pg->counts) return fail("out of memory");
     for (uint32_t i = 0; i < pg->nstrips; i++) { pg->offsets[i] = tag_val(t, so, i); pg->counts[i] = tag_val(t, sc, i); }
     return 0;
 }
@@ -111,7 +143,12 @@ tiff *tiff_open_mem(const uint8_t *buf, size_t n) {
     t->pages = calloc((size_t)cap, sizeof(page));
     while (off && off + 2 <= n) {
         if (t->npages == cap) { cap *= 2; t->pages = realloc(t->pages, (size_t)cap * sizeof(page)); memset(t->pages + t->npages, 0, (size_t)(cap - t->npages) * sizeof(page)); }
-        if (parse_ifd(t, off, &t->pages[t->npages])) { tiff_close(t); return nullptr; }
+        if (parse_ifd(t, off, &t->pages[t->npages])) {
+            page *pg = &t->pages[t->npages];
+            free(pg->offsets), free(pg->counts), free(pg->description);
+            tiff_close(t);
+            return nullptr;
+        }
         t->npages++;
         uint64_t ne = t->big ? rd64(t, off) : rd16(t, off);
         off = (size_t)rd_off(t, off + (t->big ? 8 : 2) + (size_t)ne * entry_size(t));
@@ -125,8 +162,8 @@ tiff *tiff_open_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { fail("cannot open %s", path); return nullptr; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    uint8_t *b = malloc((size_t)n);
-    if (fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); fail("short read %s", path); return nullptr; }
+    uint8_t *b = n >= 0 ? malloc((size_t)n + 1) : nullptr;
+    if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); fail("short read %s", path); return nullptr; }
     fclose(f);
     tiff *t = tiff_open_mem(b, (size_t)n);
     if (t) t->own = b; else free(b);
@@ -171,8 +208,8 @@ static int lzw_decode(const uint8_t *in, size_t n, uint8_t *out, size_t outlen) 
         if (code == EOI) break;
         if (code == CLEAR) { next = 258; codelen = 9; prev = -1; continue; }
         int sp = 0, c = code, first;
-        if (code >= next) {                      /* KwKwK case */
-            if (prev < 0) return fail("lzw: bad code");
+        if (code >= next) {                      /* KwKwK case: only code == next */
+            if (prev < 0 || code > next) return fail("lzw: bad code");
             c = prev;
             int f = c; while (f >= 256) f = prefix[f];
             stack[sp++] = (uint8_t)f;
@@ -185,14 +222,14 @@ static int lzw_decode(const uint8_t *in, size_t n, uint8_t *out, size_t outlen) 
         prev = code;
         if (next + 1 >= (1 << codelen) && codelen < 12) codelen++;   /* early change */
     }
-    return 0;
+    return op < outlen ? fail("lzw: short strip (%zu of %zu bytes)", op, outlen) : 0;
 }
 
 static int inflate_buf(const uint8_t *in, size_t n, uint8_t *out, size_t outlen) {
     z_stream st = {0}; st.next_in = (Bytef *)in; st.avail_in = (uInt)n; st.next_out = out; st.avail_out = (uInt)outlen;
     if (inflateInit(&st) != Z_OK) return fail("inflateInit");
     int r = inflate(&st, Z_FINISH); inflateEnd(&st);
-    if (r != Z_STREAM_END && !(r == Z_OK && st.avail_out == 0)) return fail("inflate %d", r);
+    if ((r != Z_STREAM_END && r != Z_OK) || st.avail_out) return fail("inflate %d, %u of %zu bytes short", r, st.avail_out, outlen);
     return 0;
 }
 
@@ -242,7 +279,7 @@ int tiff_read_page(tiff *t, int pi, void *vout) {
     uint8_t *blk = malloc(blkbytes);
     for (uint32_t i = 0; i < pg->nstrips; i++) {
         uint64_t off = pg->offsets[i], cnt = pg->counts[i];
-        if (off + cnt > t->n) { free(blk); return fail("strip %u out of range", i); }
+        if (off > t->n || cnt > t->n - off) { free(blk); return fail("strip %u out of range", i); }
         uint32_t ty = tiled ? i / tiles_x : i, tx = tiled ? i % tiles_x : 0;
         uint32_t y0 = ty * th, x0 = tx * tw;
         if (y0 >= (uint32_t)h) continue;
@@ -251,7 +288,7 @@ int tiff_read_page(tiff *t, int pi, void *vout) {
         memset(blk, 0, need);
         int rc;
         switch (pg->compression) {
-        case 1: if (cnt < need) need = cnt; memcpy(blk, t->buf + off, need); rc = 0; break;
+        case 1: if (cnt < need) { free(blk); return fail("strip %u: %llu of %zu bytes", i, (unsigned long long)cnt, need); } memcpy(blk, t->buf + off, need); rc = 0; break;
         case 5: rc = lzw_decode(t->buf + off, cnt, blk, need); break;
         case 8: case 32946: rc = inflate_buf(t->buf + off, cnt, blk, need); break;
         default: free(blk); return fail("compression %d unsupported", pg->compression);
@@ -284,7 +321,7 @@ int tiff_read_strip(const tiff *t, int pi, int si, void *vout, uint8_t **scratch
     if (y0 >= (uint32_t)h) return 0;
     const uint32_t rows = y0 + th > (uint32_t)h ? (uint32_t)h - y0 : th;
     const uint64_t off = pg->offsets[si], cnt = pg->counts[si];
-    if (off + cnt > t->n) return fail("strip %d out of range", si);
+    if (off > t->n || cnt > t->n - off) return fail("strip %d out of range", si);
     size_t need = (size_t)w * rows * spp * bps; uint8_t *out = vout;
     const uint8_t *src = t->buf + off;
     if (t->fd >= 0) {   /* lazy: the strip's bytes by pread (no mapped pages touched) */
@@ -295,7 +332,7 @@ int tiff_read_strip(const tiff *t, int pi, int si, void *vout, uint8_t **scratch
     memset(out, 0, need);
     int rc;
     switch (pg->compression) {
-    case 1: memcpy(out, src, cnt < need ? cnt : need); rc = 0; break;
+    case 1: if (cnt < need) return fail("strip %d: %llu of %zu bytes", si, (unsigned long long)cnt, need); memcpy(out, src, need); rc = 0; break;
     case 5: rc = lzw_decode(src, cnt, out, need); break;
     case 8: case 32946: rc = inflate_buf(src, cnt, out, need); break;
     default: return fail("compression %d unsupported", pg->compression);

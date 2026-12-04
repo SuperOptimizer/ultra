@@ -241,7 +241,7 @@ static int chunks(const img *F, uint64_t node, h5ds *D, int depth)
             continue;
         }
         const uint64_t f0 = le(k + 8, 8), sz = le(k, 4);
-        if (le(k + 4, 4) || f0 % D->chunk[0] || f0 >= D->dim[0] || sz != D->csize) return -1;   /* filtered or odd chunk */
+        if (!D->chunk[0] || le(k + 4, 4) || f0 % D->chunk[0] || f0 >= D->dim[0] || sz != D->csize) return -1;   /* filtered or odd chunk */
         for (uint64_t f = f0; f < f0 + D->chunk[0] && f < D->dim[0]; f++) D->frame[f] = child + (f - f0) * (sz / D->chunk[0]);
     }
     return 0;
@@ -349,9 +349,10 @@ double *h5_read(const uint8_t *b, uint64_t n, const char *path, uint64_t *count)
     uint8_t *raw = nullptr, *tmp = nullptr;
     chunkref *c = nullptr;
     if (!D || open_path(F, path, &o) || messages(F, o, ds_msg, &I) || !D->esize) goto fail;
-    uint64_t N = 1;
-    for (int i = 0; i < D->ndim; i++) N *= D->dim[i];
-    const uint64_t bytes = N * (uint64_t)D->esize;
+    uint64_t N = 1, bytes;
+    for (int i = 0; i < D->ndim; i++)
+        if (__builtin_mul_overflow(N, D->dim[i], &N)) goto fail;
+    if (__builtin_mul_overflow(N, (uint64_t)D->esize, &bytes)) goto fail;
     if (bytes > n * 64 + (1u << 20)) goto fail;   /* implausible for this file */
     raw = malloc(bytes + 1);
     if (!raw) goto fail;
@@ -363,7 +364,8 @@ double *h5_read(const uint8_t *b, uint64_t n, const char *path, uint64_t *count)
         for (int i = 0; i < I.nfilt; i++)
             if (I.fid[i] != 1 && I.fid[i] != 2) goto fail;   /* deflate and shuffle */
         const uint64_t ce = D->chunk[0], cb = ce * (uint64_t)D->esize;
-        const int cap = (int)(D->dim[0] / (ce ? ce : 1)) + 2;
+        if (!ce || D->dim[0] / ce > (1u << 24)) goto fail;
+        const int cap = (int)(D->dim[0] / ce) + 2;
         c = malloc(sizeof *c * (size_t)cap);
         tmp = malloc(2 * cb + 2);
         int nc = 0;
@@ -384,6 +386,7 @@ double *h5_read(const uint8_t *b, uint64_t n, const char *path, uint64_t *count)
                     if (uncompress(dec, &dl, cur, (uLong)got) != Z_OK) goto fail;
                     got = dl;
                 } else {                                /* shuffle: byte planes back to elements */
+                    if (got > cb) goto fail;            /* a stored chunk larger than the buffer half (shuffle undone first) */
                     const int es = D->esize;
                     const uint64_t ne = got / es;
                     for (uint64_t e = 0; e < ne; e++)

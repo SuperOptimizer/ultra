@@ -574,13 +574,15 @@ static void tensor_d(sg_ws *w, const int n[3], double rho)
     sg_jnorm_k<<<nblk(V), 256>>>(w->J, V);
 }
 
-/* SGEO_PROF set: per-stage device time of sgeog_targets on stderr (synchronises; off by default) */
-static int prof_on = -1;
+/* SGEO_PROF 1 (a compile-time switch, edited here: ultra reads no environment): per-stage device time of sgeog_targets on stderr
+   (synchronises after each stage) */
+#ifndef SGEO_PROF
+#define SGEO_PROF 0
+#endif
 static double prof_t0;
 static void prof(const char *what)
 {
-    if (prof_on < 0) prof_on = getenv("SGEO_PROF") != nullptr;
-    if (!prof_on) return;
+    if (!SGEO_PROF) return;
     GPU_CK(cudaDeviceSynchronize());
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);

@@ -71,7 +71,7 @@ int64_t http_get(const char *url, uint8_t **out)
         CURLcode r = curl_easy_perform(c);
         long st = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
-        if (r == CURLE_OK && st == 200) {
+        if (r == CURLE_OK && st == 200 && o.n) {
             size_t i = 0;
             while (i < o.n && isspace(o.b[i])) i++;
             /* an error page, not data: a raw u8 chunk may well begin with grey value 60 ('<'), so the tag itself is required */
@@ -80,13 +80,18 @@ int64_t http_get(const char *url, uint8_t **out)
                 free(o.b);
                 return -1;
             }
-            *out = o.b ? o.b : malloc(1);
+            *out = o.b;
             return (int64_t)o.n;
         }
         free(o.b);
-        if (r == CURLE_OK && (st == 403 || st == 404)) return -2;
-        if (attempt == 6 || (r == CURLE_OK && st < 500 && st != 429)) {
-            fprintf(stderr, "http: %s: %s (HTTP %ld)\n", url, curl_easy_strerror(r), st);
+        /* Absent only on 404: every store read (the open-data S3 bucket, which grants listing, and dl.ash2txt.org) answers 404 for a key
+           it lacks (checked 2026-12-04). A 403 is a refusal, not absence (S3 answers 403 for a missing key only to a client that may not
+           list, and a CDN or rate limit can refuse for a while): retried like a 5xx, then an error. So is an empty 200 body (no zarr
+           object is empty). Absence that was a refusal would read as zeros and be cached as absent. */
+        if (r == CURLE_OK && st == 404) return -2;
+        const int retry = r != CURLE_OK || st >= 500 || st == 429 || st == 403 || st == 200;
+        if (attempt == 6 || !retry) {
+            fprintf(stderr, "http: %s: %s (HTTP %ld%s)\n", url, curl_easy_strerror(r), st, r == CURLE_OK && st == 200 ? ", empty body" : "");
             return -1;
         }
         nanosleep(&(struct timespec){.tv_sec = 1 << attempt >> 1, .tv_nsec = 500000000L * (attempt == 0)}, nullptr);

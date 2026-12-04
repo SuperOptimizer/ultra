@@ -256,9 +256,9 @@ static int cmd_resample(int argc, char **argv)
     j.out = zarr_create(p, 0, j.oo, (const int[3]){CH, CH, CH}, 1, um, nullptr);
     if (!j.out) return 1;
     int nt = ultra_threads();
-    nt = nt > 32 ? 32 : nt;
+    nt = nt > 32 ? 32 : nt < 1 ? 1 : nt;
     pthread_t th[32];
-    for (int t = 0; t < nt; t++) pthread_create(&th[t], nullptr, rmain, &j);
+    for (int t = 0; t < nt; t++) ultra_spawn(&th[t], rmain, &j, "resample");
     for (int t = 0; t < nt; t++) pthread_join(th[t], nullptr);
     zarr_close(j.in), zarr_close(j.out);
     if (j.fail) return fprintf(stderr, "resample: failed\n"), 1;

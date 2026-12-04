@@ -315,8 +315,8 @@ voxels, from distance-transform ties), `sgeoloss` (numerical gradient), `gsgeo` 
 48 B per voxel (0.81 GB at 256^3, 6.4 GB at 512^3), and the device work of `sgeo_targets` (`sgeo_bytes`: 83 B per voxel, measured 0.93 GB at 224^3 and 1.39 GB at 256^3; 11.1 GB at 512^3 by
 the same formula). Time per view (`gsgeobench`, PRO 6000 MIG 1g.24gb): 141 ms at 224^3, 209 ms at 256^3, after moving the per-voxel
 face, distance and cell-pitch kernels to fp32 (FP64 runs at 1/64 rate on these cards) and the smoothing to shared-memory tiles
-(512 / 772 ms before). `SGEO_PROF=1` prints the
-per-stage times. At 512^3
+(512 / 772 ms before). Building `src/ssl_geom.cu` with `SGEO_PROF` defined
+to 1 (a compile-time switch; ultra reads no environment) prints the per-stage times. At 512^3
 K = 32 needs the PRO 6000; desk runs use 256^3 arenas.
 
 **Open.** Loader wiring: `sgeo_look` per view needs the scan's blur (not stored in `svol` today), sigma_c (the corpus maximum), air and

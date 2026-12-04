@@ -602,7 +602,7 @@ ssld_src *ssld_open(const ssld_opt *o)
         T = T > 8 ? 8 : T > miss ? miss : T;
         pthread_t th[8];
         const double t0 = now();
-        for (int i = 1; i < T; i++) pthread_create(&th[i], nullptr, ix_thread, &j);
+        for (int i = 1; i < T; i++) ultra_spawn(&th[i], ix_thread, &j, "ssl index");
         ix_thread(&j);
         for (int i = 1; i < T; i++) pthread_join(th[i], nullptr);
         fprintf(stderr, "ssl: non-mask tables of %d volumes from their level-5 arrays in %.0f s\n", miss, now() - t0);

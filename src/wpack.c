@@ -1,6 +1,7 @@
 #include "wpack.h"
 #include "conv.h"
 #include "ws.h"
+#include "ultra.h"
 #include <pthread.h>
 #include <stdlib.h>
 
@@ -16,8 +17,9 @@ static void par(int threads, int n, void (*fn)(void *, int), void *ctx)
 {
     pool p = {fn, ctx, n, 0};
     pthread_t th[256];
-    const int k = threads < n ? threads : n;
-    for (int i = 1; i < k; i++) pthread_create(&th[i], nullptr, pw, &p);
+    int k = threads < n ? threads : n;
+    k = k > 256 ? 256 : k;
+    for (int i = 1; i < k; i++) ultra_spawn(&th[i], pw, &p, "wpack");
     pw(&p);
     for (int i = 1; i < k; i++) pthread_join(th[i], nullptr);
 }
@@ -79,7 +81,7 @@ void wpack_grad(const ref *r, const float *P, int i, const float *G, const doubl
 {
     const refcv *cv = &r->cv[i];
     const size_t N = 27 * (size_t)cv->ci;
-    double rr[1280];
+    double *rr = malloc(sizeof *rr * (size_t)(cv->rows > 0 ? cv->rows : 1));   /* one per output row (any width) */
     pgc c = {r, P, G, g, rr, i};
     par(r->threads, cv->rows, pg_row, &c);
     const double s = s_of(r, P, i), k = ws_gain(cv->relu) / sqrt((double)N);
@@ -90,4 +92,5 @@ void wpack_grad(const ref *r, const float *P, int i, const float *G, const doubl
         ds += (double)P[cv->g + o] * k * rr[o] + (double)P[cv->b + o] * gb[o];
     }
     if (cv->kind == RK_RB) g[r->soff + cv->l - 1] = ds;
+    free(rr);
 }

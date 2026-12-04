@@ -6,7 +6,9 @@
 #include <string.h>
 #include <stdio.h>
 
-typedef struct { const char *p, *end; } cur;
+typedef struct { const char *p, *end; int depth; } cur;
+/* nesting deeper than this is refused: parse_value recurses per level, and a remote zarr.json of nested '[' overflowed the stack */
+enum { JSON_MAX_DEPTH = 256 };
 
 static void ws(cur *c) { while (c->p < c->end && isspace((unsigned char)*c->p)) c->p++; }
 static json *node(json_type t) { json *j = calloc(1, sizeof *j); if (j) j->type = t; return j; }
@@ -65,7 +67,16 @@ static char *parse_string(cur *c) {
     return s;
 }
 
+static json *parse_value1(cur *c);
 static json *parse_value(cur *c) {
+    if (c->depth >= JSON_MAX_DEPTH) return nullptr;
+    c->depth++;
+    json *j = parse_value1(c);
+    c->depth--;
+    return j;
+}
+
+static json *parse_value1(cur *c) {
     ws(c);
     if (c->p >= c->end) return nullptr;
     char ch = *c->p;

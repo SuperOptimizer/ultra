@@ -240,7 +240,7 @@ static void raster_patch(const patch *q, int L, double R0, const int64_t o[3], c
     pthread_t th[T];
     for (int i = 0; i < nt; i++) {
         jb[i] = (rjob){q, L, R0, o, n, buf, side, sigma, n[0] * i / nt, n[0] * (i + 1) / nt};
-        if (i) pthread_create(&th[i], nullptr, raster_slab, &jb[i]);
+        if (i) ultra_spawn(&th[i], raster_slab, &jb[i], "band raster");
     }
     raster_slab(&jb[0]);
     for (int i = 1; i < nt; i++) pthread_join(th[i], nullptr);
