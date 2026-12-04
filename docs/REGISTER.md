@@ -67,6 +67,13 @@ build/ultra register --label $F/500P2_inklabels.png --mask $F/500P2_mask.png --r
 ```
 Without `--xform` and `--um`, the output stays on the fine mesh.
 
+**Acceptance gate** (`reg_gate`, test `reggate`). A registration is refused (exit 3; label and mask written as `*_rejected.tif`, no
+`inklabels_raw` / `mask_raw` / `tifxyz_raw`; an earlier run's outputs are removed at the start of every run) unless start NCC >= 0.615, the
+start NCC >= 2.76 x the best other flip's, pool-1 kept tiles >= 694 / 1064 of matched, check NCC(DoG) p50 at best shift >= 0.522 and kept-tile
+residual p90 <= 27.7 um: the worse of the 0343P and 0500P2 registrations on each measure (both pass; the 0343P run with layer 05 as the
+reference, which the old code accepted with 90 of 1052 tiles kept, is refused on all five). `--accept-low 1` writes the outputs anyway and
+records it in `tifxyz_raw/meta.json` as `registration_gate`.
+
 ## Validation (PHerc0343P 8.64 um, against `/vesuvius/ufsm/ufsm2/fragir/src/PHerc0343P-8.64um-116keV/`)
 
 | | ultra vs Python product |

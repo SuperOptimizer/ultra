@@ -663,6 +663,15 @@ volume like the original and `ultra pair --ct CROP/L --soft ARRAY ...` makes the
 interpolated (a record's field has nodes 187 level-0 voxels apart; test `carry`: within 0.8 grey levels of the exactly mapped value on a
 ramp, which is the two u8 roundings). One task per 128³ output chunk on every core.
 
+**Coverage, completion and provenance (pair / carry / xfer, 2026-12-04).** `carry` also writes a coverage array (`--cov`, default
+`OUT-cov.zarr`): 255 where all 8 trilinear taps lie inside the source, 0 elsewhere (within one source voxel of the edge, outside it, and every
+chunk never computed: masked, outside, or a run cut short). `pair` links it as the group's `cov` (`"coverage": "cov"`); a carried soft array
+without one is refused unless `--no-cov 1` (recorded). The loader does not read `cov` yet (open: data.c's kind_row, tab_tile and evaluation
+must give cov 0 no target). `pair` and `xfer` write the group attributes last, after an earlier run's are removed, ending with `"complete":
+true`, so a cut-short run leaves a group the loader refuses; `carry` sets `"complete": true` on its array after a whole-array call. All three
+take a required `--saw-reserved 0|1`, OR-ed with any `saw_reserved` their inputs record, and write `"teacher": {"saw_reserved": N, ...}`,
+which the loader's reserved guard reads. `xfer` takes a sample at any level (its `level` attribute; test `xfer`, a level-1 sample).
+
 **What the trainer assumes that the unified (self-distillation + targets) trainer will have to lift** (not changed here):
 
 - `train_run` takes one window, calls `net_grad` then `net_apply`: the step index is at once the window index of the loader, the SR seed's
@@ -688,6 +697,13 @@ face of the mesh's own sheet only behind the mesh, up to a reach measured per sa
 2 voxels of the mesh through small steps (a per-sample step limit), and labels ink / no ink on [f-1, f+2] voxels about the face, no ink
 deeper in the same sheet (`band`, `band_deep` in the group's attributes). Columns it is not sure about get no target; they are recorded
 with reason codes in the unlabelled inventory (README there). `--finder old` gives the previous finder, for comparison.
+
+The face is an iso crossing, and the iso is measured per build: (peak + gap) / 2 of the build's own mean profile, or, when that profile
+has no clear peak within 2 voxels of the mesh, the scan's bulk iso. The two halves of a split segment are separate builds and can get
+different isos (14 of the 46 segs11 groups fell back to bulk; report: fixlabel-work/report.md). Since 2026-12-04 the fallback is said on
+stderr and recorded (`iso_source` "bulk_fallback", `iso_fallback` true, `iso_bulk`); `--iso VALUE` pins one iso (e.g. the other half's;
+`iso_source` "given"). `ultra labcheck --sample GROUP --iso A,B` (read-only) measures how far the faces of a built group move between
+isos and checks its papyrus side (ink AUC at the front against the back face; the face's air side against the scan's axis).
 
 **Default label source** (2026-12-03, approved for training by the user): the desk build `/scratch/soft-2/segs11` (46 sample groups,
 link-ct, sampler caches beside them). A cfg's sample lines come from `scripts/segs_cfg.sh /scratch/soft-2/segs11`. For A/B against the

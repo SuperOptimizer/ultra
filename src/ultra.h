@@ -43,7 +43,9 @@ void   net_feat(net *, const uint8_t *ct, const int n[3], float *const f[NET_FEA
 
 /* a CT array and a target volume on its grid as a sample group of links (pair.c; docs/DATA.md 9); 0 / 1 and a message */
 ULTRA_C int pair_make(const char *ct, const char *soft, const char *ct_tab, const char *soft_tab, const char *out, const char *source, const char *teacher, double um,
-                      int level);
+                      int level, const char *cov, int nocov, int saw);
+/* an attributes object that says it saw reserved data: "saw_reserved" true or non-zero at its top level or in a "teacher" object (pair.c) */
+ULTRA_C int pair_attrs_saw(const struct json *a);
 
 /* Registries: entries are collected by the linker into sections, no central table.
    ULTRA_TEST(name) after "int test_name(void)" (0 = pass); ULTRA_CMD(name, fn, "help") with "int fn(int argc, char **argv)":

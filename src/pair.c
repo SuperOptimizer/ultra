@@ -22,9 +22,21 @@ static void jesc(char *o, size_t n, const char *v)   /* v as the inside of a JSO
     }
     o[k] = 0;
 }
-/* 0 / message. level: the pyramid level of the CT array in its scan (the box attribute is in level-0 voxels, which the guard compares) */
+/* an attributes object that says it saw reserved data (data.c's attrs_saw): "saw_reserved" true or non-zero at its top level or in "teacher" */
+int pair_attrs_saw(const struct json *a)
+{
+    const json *v = json_get(a, "saw_reserved"), *t = json_get(json_get(a, "teacher"), "saw_reserved");
+    return (v && (v->type == J_BOOL || v->type == J_NUM) && v->num != 0) || (t && (t->type == J_BOOL || t->type == J_NUM) && t->num != 0);
+}
+/* 0 / message. level: the pyramid level of the CT array in its scan (the box attribute is in level-0 voxels, which the guard compares).
+   cov: the teacher's coverage on the same grid (ultra carry's, u8: 0 = no target), linked as "cov"; nullptr: the soft array's own
+   "coverage" attribute if it records one. A carried soft array (attribute carried_from) needs one unless nocov (the caller takes the
+   carried 0 outside the source as papyrus by hand: legacy carries without a coverage array). saw: the caller's --saw-reserved, OR-ed with
+   the soft array's own record; written first in the attributes as "teacher": {"saw_reserved": N} (json_get takes the first key).
+   Completion: the attributes are written last, after the links (an earlier call's are removed first), so an interrupted call leaves a group
+   the loader refuses (no attributes), and they end with "complete": true */
 int pair_make(const char *ct, const char *soft, const char *ct_tab, const char *soft_tab, const char *out, const char *source, const char *teacher, double um,
-              int level)
+              int level, const char *cov, int nocov, int saw)
 {
     zarr *zc = zarr_open(ct, nullptr, 0), *zs = zarr_open(soft, nullptr, 0);
     if (!zc || !zs) { fprintf(stderr, "pair: cannot open %s\n", zc ? soft : ct); return 1; }
@@ -36,28 +48,54 @@ int pair_make(const char *ct, const char *soft, const char *ct_tab, const char *
     if (!(um > 0)) um = zarr_voxel_um(zc);
     zarr_close(zc), zarr_close(zs);
     if (!(um > 0)) { fprintf(stderr, "pair: %s records no voxel size: give --um\n", ct); return 1; }
-    char es[4096], et[4096], attrs[12000];
+    json *sa = zarr_attrs(soft);
+    const int carried = json_get(sa, "carried_from") != nullptr, ssaw = pair_attrs_saw(sa);
+    char covp[4200] = "";
+    if (cov) snprintf(covp, sizeof covp, "%s", cov);
+    else if (json_str(json_get(sa, "coverage"), nullptr)) snprintf(covp, sizeof covp, "%s", json_str(json_get(sa, "coverage"), ""));
+    json_free(sa);
+    if (carried && !*covp && !nocov) {
+        fprintf(stderr, "pair: %s was carried (ultra carry) and names no coverage array: give --cov ARRAY, or --no-cov 1 to take its 0 outside the source as papyrus\n", soft);
+        return 1;
+    }
+    if (*covp) {
+        zarr *zv = zarr_open(covp, nullptr, 0);
+        int same = zv != nullptr;
+        for (int a = 0; a < 3 && same; a++) same = zarr_shape(zv)[a] == S[a];
+        if (zv) zarr_close(zv);
+        if (!same) { fprintf(stderr, "pair: the coverage array %s is not on the grid of %s\n", covp, ct); return 1; }
+    }
+    if (ssaw && !saw) printf("pair: %s records saw_reserved: the pair carries saw_reserved 1\n", soft);
+    saw |= ssaw;
+    char es[4096], et[4096], attrs[12000], p[4200];
     jesc(es, sizeof es, source), jesc(et, sizeof et, teacher ? teacher : soft);
-    snprintf(attrs, sizeof attrs, "{\"source_url\":\"%s\",\"voxel_size_um\":%.6g,\"level\":%d,\"box_level0\":[[0,%lld],[0,%lld],[0,%lld]],\"targets\":\"volume\","
-             "\"soft_fine\":\"%s\"}", es, um, level, (long long)S[0] << level, (long long)S[1] << level, (long long)S[2] << level, et);
-    if (zarr_group_create(out, 0, attrs)) return 1;
-    const char *src[4] = {ct, soft, ct_tab, soft_tab}, *name[4] = {"ct", "soft", "ct_tab", "soft_tab"};
-    for (int k = 0; k < 4; k++) {
-        if (!src[k]) continue;
+    snprintf(p, sizeof p, "%s/.zattrs", out);
+    unlink(p);   /* an earlier call's: the group has none until the links are made */
+    if (zarr_group_create(out, 0, "{}")) return 1;
+    const char *src[5] = {ct, soft, ct_tab, soft_tab, *covp ? covp : nullptr}, *name[5] = {"ct", "soft", "ct_tab", "soft_tab", "cov"};
+    for (int k = 0; k < 5; k++) {
         char rp[PATH_MAX], dst[4200];
         struct stat st;
         snprintf(dst, sizeof dst, "%s/%s", out, name[k]);
         if (!lstat(dst, &st)) unlink(dst);   /* a link from an earlier call */
+        if (!src[k]) continue;
         if (!realpath(src[k], rp) || symlink(rp, dst)) { fprintf(stderr, "pair: cannot link %s to %s\n", dst, src[k]); return 1; }
     }
-    printf("pair: %s: %lld x %lld x %lld voxels of %.4g um (level %d of %s)\n", out, (long long)S[0], (long long)S[1], (long long)S[2], um, level, source);
+    char ec[4300];
+    jesc(ec, sizeof ec, *covp ? "cov" : nocov ? "none (--no-cov 1: a carried 0 outside the source counts as papyrus)" : "none");
+    snprintf(attrs, sizeof attrs, "{\"teacher\":{\"saw_reserved\":%d,\"soft\":\"%s\"},\"source_url\":\"%s\",\"voxel_size_um\":%.6g,\"level\":%d,"
+             "\"box_level0\":[[0,%lld],[0,%lld],[0,%lld]],\"targets\":\"volume\",\"soft_fine\":\"%s\",\"coverage\":\"%s\",\"complete\":true}", saw, et, es, um, level,
+             (long long)S[0] << level, (long long)S[1] << level, (long long)S[2] << level, et, ec);
+    if (zarr_group_create(out, 0, attrs)) return 1;
+    printf("pair: %s: %lld x %lld x %lld voxels of %.4g um (level %d of %s); coverage %s; saw_reserved %d\n", out, (long long)S[0], (long long)S[1], (long long)S[2], um,
+           level, source, *covp ? covp : "none", saw);
     return 0;
 }
 static int cmd_pair(int argc, char **argv)
 {
-    const char *ct = nullptr, *soft = nullptr, *ctt = nullptr, *st = nullptr, *out = nullptr, *source = nullptr, *teacher = nullptr;
+    const char *ct = nullptr, *soft = nullptr, *ctt = nullptr, *st = nullptr, *out = nullptr, *source = nullptr, *teacher = nullptr, *cov = nullptr;
     double um = 0;
-    int level = -1;
+    int level = -1, nocov = 0, saw = -1;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 >= argc) goto usage;
         const char *k = argv[i], *v = argv[i + 1];
@@ -70,15 +108,21 @@ static int cmd_pair(int argc, char **argv)
         else if (!strcmp(k, "--teacher")) teacher = v;
         else if (!strcmp(k, "--um")) um = atof(v);
         else if (!strcmp(k, "--level")) level = atoi(v);
+        else if (!strcmp(k, "--cov")) cov = v;
+        else if (!strcmp(k, "--no-cov")) nocov = !strcmp(v, "1") ? 1 : !strcmp(v, "0") ? 0 : -1;
+        else if (!strcmp(k, "--saw-reserved")) saw = !strcmp(v, "1") ? 1 : !strcmp(v, "0") ? 0 : -1;
         else goto usage;
     }
-    if (!ct || !soft || !out || !source || level < 0 || level > 8) goto usage;
-    return pair_make(ct, soft, ctt, st, out, source, teacher, um, level);
+    if (!ct || !soft || !out || !source || level < 0 || level > 8 || saw < 0 || nocov < 0 || (cov && nocov)) goto usage;
+    return pair_make(ct, soft, ctt, st, out, source, teacher, um, level, cov, nocov, saw);
 usage:
-    fprintf(stderr, "usage: ultra pair --ct ARRAY --soft ARRAY --out GROUP.zarr --source URL --level L [--um UM] [--ct-tab ARRAY] [--soft-tab ARRAY] [--teacher TEXT]\n"
+    fprintf(stderr, "usage: ultra pair --ct ARRAY --soft ARRAY --out GROUP.zarr --source URL --level L --saw-reserved 0|1 [--um UM] [--ct-tab ARRAY] [--soft-tab ARRAY]\n"
+            "       [--teacher TEXT] [--cov ARRAY | --no-cov 1]\n"
+            "  --saw-reserved: whether the teacher was trained or run with reserved regions allowed (OR-ed with the soft array's own record).\n"
+            "  --cov: the teacher's coverage on the grid (ultra carry's, 0 = no target); a carried soft array names its own; --no-cov 1: none, by hand.\n"
             "  ARRAY: local zarr arrays on one grid (soft: u8, p = b / 255). --source: the scan's volume URL (.../<scroll>/volumes/<id>-...), which\n"
             "  the reserved-region guard reads. --level: the CT array's level in its scan. --ct-tab / --soft-tab: levels 2, 4 or 8 times coarser for\n"
             "  the sampler's tables (default: the arrays themselves, a pass over every voxel). Then: ultra target --sample GROUP.zarr --norm SCAN.json\n");
     return 2;
 }
-ULTRA_CMD(pair, cmd_pair, "a CT level and a target volume on its grid as a training sample (links, no copy): pair --ct ARRAY --soft ARRAY --out GROUP.zarr --source URL --level L");
+ULTRA_CMD(pair, cmd_pair, "a CT level and a target volume on its grid as a training sample (links, no copy): pair --ct ARRAY --soft ARRAY --out GROUP.zarr --source URL --level L --saw-reserved 0|1 [--cov ARRAY | --no-cov 1]");

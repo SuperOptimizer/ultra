@@ -248,7 +248,7 @@ static void flip(void *p, int h, int w, int s, size_t es, int f)
     free(t);
 }
 
-typedef struct { int nv, nu, flip; float *dz, *dx; int nk; double (*K)[6]; double res50, res90; } map2;
+typedef struct { int nv, nu, flip; float *dz, *dx; int nk; double (*K)[6]; double res50, res90, fl[4]; int ntile, nkept; } map2;   /* fl: the start NCC of each flip; ntile, nkept: pool 1's matched and kept tiles */
 typedef struct { const pmap *pm; map2 *m; } dctx;
 static void dense(int i, void *u)
 {
@@ -273,6 +273,7 @@ static int reg2d(img R, img C, map2 *m, double pxum)
         int k = 0;
         for (int i = 1; i < ns; i++) if (sc[i] > sc[k]) k = i;
         say("start search: flip %s ncc %.3f\n", (const char *[]){"none", "v", "u", "v+u"}[f], sc[k]);
+        m->fl[f] = sc[k];
         if (sc[k] > bs) bs = sc[k], bf = f, bi = k;
     }
     free(sc), free(Cq0.p), free(Rq0.p), free(Cq.p), free(Rq.p);
@@ -304,6 +305,7 @@ static int reg2d(img R, img C, map2 *m, double pxum)
         say("pool %d tile %d: %d tiles, kept %d; ncc p50 %.3f kept p50 %.3f; shift z %.0f..%.0f (median %.1f) x %.0f..%.0f (median %.1f) level-2 px\n",
             P, T, nm, nk, median(a, nm), median(b, nk), pct(z, nk, 0), pct(z, nk, 100), median(z, nk), pct(x, nk, 0), pct(x, nk, 100), median(x, nk));
         free(a), free(b), free(z), free(x), free(c.out), free(K);
+        m->ntile = nm, m->nkept = nk;   /* the last level's (pool 1) */
         K = K2, pm = (pmap){nk, K, L[l][5], {0, 0}};
     }
     m->nv = (C.h + 15) / 16, m->nu = (C.w + 15) / 16, m->K = K, m->nk = pm.n;
@@ -603,28 +605,86 @@ static void ctile(int k, void *u)
     c->o[k][0] = by, c->o[k][1] = bx, c->o[k][2] = best, c->o[k][3] = ncc(c->A, c->B, i, j, i, j, 96);
 }
 
+/* the acceptance gate: every measure at least as good as the worst registration in use, else the registration is refused (no inklabels_raw,
+   mask_raw or tifxyz_raw; the label and mask go to *_rejected.tif for a look) unless --accept-low 1. The thresholds are the envelope of the
+   two fragment registrations the labels come from (report.txt of /vesuvius/ultra/fragir/PHerc0343P-8.64um-116keV and
+   PHerc0500P2-9.362um-113keV, the same numbers in every re-run on disk), each the worse of the two with half a printed digit of slack, since
+   the reports print rounded values. Two accepted runs are all there is to measure: the gate sends anything outside them to the user, it does
+   not say such a registration is wrong.
+   - start NCC (the chosen flip's whole-image NCC): 0343P 0.703, 0500P2 0.615 -> at least 0.6145
+   - start margin (the chosen flip's NCC over the best other flip's, the same images unrelated: the run's own chance level; a wrong flip
+     reached 0.166 .. 0.254): 0343P 0.703 / 0.254 = 2.77, 0500P2 0.615 / 0.177 = 3.47 -> at least 0.7025 / 0.2545 = 2.76
+   - kept-tile share at pool 1 (kept / matched tiles): 0343P 694 / 1064 = 0.652, 0500P2 3156 / 3790 = 0.833 -> at least 694 / 1064
+   - check-tile NCC(DoG) p50 at the best shift: 0343P 0.522, 0500P2 0.682 -> at least 0.5215
+   - kept-tile residual to the smooth map, p90: 0343P 27.7 um, 0500P2 21.6 um -> at most 27.75 um
+   Returns the number of failed measures; why: their description */
+typedef struct { double fl[4]; int flip, ntile, nkept; double chk50, res90um; } regq;
+static int reg_gate(const regq *q, char *why, size_t cap)
+{
+    double run = -2;
+    for (int f = 0; f < 4; f++) if (f != q->flip && q->fl[f] > run) run = q->fl[f];
+    const double st = q->fl[q->flip], kept = q->ntile > 0 ? (double)q->nkept / q->ntile : 0;
+    int n = 0;
+    size_t k = 0;
+    why[0] = 0;
+#define GATE(bad, ...) do { if (bad) { n++; if (k < cap) k += (size_t)snprintf(why + k, cap - k, __VA_ARGS__); } } while (0)
+    GATE(!(st >= 0.6145), "start NCC %.3f < 0.615; ", st);
+    GATE(!(st >= 2.76 * run), "start NCC %.3f not 2.76x the best other flip's %.3f; ", st, run);
+    GATE(!(kept >= 694.0 / 1064), "kept tiles %d of %d (%.3f) < 0.652; ", q->nkept, q->ntile, kept);
+    GATE(!(q->chk50 >= 0.5215), "check NCC p50 %.3f < 0.522; ", q->chk50);
+    GATE(!(q->res90um <= 27.75), "residual p90 %.1f um > 27.7 um; ", q->res90um);
+#undef GATE
+    return n;
+}
+/* the gate on the two fragments' own reports (both pass), a wrong flip that wins by a little, a sparse match, a loose map */
+static int test_reggate(void)
+{
+    char w[512];
+    const regq ok[2] = {{{0.703, 0.254, 0.181, 0.211}, 0, 1064, 694, 0.522, 27.7}, {{0.615, 0.171, 0.177, 0.166}, 0, 3790, 3156, 0.682, 21.6}};
+    int bad = 0;
+    for (int i = 0; i < 2; i++) bad |= reg_gate(&ok[i], w, sizeof w) != 0;
+    const regq no[4] = {{{0.30, 0.26, 0.2, 0.2}, 0, 1000, 900, 0.6, 20}, {{0.7, 0.2, 0.2, 0.2}, 0, 1000, 400, 0.6, 20},
+                        {{0.7, 0.2, 0.2, 0.2}, 0, 1000, 900, 0.40, 20}, {{0.7, 0.2, 0.2, 0.2}, 0, 1000, 900, 0.6, 40}};
+    const int want[4] = {2, 1, 1, 1};
+    for (int i = 0; i < 4; i++) {
+        const int n = reg_gate(&no[i], w, sizeof w);
+        printf("  reggate: case %d: %d failed (want %d): %s\n", i, n, want[i], w);
+        bad |= n != want[i];
+    }
+    return bad;
+}
+ULTRA_TEST(reggate);
+
 static int usage(void)
 {
-    fprintf(stderr, "usage: ultra register --label PNG --mask PNG --ref PNG --mesh TIFXYZ --mesh-um U --ct BOX.json --out DIR [--xform DIR --um U]\n");
+    fprintf(stderr, "usage: ultra register --label PNG --mask PNG --ref PNG --mesh TIFXYZ --mesh-um U --ct BOX.json --out DIR [--xform DIR --um U] [--accept-low 1]\n"
+                    "  --accept-low 1: write the outputs although the acceptance gate refuses the registration (recorded in tifxyz_raw/meta.json)\n");
     return 2;
 }
 
 static int cmd_register(int argc, char **argv)
 {
-    static const char *key[] = {"--label", "--mask", "--ref", "--mesh", "--mesh-um", "--ct", "--out", "--xform", "--um"};
-    const char *a[9] = {0};
+    static const char *key[] = {"--label", "--mask", "--ref", "--mesh", "--mesh-um", "--ct", "--out", "--xform", "--um", "--accept-low"};
+    const char *a[10] = {0};
     for (int i = 1; i < argc; i += 2) {
         int k = 0;
-        while (k < 9 && strcmp(argv[i], key[k])) k++;
-        if (k == 9 || i + 1 >= argc) return usage();
+        while (k < 10 && strcmp(argv[i], key[k])) k++;
+        if (k == 10 || i + 1 >= argc) return usage();
         a[k] = argv[i + 1];
     }
     for (int k = 0; k < 7; k++) if (!a[k]) return usage();
-    if (!a[7] != !a[8]) return usage();
+    if (!a[7] != !a[8] || (a[9] && strcmp(a[9], "0") && strcmp(a[9], "1"))) return usage();
+    const int acceptlow = a[9] && !strcmp(a[9], "1");
     double mum = atof(a[4]), pxum = 4 * mum;
     char p[4096];
     snprintf(p, sizeof p, "%s/tifxyz_raw", a[6]);
     mkdir(a[6], 0775), mkdir(p, 0775);
+    {   /* an earlier run's outputs go first: a run that fails or is refused leaves none that ultra label could take */
+        static const char *stale[] = {"inklabels_raw.tif", "mask_raw.tif", "inklabels_rejected.tif", "mask_rejected.tif", "tifxyz_raw/x.tif", "tifxyz_raw/y.tif",
+                                      "tifxyz_raw/z.tif", "tifxyz_raw/meta.json"};
+        char q[4200];
+        for (int k = 0; k < 8; k++) snprintf(q, sizeof q, "%s/%s", a[6], stale[k]), unlink(q);
+    }
     snprintf(p, sizeof p, "%s/report.txt", a[6]);
     rep = fopen(p, "w");
     mesh m;
@@ -691,18 +751,47 @@ static int cmd_register(int argc, char **argv)
     for (size_t i = 0; i < (size_t)m.W * m.H; i++) om += Mo[i] > 0, ol += Lo[i] > 0;
     double mm2 = mum * mum / 1e6;
     say("published mask %.1f mm2 ink %.1f mm2 -> on the mesh: mask %.1f mm2, ink %.1f mm2 (at %.3f um per px)\n", pm * mm2, pl * mm2, om * mm2, ol * mm2, mum);
-    snprintf(p, sizeof p, "%s/inklabels_raw.tif", a[6]);
+    /* check: render vs the warped canvas reference on the mesh's level-2 grid */
+    img Bw = mk(R.h, R.w);
+    for (int i = 0; i < R.h; i++)
+        for (int j = 0; j < R.w; j++) AT(Bw, i, j) = (float)bil0(C.p, C.h, C.w, bilc(V, i / 16.0, j / 16.0), bilc(U, i / 16.0, j / 16.0));
+    cctx cc = {dog(R, 1, 6, 0), dog(Bw, 1, 6, 0)};
+    int nt = 0, T = 96;
+    cc.ij = malloc(sizeof(int[2]) * (R.h / T + 1) * (R.w / T + 1)), cc.o = malloc(sizeof(double[4]) * (R.h / T + 1) * (R.w / T + 1));
+    for (int i = 8; i < R.h - T - 8; i += T)
+        for (int j = 8; j < R.w - T - 8; j += T) {
+            int g = 0;
+            for (int y = 0; y < T; y++)
+                for (int x = 0; x < T; x++) g += AT(R, i + y, j + x) > 0 && AT(Bw, i + y, j + x) > 0;
+            if (g >= 0.9 * T * T) cc.ij[nt][0] = i, cc.ij[nt++][1] = j;
+        }
+    par(nt, ctile, &cc);
+    double *s0 = malloc(sizeof(double) * (nt + 1) * 3), *s1 = s0 + nt + 1, *sd = s1 + nt + 1;
+    int in1 = 0;
+    for (int k = 0; k < nt; k++) s0[k] = cc.o[k][3], s1[k] = cc.o[k][2], sd[k] = hypot(cc.o[k][0], cc.o[k][1]) * pxum, in1 += sd[k] <= pxum * 1.01;
+    say("check vs the warped canvas: tiles %d (96 level-2 px); NCC(DoG) at zero shift p50 %.3f, best p50 %.3f; best-shift |d| p50 %.1f um p90 %.1f um; within 1 px %.0f %%\n",
+        nt, pct(s0, nt, 50), pct(s1, nt, 50), pct(sd, nt, 50), pct(sd, nt, 90), nt ? 100.0 * in1 / nt : 0.0);
+    say("map: kept tiles %d, residual p50 %.1f um p90 %.1f um, flip %d\n", mp.nk, mp.res50 * pxum, mp.res90 * pxum, mp.flip);
+    /* the acceptance gate (reg_gate). Refused: the label and mask as *_rejected.tif, no inklabels_raw / mask_raw / tifxyz_raw, the overlay
+       and report as usual, exit 3 */
+    regq gq = {{mp.fl[0], mp.fl[1], mp.fl[2], mp.fl[3]}, mp.flip, mp.ntile, mp.nkept, 0, mp.res90 * pxum};
+    gq.chk50 = nt ? pct(s1, nt, 50) : -2;
+    char gwhy[1024];
+    const int gfail = reg_gate(&gq, gwhy, sizeof gwhy), refuse = gfail && !acceptlow;
+    if (gfail) say("acceptance gate: %s%s\n", gwhy, acceptlow ? "accepted by hand (--accept-low 1)" : "REFUSED: no inklabels_raw / mask_raw / tifxyz_raw written");
+    else say("acceptance gate: passed (start NCC, start margin, kept tiles, check NCC, residual within the accepted registrations' envelope)\n");
+    snprintf(p, sizeof p, "%s/%s.tif", a[6], refuse ? "inklabels_rejected" : "inklabels_raw");
     int bad = tif_write(p, Lo, m.W, m.H, 8);
-    snprintf(p, sizeof p, "%s/mask_raw.tif", a[6]);
+    snprintf(p, sizeof p, "%s/%s.tif", a[6], refuse ? "mask_rejected" : "mask_raw");
     bad |= tif_write(p, Mo, m.W, m.H, 8);
 
     /* the output mesh: the mesh itself, or mapped to the coarse scan through the transform (regmap.py) */
     double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
     float *o[3];
     xform xf;
-    if (a[7] && xform_open(&xf, a[7])) return fprintf(stderr, "register: cannot read the transform %s\n", a[7]), 1;
+    if (!refuse && a[7] && xform_open(&xf, a[7])) return fprintf(stderr, "register: cannot read the transform %s\n", a[7]), 1;
     for (int k = 0; k < 3; k++) o[k] = malloc(sizeof(float) * m.gw * m.gh);
-    for (size_t i = 0; i < (size_t)m.gw * m.gh; i++) {
+    for (size_t i = 0; !refuse && i < (size_t)m.gw * m.gh; i++) {
         double q[3] = {m.g[0][i], m.g[1][i], m.g[2][i]}, r[3];
         if (a[7] && q[0] > 0) xform_m2f(&xf, q, r);
         else memcpy(r, q, sizeof r);
@@ -713,16 +802,17 @@ static int cmd_register(int argc, char **argv)
     }
     for (int k = 0; k < 3; k++) {
         snprintf(p, sizeof p, "%s/tifxyz_raw/%c.tif", a[6], "xyz"[k]);
-        bad |= tif_write(p, o[k], m.gw, m.gh, 32);
+        if (!refuse) bad |= tif_write(p, o[k], m.gw, m.gh, 32);
         free(o[k]);
     }
-    if (a[7]) xform_close(&xf);
+    if (!refuse && a[7]) xform_close(&xf);
     snprintf(p, sizeof p, "%s/tifxyz_raw/meta.json", a[6]);
-    FILE *mf = fopen(p, "w");
+    FILE *mf = refuse ? nullptr : fopen(p, "w");
     const char *nm = strrchr(a[6], '/') && strrchr(a[6], '/')[1] ? strrchr(a[6], '/') + 1 : a[6];
-    bad |= !mf || json_fprintf(mf, "{\"format\": \"tifxyz\", \"type\": \"seg\", \"uuid\": \"%s\", \"scale\": [%.17g, %.17g], \"bbox\": [[%.6f, %.6f, %.6f], [%.6f, %.6f, %.6f]], "
-                                   "\"voxel_size_um\": %g, \"label_px_um\": %g, \"source\": \"ultra register: %s%s%s\"}\n",
-                               nm, m.sc, m.sc, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], a[7] ? atof(a[8]) : mum, mum, a[3], a[7] ? " through " : "", a[7] ? a[7] : "") < 0;
+    bad |= !refuse && (!mf || json_fprintf(mf, "{\"format\": \"tifxyz\", \"type\": \"seg\", \"uuid\": \"%s\", \"scale\": [%.17g, %.17g], \"bbox\": [[%.6f, %.6f, %.6f], [%.6f, %.6f, %.6f]], "
+                                   "\"voxel_size_um\": %g, \"label_px_um\": %g, \"source\": \"ultra register: %s%s%s\", \"registration_gate\": \"%s%s\"}\n",
+                               nm, m.sc, m.sc, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], a[7] ? atof(a[8]) : mum, mum, a[3], a[7] ? " through " : "", a[7] ? a[7] : "",
+                               gfail ? "accepted by hand (--accept-low 1): " : "passed", gfail ? gwhy : "") < 0);
     if (mf) fclose(mf);
 
     /* label pixel size evidence: the mesh canvas px in 3-D, and the global affine scale canvas -> mesh */
@@ -756,27 +846,6 @@ static int cmd_register(int argc, char **argv)
     say("global affine canvas -> mesh canvas: [[%.4f %.4f] [%.4f %.4f]] (v, u); area scale %.4f -> label px = %.3f um if the mesh px is %.3f um\n",
         A[0][0], A[0][1], A[1][0], A[1][1], sqrt(fabs(A[0][0] * A[1][1] - A[0][1] * A[1][0])), sqrt(fabs(A[0][0] * A[1][1] - A[0][1] * A[1][0])) * sqrt(eu * ev) * mum, sqrt(eu * ev) * mum);
 
-    /* check: render vs the warped canvas reference on the mesh's level-2 grid; overlay */
-    img Bw = mk(R.h, R.w);
-    for (int i = 0; i < R.h; i++)
-        for (int j = 0; j < R.w; j++) AT(Bw, i, j) = (float)bil0(C.p, C.h, C.w, bilc(V, i / 16.0, j / 16.0), bilc(U, i / 16.0, j / 16.0));
-    cctx cc = {dog(R, 1, 6, 0), dog(Bw, 1, 6, 0)};
-    int nt = 0, T = 96;
-    cc.ij = malloc(sizeof(int[2]) * (R.h / T + 1) * (R.w / T + 1)), cc.o = malloc(sizeof(double[4]) * (R.h / T + 1) * (R.w / T + 1));
-    for (int i = 8; i < R.h - T - 8; i += T)
-        for (int j = 8; j < R.w - T - 8; j += T) {
-            int g = 0;
-            for (int y = 0; y < T; y++)
-                for (int x = 0; x < T; x++) g += AT(R, i + y, j + x) > 0 && AT(Bw, i + y, j + x) > 0;
-            if (g >= 0.9 * T * T) cc.ij[nt][0] = i, cc.ij[nt++][1] = j;
-        }
-    par(nt, ctile, &cc);
-    double *s0 = malloc(sizeof(double) * (nt + 1) * 3), *s1 = s0 + nt + 1, *sd = s1 + nt + 1;
-    int in1 = 0;
-    for (int k = 0; k < nt; k++) s0[k] = cc.o[k][3], s1[k] = cc.o[k][2], sd[k] = hypot(cc.o[k][0], cc.o[k][1]) * pxum, in1 += sd[k] <= pxum * 1.01;
-    say("check vs the warped canvas: tiles %d (96 level-2 px); NCC(DoG) at zero shift p50 %.3f, best p50 %.3f; best-shift |d| p50 %.1f um p90 %.1f um; within 1 px %.0f %%\n",
-        nt, pct(s0, nt, 50), pct(s1, nt, 50), pct(sd, nt, 50), pct(sd, nt, 90), nt ? 100.0 * in1 / nt : 0.0);
-    say("map: kept tiles %d, residual p50 %.1f um p90 %.1f um, flip %d\n", mp.nk, mp.res50 * pxum, mp.res90 * pxum, mp.flip);
     double *vals = malloc(sizeof(double) * R.h * R.w);
     int nv = 0;
     for (size_t i = 0; i < (size_t)R.h * R.w; i++) if (R.p[i] > 0) vals[nv++] = R.p[i];
@@ -794,14 +863,14 @@ static int cmd_register(int argc, char **argv)
     free(l4);
     snprintf(p, sizeof p, "%s/overlay.png", a[6]);
     bad |= png_write_gray(p, ov, R.w, R.h);
-    say("wrote %s/{inklabels_raw.tif, mask_raw.tif, tifxyz_raw/, overlay.png, report.txt}\n", a[6]);
+    say(refuse ? "wrote %s/{inklabels_rejected.tif, mask_rejected.tif, overlay.png, report.txt}; registration refused\n" : "wrote %s/{inklabels_raw.tif, mask_raw.tif, tifxyz_raw/, overlay.png, report.txt}\n", a[6]);
     if (rep) fclose(rep), rep = nullptr;
     free(vals), free(ov), free(s0), free(cc.ij), free(cc.o), free(cc.A.p), free(cc.B.p), free(Bw.p), free(Lo), free(Mo), free(conf), free(okg);
     free(V.p), free(U.p), free(L), free(M), free(C.p), free(R.p), free(mp.dz), free(mp.dx), free(mp.K);
     munmap((void *)ct.v, ct.len);
     for (int k = 0; k < 3; k++) free(m.g[k]);
     free(m.ok);
-    return bad;
+    return bad ? 1 : refuse ? 3 : 0;
 }
 ULTRA_CMD(register, cmd_register, "infrared label canvas -> scan mesh canvas: register --label --mask --ref --mesh --mesh-um --ct --out [--xform --um]");
 

@@ -249,7 +249,12 @@ void xreg_inv(const xreg *r, const double m[3], double p[3])
    loader reads them today: 255 where mean >= --hi, 0 where mean <= --lo, 128 otherwise and wherever there is no target).
    GROUP is a sample the loader opens as it stands (docs/DATA.md 7): it gets the sample's attributes (source and box, which the reserved-region
    guard reads; the target parameters and scan levels) with the origin of the probabilities added (soft_fine, soft_level, soft_reg), and ct
-   and dep as links to the sample's arrays. */
+   and dep as links to the sample's arrays. The sample may be at any level L (its "level" attribute, 0 when absent): its voxel x covers
+   level-0 [(lo + x) 2^L, (lo + x + 1) 2^L) - 0.5 with lo 2^L the box's level-0 start, and the K^3 points spread through that.
+   Provenance and completion: the attributes start with "teacher": {"saw_reserved": N} (--saw-reserved, OR-ed with the sample's and the fine
+   volume's own records; first, so json_get reads it before any the sample's attributes carry) and are written last, ending the arrays'
+   writing, with "complete": true. An earlier run's attributes are removed first, so a run cut short leaves a group the loader refuses (no
+   attributes) instead of one whose unwritten ink chunks read 0 = no ink. */
 static void jesc(char *o, size_t n, const char *v)   /* v as the inside of a JSON string */
 {
     size_t k = 0;
@@ -260,34 +265,83 @@ static void jesc(char *o, size_t n, const char *v)   /* v as the inside of a JSO
     }
     o[k] = 0;
 }
-static char *xfer_attrs(const char *smp, const char *fine, int L, const char *reg)
+/* a parsed JSON value back to text (strings through jesc), appended at *k of a (*cap grown) */
+static void jemit(const json *j, char **a, size_t *k, size_t *cap)
 {
-    char p[4096], ef[4096], er[4096];
-    uint8_t *raw = nullptr;
-    snprintf(p, sizeof p, "%s/.zattrs", smp);
-    int64_t n = http_get(p, &raw);
-    while (n > 0 && raw[n - 1] != '}') n--;   /* the object's closing brace */
+    const size_t need = j && j->type == J_STR ? 2 * strlen(j->str) + 8 : 64;
+    if (*k + need >= *cap) *cap = 2 * (*cap + need), *a = realloc(*a, *cap);
+    if (!j || j->type == J_NULL) *k += (size_t)sprintf(*a + *k, "null");
+    else if (j->type == J_BOOL) *k += (size_t)sprintf(*a + *k, j->num != 0 ? "true" : "false");
+    else if (j->type == J_NUM) *k += (size_t)sprintf(*a + *k, "%.17g", j->num);
+    else if (j->type == J_STR) {
+        (*a)[(*k)++] = '"';
+        jesc(*a + *k, *cap - *k, j->str);
+        *k += strlen(*a + *k);
+        (*a)[(*k)++] = '"', (*a)[*k] = 0;
+    } else {
+        const int obj = j->type == J_OBJ;
+        (*a)[(*k)++] = obj ? '{' : '[';
+        for (size_t i = 0; i < j->n; i++) {
+            if (i) (*a)[(*k)++] = ',';
+            if (obj) {
+                const json ks = {.type = J_STR, .str = j->keys[i]};
+                jemit(&ks, a, k, cap);
+                (*a)[(*k)++] = ':';
+            }
+            jemit(j->items[i], a, k, cap);
+            if (*k + 8 >= *cap) *cap *= 2, *a = realloc(*a, *cap);
+        }
+        (*a)[(*k)++] = obj ? '}' : ']', (*a)[*k] = 0;
+    }
+}
+/* the output group's attributes: our teacher record and the completion mark first, then the sample's attributes (its own "teacher" kept as
+   "sample_teacher"; its "saw_reserved", "complete" and soft_* keys, which ours replace, left out: the parser refuses duplicate keys), then
+   the origin of the probabilities */
+static char *xfer_attrs(const char *smp, const char *fine, int L, const char *reg, int saw)
+{
+    char ef[4096], er[4096];
     jesc(ef, sizeof ef, fine), jesc(er, sizeof er, reg);
-    char *a = malloc((n > 0 ? (size_t)n : 0) + strlen(ef) + strlen(er) + 128);
-    int k = 0, any = 0;
-    if (n > 0) {
-        k = snprintf(a, (size_t)n, "%.*s", (int)(n - 1), (const char *)raw);
-        for (int64_t i = 1; i < n - 1; i++) any |= raw[i] > ' ';
-    } else k = sprintf(a, "{");
-    sprintf(a + k, "%s\"soft_fine\":\"%s\",\"soft_level\":%d,\"soft_reg\":\"%s\"}", any ? "," : "", ef, L, er);
-    if (n >= 0) free(raw);
+    json *sa = zarr_attrs(smp);
+    size_t cap = 2 * strlen(ef) + strlen(er) + 4096, k = 0;
+    char *a = malloc(cap);
+    k = (size_t)sprintf(a, "{\"teacher\":{\"saw_reserved\":%d,\"soft_fine\":\"%s\"},\"complete\":true", saw, ef);
+    static const char *drop[] = {"saw_reserved", "complete", "soft_fine", "soft_level", "soft_reg"};
+    for (size_t i = 0; sa && sa->type == J_OBJ && i < sa->n; i++) {
+        int skip = 0;
+        for (int d = 0; d < 5; d++) skip |= !strcmp(sa->keys[i], drop[d]);
+        if (skip) continue;
+        const json ks = {.type = J_STR, .str = !strcmp(sa->keys[i], "teacher") ? "sample_teacher" : sa->keys[i]};
+        if (k + 8 >= cap) cap *= 2, a = realloc(a, cap);
+        a[k++] = ',';
+        jemit(&ks, &a, &k, &cap);
+        a[k++] = ':';
+        jemit(sa->items[i], &a, &k, &cap);
+    }
+    json_free(sa);
+    if (k + strlen(ef) + strlen(er) + 128 >= cap) cap = k + strlen(ef) + strlen(er) + 128, a = realloc(a, cap);
+    sprintf(a + k, ",\"soft_fine\":\"%s\",\"soft_level\":%d,\"soft_reg\":\"%s\"}", ef, L, er);
     return a;
 }
-static int xfer_run(const char *fine, int L, const char *reg, const char *smp, const char *out, int K, double hi, double lo_t, double covmin, double cnt[4])
+static int xfer_run(const char *fine, int L, const char *reg, const char *smp, const char *out, int K, double hi, double lo_t, double covmin, double cnt[4], int saw)
 {
     xreg r;
     if (xreg_load(&r, reg)) return 1;
     json *at = zarr_attrs(smp);
-    const json *bx = json_get(at, "box_level0");
-    if (!bx) bx = json_get(at, "box");
+    const json *b0 = json_get(at, "box_level0"), *bx = b0 ? b0 : json_get(at, "box");
+    const int Ls = (int)json_num(json_get(at, "level"), 0);   /* the sample's level */
     if (!bx || bx->n != 3) { fprintf(stderr, "xfer: %s: no box attribute\n", smp); return 1; }
-    int64_t org[3];
-    for (int a = 0; a < 3; a++) org[a] = (int64_t)json_num(json_at(json_at(bx, (size_t)a), 0), 0);
+    if (Ls < 0 || Ls > 8) { fprintf(stderr, "xfer: %s: level %d\n", smp, Ls); return 1; }
+    int64_t org[3];   /* the box's level-0 start: box_level0, or box (level-L voxels) x 2^L */
+    for (int a = 0; a < 3; a++) org[a] = (int64_t)json_num(json_at(json_at(bx, (size_t)a), 0), 0) * (b0 ? 1 : (int64_t)1 << Ls);
+    const double sl = (double)(1 << Ls);   /* level-0 voxels per sample voxel */
+    {
+        const int ssaw = pair_attrs_saw(at);
+        json *fa = zarr_attrs(fine);
+        const int fsaw = pair_attrs_saw(fa);
+        json_free(fa);
+        if ((ssaw || fsaw) && !saw) printf("xfer: %s records saw_reserved: the output carries saw_reserved 1\n", ssaw ? smp : fine);
+        saw |= ssaw || fsaw;
+    }
     json_free(at);
     char p[4096];
     snprintf(p, sizeof p, "%s/dep", smp);
@@ -295,9 +349,9 @@ static int xfer_run(const char *fine, int L, const char *reg, const char *smp, c
     if (!zd || !zf) return 1;
     const int64_t *shp = zarr_shape(zd), *fsh = zarr_shape(zf);
     const int ch[3] = {128, 128, 128};
-    char *attrs = xfer_attrs(smp, fine, L, reg);
-    zarr_group_create(out, 0, attrs);
-    free(attrs);
+    snprintf(p, sizeof p, "%s/.zattrs", out);
+    unlink(p);   /* an earlier run's: written again last */
+    if (zarr_group_create(out, 0, "{}")) return 1;
     for (int k = 0; k < 2; k++) {   /* ct and dep are the sample's: linked where they exist and the group has none yet */
         char src[4200], rp[PATH_MAX], dst[4200];
         struct stat st;
@@ -330,7 +384,8 @@ static int xfer_run(const char *fine, int L, const char *reg, const char *smp, c
             /* fine region of this block */
             double mn[3] = {1e30, 1e30, 1e30}, mx[3] = {-1e30, -1e30, -1e30};
             for (int c = 0; c < 8; c++) {
-                const double q[3] = {(double)(org[2] + x0 + (c & 1 ? e[2] : bxx)) - 0.5, (double)(org[1] + y0 + (c >> 1 & 1 ? e[1] : by)) - 0.5, (double)(org[0] + z0 + (c >> 2 ? e[0] : bz)) - 0.5};
+                const double q[3] = {(double)org[2] + (double)(x0 + (c & 1 ? e[2] : bxx)) * sl - 0.5, (double)org[1] + (double)(y0 + (c >> 1 & 1 ? e[1] : by)) * sl - 0.5,
+                                     (double)org[0] + (double)(z0 + (c >> 2 ? e[0] : bz)) * sl - 0.5};
                 double m[3];
                 xreg_map(&r, q, m);
                 for (int a = 0; a < 3; a++) { const double v = (m[a] + 0.5) / s - 0.5; if (v < mn[a]) mn[a] = v; if (v > mx[a]) mx[a] = v; }
@@ -351,8 +406,8 @@ static int xfer_run(const char *fine, int L, const char *reg, const char *smp, c
                 double sum = 0;
                 int got = 0;
                 for (int k = 0; k < K * K * K; k++) {
-                    const double q[3] = {(double)(org[2] + x0 + x) + ((k % K) + 0.5) / K - 0.5, (double)(org[1] + y0 + y) + ((k / K % K) + 0.5) / K - 0.5,
-                                         (double)(org[0] + z0 + z) + ((k / (K * K)) + 0.5) / K - 0.5};
+                    const double q[3] = {(double)org[2] + ((double)(x0 + x) + ((k % K) + 0.5) / K) * sl - 0.5, (double)org[1] + ((double)(y0 + y) + ((k / K % K) + 0.5) / K) * sl - 0.5,
+                                         (double)org[0] + ((double)(z0 + z) + ((k / (K * K)) + 0.5) / K) * sl - 0.5};
                     double m[3];
                     xreg_map(&r, q, m);
                     const int64_t fx = (int64_t)floor((m[0] + 0.5) / s) - rl[2], fy = (int64_t)floor((m[1] + 0.5) / s) - rl[1], fz = (int64_t)floor((m[2] + 0.5) / s) - rl[0];
@@ -376,6 +431,10 @@ static int xfer_run(const char *fine, int L, const char *reg, const char *smp, c
     zarr_close(zd);
     zarr_close(zf);
     free(dep); free(ink); free(soft); free(fb); free(r.D);
+    char *attrs = xfer_attrs(smp, fine, L, reg, saw);   /* last: the group is a sample only now */
+    const int abad = zarr_group_create(out, 0, attrs);
+    free(attrs);
+    if (abad) return 1;
     printf("xfer: voxels near the face: {ink} %.0f, {papyrus} %.0f, uncertain (%.2f < mean < %.2f) %.0f, no target (coverage < %.2f) %.0f\n", cnt[0], cnt[1], lo_t, hi, cnt[2], covmin, cnt[3]);
     printf("xfer: mean fine probability per voxel, deciles 0-0.1 .. 0.9-1:");
     for (int i = 0; i < 11; i++) printf(" %.0f", hist[i]);
@@ -387,6 +446,7 @@ static int cmd_xfer(int argc, char **argv)
     const char *fine = nullptr, *reg = nullptr, *smp = nullptr, *out = nullptr;
     int L = 0, K = 3;
     double hi = 0.5, lo_t = 0.02, covmin = 0.9, cnt[4];
+    int saw = -1;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--fine")) fine = argv[i + 1];
         else if (!strcmp(argv[i], "--reg")) reg = argv[i + 1];
@@ -397,11 +457,16 @@ static int cmd_xfer(int argc, char **argv)
         else if (!strcmp(argv[i], "--hi")) hi = atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--lo")) lo_t = atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--cov")) covmin = atof(argv[i + 1]);
+        else if (!strcmp(argv[i], "--saw-reserved")) saw = !strcmp(argv[i + 1], "1") ? 1 : !strcmp(argv[i + 1], "0") ? 0 : -1;
     }
-    if (!fine || !reg || !smp || !out) { fprintf(stderr, "xfer --fine ARRAY --level L --reg DIR --sample SAMPLE.zarr --out GROUP.zarr [--k 3] [--hi 0.5] [--lo 0.02] [--cov 0.9]\n"); return 1; }
-    return xfer_run(fine, L, reg, smp, out, K, hi, lo_t, covmin, cnt);
+    if (!fine || !reg || !smp || !out || saw < 0) {
+        fprintf(stderr, "xfer --fine ARRAY --level L --reg DIR --sample SAMPLE.zarr --out GROUP.zarr --saw-reserved 0|1 [--k 3] [--hi 0.5] [--lo 0.02] [--cov 0.9]\n"
+                        "  --saw-reserved: whether the model behind the fine volume was trained or run with reserved regions allowed (OR-ed with the inputs' records)\n");
+        return 1;
+    }
+    return xfer_run(fine, L, reg, smp, out, K, hi, lo_t, covmin, cnt, saw);
 }
-ULTRA_CMD(xfer, cmd_xfer, "fine-scan ink probability volume through a registration record onto a sample grid (soft target and class-set ink): xfer --fine ARRAY --level L --reg DIR --sample SAMPLE.zarr --out GROUP.zarr");
+ULTRA_CMD(xfer, cmd_xfer, "fine-scan ink probability volume through a registration record onto a sample grid (soft target and class-set ink): xfer --fine ARRAY --level L --reg DIR --sample SAMPLE.zarr --out GROUP.zarr --saw-reserved 0|1");
 
 
 
@@ -457,7 +522,7 @@ int test_xfer(void)
     snprintf(smp, sizeof smp, "%s/s.zarr", d);
     snprintf(out, sizeof out, "%s/out.zarr", d);
     double cnt[4];
-    CHECK(!xfer_run(fine, 0, reg, smp, out, 4, 0.5, 0.02, 0.9, cnt));
+    CHECK(!xfer_run(fine, 0, reg, smp, out, 4, 0.5, 0.02, 0.9, cnt, 0));
     CHECK(cnt[0] == 8 * 256 && cnt[1] == 8 * 256 && cnt[2] == 0 && cnt[3] == 0);
     snprintf(p, sizeof p, "%s/out.zarr/soft", d);
     z = zarr_open(p, nullptr, 0);
@@ -476,8 +541,53 @@ int test_xfer(void)
     json *oa = zarr_attrs(out);
     const json *ob = json_get(oa, "box_level0");
     CHECK(oa && ob && ob->n == 3 && json_num(json_at(json_at(ob, 0), 1), 0) == 16 && !strcmp(json_str(json_get(oa, "soft_fine"), ""), fine) &&
-          json_num(json_get(oa, "soft_level"), -1) == 0 && !strcmp(json_str(json_get(oa, "soft_reg"), ""), reg));
+          json_num(json_get(oa, "soft_level"), -1) == 0 && !strcmp(json_str(json_get(oa, "soft_reg"), ""), reg) &&
+          json_num(json_path(oa, "teacher.saw_reserved"), -1) == 0 && json_num(json_get(oa, "complete"), 0) == 1);
     json_free(oa);
+    /* provenance: a sample that records saw_reserved passes it on whatever --saw-reserved says (the output's teacher comes first) */
+    {
+        char s2[512], o2[512];
+        snprintf(s2, sizeof s2, "%s/s2.zarr", d);
+        CHECK(!zarr_group_create(s2, 0, "{\"box_level0\":[[0,16],[0,16],[0,16]],\"teacher\":{\"saw_reserved\":true}}"));
+        snprintf(p, sizeof p, "%s/s2.zarr/dep", d);
+        z = zarr_create(p, 0, cs, ch2, 1, 8.64, nullptr);
+        CHECK(z && !zarr_write(z, o, cs, dp));
+        zarr_close(z);
+        snprintf(o2, sizeof o2, "%s/o2.zarr", d);
+        CHECK(!xfer_run(fine, 0, reg, s2, o2, 4, 0.5, 0.02, 0.9, cnt, 0));
+        json *a2 = zarr_attrs(o2);
+        CHECK(a2 && pair_attrs_saw(a2) && json_num(json_path(a2, "teacher.saw_reserved"), 0) == 1);
+        json_free(a2);
+        /* a run whose inputs do not open stops before it touches the group (its attributes stay) */
+        snprintf(p, sizeof p, "%s/nofine.zarr", d);
+        CHECK(xfer_run(p, 0, reg, s2, o2, 4, 0.5, 0.02, 0.9, cnt, 0));
+        snprintf(p, sizeof p, "%s/o2.zarr/.zattrs", d);
+        struct stat as;
+        CHECK(!stat(p, &as) && "a failed open must not touch an existing group");
+    }
+    /* a level-1 sample (8^3 voxels, box_level0 0..16): voxel z covers level-0 2z - 0.5 .. 2z + 1.5, fine (x4) 8z .. 8z + 7; the K = 4 points
+       per axis land on fine 8z + 1, 3, 5, 7, so voxel 3 (fine 24..31, ink below 30) has 3 of 4 ink: mean 0.75 */
+    {
+        char s3[512], o3[512];
+        const int64_t c8[3] = {8, 8, 8};
+        snprintf(s3, sizeof s3, "%s/s3.zarr", d);
+        CHECK(!zarr_group_create(s3, 0, "{\"box_level0\":[[0,16],[0,16],[0,16]],\"level\":1}"));
+        snprintf(p, sizeof p, "%s/s3.zarr/dep", d);
+        z = zarr_create(p, 0, c8, ch2, 1, 17.28, nullptr);
+        CHECK(z && !zarr_write(z, o, c8, dp));
+        zarr_close(z);
+        snprintf(o3, sizeof o3, "%s/o3.zarr", d);
+        CHECK(!xfer_run(fine, 0, reg, s3, o3, 4, 0.5, 0.02, 0.9, cnt, 0));
+        snprintf(p, sizeof p, "%s/o3.zarr/soft", d);
+        z = zarr_open(p, nullptr, 0);
+        CHECK(z && !zarr_read(z, o, c8, rd));
+        zarr_close(z);
+        const int q3 = (int)(1 + lrint(254 * 0.75));
+        int b3 = 0;
+        for (int zz = 0; zz < 8; zz++) for (int i = 0; i < 64; i++) b3 += rd[zz * 64 + i] != (zz < 3 ? 255 : zz == 3 ? q3 : 1);
+        printf("  xfer: a level-1 sample: soft by z %d %d %d %d %d (want 255 255 255 %d 1), %d voxels off\n", rd[0], rd[64], rd[128], rd[192], rd[256], q3, b3);
+        CHECK(!b3);
+    }
     struct stat ls;
     snprintf(p, sizeof p, "%s/out.zarr/dep", d);
     CHECK(!lstat(p, &ls) && S_ISLNK(ls.st_mode));
@@ -509,7 +619,7 @@ int test_xfer(void)
         fclose(f);
         snprintf(smp, sizeof smp, "%s/syn.zarr", d);
         snprintf(out, sizeof out, "%s/syn-soft.zarr", d);
-        CHECK(!data_synth(smp, "PHerc0343P/volumes/20250521134555-8.640um", 0) && !xfer_run(fine, 0, reg, smp, out, 2, 0.5, 0.02, 0.9, cnt));
+        CHECK(!data_synth(smp, "PHerc0343P/volumes/20250521134555-8.640um", 0) && !xfer_run(fine, 0, reg, smp, out, 2, 0.5, 0.02, 0.9, cnt, 0));
         const char *nm[3] = {"soft", "dep", "ct"};
         uint8_t *arr[3] = {sf, dpv, ctv};
         for (int k = 0; k < 3; k++) {
@@ -1077,8 +1187,13 @@ ULTRA_TEST(xmap);
    The other direction of xfer and without its depth gate: every voxel of the output array, which has the shape of --like (a level of the
    moving scan), is the source read at the fixed point that the record maps onto the voxel's centre (p with T^-1 (p + D(p)) = m, by
    xreg_inv), trilinear, 0 outside the source. The output is a target volume on the moving scan's own grid: `ultra pair` then makes the
-   pair of that scan's CT and it (docs/DATA.md 9). The source's 0 is a value like any other (no ink), so nothing here means "no target";
-   where --like is all 0 over a chunk (the scan's mask) the chunk is not computed.
+   pair of that scan's CT and it (docs/DATA.md 9). The source's 0 is a value like any other (no ink), so the output cannot say "no target";
+   the coverage array beside it does: 255 where all 8 trilinear taps lie inside the source (not within one source voxel of its edge, where
+   the blend takes 0 from outside), 0 elsewhere. It is written chunk by chunk after the output's chunk, so a chunk never computed (masked in
+   --like, outside the source, or a run cut short) reads 0 = no target in both. `ultra pair` links it as the pair's "cov".
+   Where --like is all 0 over a chunk (the scan's mask) the chunk is not computed. The output's attributes record the teacher's
+   saw_reserved (--saw-reserved, OR-ed with the source's own record and an earlier call's), the coverage array, and "complete": true once
+   every chunk of the array has been through a call without a failure (a whole-array call, or a box into an array already complete).
    The map is evaluated on a lattice of every STEP-th output voxel and interpolated between (a record's field has nodes hundreds of
    level-0 voxels apart: test carry bounds the difference from the map at every voxel). One task per output chunk, on every core. ---- */
 #include <pthread.h>
@@ -1086,7 +1201,7 @@ ULTRA_TEST(xmap);
 enum { CCH = 128, CSTEP = 8 };
 typedef struct {
     const xreg *r;
-    zarr *src, *like, *out;
+    zarr *src, *like, *out, *cov;
     int Ls, Lm;
     int64_t S[3], lo[3], n[3], nc[3];   /* the output shape; the box to write (chunk-aligned start) and its chunks */
     atomic_llong next, done, skipped;
@@ -1109,7 +1224,7 @@ static void *carry_worker(void *c_)
     carry_ctx *c = c_;
     const int G = CCH / CSTEP + 1;
     double *lat = malloc((size_t)G * G * G * 3 * 8);   /* source-level coordinates (z, y, x) at the lattice points */
-    uint8_t *o = malloc((size_t)CCH * CCH * CCH), *lk = malloc((size_t)CCH * CCH * CCH), *sb = nullptr;
+    uint8_t *o = malloc((size_t)CCH * CCH * CCH), *lk = malloc((size_t)CCH * CCH * CCH), *cv = malloc((size_t)CCH * CCH * CCH), *sb = nullptr;
     size_t cap = 0;
     const double sm = (double)(1 << c->Lm), ss = (double)(1 << c->Ls);
     for (int64_t t; (t = atomic_fetch_add(&c->next, 1)) < c->nc[0] * c->nc[1] * c->nc[2] && !atomic_load(&c->fail);) {
@@ -1161,15 +1276,37 @@ static void *carry_worker(void *c_)
             }
             const double v = carry_tri(sb, rn, q[0] - (double)rl[0], q[1] - (double)rl[1], q[2] - (double)rl[2]);
             o[(z * n[1] + y) * n[2] + x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : lrint(v));
+            /* covered: every tap inside the source, floor(q) >= 0 and floor(q) + 1 <= shape - 1 (a q exactly on the last voxel blends it with
+               weight 1 and its outside neighbour with 0: counted outside, the safe side) */
+            int in = 1;
+            for (int a = 0; a < 3; a++) in &= q[a] >= 0 && q[a] < (double)(fsh[a] - 1);
+            cv[(z * n[1] + y) * n[2] + x] = in ? 255 : 0;
         }
-        if (zarr_write(c->out, lo, n, o)) { fprintf(stderr, "carry: write failed at %lld %lld %lld\n", (long long)lo[0], (long long)lo[1], (long long)lo[2]); atomic_store(&c->fail, 1); break; }
+        if (zarr_write(c->out, lo, n, o) || zarr_write(c->cov, lo, n, cv)) {
+            fprintf(stderr, "carry: write failed at %lld %lld %lld\n", (long long)lo[0], (long long)lo[1], (long long)lo[2]);
+            atomic_store(&c->fail, 1);
+            break;
+        }
         atomic_fetch_add(&c->done, 1);
     }
-    free(lat); free(o); free(lk); free(sb);
+    free(lat); free(o); free(lk); free(cv); free(sb);
     return nullptr;
 }
-/* box: z0, y0, x0, nz, ny, nx in output voxels (nullptr: the whole array); its start is moved down to a chunk boundary */
-static int carry_run(const char *src, int Ls, const char *reg, const char *like, int Lm, const int64_t shape[3], const char *out, const int64_t *box)
+/* box: z0, y0, x0, nz, ny, nx in output voxels (nullptr: the whole array); its start is moved down to a chunk boundary. covp: the coverage
+   array (nullptr: OUT with ".zarr" replaced by "-cov.zarr", else OUT-cov). saw: the teacher's saw_reserved (--saw-reserved) */
+static int carry_attrs(const char *out, const char *es, int Ls, const char *er, int Lm, const char *ecov, int saw, int complete)
+{
+    char attrs[13000], p[4200];
+    snprintf(attrs, sizeof attrs, "{\"teacher\":{\"saw_reserved\":%d,\"carried_from\":\"%s\"},\"carried_from\":\"%s\",\"carried_level\":%d,\"carried_reg\":\"%s\",\"level\":%d,"
+             "\"coverage\":\"%s\",\"complete\":%s}\n", saw, es, es, Ls, er, Lm, ecov, complete ? "true" : "false");
+    snprintf(p, sizeof p, "%s/.zattrs", out);
+    FILE *f = fopen(p, "w");
+    int bad = !f || fputs(attrs, f) < 0;
+    bad |= f && fclose(f);
+    if (bad) fprintf(stderr, "carry: cannot write %s\n", p);
+    return bad;
+}
+static int carry_run(const char *src, int Ls, const char *reg, const char *like, int Lm, const int64_t shape[3], const char *out, const int64_t *box, const char *covp, int saw)
 {
     xreg r;
     if (xreg_load(&r, reg)) return 1;
@@ -1179,16 +1316,45 @@ static int carry_run(const char *src, int Ls, const char *reg, const char *like,
     if (!c.src || (like && !c.like)) { fprintf(stderr, "carry: cannot open %s\n", c.src ? like : src); return 1; }
     for (int a = 0; a < 3; a++) c.S[a] = like ? zarr_shape(c.like)[a] : shape[a];
     const int ch[3] = {CCH, CCH, CCH};
-    char attrs[9000], es[4096], er[4096];
+    char es[4096], er[4096], cp[4200], ecov[4400];
     jesc(es, sizeof es, src), jesc(er, sizeof er, reg);
-    snprintf(attrs, sizeof attrs, "{\"carried_from\":\"%s\",\"carried_level\":%d,\"carried_reg\":\"%s\",\"level\":%d}", es, Ls, er, Lm);
+    if (covp) snprintf(cp, sizeof cp, "%s", covp);
+    else {
+        size_t n = strlen(out);
+        while (n > 1 && out[n - 1] == '/') n--;
+        const int z = n > 5 && !strncmp(out + n - 5, ".zarr", 5);
+        snprintf(cp, sizeof cp, "%.*s-cov%s", (int)(z ? n - 5 : n), out, z ? ".zarr" : "");
+    }
+    jesc(ecov, sizeof ecov, cp);
+    json *sa = zarr_attrs(src);
+    const int ssaw = pair_attrs_saw(sa);
+    json_free(sa);
     struct stat ost;
     char op[4200];
     snprintf(op, sizeof op, "%s/.zarray", out);
+    int was = 0;   /* an earlier call's array: its saw_reserved is kept, and it is complete only if it was and this call succeeds */
     c.out = stat(op, &ost) ? nullptr : zarr_open(out, nullptr, 0);   /* an array from an earlier call (another box of it): written into */
-    if (c.out) for (int a = 0; a < 3; a++) if (zarr_shape(c.out)[a] != c.S[a]) { fprintf(stderr, "carry: %s exists with another shape\n", out); return 1; }
-    if (!c.out) c.out = zarr_create(out, 0, c.S, ch, 1, like ? zarr_voxel_um(c.like) : 0, attrs);
-    if (!c.out) return 1;
+    if (c.out) {
+        for (int a = 0; a < 3; a++) if (zarr_shape(c.out)[a] != c.S[a]) { fprintf(stderr, "carry: %s exists with another shape\n", out); return 1; }
+        json *oa = zarr_attrs(out);
+        saw |= pair_attrs_saw(oa);
+        was = json_get(oa, "complete") && json_get(oa, "complete")->type == J_BOOL && json_get(oa, "complete")->num != 0;
+        if (strcmp(json_str(json_get(oa, "coverage"), ""), cp)) {
+            fprintf(stderr, "carry: %s exists without the coverage array %s (an earlier carry's): carry it whole into a new array\n", out, cp);
+            json_free(oa);
+            return 1;
+        }
+        json_free(oa);
+    }
+    if (ssaw && !saw) printf("carry: %s records saw_reserved: the output carries saw_reserved 1\n", src);
+    saw |= ssaw;
+    if (!c.out) c.out = zarr_create(out, 0, c.S, ch, 1, like ? zarr_voxel_um(c.like) : 0, nullptr);
+    snprintf(op, sizeof op, "%s/.zarray", cp);
+    c.cov = !c.out ? nullptr : stat(op, &ost) ? zarr_create(cp, 0, c.S, ch, 1, like ? zarr_voxel_um(c.like) : 0, "{\"encoding\":\"255 every trilinear tap inside the source, 0 no target\"}")
+                                              : zarr_open(cp, nullptr, 0);
+    if (!c.out || !c.cov) return 1;
+    for (int a = 0; a < 3; a++) if (zarr_shape(c.cov)[a] != c.S[a]) { fprintf(stderr, "carry: %s exists with another shape\n", cp); return 1; }
+    if (carry_attrs(out, es, Ls, er, Lm, ecov, saw, 0)) return 1;   /* not complete while the call runs */
     for (int a = 0; a < 3; a++) {
         const int64_t b0 = box ? box[a] : 0, b1 = box ? box[a] + box[3 + a] : c.S[a];
         c.lo[a] = (b0 < 0 ? 0 : b0) / CCH * CCH;
@@ -1200,18 +1366,22 @@ static int carry_run(const char *src, int Ls, const char *reg, const char *like,
     for (int i = 1; i < nt; i++) ultra_spawn(&th[i], carry_worker, &c, "carry");
     carry_worker(&c);
     for (int i = 1; i < nt; i++) pthread_join(th[i], nullptr);
-    zarr_close(c.src), zarr_close(c.out);
+    zarr_close(c.src), zarr_close(c.out), zarr_close(c.cov);
     if (c.like) zarr_close(c.like);
     free(r.D);
     if (c.fail) { fprintf(stderr, "carry: a read or write failed\n"); return 1; }
-    printf("carry: %s: %lld chunks of %d^3 written, %lld left empty (masked in --like, or outside the source), of a box %lld x %lld x %lld at %lld, %lld, %lld\n", out,
-           (long long)c.done, CCH, (long long)c.skipped, (long long)c.n[0], (long long)c.n[1], (long long)c.n[2], (long long)c.lo[0], (long long)c.lo[1], (long long)c.lo[2]);
+    int whole = 1;
+    for (int a = 0; a < 3; a++) whole &= c.lo[a] == 0 && c.n[a] == c.S[a];
+    if (carry_attrs(out, es, Ls, er, Lm, ecov, saw, whole || was)) return 1;
+    printf("carry: %s: %lld chunks of %d^3 written, %lld left empty (masked in --like, or outside the source), of a box %lld x %lld x %lld at %lld, %lld, %lld;"
+           " coverage %s; saw_reserved %d; %s\n", out, (long long)c.done, CCH, (long long)c.skipped, (long long)c.n[0], (long long)c.n[1], (long long)c.n[2],
+           (long long)c.lo[0], (long long)c.lo[1], (long long)c.lo[2], cp, saw, whole || was ? "complete" : "not complete (a box of the array)");
     return 0;
 }
 static int cmd_carry(int argc, char **argv)
 {
-    const char *src = nullptr, *reg = nullptr, *like = nullptr, *out = nullptr;
-    int Ls = -1, Lm = -1, hasbox = 0;
+    const char *src = nullptr, *reg = nullptr, *like = nullptr, *out = nullptr, *cov = nullptr;
+    int Ls = -1, Lm = -1, hasbox = 0, saw = -1;
     long long b[6];
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 >= argc) goto usage;
@@ -1223,17 +1393,20 @@ static int cmd_carry(int argc, char **argv)
         else if (!strcmp(k, "--level")) Lm = atoi(v);
         else if (!strcmp(k, "--out")) out = v;
         else if (!strcmp(k, "--box")) hasbox = sscanf(v, "%lld,%lld,%lld,%lld,%lld,%lld", b, b + 1, b + 2, b + 3, b + 4, b + 5) == 6 ? 1 : -1;
+        else if (!strcmp(k, "--cov")) cov = v;
+        else if (!strcmp(k, "--saw-reserved")) saw = !strcmp(v, "1") ? 1 : !strcmp(v, "0") ? 0 : -1;
         else goto usage;
     }
-    if (!src || !reg || !like || !out || Ls < 0 || Lm < 0 || Ls > 8 || Lm > 8 || hasbox < 0) goto usage;
-    return carry_run(src, Ls, reg, like, Lm, nullptr, out, hasbox ? (int64_t[6]){b[0], b[1], b[2], b[3], b[4], b[5]} : nullptr);
+    if (!src || !reg || !like || !out || Ls < 0 || Lm < 0 || Ls > 8 || Lm > 8 || hasbox < 0 || saw < 0) goto usage;
+    return carry_run(src, Ls, reg, like, Lm, nullptr, out, hasbox ? (int64_t[6]){b[0], b[1], b[2], b[3], b[4], b[5]} : nullptr, cov, saw);
 usage:
-    fprintf(stderr, "usage: ultra carry --src ARRAY --src-level LS --reg DIR --like ARRAY --level LM --out ARRAY [--box z0,y0,x0,nz,ny,nx]\n"
+    fprintf(stderr, "usage: ultra carry --src ARRAY --src-level LS --reg DIR --like ARRAY --level LM --out ARRAY --saw-reserved 0|1 [--box z0,y0,x0,nz,ny,nx] [--cov ARRAY]\n"
+            "  --saw-reserved: whether the teacher was trained or run with reserved regions allowed. --cov: the coverage array (default OUT-cov.zarr).\n"
             "  --src: a u8 volume at level LS of the record's fixed scan (a prediction); --like: the array of the moving scan, level LM, whose grid the\n"
             "  output takes (its masked chunks are left empty); --reg: the record (transform.json, field.json + field.f32). --box: output voxels.\n");
     return 2;
 }
-ULTRA_CMD(carry, cmd_carry, "a volume on a record's fixed grid resampled onto the moving scan's grid (trilinear, no depth gate): carry --src ARRAY --src-level LS --reg DIR --like ARRAY --level LM --out ARRAY");
+ULTRA_CMD(carry, cmd_carry, "a volume on a record's fixed grid resampled onto the moving scan's grid (trilinear, no depth gate) and its coverage: carry --src ARRAY --src-level LS --reg DIR --like ARRAY --level LM --out ARRAY --saw-reserved 0|1 [--cov ARRAY]");
 
 /* a ramp on the fixed grid carried onto a moving grid through an affine and a field: every output voxel within one grey level of the ramp
    at the exactly mapped point (the source's u8 rounding and the output's), 0 outside the source; a masked chunk of --like stays empty;
@@ -1255,7 +1428,7 @@ int test_carry(void)
     enum { FS = 320, MS = 256 };   /* fixed level 0 is FS^3 (the source is its level 1, 160^3); the moving level 1 is MS/2 = 128... the output: 160 x 128 x 128 */
     const int64_t fsh[3] = {FS / 2, FS / 2, FS / 2}, msh[3] = {160, 128, 128}, o0[3] = {0, 0, 0};
     const int ch[3] = {64, 64, 64}, ch2[3] = {128, 128, 128};
-    uint8_t *sv = malloc((size_t)160 * 160 * 160), *lk = malloc((size_t)160 * 128 * 128), *got = malloc((size_t)160 * 128 * 128);
+    uint8_t *sv = malloc((size_t)160 * 160 * 160), *lk = malloc((size_t)160 * 128 * 128), *got = malloc((size_t)160 * 128 * 128), *cvg = malloc((size_t)160 * 128 * 128);
     for (int z = 0; z < 160; z++) for (int y = 0; y < 160; y++) for (int x = 0; x < 160; x++)   /* level-1 voxel i sits at level-0 2 i + 0.5 */
         sv[((size_t)z * 160 + y) * 160 + x] = (uint8_t)lrint(ramp(2 * x + 0.5, 2 * y + 0.5, 2 * z + 0.5));
     memset(lk, 100, (size_t)160 * 128 * 128);
@@ -1287,30 +1460,47 @@ int test_carry(void)
         }
         CHECK(!xreg_load(&r, reg) && (r.D != nullptr) == field);
         snprintf(out, sizeof out, "%s/out%d.zarr", d, field);
-        CHECK(!carry_run(srcp, 1, reg, like, 1, nullptr, out, nullptr));
+        CHECK(!carry_run(srcp, 1, reg, like, 1, nullptr, out, nullptr, nullptr, field));   /* saw_reserved 1 with the field: recorded */
         z = zarr_open(out, nullptr, 0);
         CHECK(z && !zarr_read(z, o0, msh, got));
         zarr_close(z);
-        size_t in = 0, zero = 0;
+        json *ca = zarr_attrs(out);
+        snprintf(p, sizeof p, "%s/out%d-cov.zarr", d, field);
+        CHECK(ca && json_num(json_get(ca, "complete"), 0) == 1 && json_num(json_path(ca, "teacher.saw_reserved"), -1) == field &&
+              !strcmp(json_str(json_get(ca, "coverage"), ""), p));
+        json_free(ca);
+        z = zarr_open(p, nullptr, 0);
+        CHECK(z && !zarr_read(z, o0, msh, cvg));
+        zarr_close(z);
+        size_t in = 0, zero = 0, covbad = 0, covin = 0;
         for (int zz = 0; zz < 160; zz++) for (int y = 0; y < 128; y++) for (int x = 0; x < 128; x++) {
-            const int g = got[((size_t)zz * 128 + y) * 128 + x];
-            if (zz >= 128) { CHECK(!g); continue; }   /* the masked chunk */
+            const int g = got[((size_t)zz * 128 + y) * 128 + x], cg = cvg[((size_t)zz * 128 + y) * 128 + x];
+            if (zz >= 128) { CHECK(!g && !cg); continue; }   /* the masked chunk: no target */
             const double m[3] = {2 * x + 0.5, 2 * y + 0.5, 2 * zz + 0.5};
             double q[3];
             xreg_inv(&r, m, q);
             const double sx = (q[0] + 0.5) / 2 - 0.5, sy = (q[1] + 0.5) / 2 - 0.5, sz = (q[2] + 0.5) / 2 - 0.5;
+            /* coverage: every tap inside (0 <= s < 159 each axis), up to the lattice's interpolation of the map (with the field 0.01 .. 0.05
+               source voxel on 4 voxels at the edge) */
+            const double em = fmin(fmin(fmin(sx, sy), sz), fmin(fmin(159 - sx, 159 - sy), 159 - sz));
+            covbad += (em > 0.05 && cg != 255) || (em < -0.05 && cg != 0), covin += cg == 255;
             if (sx < 0 || sy < 0 || sz < 0 || sx > 159 || sy > 159 || sz > 159) { zero += !g; continue; }   /* at and past the source's edge: fades to 0 */
             worst[field] = fmax(worst[field], fabs(g - ramp(q[0], q[1], q[2])));
             in++;
         }
         if (!(in > 1000000 && zero > 0 && fp_lt(worst[field], 1.01))) fprintf(stderr, "  carry: %zu inside, %zu zero outside, worst %.3f\n", in, zero, worst[field]);
         CHECK(in > 1000000 && zero > 0 && fp_lt(worst[field], 1.01));   /* the source's rounding (0.5) and the output's (0.5) */
+        printf("  carry: coverage %zu voxels, %zu disagree with the exact map's taps\n", covin, covbad);
+        CHECK(!covbad && covin > 1000000);
         if (field) free(r.D);
     }
     printf("  carry: a ramp through an affine: worst |difference| from the exactly mapped value %.3f grey levels; with a field %.3f\n", worst[0], worst[1]);
     /* a box: only its chunk is written; the array then pairs with the moving CT */
     snprintf(out, sizeof out, "%s/box.zarr", d);
-    CHECK(!carry_run(srcp, 1, reg, like, 1, nullptr, out, (int64_t[6]){10, 70, 5, 40, 30, 50}));   /* z 0..128 (one chunk), y 64..128, x 0..64 -> chunk-aligned start */
+    CHECK(!carry_run(srcp, 1, reg, like, 1, nullptr, out, (int64_t[6]){10, 70, 5, 40, 30, 50}, nullptr, 0));   /* z 0..128 (one chunk), y 64..128, x 0..64 -> chunk-aligned start */
+    json *ba = zarr_attrs(out);
+    CHECK(ba && json_num(json_get(ba, "complete"), 1) == 0);   /* a box of a new array: not complete */
+    json_free(ba);
     z = zarr_open(out, nullptr, 0);
     CHECK(z && !zarr_read(z, o0, msh, got));
     zarr_close(z);
@@ -1320,15 +1510,35 @@ int test_carry(void)
     char pg[512];
     snprintf(pg, sizeof pg, "%s/pair.zarr", d);
     snprintf(out, sizeof out, "%s/out1.zarr", d);
-    CHECK(!pair_make(like, out, nullptr, nullptr, pg, "PHercParis4/volumes/20260323153942-2.400um-0.2m-137keV-masked.zarr/1", nullptr, 4.8, 1));
+    const char *src137 = "PHercParis4/volumes/20260323153942-2.400um-0.2m-137keV-masked.zarr/1";
+    /* a carried soft array names its coverage: pair links it as cov and keeps the carry's saw_reserved 1 against --saw-reserved 0 */
+    CHECK(!pair_make(like, out, nullptr, nullptr, pg, src137, nullptr, 4.8, 1, nullptr, 0, 0));
     json *a = zarr_attrs(pg);
-    CHECK(a && !strcmp(json_str(json_get(a, "targets"), ""), "volume") && json_num(json_at(json_at(json_get(a, "box_level0"), 0), 1), 0) == 320);
+    CHECK(a && !strcmp(json_str(json_get(a, "targets"), ""), "volume") && json_num(json_at(json_at(json_get(a, "box_level0"), 0), 1), 0) == 320 &&
+          !strcmp(json_str(json_get(a, "coverage"), ""), "cov") && pair_attrs_saw(a) && json_num(json_get(a, "complete"), 0) == 1);
     json_free(a);
+    struct stat cs;
+    snprintf(p, sizeof p, "%s/cov", pg);
+    CHECK(!lstat(p, &cs) && S_ISLNK(cs.st_mode));
+    /* a carried array without a coverage record (an older carry's) is refused unless --no-cov 1, and then recorded */
+    snprintf(p, sizeof p, "%s/out0.zarr/.zattrs", d);
+    f = fopen(p, "w");
+    CHECK(f);
+    fprintf(f, "{\"carried_from\":\"x\",\"level\":1}\n");
+    fclose(f);
+    snprintf(out, sizeof out, "%s/out0.zarr", d);
+    snprintf(p, sizeof p, "%s/pair0.zarr", d);
+    CHECK(pair_make(like, out, nullptr, nullptr, p, src137, nullptr, 4.8, 1, nullptr, 0, 0));
+    CHECK(!pair_make(like, out, nullptr, nullptr, p, src137, nullptr, 4.8, 1, nullptr, 1, 0));
+    a = zarr_attrs(p);
+    CHECK(a && !pair_attrs_saw(a) && !strncmp(json_str(json_get(a, "coverage"), ""), "none (--no-cov 1", 16));
+    json_free(a);
+    printf("  carry -> pair: coverage linked, saw_reserved carried, a carry without coverage refused unless --no-cov 1\n");
     snprintf(p, sizeof p, "%s/soft", pg);
     z = zarr_open(p, nullptr, 0);
     CHECK(z && zarr_shape(z)[0] == 160);
     zarr_close(z);
-    free(sv); free(lk); free(got);
+    free(sv); free(lk); free(got); free(cvg);
     nftw(d, xrm_cb, 16, FTW_DEPTH | FTW_PHYS);
     return 0;
 }
