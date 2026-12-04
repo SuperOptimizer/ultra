@@ -16,8 +16,10 @@
    Sinkhorn and loss are kernels. Sums: fp32 per thread, double atomics between blocks. */
 #include "ultra.h"
 #include "ssl_head_k.h"
+#include "ref.h"
 #include "gopt.h"
 #include "mx.cuh"
+#include "lg16.cuh"
 #include "fp.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
@@ -507,6 +509,117 @@ __global__ void ssl_gzpack_k(const float *__restrict__ g, int K, const float *__
     if (!h) gz[V * 16 + v] = (uint8_t)(e + 127);
 }
 
+/* ---- ssl_head_rows16: the head's row groups on the fp16 logit planes, without fp32 gradient planes ----
+   One voxel's ink group (rows 0-2, ssl_rce_k's class-set loss with nr 3) and grey group (rows 3-18, ssl_mgm_k's): the losses and the
+   gradients, computed again in the pack pass rather than stored */
+__device__ __forceinline__ float hr_ink(const uint16_t *lg, size_t V, size_t v, unsigned S, unsigned w, float wn, float *d)
+{
+    float z[3], e[3], es[3], m = -3.4028235e38f, ms = -3.4028235e38f, Z = 0.f, ZS = 0.f, ZN = 0.f;
+#pragma unroll
+    for (int k = 0; k < 3; k++) { z[k] = lg_ld(lg, (size_t)k * V + v); m = fmaxf(m, z[k]); if (S >> k & 1) ms = fmaxf(ms, z[k]); }
+#pragma unroll
+    for (int k = 0; k < 3; k++) {
+        Z += (e[k] = expf(z[k] - m));
+        ZS += (es[k] = S >> k & 1 ? expf(z[k] - ms) : 0.f);
+        if (!(S >> k & 1)) ZN += e[k];
+    }
+    const float iz = 1.f / Z, pn = ZN * iz, ps = pn / ZS;
+#pragma unroll
+    for (int k = 0; k < 3; k++) d[k] = S == 7u ? 0.f : S >> k & 1 ? -(wn * es[k] * ps) : wn * e[k] * iz;
+    return (float)w * (pn < 0.5f ? -log1pf(-pn) : (m - ms) + (logf(Z) - logf(ZS)));
+}
+__device__ __forceinline__ float hr_grey(const uint16_t *lg, size_t V, size_t v, int b, float inm, float *d)
+{
+    float z[SSL_BINS], m = -3.4028235e38f, Z = 0.f;
+#pragma unroll
+    for (int k = 0; k < SSL_BINS; k++) { z[k] = lg_ld(lg, (size_t)(REF_ROW_GREY + k) * V + v); m = fmaxf(m, z[k]); }
+#pragma unroll
+    for (int k = 0; k < SSL_BINS; k++) Z += (z[k] = expf(z[k] - m));
+    const float iz = 1.f / Z;
+#pragma unroll
+    for (int k = 0; k < SSL_BINS; k++) d[k] = (z[k] * iz - (k == b ? 1.f : 0.f)) * inm;
+    return -logf(z[b] * iz);
+}
+/* pass 1. acc: [0] sum of the ink weights (ssl_wsum_k), [1] += ink loss, [2] += its gradient's sum of squares, [3] += refused voxels,
+   [4] MGM's count (ssl_mgmcnt_k), [5] += MGM loss, [6] += its sum of squares. set / tg nullptr: that group is off */
+__global__ void __launch_bounds__(256) ssl_hrloss_k(const uint16_t *__restrict__ lg, size_t V, const uint8_t *__restrict__ set, const uint8_t *__restrict__ wt,
+                                                  const uint8_t *__restrict__ tg, const uint8_t *__restrict__ mk, double *acc,
+                                                  const uint8_t *__restrict__ id, double *mid)   /* id: MGM sums per crop id (ssl_mgm_ids), as ssl_mgm_k */
+{
+    __shared__ float hs[2 * SSL_MAXID];
+    if (id) {
+        for (int j = threadIdx.x; j < 2 * SSL_MAXID; j += 256) hs[j] = 0.f;
+        __syncthreads();
+    }
+    const size_t v = TID;
+    float li = 0.f, si = 0.f, bad = 0.f, lm = 0.f, sm = 0.f, d[SSL_BINS];
+    if (v < V && set) {
+        const unsigned S = set[v] & 7u, w = wt[v];
+        if (w && !S) bad = 1.f;
+        if (w && S) {
+            li = hr_ink(lg, V, v, S, w, (float)w * (float)(1.0 / fmax(acc[0], 1.0)), d);
+            for (int k = 0; k < 3; k++) si += d[k] * d[k];
+        }
+    }
+    if (v < V && tg && mk[v] && tg[v]) {
+        lm = hr_grey(lg, V, v, tg[v] >> 4, (float)(1.0 / acc[4]), d);
+        for (int k = 0; k < SSL_BINS; k++) sm += d[k] * d[k];
+        if (id) { atomicAdd(hs + 2 * id[v], lm); atomicAdd(hs + 2 * id[v] + 1, 1.f); }
+    }
+    bsum(li, acc + 1); bsum(si, acc + 2); bsum(bad, acc + 3); bsum(lm, acc + 5); bsum(sm, acc + 6);
+    if (id) {
+        __syncthreads();
+        for (int j = threadIdx.x; j < SSL_MAXID; j += 256)
+            if (hs[2 * j + 1] > 0.f) { atomicAdd(mid + 2 * j, (double)hs[2 * j]); atomicAdd(mid + 2 * j + 1, (double)hs[2 * j + 1]); }
+    }
+}
+/* pass 2, a thread per (voxel, half of the 32 channels): each live group's gradient times its balancer scale (sc: ink, grey,
+   geometry), the geometry rows from gs [8][V] (fp32, sgeo_loss's gradient in place), zero elsewhere and at skipped voxels; packed
+   as ssl_gzpack_k */
+__global__ void ssl_hrpack_k(const uint16_t *__restrict__ lg, size_t V, int K, const uint8_t *__restrict__ set, const uint8_t *__restrict__ wt,
+                             const uint8_t *__restrict__ tg, const uint8_t *__restrict__ mk, const float *__restrict__ gs, const uint8_t *__restrict__ skip,
+                             const double *__restrict__ acc, float fi, float fm, float fg, uint32_t seed, uint8_t *__restrict__ gz)
+{
+    const size_t i = TID, v = i >> 1;
+    const int h = (int)(i & 1);
+    const bool ok = v < V;
+    float va[16], di[3] = {0.f, 0.f, 0.f}, dg[SSL_BINS];
+    unsigned am = 0;
+    if (ok) {
+        const bool sk = skip && skip[v];
+        bool gi = false, gg = false;
+        if (!sk && set) {
+            const unsigned S = set[v] & 7u, w = wt[v];
+            if (w && S) { hr_ink(lg, V, v, S, w, (float)w * (float)(1.0 / fmax(acc[0], 1.0)), di); gi = true; }
+        }
+        if (!sk && tg && mk[v] && tg[v]) { hr_grey(lg, V, v, tg[v] >> 4, (float)(1.0 / acc[4]), dg); gg = true; }
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            const int c = 16 * h + j;
+            float x = 0.f;
+            if (c < K && !sk) {
+                if (c < REF_ROW_GREY) x = gi ? di[c] * fi : 0.f;
+                else if (c < REF_ROW_SURF) x = gg ? dg[c - REF_ROW_GREY] * fm : 0.f;
+                else if (c >= REF_ROW_GEOM && gs) x = gs[(size_t)(c - REF_ROW_GEOM) * V + v] * fg;
+            }
+            if (fabsf(x) < 1.17549435e-38f) x = copysignf(0.f, x);   /* mx_amax's flush, as the host */
+            va[j] = x;
+            am = amax_u(am, x);
+        }
+    }
+    am = max(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    if (!ok) return;
+    const int e = mx_exp(__uint_as_float(am));
+    unsigned w[2];
+    mx4_enc16(va, exp2i(-e), seed, v * 4 + 2 * h, w);
+    *(uint2 *)(gz + v * 16 + 8 * h) = make_uint2(w[0], w[1]);
+    if (!h) gz[V * 16 + v] = (uint8_t)(e + 127);
+}
+__global__ void ssl_widen_k(const uint16_t *__restrict__ lg, size_t n, float *__restrict__ out)
+{
+    const size_t t = TID;
+    if (t < n) out[t] = lg_ld(lg, t);
+}
 /* ---- the device state ---- */
 enum { NSC = 8 };
 struct sslg {
@@ -522,6 +635,8 @@ struct sslg {
     float *GQ, *GQP, *GQQ, *GU;      /* global queue: ring [gq][emb]; the step's teacher global embeddings by slot; Sinkhorn's E [slots + gq][kg]; u */
     float *DQ, *DQP;                 /* the dense queue's ring [dq][emb]; this step's teacher rows [NQ][emb] (pushed by ssl_apply) */
     float *TL;                       /* the last dense call's per-token iBOT [NR] (ssl_tok_losses) */
+    float *GS;                       /* ssl_head_rows16: the geometry rows widened to fp32 [8][V] (grown on demand, outside the arena) */
+    size_t gsn;
     double *MID;                     /* MGM's per-id loss sums and counts [2 SSL_MAXID] (ssl_mgm_ids) */
     double *cs, *sc;
     double *TH;                      /* the dense targets' per-row entropy, summed until ssl_monitor reads it */
@@ -616,6 +731,7 @@ ULTRA_C void sslg_close(struct sslg *d)
 {
     gopt_close(d->go[0]); gopt_close(d->go[1]);
     GPU_CK(cudaFree(d->base));
+    if (d->GS) GPU_CK(cudaFree(d->GS));
     free(d->hf); free(d->hd);
     free(d);
 }
@@ -983,4 +1099,34 @@ ULTRA_C void sslg_gz_pack(ssl *s, const float *g, int K, const float *scale, siz
 {
     gpu_up(s->d->VV, scale, (size_t)K * 4);
     ssl_gzpack_k<<<nblk(2 * V), 256>>>(g, K, s->d->VV, V, seed, gz);
+}
+
+/* ssl_head_rows16's device passes (ssl_head.c drives them and the balancer) */
+ULTRA_C void sslg_hrows_loss(ssl *s, const uint16_t *lg, size_t V, const uint8_t *set, const uint8_t *wt, const uint8_t *tg, const uint8_t *mk, double acc[7])
+{
+    sslg *d = s->d;
+    GPU_CK(cudaMemsetAsync(d->sc, 0, NSC * 8, 0));
+    if (set) ssl_wsum_k<<<nblk(V), 256>>>(wt, V, d->sc);
+    if (tg) ssl_mgmcnt_k<<<nblk(V), 256>>>(tg, mk, V, d->sc + 4);
+    const uint8_t *id = tg ? s->mid : nullptr;
+    if (id) GPU_CK(cudaMemsetAsync(d->MID, 0, 2 * SSL_MAXID * 8, 0));
+    ssl_hrloss_k<<<nblk(V), 256>>>(lg, V, set, wt, tg, mk, d->sc, id, d->MID);
+    gpu_down(acc, d->sc, 7 * 8);
+}
+ULTRA_C float *sslg_hrows_geo(ssl *s, const uint16_t *lg, size_t V)   /* rows 24-31 widened into the fp32 scratch */
+{
+    sslg *d = s->d;
+    const size_t n = (size_t)(REF_KMAX - REF_ROW_GEOM) * V;
+    if (d->gsn < n) {
+        if (d->GS) GPU_CK(cudaFree(d->GS));
+        GPU_CK(cudaMalloc((void **)&d->GS, n * 4));
+        d->gsn = n;
+    }
+    ssl_widen_k<<<nblk(n), 256>>>(lg + (size_t)REF_ROW_GEOM * V, n, d->GS);
+    return d->GS;
+}
+ULTRA_C void sslg_hrows_pack(ssl *s, const uint16_t *lg, size_t V, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *tg, const uint8_t *mk,
+                             const float *gs, const uint8_t *skip, float fi, float fm, float fg, uint32_t seed, uint8_t *gz)
+{
+    ssl_hrpack_k<<<nblk(2 * V), 256>>>(lg, V, K, set, wt, tg, mk, gs, skip, s->d->sc, fi, fm, fg, seed, gz);
 }

@@ -43,7 +43,13 @@ typedef struct {
     int pair_mask;          /* pairs: block masks on the globals as in a standard draw; 0: no masks (the views differ by scan, not by masking) */
     int views_gpu;          /* 1: ssld_load reads the voxels but makes no view (ct, tch, ref stay nullptr; raw and each view's base and seed are
                                kept): the views are made on the device by ssl_views (cfg `ssl_views gpu`). 0: on the host, as always */
+    int edge;               /* standard draws: scored tokens this far (voxels, a multiple of SSLD_TOK) from every face of both views; 0: SSLD_EDGE */
+    double mask_scale;      /* standard draws: the block masks' sides (16-32 and 64-128 voxels) times this, at least one token; 0: 1 */
 } ssld_opt;
+/* the standard draw scaled to globals of side g (a multiple of 32; 0: 224): box, locals, scoring edge and mask blocks in proportion to
+   SSLD_SHAPE_STD's 224 (box and locals rounded to 32, at least the global and 32; edge rounded to a token, at least one), into o */
+void ssld_scale(ssld_opt *o, int g);
+int  ssld_edge(const struct ssld_src *);   /* the standard draws' scoring edge in voxels (SSLD_EDGE or ssld_opt.edge; nullptr: SSLD_EDGE) */
 #define SSLD_XFORMS "/vesuvius/nas/volcomp"
 
 typedef struct {

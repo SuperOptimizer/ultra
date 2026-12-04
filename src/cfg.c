@@ -39,9 +39,9 @@ static int line(cfg *c, char **t, int nt)
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
         return nt == 2 && *t[1] >= '0' && *t[1] <= '9' && !*e ? 0 : -1;
     }
-    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws", "ssl_kg", "ssl_gq", "spec_var"};
-    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws, &c->ssl_kg, &c->ssl_gq, &c->spec_var};
-    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, -1, 0}, hi[] = {[30] = 15, [10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1};   /* hi 0: no bound */
+    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws", "ssl_kg", "ssl_gq", "spec_var", "ssl_global"};
+    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws, &c->ssl_kg, &c->ssl_gq, &c->spec_var, &c->ssl_global};
+    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, -1, 0, 64}, hi[] = {[30] = 15, [10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1, [31] = 0};   /* hi 0: no bound */
     for (int i = 0; i < (int)(sizeof keys / sizeof *keys); i++) {
         double v;
         if (strcmp(t[0], keys[i])) continue;
@@ -93,7 +93,7 @@ cfg *cfg_parse(const char *text)
             if (nt < 8) t[nt++] = w;
         if (!nt) continue;
         const int r = line(c, t, nt);
-        if (r || c->opt > 2 || !ref_rows_ok(c->rows)) {
+        if (r || c->opt > 2 || !ref_rows_ok(c->rows) || c->ssl_global % 32) {
             fprintf(stderr, "cfg: line %d: %s '%s'\n", ln, r == -2 ? "unknown key" : "bad value for", t[0]);
             free(buf);
             cfg_free(c);
@@ -150,8 +150,8 @@ int test_cfg(void)
     bad |= !c || c->reserved != 1;
     cfg_free(c);
     /* the self-distillation keys */
-    c = cfg_parse("w_sd 1\nw_mgm 1\nw_tgt 0\nplaces 3\nlong_every 4\nssl_eq /e.json\nssl_held\ntgt_kinds ink,fibre\n");
-    bad |= !c || c->w_sd != 1 || c->w_mgm != 1 || c->w_tgt || c->places != 3 || c->long_every != 4 || !c->ssl_eq || strcmp(c->ssl_eq, "/e.json") ||
+    c = cfg_parse("w_sd 1\nw_mgm 1\nw_tgt 0\nplaces 3\nlong_every 4\nssl_eq /e.json\nssl_held\ntgt_kinds ink,fibre\nssl_global 160\n");
+    bad |= !c || c->w_sd != 1 || c->w_mgm != 1 || c->w_tgt || c->places != 3 || c->ssl_global != 160 || c->long_every != 4 || !c->ssl_eq || strcmp(c->ssl_eq, "/e.json") ||
            !c->ssl_held || *c->ssl_held || c->corpus_root || c->tgt_kinds != (1u << WK_INK | 1u << WK_FIBRE);
     cfg_free(c);
     c = cfg_parse("steps 1\n");
@@ -162,7 +162,7 @@ int test_cfg(void)
     cfg_free(c);
     /* typos, bad values and every removed architecture / optimiser / sampler key are refused */
     const char *e[] = {"stpes 5\n", "steps abc\n", "steps 0\n", "opt 3\n", "seed -1\n", "sample /x val\n", "channels 32\n", "lr 1e-3\n",
-                       "warmup 10\n", "precision fp4\n", "dilations 1 2\n", "size 8 8 8 1\n", "batch 1\n", "holdout 0.1\n", "threads 4\n", "rows 4\n", "rows 33\n",
+                       "warmup 10\n", "precision fp4\n", "dilations 1 2\n", "size 8 8 8 1\n", "batch 1\n", "holdout 0.1\n", "threads 4\n", "rows 4\n", "rows 33\n", "ssl_global 100\n", "ssl_global 32\n",
                        "sample /x train 5\n", "sample /x train 9 9\n", "sample /x test -1 4\n", "sample /x 1 2\n", "eval_tiles -1\n",
                        "reserved\n", "reserved yes\n", "reserved allow refuse\n",
 

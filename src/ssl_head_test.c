@@ -1,6 +1,7 @@
 /* Tests of the self-distillation heads (ssl_head.h). CPU reference: sslgrad (every loss against a float64 numerical gradient),
    sslsk (Sinkhorn's sums), sslq (the dense Sinkhorn queue), sslrce (the class-set row-group loss), sslrows (the head's row groups in an SSL run), sslbal (the balancer), sslrun (a small synthetic run: two views converge, the monitors stay healthy; a
    collapsed configuration is flagged), sslckpt. Device: gssl (parity with the reference), gsslrce, gsslrows (through gnet's own forward and backward), gsslfull (the spec's sizes: memory, time). */
+#include "lg16.h"
 #include "ssl_head_k.h"
 #include "ultra.h"
 #include "fp.h"
@@ -1506,9 +1507,12 @@ static int test_gsslrce(void)
     CHECK(fp_lt(worst, 1e-5) && fp_lt(wl, 1e-5), "the device is off the reference (gradient %.1e, loss %.1e)", worst, wl);
     /* the ink group against setloss */
     rce_scene(3, V, 99, lg, set, wt);
+    uint16_t *l16 = malloc(3 * (size_t)V * 2), *dl16 = dnew(3 * (size_t)V * 2);   /* setloss reads the net's fp16 planes: the same values for both */
+    for (size_t i = 0; i < 3 * (size_t)V; i++) lg[i] = lg16_to_f32(l16[i] = lg16_from_f32(lg[i]));
+    gpu_up(dl16, l16, 3 * (size_t)V * 2);
     gpu_up(dlg, lg, 3 * (size_t)V * 4); gpu_up(dset, set, V); gpu_up(dwt, wt, V);
     uint8_t *gz1 = dnew(V * 17), *gz2 = dnew(V * 17), *h1 = malloc(V * 17), *h2 = malloc(V * 17);
-    const double Ls = setloss(dlg, dset, dwt, V, 0xabcdu, gz1);
+    const double Ls = setloss(dl16, dset, dwt, V, 0xabcdu, gz1);
     float sc[3];
     const double Lr = ssl_rows_ce(g, 3, dlg, 3, dset, dwt, V, dg, sc);
     const float one[3] = {1, 1, 1};
@@ -1519,7 +1523,7 @@ static int test_gsslrce(void)
     printf("  ink group against setloss, %d voxels: loss %.7f / %.7f; MX4 gradient bytes differing %zu of %zu\n", (int)V, Lr, Ls, nd, (size_t)V * 17);
     CHECK(fp_lt(fabs(Lr - Ls), 1e-5 * Ls) && nd <= (size_t)V * 17 / 10000, "ssl_rows_ce is not setloss on the ink group");
     GPU_CK(cudaFree(dlg)); GPU_CK(cudaFree(dg)); GPU_CK(cudaFree(dset)); GPU_CK(cudaFree(dwt)); GPU_CK(cudaFree(gz1)); GPU_CK(cudaFree(gz2));
-    free(lg); free(gh); free(gg); free(set); free(wt); free(h1); free(h2);
+    free(lg); free(gh); free(gg); free(set); free(wt); free(h1); free(h2); free(l16); GPU_CK(cudaFree(dl16));
     ssl_close(h); ssl_close(g);
     gpu_close();
     return bad;
@@ -1528,7 +1532,8 @@ ULTRA_TEST(gsslrce);
 
 /* ssl_head_rows on the device, through gnet's own forward and backward (gnet_fwd, gnet_logits, gnet_gz, gnet_bwd):
    K = 3 with the ink loss alone and the balancer off is the plain step (setloss inside gnet_bwd): the same loss, dL/dP within 1e-6;
-   K = 19 with MGM: the packed gz against the CPU reference's on the same logits, and the step completes with gradient in the grey rows */
+   K = 19 with MGM: the fused fp16 path's packed gz (ssl_head_rows16) against the CPU reference's ssl_head_rows on the same logits
+   widened, and the step completes with gradient in the grey rows */
 static int test_gsslrows(void)
 {
     GPU_TEST_DEV(dev);
@@ -1560,7 +1565,7 @@ static int test_gsslrows(void)
     gnet_fwd(g, Q->p, ct, set, wt, n, step, -1);
     gnet_tap_mask(g, 0, dskip);
     double L[2];
-    ssl_head_rows(sd, gnet_logits(g), 3, g->set, g->wt, nullptr, nullptr, dskip, V, mx_seed(Q->run, step, REF_NCONV, 1), gnet_gz(g), L);
+    ssl_head_rows16(sd, gnet_logits(g), 3, g->set, g->wt, nullptr, nullptr, dskip, V, mx_seed(Q->run, step, REF_NCONV, 1), gnet_gz(g), L);
     const double lb = gnet_bwd(g);
     double e = 0, nn = 0;
     for (size_t i = 0; i < Q->np; i++) { e += (Q->g[i] - gp[i]) * (Q->g[i] - gp[i]); nn += gp[i] * gp[i]; }
@@ -1578,12 +1583,15 @@ static int test_gsslrows(void)
     const size_t K = 19;
     float *hl = malloc(K * V * 4);
     uint8_t *hs = malloc(V), *hset = malloc(V), *hwt = malloc(V), *gzh = malloc(V * 17), *gzd = malloc(V * 17);
-    float *lgd = gnet_logits(g);
-    gpu_down(hl, lgd, K * V * 4); gpu_down(hs, dskip, V); gpu_down(hset, g->set, V); gpu_down(hwt, g->wt, V);
+    const uint16_t *lgd = gnet_logits(g);   /* fp16 planes; the host reference gets them widened */
+    uint16_t *h16 = malloc(K * V * 2);
+    gpu_down(h16, lgd, K * V * 2); gpu_down(hs, dskip, V); gpu_down(hset, g->set, V); gpu_down(hwt, g->wt, V);
+    for (size_t i = 0; i < K * V; i++) hl[i] = lg16_to_f32(h16[i]);
+    free(h16);
     double Lh[2];
     const uint32_t seed = mx_seed(Q->run, step, REF_NCONV, 1);
     ssl_head_rows(sh, hl, (int)K, hset, hwt, tg, mk, hs, V, seed, gzh, Lh);
-    ssl_head_rows(sd, lgd, (int)K, g->set, g->wt, dtg, dmk, dskip, V, seed, gnet_gz(g), L);
+    ssl_head_rows16(sd, lgd, (int)K, g->set, g->wt, dtg, dmk, dskip, V, seed, gnet_gz(g), L);
     gpu_down(gzd, g->gz, V * 17);
     float *a = malloc(V * 32 * 4), *b = malloc(V * 32 * 4);
     ref_mxdec(gzd, 32, V, a); ref_mxdec(gzh, 32, V, b);

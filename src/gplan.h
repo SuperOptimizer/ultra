@@ -23,7 +23,7 @@ enum {
     GT_A,       /* output of conv i (pre-activation; u_l's: 8 w_l channels on level l + 1, alive only until unfolded) */
     GT_UU,      /* u_l's output unfolded: the up part of concat_l (w_l channels, level l) */
     GT_FOLD,    /* fold_l = fold(e_{l-1}b), the input of e_la (8 w_{l-1} channels, level l) */
-    GT_LOGIT,   /* fp32 [K][V] */
+    GT_LOGIT,   /* fp16 [K][V] (lg16.h) */
     GT_PROB,    /* u8 [REF_K][V] (inference) */
     GT_GZ,      /* dL/dlogits, MX4 32 channels */
     GT_G,       /* dL/d(output of conv i) */

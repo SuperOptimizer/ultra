@@ -1,6 +1,7 @@
 #include "ultra.h"
 #include "elem.h"
 #include "mx.cuh"
+#include "lg16.cuh"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -80,7 +81,7 @@ ULTRA_C void mask_tiles(const tile *tl, size_t nt, const uint8_t *m, const int n
 /* the masked voxels of the tiles that have some (fl = 2) set to zero blocks in blocks b0 .. b0 + nbk - 1 of the MX4 tensor y (nb
    blocks); thread per (tile, block). f: fp32 planes [nbk][V] instead */
 __global__ void mzmx_k(uint8_t *__restrict__ y, int nb, int b0, int nbk, const uint8_t *__restrict__ m, const tile *__restrict__ tl, size_t nt,
-                       const uint8_t *__restrict__ fl, int H, int W, size_t V, float *__restrict__ f)
+                       const uint8_t *__restrict__ fl, int H, int W, size_t V, uint16_t *__restrict__ f)
 {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, t = i / nbk;
     if (t >= nt || fl[t] != 2) return;
@@ -92,7 +93,7 @@ __global__ void mzmx_k(uint8_t *__restrict__ y, int nb, int b0, int nbk, const u
             for (int x = q.x; x < q.x + bx; x++) {
                 const size_t v = ((size_t)z * H + yy) * W + x;
                 if (!m[v]) continue;
-                if (f) f[(size_t)b * V + v] = 0.f;
+                if (f) f[(size_t)b * V + v] = 0;   /* fp16 logit planes: +0 */
                 else {
                     *(uint4 *)(y + ((size_t)b * V + v) * 16) = make_uint4(0u, 0u, 0u, 0u);
                     y[(size_t)nb * V * 16 + (size_t)b * V + v] = (uint8_t)(mx_exp(0.f) + 127);
@@ -103,7 +104,7 @@ ULTRA_C void mzero_mx(uint8_t *y, int C, int cb, int Ck, const uint8_t *m, const
 {
     mzmx_k<<<nblk(nt * (Ck / 32)), 256>>>(y, C / 32, cb, Ck / 32, m, tl, nt, fl, n[1], n[2], (size_t)n[0] * n[1] * n[2], nullptr);
 }
-ULTRA_C void mzero_f(float *y, int K, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3])
+ULTRA_C void mzero_f(uint16_t *y, int K, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3])
 {
     mzmx_k<<<nblk(nt * K), 256>>>(nullptr, 0, 0, K, m, tl, nt, fl, n[1], n[2], (size_t)n[0] * n[1] * n[2], y);
 }
@@ -265,7 +266,7 @@ __global__ void wsum_k(const uint8_t *w, size_t V, unsigned long long *sum)
    word of the gradient block is non-zero (NK <= 8 classes of 32 channels) and only it is rounded. The window's loss: one double
    atomic per block of 256 voxels. A weighted voxel whose set holds none of the NK classes (a labelling error) is skipped with a
    zero gradient and counted in *none: the host then refuses the loss, as ref.c does */
-__global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, const uint8_t *__restrict__ set, const uint8_t *__restrict__ wt,
+__global__ void __launch_bounds__(256) loss_k(const uint16_t *__restrict__ lg, const uint8_t *__restrict__ set, const uint8_t *__restrict__ wt,
                                               size_t V, const unsigned long long *sw, uint32_t seed, uint8_t *__restrict__ g, double *__restrict__ sum,
                                               unsigned long long *none)
 {
@@ -281,7 +282,7 @@ __global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, cons
         for (int k = 0; k < 8; k++) gz[k] = 0.f;
 #pragma unroll
         for (int k = 0; k < NK; k++) {
-            z[k] = lg[k * V + v];
+            z[k] = lg_ld(lg, (size_t)k * V + v);
             m = fmaxf(m, z[k]);
             if (S >> k & 1) ms = fmaxf(ms, z[k]);
         }
@@ -323,7 +324,7 @@ __global__ void __launch_bounds__(256) loss_k(const float *__restrict__ lg, cons
     }
     if (!threadIdx.x) atomicAdd(sum, (double)r[0]);
 }
-ULTRA_C double setloss(const float *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g)
+ULTRA_C double setloss(const uint16_t *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g)
 {
     const size_t nb = nblk(V), mark = gpu_mark();
     struct { unsigned long long sw; double sum; unsigned long long none; } *d = (decltype(d))gpu_alloc(24), h;
@@ -342,17 +343,17 @@ ULTRA_C double setloss(const float *logit, const uint8_t *set, const uint8_t *we
     return h.sum * (1 / fmax((double)h.sw, 1));
 }
 
-__global__ void probs_k(const float *__restrict__ lg, size_t V, uint8_t *__restrict__ prob)
+__global__ void probs_k(const uint16_t *__restrict__ lg, size_t V, uint8_t *__restrict__ prob)
 {
     const size_t v = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= V) return;
     float z[NK], m = -3.4028235e38f, Z = 0.f;
 #pragma unroll
-    for (int k = 0; k < NK; k++) m = fmaxf(m, z[k] = lg[k * V + v]);
+    for (int k = 0; k < NK; k++) m = fmaxf(m, z[k] = lg_ld(lg, (size_t)k * V + v));
 #pragma unroll
     for (int k = 0; k < NK; k++) Z += (z[k] = expf(z[k] - m));
     const float s = 255.f / Z;
 #pragma unroll
     for (int k = 0; k < NK; k++) prob[k * V + v] = (uint8_t)(s * z[k] + 0.5f);
 }
-ULTRA_C void probs(const float *logit, size_t V, uint8_t *prob) { probs_k<<<nblk(V), 256>>>(logit, V, prob); }
+ULTRA_C void probs(const uint16_t *logit, size_t V, uint8_t *prob) { probs_k<<<nblk(V), 256>>>(logit, V, prob); }

@@ -4,6 +4,7 @@
    device (gsoft, with CPU / GPU parity of the loss kernel and of a whole training step on a soft window); a net trained on redrawn
    targets predicts the probability instead of saturating (softfit on the reference, gsoftfit on the device). `ultra softexp` is the
    experiment behind the choice of the draw over a second target channel: the same training with the exact two-term loss. */
+#include "lg16.h"
 #include "data.h"
 #include "ref.h"
 #include "net_gpu.h"
@@ -329,11 +330,14 @@ static int test_gsoft(void)
     uint8_t *kind = malloc(V), *soft = malloc(V), *set = malloc(V), *wt = malloc(V), *want = malloc(ref_mxbytes(32, V)), *got = malloc(ref_mxbytes(32, V));
     double *z = malloc(REF_K * V * 8), *g = malloc(REF_K * V * 8), *sg = calloc(REF_K * V, 8), sl = 0, sw = 0, lworst = 0;
     rnd_case(V, 3, lg, kind, soft);
+    uint16_t *l16 = malloc(REF_K * V * 2);   /* setloss reads the net's fp16 logit planes (lg16.h): every side gets those values */
+    for (size_t i = 0; i < REF_K * V; i++) lg[i] = lg16_to_f32(l16[i] = lg16_from_f32(lg[i]));
     for (size_t i = 0; i < REF_K * V; i++) z[i] = lg[i];
     const double L = soft_ce(z, kind, soft, nullptr, CWT, V, g);
     size_t gd = 0;
     gpu_open(dev, (size_t)1 << 28);
-    const float *dl = up(lg, REF_K * V * 4);
+    const uint16_t *dl = up(l16, REF_K * V * 2);
+    free(l16);
     uint8_t *dg = gpu_alloc(ref_mxbytes(32, V));
     for (int d = 0; d < D; d++) {
         data_targets(CWT, 0x51ed0000 + (uint64_t)d, V, kind, soft, set, wt);

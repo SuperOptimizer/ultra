@@ -740,7 +740,7 @@ static void look_draw(const svol *v, uint64_t *r, ssld_view *w)
    first measurements" 2). The scorable tokens form a box (the overlap of two views less the edge band of each); while less than half of the
    masked tokens are scorable and some scorable token is unmasked, a block is placed uniformly among the positions that keep it inside that box,
    or, on an axis where the block is the longer, among those where it covers the box; otherwise uniformly. *nsc: masked scorable tokens. */
-static int mask_draw(uint64_t *r, int T, int long_range, double ratio, const uint8_t *sc, uint8_t *m, int *nsc)
+static int mask_draw(uint64_t *r, int T, int long_range, double scale, double ratio, const uint8_t *sc, uint8_t *m, int *nsc)
 {
     int lo[3] = {T, T, T}, hi[3] = {-1, -1, -1};
     int64_t nsl = 0;
@@ -754,7 +754,9 @@ static int mask_draw(uint64_t *r, int T, int long_range, double ratio, const uin
     const double share = long_range ? 1 : unif(r);
     int64_t cnt = 0, cs = 0;
     for (int pass = 0; pass < (long_range ? 1 : 2); pass++) {
-        const int *B = MASK_B[long_range ? 2 : 1 - pass];
+        const int *B0 = MASK_B[long_range ? 2 : 1 - pass];
+        int B[2];   /* ssld_opt.mask_scale: the sides in proportion to smaller globals, at least one token */
+        for (int k = 0; k < 2; k++) { B[k] = long_range || scale <= 0 ? B0[k] : (int)lround(B0[k] * scale); if (B[k] < 1) B[k] = 1; }
         const int64_t goal = pass || long_range ? target : llrint(share * (double)target);
         for (int tries = 0; cnt < goal && tries < 4096; tries++) {
             const int bias = cs < nsl && 2 * cs < cnt + (cnt == 0);
@@ -804,9 +806,22 @@ void ssld_cellmap(const ssld_view *a, const ssld_view *b, int32_t *map)
                 map[((int64_t)t0 * Ta + t1) * Ta + t2] = u;
             }
 }
-static int tok_inner(int32_t t, int T)   /* SSLD_EDGE from every face */
+static int r32(double x, int lo) { const int v = (int)lround(x / 32) * 32; return v < lo ? lo : v; }
+void ssld_scale(ssld_opt *o, int g)
 {
-    const int e = SSLD_EDGE / SSLD_TOK, c[3] = {t / (T * T), t / T % T, t % T};
+    const ssld_shape s = SSLD_SHAPE_STD;
+    if (g <= 0 || g == s.global) return;
+    const double f = (double)g / s.global;
+    int e = (int)lround(f * SSLD_EDGE / SSLD_TOK) * SSLD_TOK;
+    if (e < SSLD_TOK) e = SSLD_TOK;
+    o->std = (ssld_shape){r32(f * s.box, g + 32), g, s.nglobal, r32(f * s.local, 32), s.nlocal, 0};
+    o->edge = e;
+    o->mask_scale = f;
+}
+int ssld_edge(const struct ssld_src *S) { return S && S->o.edge ? S->o.edge : SSLD_EDGE; }   /* nullptr (a trainer without a loader: tests): SSLD_EDGE */
+static int tok_inner(int32_t t, int T, int e)   /* e tokens (SSLD_EDGE / SSLD_TOK, or ssld_opt.edge's) from every face */
+{
+    const int c[3] = {t / (T * T), t / T % T, t % T};
     return c[0] >= e && c[0] < T - e && c[1] >= e && c[1] < T - e && c[2] >= e && c[2] < T - e;
 }
 
@@ -1053,6 +1068,7 @@ static int plan_k(const ssld_src *S, uint64_t i, int k, const uint8_t *vox, cons
         /* the cell map between the first two globals, then the masks: the scorable tokens (mapped, SSLD_EDGE from every face of both, with data
            by the level-5 fill table (tok_data), and for a pair inside the other scan's data) steer them; a pair with no scorable token has the second global's offsets redrawn (docs/SSL.md,
            "Changes after the first measurements" 2) */
+        const int ed = (!sh->long_range && !pair && S->o.edge ? S->o.edge : SSLD_EDGE) / SSLD_TOK;   /* pairs keep SSLD_EDGE */
         for (int k = 0; k < 64 && !ns; k++) {
             if (k) s->redraw_off++, view_offsets(&s->v[1], sh, bo, &r, lgok ? &LG : nullptr);
             if (pair) {
@@ -1068,7 +1084,7 @@ static int plan_k(const ssld_src *S, uint64_t i, int k, const uint8_t *vox, cons
                 ssld_cellmap(x, y, s->map[a]);
                 for (int64_t t = 0; t < N; t++) {
                     const int32_t u = s->map[a][t];
-                    ns += s->score[a][t] = u >= 0 && tok_inner((int32_t)t, T) && tok_inner(u, Ty) && (!pair || s->valid[a ? t : u]) && tok_data(v, x, t);
+                    ns += s->score[a][t] = u >= 0 && tok_inner((int32_t)t, T, ed) && tok_inner(u, Ty, ed) && (!pair || s->valid[a ? t : u]) && tok_data(v, x, t);
                 }
             }
         }
@@ -1091,7 +1107,7 @@ static int plan_k(const ssld_src *S, uint64_t i, int k, const uint8_t *vox, cons
         for (int k = 0; w->masked && k < 16 && (k == 0 || (nsl > 0 && nsc == 0)); k++) {
             s->redraw_mask += k > 0;
             memset(w->mask, 0, (size_t)N);
-            w->nmask = mask_draw(&r, T, sh->long_range, w->ratio, sc, w->mask, &nsc);
+            w->nmask = mask_draw(&r, T, sh->long_range, S->o.mask_scale, w->ratio, sc, w->mask, &nsc);
         }
         if (j >= 2) continue;
         if (pair && !w->masked) { s->nscore[j] = nsl; continue; }   /* an unmasked pair view: every scorable token is scored */
@@ -3056,3 +3072,19 @@ int test_ssld_noempty(void)
     return bad != 0;
 }
 ULTRA_TEST(ssld_noempty);
+/* ssld_scale: the standard draw at globals of 224 (unchanged), 160 and 128: box, locals, scoring edge and mask scale in proportion */
+static int test_ssldscale(void)
+{
+    int bad = 0;
+    const int g[3] = {224, 160, 128}, want[3][4] = {{384, 96, SSLD_EDGE, 0}, {288, 64, 24, 1}, {224, 64, 16, 1}};
+    for (int i = 0; i < 3; i++) {
+        ssld_opt o = {0};
+        ssld_scale(&o, g[i]);
+        const ssld_shape s = o.std.box ? o.std : SSLD_SHAPE_STD;
+        const int e = o.edge ? o.edge : SSLD_EDGE;
+        printf("  globals %d: box %d, locals %d x %d, scoring edge %d voxels, mask blocks x %.3f\n", g[i], s.box, s.nlocal, s.local, e, o.mask_scale ? o.mask_scale : 1.0);
+        bad |= s.global != g[i] || s.box != want[i][0] || s.local != want[i][1] || e != want[i][2] || (o.mask_scale != 0) != want[i][3] || s.nglobal != 2;
+    }
+    return bad;
+}
+ULTRA_TEST(ssldscale);

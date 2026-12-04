@@ -782,6 +782,43 @@ void ssl_head_rows(ssl *s, float *lg, int K, const uint8_t *set, const uint8_t *
             for (size_t v = 0; v < V; v++) if (!(live >> k & 1) || (skip && skip[v])) lg[k * V + v] = 0;
     ssl_gz_pack(s, lg, K, sc, V, seed, gz);
 }
+void ssl_head_rows16(ssl *s, const uint16_t *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
+                     const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2])
+{
+    ssl_head_rows16w(s, lg, K, set, wt, target, mask, skip, V, seed, gz, loss, 1);
+}
+void ssl_head_rows16w(ssl *s, const uint16_t *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
+                      const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2], double wm)
+{
+    if (!s->d) { fprintf(stderr, "ssl_head_rows16: the fp16 logits are the device's; the CPU reference takes ssl_head_rows\n"); exit(2); }
+    if (!ref_rows_ok(K) || (target && K <= REF_ROW_GREY)) {
+        fprintf(stderr, "ssl_head_rows16: %d head rows%s\n", K, ref_rows_ok(K) ? ": MGM needs the grey rows (K >= 19)" : ", not a prefix of whole row groups");
+        exit(2);
+    }
+    double acc[7];
+    sslg_hrows_loss(s, lg, V, set, wt, target, mask, acc);
+    float fi = 0, fm = 0, fg = 0;
+    const float *gs = nullptr;
+    loss[0] = loss[1] = 0;
+    if (set) {
+        fi = ssl_balance(s, SSL_INK, acc[2], (size_t)(REF_ROW_GREY - REF_ROW_INK) * V);
+        if (acc[3] > 0) {
+            fprintf(stderr, "ssl_head_rows16: ink loss refused: %.0f weighted voxels have a class set with none of the 3 rows in it\n", acc[3]);
+            loss[0] = inf64();
+        } else loss[0] = acc[1] / fmax(acc[0], 1.0);
+    }
+    if (target) {
+        fm = ssl_balance(s, SSL_MGM, acc[6], (size_t)SSL_BINS * V) * (float)wm;
+        loss[1] = acc[4] > 0 ? acc[5] / acc[4] : 0;
+        s->loss[3] += loss[1];
+    }
+    if (K == REF_KMAX && s->geo && s->geo_t) {
+        float *g = sslg_hrows_geo(s, lg, V);
+        sgeo_loss(s->geo, s, g, s->geo_t, s->geo_w, mask, V, g, &fg);
+        gs = g;
+    }
+    sslg_hrows_pack(s, lg, V, K, set, wt, target, mask, gs, skip, fi, fm, fg, seed, gz);
+}
 /* the guard: a head whose targets teach nothing (ssl_mon un_g / un_d at SSL_UN_READS, ssl_monitor's last read) is held. It arms
    with the head's first student call, so never in the MGM-only warm start. After SSL_UN_READS reads held in a row, the head gets
    one free read (the release probe: it steps and its teacher follows), then the next read decides again on the same rule: a head

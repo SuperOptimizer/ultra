@@ -5,6 +5,7 @@
 #include "ultra.h"
 #include "conv.h"
 #include "mx.cuh"
+#include "lg16.cuh"
 #include <cuda_runtime_api.h>
 
 enum { NI = (TILE_H + 255) / 256, XS = TILE_H * 16, WOFF = TILE_H * 17, BUF = WOFF + CONV_WSEG };
@@ -37,7 +38,7 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
             const int pz = fdiv(pt, ibxy), rm = pt - pz * bxy, py = fdiv(rm, ibx);
             const size_t v = (size_t)((tl.z + pz) * H + tl.y + py) * W + tl.x + rm - py * bx;
             if constexpr (E == 4) {
-                for (int k = cb * 32; k < cb * 32 + 32 && k < p.K; k++) ((float *)p.y)[(size_t)k * V + v] = 0.f;
+                for (int k = cb * 32; k < cb * 32 + 32 && k < p.K; k++) head_st(p.y, (size_t)k * V + v, 0.f);
             } else {
                 *(uint4 *)(yq + v * 16) = make_uint4(0u, 0u, 0u, 0u);
                 ys[v] = (uint8_t)(mx_exp(0.f) + 127);
@@ -183,9 +184,9 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
         __syncwarp();
         const bool ok = vv[r] >= 0;
         if constexpr (E == 4) {
-            float *hy = (float *)p.y + (size_t)c0 * V + vv[r];   /* a running pointer: no multiply per store */
+            const size_t hy = (size_t)c0 * V + vv[r];   /* the head: fp16 logit planes (lg16.cuh) */
 #pragma unroll
-            for (int j = 0; j < 16; j++, hy += V) if (ok && c0 + j < p.K) *hy = bias[j] + v[j];
+            for (int j = 0; j < 16; j++) if (ok && c0 + j < p.K) head_st(p.y, hy + (size_t)j * V, bias[j] + v[j]);
         } else {
             float rv[16];
             const float s = mx_scale(rs[r]);

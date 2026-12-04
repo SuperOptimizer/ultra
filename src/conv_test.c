@@ -1,4 +1,5 @@
 /* GPU conv and element kernels against ref.c's primitives (tests), and `ultra bench` (timing of every conv of NETSPEC 2) */
+#include "lg16.h"
 #include "ultra.h"
 #include "conv.h"
 #include "elem.h"
@@ -246,19 +247,25 @@ static int conv_case(const shape *c, const int n[3], int exact, uint64_t s)
     /* forward */
     ref_conv_p p = {x, c->fres ? res : nullptr, nullptr, W, bias, nullptr, c->ci, c->co, c->rows, 0, c->relu, head ? REF_K : 0, 0,
                     {n[0], n[1], n[2]}};
-    if (head) {
-        float *want = malloc(V * REF_K * 4), *got;
-        void *dy = gpu_alloc(V * REF_K * 4);
+    if (head) {   /* the head's logits are fp16 planes (lg16.h): the device's against the reference's fp32 sums rounded the same way */
+        float *want = malloc(V * REF_K * 4);
+        void *dy = gpu_alloc(V * REF_K * 2);
         p.y = want;
         ref_conv(&p, 16);
         gconv(&p, dx, nullptr, nullptr, dy);
-        got = (float *)down(dy, V * REF_K * 4);
-        size_t ne = 0;
+        uint16_t *got = (uint16_t *)down(dy, V * REF_K * 2);
+        size_t ne = 0, nb = 0;
         double md = 0, ma = 0;
-        for (size_t i = 0; i < V * REF_K; i++) { ne += memcmp(got + i, want + i, 4) != 0; md = fmax(md, fabs(got[i] - want[i])); ma = fmax(ma, fabs(want[i])); }
-        printf("  %-4s %4d -> %4d fwd fp32 logits        %7zu of %9zu not identical, max |diff| %.3g (max |logit| %.3g)\n", c->name, c->ci,
-               c->co, ne, V * REF_K, md, ma);
-        bad += exact ? ne != 0 : !fp_le(md, 1e-5 * ma);
+        for (size_t i = 0; i < V * REF_K; i++) {
+            const uint16_t w16 = lg16_from_f32(want[i]);
+            const double gv = lg16_to_f32(got[i]), wv = lg16_to_f32(w16), d = fabs(gv - wv);
+            ne += got[i] != w16;
+            md = fmax(md, d); ma = fmax(ma, fabs(want[i]));
+            nb += d > 0x1p-10 * fabs(wv) + 1e-5 * fabs(want[i]);   /* more than one fp16 step (the fp32 sums differ near a rounding boundary) */
+        }
+        printf("  %-4s %4d -> %4d fwd fp16 logits        %7zu of %9zu not identical, max |diff| %.3g (max |logit| %.3g), beyond one fp16 step %zu\n",
+               c->name, c->ci, c->co, ne, V * REF_K, md, ma, nb);
+        bad += exact ? ne != 0 : nb != 0;
         free(want); free(got);
     } else {
         uint8_t *want = malloc(bo), *dy = gpu_alloc(bo);
@@ -304,7 +311,7 @@ ULTRA_TEST(convx);
 static int test_conv(void) { return conv_all(0); }
 ULTRA_TEST(conv);
 
-/* setloss and probs (fp32) against ref_loss and the reference's rounding of the probabilities (double): the loss within 1e-7,
+/* setloss and probs (on fp16 logit planes) against ref_loss and the reference's rounding of the probabilities (double): the loss within 1e-7,
    a gradient value or a probability byte moves one step where the fp32 result sits on a rounding boundary of the double one */
 static int test_loss(void)
 {
@@ -318,10 +325,13 @@ static int test_loss(void)
         set[v] = (uint8_t)(1 + rng(&s) % 7 | (rng(&s) % 5 == 0 ? 0xF0 : 0));   /* bits above K are ignored */
         wt[v] = rng(&s) % 4 ? (uint8_t)(1 + rng(&s) % 255) : 0;
     }
+    uint16_t *l16 = malloc(V * REF_K * 2);   /* setloss and probs read fp16 logit planes (lg16.h): the reference gets the same values */
+    for (size_t i = 0; i < V * REF_K; i++) lg[i] = lg16_to_f32(l16[i] = lg16_from_f32(lg[i]));
     const uint32_t seed = mx_seed(3, 4, REF_NCONV, 1);
     const double lr = ref_loss(lg, set, wt, V, seed, want);
     gpu_open(dev, (size_t)1 << 28);
-    const float *dl = (const float *)up(lg, V * REF_K * 4);
+    const uint16_t *dl = (const uint16_t *)up(l16, V * REF_K * 2);
+    free(l16);
     uint8_t *dg = gpu_alloc(ref_mxbytes(32, V)), *dp = gpu_alloc(V * REF_K);
     const double lg_ = setloss(dl, up(set, V), up(wt, V), V, seed, dg);
     printf("  loss %.15f ref %.15f (rel %.2e)\n", lg_, lr, fabs(lg_ - lr) / lr);
@@ -480,12 +490,12 @@ static int bench(int argc, char **argv)
             mxcopy(r, WID[l], 0, y, 2 * WID[l], WID[l] / 32, WID[l], vol(nf));
         }
         te[2] = gpu_ms();
-        GPU_CK(cudaMemset(x, 0, V0 * REF_K * 4));   /* finite logits */
+        GPU_CK(cudaMemset(x, 0, V0 * REF_K * 2));   /* finite logits (fp16 planes) */
         gpu_t0();
-        probs((const float *)x, V0, y);
+        probs((const uint16_t *)x, V0, y);
         te[3] = gpu_ms();
         gpu_t0();
-        setloss((const float *)x, r, r + V0, V0, 777, y);
+        setloss((const uint16_t *)x, r, r + V0, V0, 777, y);
         te[4] = gpu_ms();
         gpu_close();
         const double ti = te[0] + te[1] + te[2] + te[3];

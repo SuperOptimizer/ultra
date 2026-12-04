@@ -1,4 +1,5 @@
 /* Tests and measurements of the CPU reference (ref.h). */
+#include "lg16.h"
 #include "ultra.h"
 #include "ref.h"
 #include "mx.h"
@@ -298,7 +299,8 @@ static int test_reffp4(void)
                     blk[o - o0] = (float)(s + (o < c->rows ? be[o] : 0) + res);
                 }
                 if (i == REF_HEAD) {
-                    for (int k = 0; k < REF_K; k++) lerr = fmax(lerr, fabs(blk[k] - r->logit[(size_t)k * V + v]) / (fabs(blk[k]) + 1e-3));
+                    for (int k = 0; k < REF_K; k++)   /* the reference's logits are fp16 (lg16.h): the naive sum rounded the same way */
+                        lerr = fmax(lerr, fabs(lg16_to_f32(lg16_from_f32(blk[k])) - r->logit[(size_t)k * V + v]) / (fabs(blk[k]) + 1e-3));
                     continue;
                 }
                 mx4_qdq(blk, 0, 0, 0);
@@ -450,6 +452,8 @@ static int test_refprim(void)
         ref_conv_p p = {x, c->kind == RK_RB ? r->a[r->cv[i - 1].src].q : nullptr, nullptr, (const float *)r->weff + c->w, bias, y,
                         c->ci, c->co, c->rows, 0, c->src >= 0, i == REF_HEAD ? REF_K : 0, 0, {nl[0], nl[1], nl[2]}};
         ref_conv(&p, 0);
+        if (i == REF_HEAD)   /* the net keeps the logits as fp16 planes (lg16.h) */
+            for (size_t k = 0; k < (size_t)REF_K * V; k++) ((float *)y)[k] = lg16_to_f32(lg16_from_f32(((float *)y)[k]));
         if (i == REF_HEAD ? memcmp(y, r->logit, (size_t)REF_K * V * 4) : memcmp(y, r->a[i].q, ref_mxbytes(c->co, Vl))) {
             fprintf(stderr, "  conv %d forward\n", i); bad++;
         }

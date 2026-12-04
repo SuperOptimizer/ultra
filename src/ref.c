@@ -1,5 +1,6 @@
 #ifndef T
 /* CPU reference of the U-Net (ref.h). The typed part (end of file) is included twice: T = float (F32, FP4) and double (F64). */
+#include "lg16.h"
 #include "ref.h"
 #include "ultra.h"
 #include "mx.h"
@@ -811,6 +812,9 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
         const ref_t tl = t_view(32, r->x.n, sizeof(T), tmp, nullptr);
         t_mzero(i < REF_HEAD ? &r->a[i] : &tl, r->mk[c->lev]);
     }
+    if (sizeof(T) == 4 && q4)   /* the device keeps the logits as fp16 planes (lg16.h): the FP4 reference rounds them the same way */
+        for (int k = 0; k < r->K; k++)
+            for (size_t v = 0; v < V; v++) tmp[v * 32 + k] = (T)lg16_to_f32(lg16_from_f32((float)tmp[v * 32 + k]));
     for (int k = 0; k < r->K; k++)
         for (size_t v = 0; v < V; v++) r->logit[k * V + v] = (float)tmp[v * 32 + k];
     if (!set) return 0;

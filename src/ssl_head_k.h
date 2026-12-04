@@ -117,6 +117,12 @@ double sslg_student_global(ssl *s, const float *tap5, const uint8_t *mk5, const 
 double sslg_student_dense(ssl *s, const float *tap3, size_t V3, const int32_t *cell, const int32_t *row, int n, float *gtap3);
 double sslg_mgm(ssl *s, const float *lg, const uint8_t *target, const uint8_t *mask, size_t V, float *g, float *scale);
 int    sslg_apply(ssl *s, const int hold[2]);
+/* ssl_head_rows16's passes: the losses and sums of squares (acc as ssl_hrloss_k's), the geometry rows widened to an fp32 scratch,
+   the pack with the balancer scales */
+void   sslg_hrows_loss(ssl *s, const uint16_t *lg, size_t V, const uint8_t *set, const uint8_t *wt, const uint8_t *tg, const uint8_t *mk, double acc[7]);
+float *sslg_hrows_geo(ssl *s, const uint16_t *lg, size_t V);
+void   sslg_hrows_pack(ssl *s, const uint16_t *lg, size_t V, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *tg, const uint8_t *mk,
+                       const float *gs, const uint8_t *skip, float fi, float fm, float fg, uint32_t seed, uint8_t *gz);
 /* rel: the factor that makes a tensor's step RMS r x its reference's RMS: ssr / nr the reference's sum of squares and size, ssd / nd
    the step's (both paths) */
 static inline double ssl_relf(double r, double ssr, size_t nr, double ssd, size_t nd)

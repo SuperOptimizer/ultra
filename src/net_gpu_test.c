@@ -1,6 +1,7 @@
 /* Tests and measurements of the GPU net (net_gpu.h): golden parity with the CPU reference in FP4 mode, end to end and per operation
    on the GPU's own inputs; GPU 0 against GPU 1; the net.c interface on the GPU; step / inference timing and memory (gbench); training
    on a planted synthetic window (goverfit). */
+#include "lg16.h"
 #include "net_gpu.h"
 #include "gopt.h"
 #include "wpack.h"
@@ -72,18 +73,26 @@ static double relerr(const double *a, const double *b, size_t n)   /* |a - b| / 
 
 /* captured gradient tensors of one gnet_grad (tap): [0][i] dL/da[i], [1][l] gc[l], [2][l] gf[l], [3][0] gz */
 typedef struct { const ref *r; int n[3]; uint8_t *t[5][REF_HEAD]; float *lg; } capt;
-/* the logits of a training call: they live in a gradient slot until the loss (tap what 6) */
+/* the logits of a training call: they live in a gradient slot until the loss (tap what 6); the device keeps them as fp16 planes
+   (lg16.h), widened to fp32 here (bytes: the fp32 copy's) */
 typedef struct { float *lg; size_t bytes; } lgc;
+static void lg_widen(const uint8_t *dev, float *out, size_t n)
+{
+    uint16_t *h = malloc(n * 2);
+    gpu_down(h, dev, n * 2);
+    for (size_t i = 0; i < n; i++) out[i] = lg16_to_f32(h[i]);
+    free(h);
+}
 static void lgtap(void *c_, int what, int i, const uint8_t *dev)
 {
     lgc *c = c_;
     (void)i;
-    if (what == 6) gpu_down(c->lg, dev, c->bytes);
+    if (what == 6) lg_widen(dev, c->lg, c->bytes / 4);
 }
 static void cap(void *c_, int what, int i, const uint8_t *dev)
 {
     capt *c = c_;
-    if (what == 6) { free(c->lg); c->lg = (float *)down(dev, REF_K * vol(c->n) * 4); return; }
+    if (what == 6) { free(c->lg); c->lg = malloc(REF_K * vol(c->n) * 4); lg_widen(dev, c->lg, REF_K * vol(c->n)); return; }
     const int act = what == 0 || what == 4;
     const refcv *cv = &c->r->cv[act ? i : what == 3 ? 0 : 2 * i];
     int m[3];

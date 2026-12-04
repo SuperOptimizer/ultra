@@ -175,6 +175,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     ssld_opt o = {.roots = c->ssl_roots ? c->ssl_roots : "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .corpus_root = c->corpus_root, .index = c->ssl_index,
                   .norm_dir = c->ssl_norm ? c->ssl_norm : "/vesuvius/ultra/norm", .eq_json = c->ssl_eq, .exclude = c->ssl_exclude,
                   .held = c->ssl_held, .seed = c->seed, .long_every = c->long_every};
+    ssld_scale(&o, c->ssl_global);   /* smaller globals: box, locals, edge and masks in proportion (0 or 224: the standard draw) */
     t->S = ssld_open(&o);
     if (!t->S) { ssl_close(t->s); free(t); return nullptr; }
     /* the learning-quality records before the budget: their device buffers are allocated here */
@@ -213,7 +214,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     const double avail = (double)fr + (double)g->cap - 64.0 * 2 * (1 << 20);
     t->maxvox = avail > 0 ? (size_t)(avail / bpv) : 0;
     t->avail = avail;
-    const size_t need = c->long_every ? (size_t)512 * 512 * 512 : (size_t)224 * 224 * 224;
+    const size_t gs = c->ssl_global ? (size_t)c->ssl_global : 224, need = c->long_every ? (size_t)512 * 512 * 512 : gs * gs * gs;
     if (t->maxvox < need) {
         fprintf(stderr, "ssl_train: %.2f GB free hold arenas of %.1f Mvox, a crop needs %.1f (long_every 0 on a 16 GB card)\n", avail * 1e-9,
                 t->maxvox * 1e-6, need * 1e-6);
@@ -501,7 +502,7 @@ static void prep_build(const ssl_train *t, sprep *q, ssld_sample *sm, int P, uin
             for (int a = 0; a < 2; a++) {
                 q->rbeg[2 * p + a] = nrow;
                 if (sm[p].ng < 2 || !sm[p].score[a]) continue;
-                const int n = sm[p].v[a].n, T = n / SSLD_TOK, nt = T * T * T, e = SSLD_EDGE / SSLD_TOK;
+                const int n = sm[p].v[a].n, T = n / SSLD_TOK, nt = T * T * T, e = ssld_edge(t->S) / SSLD_TOK;
                 for (int u = 0; u < nt && nrow < maxrow; u++) {
                     if (sm[p].map[a][u] < 0) continue;
                     if (c->ibot_mode >= 2) {   /* diagnostic: every mapped token SSLD_EDGE inside both views, the student unmasked */
@@ -693,20 +694,17 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             }
         }
         if (c->w_mgm) {
-            float *lg = gnet_logits(g);
-            float sc = 1;
+            const uint16_t *lg = gnet_logits(g);   /* fp16 planes: the fused row-group path packs dL/dlogits without fp32 planes */
             const double w = mtot > 0 ? q->mcnt[a] / mtot : 0;
-            st->mgm += w * ssl_mgm(t->s, lg + (size_t)REF_ROW_GREY * V, t->tg, t->mk, V, lg + (size_t)REF_ROW_GREY * V, &sc);
+            double hl[2];
+            ssl_head_rows16w(t->s, lg, REF_ROW_GREY + SSL_BINS, nullptr, nullptr, t->tg, t->mk, nullptr, V, mx_seed(g->r->run, fs, REF_NCONV, 1), gnet_gz(g), hl, w);
+            st->mgm += w * hl[1];
             if (t->did) {
                 double sum[SSL_MAXID], cnt[SSL_MAXID];
                 ssl_mgm_id_sums(t->s, sum, cnt);
                 src_mgm(t->w, q->vsm, P, sum, cnt);
                 ssl_mgm_ids(t->s, nullptr);
             }
-            sc *= (float)w;
-            GPU_CK(cudaMemsetAsync(lg, 0, (size_t)REF_ROW_GREY * V * 4, 0));   /* rows without a target on unlabelled data */
-            for (int r = 0; r < 32; r++) t->scale[r] = r >= REF_ROW_GREY && r < REF_ROW_GREY + SSL_BINS ? sc : 1.f;
-            ssl_gz_pack(t->s, lg, REF_ROW_GREY + SSL_BINS, t->scale, V, mx_seed(g->r->run, fs, REF_NCONV, 1), gnet_gz(g));
         }
         gnet_bwd(g);
         gnet_grad_accum(g, GA_ADD);

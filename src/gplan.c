@@ -22,7 +22,7 @@ size_t gplan_bytes(const ref *r, const gp_call *c, int k, int i)
     case GT_A: case GT_G: return gplan_mxb(cv[i].co, n, cv[i].lev);
     case GT_UU: return gplan_mxb(cv[iu(i)].co / 8, n, i);
     case GT_FOLD: return gplan_mxb(cv[2 * i].ci, n, i);
-    case GT_LOGIT: return al((size_t)(c->train ? c->K : REF_K) * vol(n) * 4);
+    case GT_LOGIT: return al((size_t)(c->train ? c->K : REF_K) * vol(n) * 2);   /* fp16 planes (lg16.h) */
     case GT_PROB: return al((size_t)REF_K * vol(n));
     case GT_GIN: return gplan_mxb(cv[i].kind == RK_EA ? cv[i].ci : cv[i].co, n, cv[i].lev);
     case GT_GS: return gplan_mxb(cv[ida(i)].co, n, i);

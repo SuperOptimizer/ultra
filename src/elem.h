@@ -21,9 +21,9 @@ void masks(const uint8_t *ct, const int n[3], uint8_t *const m[6]);
    tiles of each kind are added */
 void mask_tiles(const tile *tl, size_t nt, const uint8_t *m, const int n[3], uint8_t *fl, unsigned *cnt);
 /* after a conv with tskip: the masked voxels of the tiles that have some (fl = 2) set to zero blocks in the Ck channels from block
-   cb of the MX4 tensor y (C channels on grid n); mzero_f: the same for fp32 planes y[K][V] */
+   cb of the MX4 tensor y (C channels on grid n); mzero_f: the same for the head's fp16 logit planes y[K][V] (lg16.h) */
 void mzero_mx(uint8_t *y, int C, int cb, int Ck, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3]);
-void mzero_f(float *y, int K, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3]);
+void mzero_f(uint16_t *y, int K, const uint8_t *m, const tile *tl, size_t nt, const uint8_t *fl, const int n[3]);
 /* byte planes p[planes][V] set to 0 at the masked voxels */
 void mzero8(uint8_t *p, const uint8_t *m, size_t V, int planes);
 /* C channels of s (Cs channels, from block sb) -> d (Cd channels, from block db), same V */
@@ -37,12 +37,12 @@ void add(const uint8_t *a, const uint8_t *b, int C, size_t V, uint32_t seed, uin
 void mxdec_f(const uint8_t *q, int C, size_t V, float *f);
 void mxenc_f(const float *f, int C, size_t V, uint32_t seed, const uint8_t *mk, uint8_t *q);
 enum { NK = 3 };   /* classes of the ink task (NETSPEC 4) */
-/* class-set softmax loss (NETSPEC 4) of fp32 logits [NK][V]: returns the loss (double per voxel as ref.c; per 256 voxels
+/* class-set softmax loss (NETSPEC 4) of the head's fp16 logit planes [NK][V] (lg16.h): returns the loss (double per voxel as ref.c; per 256 voxels
    a double partial in a fixed tree order, the partials summed in order on the host); g = dL/dlogits, MX4 32 channels (rows >= NK
    zero), exact SR with seed, key v 4 + word */
-double setloss(const float *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g);
+double setloss(const uint16_t *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g);
 /* prob [NK][V] = round(255 p_k) of the softmax of the logits (double, C round) */
-void probs(const float *logit, size_t V, uint8_t *prob);
+void probs(const uint16_t *logit, size_t V, uint8_t *prob);   /* of the fp16 logit planes */
 #ifdef __cplusplus
 }
 #endif

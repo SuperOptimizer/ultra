@@ -450,7 +450,7 @@ static int test_gtap(void)
     bad |= !fp_le(ea, na) || !fp_le(eb, nb) || !fp_le(fabs(lb - lbr), 1e-7 * lbr) || !fp_lt(0.3, share) || Q->bad || R->bad;
     /* the caller's own head loss: setloss called from outside into gnet_gz gives the gradient of the plain call */
     gnet_fwd(g, Q->p, ct, set, wt, n, step, -1);
-    float *lgd = gnet_logits(g);
+    const uint16_t *lgd = gnet_logits(g);
     const double lx = setloss(lgd, g->set, g->wt, V, mx_seed(Q->run, step, REF_NCONV, 1), gnet_gz(g));
     const double l0 = gnet_bwd(g);
     double *gz = malloc(np * 8);

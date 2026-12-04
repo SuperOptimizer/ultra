@@ -22,6 +22,8 @@ typedef struct cfg {
     int mon_every;                                            /* collapse monitors every this many steps (docs/SSL.md 6: 100) */
     int ssl_gq;                                               /* the global teacher queue (ssl_cfg gq): 0 off, -1 derived (K_g rows), else its length */
     int ssl_kg;                                               /* the global head's prototypes (ssl_cfg kg); 0: ssl_head's default */
+    int ssl_global;                                           /* SSL globals' side (a multiple of 32, >= 64; 0: 224): box, locals, scoring edge and mask
+                                                                 blocks follow in proportion (ssl_data.h ssld_scale) */
     int ssl_kd, ssl_dq_from;                                  /* the dense head's prototypes, the dense queue's first step (ssl_cfg kd, dq_from); 0 / -1: ssl_head's default */
     int mask_noise;                                           /* 1: the student's masked voxels are the fill plus noise of the view's own spread, not the constant fill (experiment) */
     int sd_terms, teacher_frozen;                             /* diagnostics: w_sd's terms (bit 0 DINO + KoLeo, bit 1 iBOT; 3); 1: no teacher EMA (backbone and heads) */

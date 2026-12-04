@@ -63,7 +63,7 @@ typedef struct gnet {
     size_t nt[6];
     uint8_t *ct, *set, *wt, *prob, *x, *a[REF_HEAD], *gz, *pb;   /* a[i]: conv i's output as the forward wrote it (it may be gone by the
                                    call's end); pb: the planned instances (gplan.h) */
-    float *logit;
+    uint16_t *logit;                /* the head's fp16 logit planes [K][V] (lg16.h) */
     struct gplan *pl;               /* the plan of the current call (kept while the call kind, window and policy repeat) */
     gp_pol pol, plpol;              /* the recompute policy of training calls (gnet_pol_default); the plan's */
     int plok, keep;                 /* pl is valid; keep: levels whose features stay readable after an inference / teacher forward (0x3f) */
@@ -117,13 +117,13 @@ void gnet_tap(gnet *, int level, float *buf);            /* after gnet_fwd, gtea
 void gnet_tap_mask(gnet *, int level, uint8_t *buf);     /* a byte per cell of the level, non-zero = skipped */
 void gnet_tap_grad(gnet *, int level, const float *buf); /* after gnet_fwd, before gnet_bwd; at most once per level */
 int gnet_tap_ch(const gnet *, int level);
-/* a head loss of the caller's instead of setloss (row groups, docs/SSL.md 2): after a whole gnet_fwd the logits, device fp32
+/* a head loss of the caller's instead of setloss (row groups, docs/SSL.md 2): after a whole gnet_fwd the logits, device fp16 (lg16.h)
    [K][V] (they sit in a gradient slot: gone after gnet_bwd), and gnet_gz: the buffer of dL/dlogits the caller then fills before
    gnet_bwd, MX4 32 channels on the window's grid (rows >= K zero, zero blocks at skipped voxels, rounded by SR with
    mx_seed(run, step, 44, 1)); gnet_bwd then skips setloss and returns 0. set and wt of gnet_fwd may then be nullptr (a whole
    forward whose head loss is the caller's alone: g->set and g->wt are not written). Otherwise the set and weight of gnet_fwd are on the device
    (g->set, g->wt, the weight zeroed in the skip mask) */
-float *gnet_logits(gnet *);
+uint16_t *gnet_logits(gnet *);
 uint8_t *gnet_gz(gnet *);
 double gnet_bwd(gnet *);                                 /* the head loss (0 after a stopped forward) */
 /* Gradients summed over arenas (device path, gnet_opt): GA_BEGIN zeroes the sum, GA_ADD adds the gradient of the last gnet_grad /

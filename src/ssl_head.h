@@ -142,8 +142,8 @@ double ssl_rows_ce(ssl *, int slot, const float *lg, int nr, const uint8_t *set,
    logit gradient gz (32 channels, rows >= K zero; ref.h's layout), exact stochastic rounding with seed, key v 4 + word: what
    elem.h's setloss writes for the class-set loss, for a head whose losses come as fp32 planes (MGM, the target row groups) */
 void   ssl_gz_pack(ssl *, const float *g, int K, const float *scale, size_t V, uint32_t seed, uint8_t *gz);
-/* The head's losses in an SSL run, on the logits of a whole training forward (gnet_logits: fp32 planes [K][V], K the run's head rows,
-   ref.h's row groups): the ink group (rows 0-2) by ssl_rows_ce in balancer slot SSL_INK, with K >= 19 the grey group (rows 3-18) by
+/* The head's losses in an SSL run, on fp32 logit planes [K][V] (the CPU reference's; the device's fp16 gnet_logits go through ssl_head_rows16), K the run's head rows,
+   ref.h's row groups: the ink group (rows 0-2) by ssl_rows_ce in balancer slot SSL_INK, with K >= 19 the grey group (rows 3-18) by
    ssl_mgm (slot SSL_MGM); rows of later groups (surface, fibre) get a zero gradient until their losses exist. The planes are
    overwritten by the gradient, zeroed at skipped voxels (skip: the level-0 skip mask, non-zero = skipped, gnet_tap_mask; nullptr:
    none) and packed with each group's balancer scale by ssl_gz_pack into gz (gnet_gz) with seed (gnet_bwd's own: mx_seed(run, step,
@@ -151,6 +151,15 @@ void   ssl_gz_pack(ssl *, const float *g, int K, const float *scale, size_t V, u
    (nullptr: no MGM). loss[0] ink, loss[1] MGM (0 when off). With K = 3, ink only and the balancer off, gz is setloss's.
    With K = 32 and geometry targets set by ssl_head_geom, rows 24-31 take sgeo_loss (balancer slot SSL_GEOM; mask: the same SSL mask,
    which weights the visible voxels; its loss in sgeo_monitor) */
+/* ssl_head_rows16: the same on the device, on the net's fp16 logit planes (gnet_logits; lg16.h) left as they are: two passes (the
+   losses and their gradients' sums of squares, the balancer, then the gradients again times the scales, packed into gz), no fp32
+   gradient planes; the geometry rows (K = 32) through an fp32 scratch of 8 rows. Device ssl only; the same results as ssl_head_rows
+   on the logits widened to fp32 */
+void   ssl_head_rows16(ssl *, const uint16_t *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
+                       const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2]);
+/* the same with MGM's balancer scale times wm (the trainer's share of an arena in the step's MGM); ssl_mgm_ids' sums as ssl_mgm */
+void   ssl_head_rows16w(ssl *, const uint16_t *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
+                        const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2], double wm);
 void   ssl_head_rows(ssl *, float *lg, int K, const uint8_t *set, const uint8_t *wt, const uint8_t *target, const uint8_t *mask,
                      const uint8_t *skip, size_t V, uint32_t seed, uint8_t *gz, double loss[2]);
 /* Per-token losses of the last student call, for the per-source breakdown (docs/SSL.md monitors; scan-identity shortcut). head 0:

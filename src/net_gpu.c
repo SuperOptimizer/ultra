@@ -121,7 +121,7 @@ static void setup(gnet *g, const int n[3], int train, int lev)
     for (int k = 0; k < P->ni; k++) {
         const gp_inst *t = &P->in[k];
         uint8_t *q = g->pb + t->off;
-        if (t->k == GT_LOGIT) g->logit = (float *)q;
+        if (t->k == GT_LOGIT) g->logit = (uint16_t *)q;
         else if (t->k == GT_GZ) g->gz = q;
         else if (t->k == GT_PROB) g->prob = q;
         else if (t->k == GT_TG) g->tg[t->i] = q;
@@ -277,7 +277,7 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
     /* the masked voxels of the tiles the conv computed (NETSPEC 5: every stored tensor is zero in the mask) */
     const uint8_t *mk = g->mk[c->lev], *ts = g->tsk[c->lev];
     if (!g->hm[c->lev][1]) return;   /* no tile of this level is partly masked */
-    if (p.K) mzero_f(y, p.K, mk, p.tl, p.nt, ts, p.n);
+    if (p.K) mzero_f((uint16_t *)y, p.K, mk, p.tl, p.nt, ts, p.n);
     else if (p.yh) {
         mzero_mx(y, 32 * p.yh, 0, 32 * p.yh, mk, p.tl, p.nt, ts, p.n);
         mzero_mx(y1, p.co - 32 * p.yh, 0, p.co - 32 * p.yh, mk, p.tl, p.nt, ts, p.n);
@@ -349,7 +349,7 @@ static void run(gnet *g, int from, int to)
             break;
         }
         case GO_PROBS:
-            probs((const float *)in0, vol(n), out);
+            probs((const uint16_t *)in0, vol(n), out);
             if (lmask(g, 0)) mzero8(out, g->mk[0], vol(n), REF_K);   /* masked voxels: 0 for every class */
             tick(g, NG_LOSS);
             break;
@@ -489,7 +489,7 @@ void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, co
     memset(g->tgon, 0, sizeof g->tgon);
     run(g, 0, g->pl->bound);
 }
-float *gnet_logits(gnet *g)
+uint16_t *gnet_logits(gnet *g)
 {
     if (g->fst != 1 || g->last != REF_HEAD) { fprintf(stderr, "gnet_logits: no whole training forward is held\n"); abort(); }
     return g->logit;
