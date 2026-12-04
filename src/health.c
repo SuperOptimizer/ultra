@@ -72,9 +72,10 @@ const hrule health_rules[] = {
                    "zero fp4 codes rose by more than 0.3 over the run's first record to above 0.8, its update/weight ratio exceeds "
                    "0.1 a step, or gradient RMS across convs spans more than 10^6"},
     {"eval", "w_tgt: eval rows exist once a step past eval_every is reached; warn when AUC fell by more than 0.05 from its best"},
-    {"shortcuts", "ssl-d's probes when present (q.scroll_id_*, q.edge_auc*): a rise over the run's first record by more than 3 SE warns, "
-                  "5 SE fails (SSL.md 2: scan identity and position leaks; the first record, not chance, is the baseline because a "
-                  "random-init net already reads above chance); effective rank below half its first value warns"},
+    {"shortcuts", "ssl-d's probes when present. Scroll ID: a rise over the run's first record by more than 3 SE warns, 5 SE fails. Edge "
+                  "probe (position leak): against the untrained net's value at the same scoring margin, logged by the watch (q.edge_ctrl, "
+                  "q.edge_ctrl_se, q.edge_margin): 3 SE above warns, 5 SE fails; without a logged control it is evidence only (near the box "
+                  "edge zero padding gives position away by architecture: ssl-e-2's sweep). Effective rank below half its first value warns"},
 };
 const int health_nrules = sizeof health_rules / sizeof *health_rules;
 const char *health_vname(int v) { return v == H_NA ? "n/a" : v == H_OK ? "ok" : v == H_WARN ? "warn" : "fail"; }
@@ -880,21 +881,38 @@ static void r_shortcuts(const mrun *r, hcheck *c)
 {
     c->v = H_NA;
     snprintf(c->msg, sizeof c->msg, "no shortcut probe in the stream (ssl-d's q.*)");
-    /* ssl-d's keys: scroll-ID accuracy with its chance and binomial SE; the edge probe's within-box AUC (chance 0.5) and SE. A random-init
-       net already reads above chance (zero padding gives position away; scan looks differ), so the test is the RISE over the run's first
-       record, z = (now - first) / sqrt(se_now^2 + se_first^2); the level against chance is evidence only */
-    const char *p[][3] = {{"q.scroll_id_acc", "q.scroll_id_chance", "q.scroll_id_se"}, {"q.edge_auc", nullptr, "q.edge_auc_se"}};
-    for (int i = 0; i < 2; i++) {
-        const mseries *a = on(r, p[i][0]), *b = p[i][1] ? on(r, p[i][1]) : a, *s = on(r, p[i][2]);
-        if (!a || !b || !s) continue;
-        if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "no probe rose above its first record");
-        int st, k0 = -1;
-        for (int k = 0; k < a->n && k0 < 0; k++) if (a->st[k] == MS_VAL && k < s->n && s->st[k] == MS_VAL) k0 = k;
-        const double acc = hs_last(a, &st), ch = p[i][1] ? hs_last(b, nullptr) : 0.5, se = hs_last(s, nullptr);
-        const double a0 = k0 >= 0 ? a->v[k0] : acc, s0 = k0 >= 0 ? s->v[k0] : se, sd = sqrt(se * se + s0 * s0), z = sd > 0 && st != a->step[k0] ? (acc - a0) / sd : 0;
-        ev(c, "%s %.3f (first %.3f at step %d), chance %.3f, se %.3f: rise z %.1f, %.1f SE above chance; ", p[i][0], acc, a0, k0 >= 0 ? a->step[k0] : -1, ch, se, z, se > 0 ? (acc - ch) / se : 0);
-        if (z > 5) set(c, H_FAIL, st, "equalisation and look degradation (scroll ID), edge scoring distance and padding (edge): SSL.md 2", "%s rose %.1f SE over its first record", p[i][0] + 2, z);
-        else if (z > 3) set(c, H_WARN, st, "equalisation and look degradation (scroll ID), edge scoring distance and padding (edge): SSL.md 2", "%s rose %.1f SE over its first record", p[i][0] + 2, z);
+    /* scroll ID (ssl-d's keys: accuracy, chance, binomial SE): the rise over the run's first record, z = (now - first) / sqrt(se_now^2 +
+       se_first^2); a random-init net already separates scans a little (looks differ), so the first record is the baseline */
+    {
+        const mseries *a = on(r, "q.scroll_id_acc"), *b = on(r, "q.scroll_id_chance"), *s = on(r, "q.scroll_id_se");
+        if (a && b && s) {
+            if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "no shortcut probe above its control");
+            int st, k0 = -1;
+            for (int k = 0; k < a->n && k0 < 0; k++) if (a->st[k] == MS_VAL && k < s->n && s->st[k] == MS_VAL) k0 = k;
+            const double acc = hs_last(a, &st), ch = hs_last(b, nullptr), se = hs_last(s, nullptr);
+            const double a0 = k0 >= 0 ? a->v[k0] : acc, s0 = k0 >= 0 ? s->v[k0] : se, sd = sqrt(se * se + s0 * s0), z = sd > 0 && st != a->step[k0] ? (acc - a0) / sd : 0;
+            ev(c, "q.scroll_id_acc %.3f (first %.3f at step %d), chance %.3f, se %.3f: rise z %.1f; ", acc, a0, k0 >= 0 ? a->step[k0] : -1, ch, se, z);
+            if (z > 5) set(c, H_FAIL, st, "equalisation and look degradation (SSL.md 2)", "scroll_id_acc rose %.1f SE over its first record", z);
+            else if (z > 3) set(c, H_WARN, st, "equalisation and look degradation (SSL.md 2)", "scroll_id_acc rose %.1f SE over its first record", z);
+        }
+    }
+    /* the edge probe (position leak, SSL.md 2): judged against a MEASURED CONTROL at the same scoring margin, the untrained net's value
+       (ssl-d's watch logs q.edge_margin, q.edge_ctrl, q.edge_ctrl_se). Near the box edge zero padding gives position away by architecture
+       (ssl-e-2's sweep, random init: margin 32 0.801, 64 0.612, 96 0.514 +- 0.007 = chance), so neither chance nor the run's first record
+       is a fair baseline there. Without a logged control the probe is evidence only, no verdict */
+    {
+        const mseries *a = on(r, "q.edge_auc"), *s = on(r, "q.edge_auc_se"), *cm = on(r, "q.edge_ctrl"), *cs = on(r, "q.edge_ctrl_se"), *mg = on(r, "q.edge_margin");
+        if (a && s) {
+            if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "no shortcut probe above its control");
+            int st;
+            const double acc = hs_last(a, &st), se = hs_last(s, nullptr);
+            if (cm && cs) {
+                const double ctl = hs_last(cm, nullptr), cse = hs_last(cs, nullptr), sd = sqrt(se * se + cse * cse), z = sd > 0 ? (acc - ctl) / sd : 0;
+                ev(c, "q.edge_auc %.3f at margin %.0f, untrained control %.3f (se %.3f): z %.1f; ", acc, mg ? hs_last(mg, nullptr) : NAN, ctl, cse, z);
+                if (z > 5) set(c, H_FAIL, st, "a position leak: the edge margin of the scored tokens (SSL.md 2)", "edge_auc %.1f SE above the untrained control at the same margin", z);
+                else if (z > 3) set(c, H_WARN, st, "a position leak: the edge margin of the scored tokens (SSL.md 2)", "edge_auc %.1f SE above the untrained control at the same margin", z);
+            } else ev(c, "q.edge_auc %.3f (se %.3f): no measured control logged, evidence only; ", acc, se);
+        }
     }
     const char *er[] = {"q.erank_global", "q.erank_dense", "q.erank_bb"};
     for (int i = 0; i < 3; i++) {
@@ -1131,6 +1149,7 @@ typedef struct {
     int mgm0;              /* mon.loss.mgm always 0 (the mgm1 case) */
     int dino3;             /* mon.loss.dino 3x loss.dino */
     int diverge, flat, chance;   /* loss.mgm rises / never falls / stays at log 16 */
+    int edge;              /* the edge probe: 1 rising, no control; 2 a leak over the control at margin 96; 3 at the control */
     int bal;               /* the combined RMS after the balancer: 1 out of band from read 4 on, 2 one isolated spike */
     int tokens;            /* 1 empty tokens at read 4; 2 a steady 3 % near-duplicate KoLeo share from read 3, rows derived (no koleo_n);
                               3 the same with koleo_n logged (6 of 150 rows: 4 %) */
@@ -1186,6 +1205,8 @@ static void synth_run(const char *dir, const synth *x)
     mon_def_train(m, x->w_sd ? 3 : 0, x->w_mgm, x->w_tgt, x->gpu);
     static const char *const q[] = {"scroll_id_acc", "scroll_id_chance", "scroll_id_se", "erank_global"};
     mon_defn(m, "q", "q.", q, 4, "1", "ssl-d's probes (test)", nullptr);
+    static const char *const qe[] = {"edge_auc", "edge_auc_se", "edge_ctrl", "edge_ctrl_se", "edge_margin"};
+    if (x->edge) mon_defn(m, "q", "q.", qe, x->edge == 1 ? 2 : 5, "1", "the edge probe (test)", nullptr);
     mon_schema(m);
     uint64_t z = 42;
     const char *nm[4] = {"e0a", "e5a", "r1a", "head"};
@@ -1294,6 +1315,13 @@ static void synth_run(const char *dir, const synth *x)
             if (x->sid_z > 0 || x->erank) {
                 mon_put(m, "q", "q.scroll_id_acc", 0.30 + (u - 0.1) / 0.9 * (x->sid_z > 0 ? x->sid_z : 0.5) * 0.02 * sqrt(2.0)), mon_put(m, "q", "q.scroll_id_chance", 0.25), mon_put(m, "q", "q.scroll_id_se", 0.02);
                 mon_put(m, "q", "q.erank_global", x->erank ? 100 - 60 * u : 100 + hn(&z));
+                /* edge: 1 glob160b's rise near the box edge (0.868 -> 0.885, se 0.002) with no control logged: evidence only; 2 at margin 96
+                   with the untrained control 0.514 +- 0.007 (ssl-e-2) and the probe at 0.60: a leak; 3 the same probe at 0.52: no leak */
+                if (x->edge == 1) mon_put(m, "q", "q.edge_auc", 0.868 + 0.017 * u), mon_put(m, "q", "q.edge_auc_se", 0.002);
+                if (x->edge >= 2) {
+                    mon_put(m, "q", "q.edge_auc", x->edge == 2 ? 0.60 : 0.52), mon_put(m, "q", "q.edge_auc_se", 0.007);
+                    mon_put(m, "q", "q.edge_ctrl", 0.514), mon_put(m, "q", "q.edge_ctrl_se", 0.007), mon_put(m, "q", "q.edge_margin", 96);
+                }
                 mon_row(m, "q", s);
             }
         }
@@ -1401,7 +1429,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"balout", "balancer", H_WARN, 400, ok}, {"balspike", "balancer", H_OK, -1, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"balout", "balancer", H_WARN, 400, ok}, {"balspike", "balancer", H_OK, -1, ok}, {"edgenoctl", "shortcuts", H_OK, -1, ok}, {"edgeleak", "shortcuts", H_FAIL, -1, ok}, {"edgectl", "shortcuts", H_OK, -1, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1414,6 +1442,9 @@ static int test_health(void)
     CS("teachfall").teach = 6;
     CS("balout").bal = 1;
     CS("balspike").bal = 2;
+    CS("edgenoctl").edge = 1;
+    CS("edgeleak").edge = 2;
+    CS("edgectl").edge = 3;
     CS("ended3").end = 1;
     CS("gone").end = 2;
     CS("stale").end = 3;
