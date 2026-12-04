@@ -8,6 +8,7 @@
 #include "net_gpu.h"
 #include <cuda_runtime_api.h>
 #include "fill.h"
+#include "ckpt.h"
 #include "zarr.h"
 #include <math.h>
 #include <pthread.h>
@@ -15,6 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <ftw.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 enum { PMARGIN = 32 };
 
@@ -175,22 +179,181 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
     return bad ? -1 : 0;
 }
 
+/* ---------- the prize mode: one crop ---------- */
+/* p_ink of one crop as one window: only the crop's CT is read (nothing beyond it), zfill runs on the crop alone, and zeros (the
+   skip value) fill the window beyond it. The window: each side of the crop rounded up to a multiple of 32, or W^3 when W > 0 (a
+   fixed size: --win or the checkpoint's infer_win). The zeros beyond the crop are masked cells whose activations are zero, as the
+   convs' own padding, so the result does not depend on how far the window extends (test predict_crop). On the GPU the window runs
+   in z-slabs when its arena does not fit the device memory free (gnet_infer_slab: the same bytes; the free memory picks the slab
+   size, never the window). out: the crop's u8 round(255 p_ink), prior-corrected with ipi (0 < ipi < 1). 0, or -1 */
+static int pcrop_slab;   /* test: z-slabs of this many planes whatever the free memory (0: as it fits) */
+static int predict_crop(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, double ipi, uint8_t *out)
+{
+    int w[3];
+    for (int a = 0; a < 3; a++) {
+        w[a] = W > 0 ? W : (int)((n[a] + 31) / 32 * 32);
+        if (n[a] < 1 || n[a] > w[a]) { fprintf(stderr, "predict: crop side %lld does not fit the window side %d\n", (long long)n[a], w[a]); return -1; }
+    }
+    const size_t V = (size_t)n[0] * n[1] * n[2], Vw = (size_t)w[0] * w[1] * w[2];
+    uint8_t *c = malloc(V), *ct = calloc(Vw, 1), *prob = malloc(3 * Vw);
+    uint16_t *T = malloc(65536 * sizeof *T);
+    int bad = !c || !ct || !prob || !T;
+    if (!bad && zarr_read(z, lo, n, c)) { fprintf(stderr, "predict: cannot read the crop\n"); bad = 1; }
+    if (!bad) {
+        zfill(c, (const int[3]){(int)n[0], (int)n[1], (int)n[2]});
+        for (int64_t zz = 0; zz < n[0]; zz++)
+            for (int64_t y = 0; y < n[1]; y++) memcpy(ct + ((size_t)zz * w[1] + y) * w[2], c + ((size_t)zz * n[1] + y) * n[2], (size_t)n[2]);
+        gnet *g = net_gnet(m);
+        size_t fr = 0, tot;
+        if (g) GPU_CK(cudaMemGetInfo(&fr, &tot));
+        const size_t room = fr > ((size_t)256 << 20) ? fr - ((size_t)256 << 20) : 0;
+        if (g && pcrop_slab) gnet_infer_slab(g, nullptr, ct, w, prob, pcrop_slab);
+        else if (!g || gnet_bytes_call(g->r, w, 0, -1, 0, 0) <= room) net_infer(m, ct, w, prob);
+        else {   /* the largest even slab that fits */
+            int S = w[0] & ~1;
+            while (S > 8 && gnet_bytes_slab(g->r, w, S) > room) S = S > 64 ? S - 32 : S - 8;
+            if (gnet_bytes_slab(g->r, w, S) > room) {
+                fprintf(stderr, "predict: a %dx%dx%d window does not fit %.2f GB free, even in slabs of %d planes\n", w[0], w[1], w[2], fr * 1e-9, S);
+                bad = 1;
+            } else {
+                fprintf(stderr, "predict: window %dx%dx%d in z-slabs of %d planes (%.2f GB free)\n", w[0], w[1], w[2], S, fr * 1e-9);
+                gnet_infer_slab(g, nullptr, ct, w, prob, S);
+            }
+        }
+    }
+    if (!bad) {
+        ink_prior_table(ipi, T);
+        const uint8_t *pi = prob + 2 * Vw, *pp = prob + Vw;
+        for (int64_t zz = 0; zz < n[0]; zz++)
+            for (int64_t y = 0; y < n[1]; y++) {
+                const size_t s = ((size_t)zz * w[1] + y) * w[2];
+                uint8_t *o = out + ((size_t)zz * n[1] + y) * n[2];
+                for (int64_t x = 0; x < n[2]; x++) o[x] = (uint8_t)T[pi[s + x] << 8 | pp[s + x]];
+            }
+    }
+    free(c), free(ct), free(prob), free(T);
+    return bad ? -1 : 0;
+}
+/* the output directory: absent; or ours (its array 0 written by ultra predict) and either incomplete (stale chunks of a run that
+   stopped: cleared) or, with overwrite, complete (cleared). Anything else is refused. 0: absent now, -1: refused */
+static const char PDONE[] = "ultra_complete.json";
+static int prm(const char *p, const struct stat *, int f, struct FTW *) { return f == FTW_DP ? rmdir(p) : unlink(p); }
+static int out_ready(const char *out, int overwrite)
+{
+    struct stat st;
+    if (stat(out, &st)) return 0;
+    char p[4096], buf[4096] = "";
+    snprintf(p, sizeof p, "%s/0/.zattrs", out);
+    FILE *f = fopen(p, "r");
+    const size_t nb = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f) fclose(f);
+    buf[nb] = 0;
+    if (!strstr(buf, "\"tool\": \"ultra predict\"")) {
+        fprintf(stderr, "predict: %s exists and is not an output of ultra predict: refused\n", out);
+        return -1;
+    }
+    snprintf(p, sizeof p, "%s/%s", out, PDONE);
+    const int done = !stat(p, &st);
+    if (done && !overwrite) { fprintf(stderr, "predict: %s is complete already (--overwrite to compute it again)\n", out); return -1; }
+    fprintf(stderr, "predict: clearing %s (%s)\n", out, done ? "--overwrite" : "incomplete: a run that stopped");
+    if (nftw(out, prm, 16, FTW_DEPTH | FTW_PHYS)) { fprintf(stderr, "predict: cannot clear %s\n", out); return -1; }
+    return 0;
+}
+static int put_file(const char *dir, const char *name, const char *text)   /* through a temporary name: complete or absent */
+{
+    char p[4096], t[4200];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    snprintf(t, sizeof t, "%s.tmp", p);
+    FILE *f = fopen(t, "w");
+    if (!f) return -1;
+    const int bad = fputs(text, f) < 0;
+    if (fclose(f) || bad || rename(t, p)) return -1;
+    return 0;
+}
+/* ultra predict --crop: the prize mode (above); the output an OME-Zarr v2 group, array 0 the crop's shape, its marker written last */
+static int cmd_crop(const char *ctp, const char *ck, const char *out, const long long b[6], int gpu, int W, double um, int overwrite)
+{
+    const int64_t lo[3] = {b[0], b[1], b[2]}, n[3] = {b[3], b[4], b[5]};
+    zarr *z = zarr_open(ctp, nullptr, 0);
+    if (!z) return 1;
+    if (!(um > 0)) um = zarr_voxel_um(z);
+    if (!(um > 0)) { fprintf(stderr, "predict: %s has no voxel size: pass --um\n", ctp); zarr_close(z); return 2; }
+    const int64_t mx = (int64_t)floor(2500 / um + 1e-9);   /* 2.5 mm a side */
+    for (int a = 0; a < 3; a++)
+        if (n[a] < 1 || n[a] > mx) {
+            fprintf(stderr, "predict: crop sides 1 .. %lld voxels (2.5 mm at %.4g um), not %lld\n", (long long)mx, um, (long long)n[a]);
+            zarr_close(z);
+            return 2;
+        }
+    const double ipi = ckpt_ink_prior(ck);
+    ckpt *k = ckpt_read(ck);
+    const char *iw = k ? ckpt_key(k, "infer_win") : nullptr;
+    if (!W && iw) W = atoi(iw);
+    ckpt_free(k);
+    if (!(ipi > 0 && ipi < 1)) {
+        fprintf(stderr, "predict: %s has no ink prior (ink_prior or class_weight line): the prize output needs it\n", ck);
+        zarr_close(z);
+        return 2;
+    }
+    if (W && (W % 32 || W < 32)) { fprintf(stderr, "predict: window %d: a multiple of 32\n", W); zarr_close(z); return 2; }
+    if (out_ready(out, overwrite)) { zarr_close(z); return 1; }
+    net *m = feat_net(ck, 1, gpu, nullptr);
+    if (!m) { zarr_close(z); return 1; }
+    if (net_gnet(m)) gnet_keep(net_gnet(m), 0);
+    const double t0 = pnow();
+    uint8_t *o = malloc((size_t)n[0] * n[1] * n[2]);
+    char at[8192], p[4096];
+    int bad = !o || predict_crop(m, z, lo, n, W, ipi, o);
+    const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"crop\", \"ckpt\": \"%s\", \"ct\": \"%s\", \"crop_zyx\": [%lld, %lld, %lld],"
+                            " \"size_zyx\": [%lld, %lld, %lld], \"win\": %d, \"voxel_um\": %.6g, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink), "
+                            "inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", ck, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, um, ipi);
+    if (nt >= (int)sizeof at) { fprintf(stderr, "predict: paths too long for the attributes\n"); bad = 1; }
+    if (!bad && mkdir(out, 0777)) { fprintf(stderr, "predict: cannot create %s\n", out); bad = 1; }
+    if (!bad) {   /* array 0 in chunks of up to 128^3, the group's metadata, then the marker */
+        snprintf(p, sizeof p, "%s/0", out);
+        const int ch[3] = {n[0] < 128 ? (int)n[0] : 128, n[1] < 128 ? (int)n[1] : 128, n[2] < 128 ? (int)n[2] : 128};
+        zarr *zo = zarr_create(p, 0, n, ch, 1, um, at);
+        bad = !zo || zarr_write(zo, (const int64_t[3]){0, 0, 0}, n, o);
+        if (zo) zarr_close(zo);
+        bad = bad || zarr_pyramid(out, 1) || put_file(out, PDONE, at);
+        if (bad) fprintf(stderr, "predict: cannot write %s\n", out);
+    }
+    printf("predict: %s crop %lld,%lld,%lld size %lld,%lld,%lld -> %s, %.1f s (%s)%s\n", ctp, b[0], b[1], b[2], b[3], b[4], b[5], out, pnow() - t0,
+           gpu < 0 ? "cpu" : "gpu", bad ? ": FAILED" : "");
+    free(o);
+    net_close(m);
+    zarr_close(z);
+    return bad;
+}
+
 static int cmd_predict(int argc, char **argv)
 {
-    const char *ctp = nullptr, *ck = nullptr, *out = nullptr, *boxs = nullptr;
-    int gpu = -1, W = 256;
-    for (int i = 1; i < argc; i += 2) {
-        if (i + 1 >= argc) goto usage;
-        const char *k = argv[i], *v = argv[i + 1];
+    const char *ctp = nullptr, *ck = nullptr, *out = nullptr, *boxs = nullptr, *crops = nullptr;
+    int gpu = -1, W = -1, cpu = 0, overwrite = 0;
+    double um = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (!strcmp(k, "--cpu")) { cpu = 1; continue; }
+        if (!strcmp(k, "--overwrite")) { overwrite = 1; continue; }
+        if (!v) goto usage;
+        i++;
         if (!strcmp(k, "--ct")) ctp = v;
         else if (!strcmp(k, "--ckpt")) ck = v;
         else if (!strcmp(k, "--gpu")) gpu = atoi(v);
         else if (!strcmp(k, "--out")) out = v;
         else if (!strcmp(k, "--box")) boxs = v;
+        else if (!strcmp(k, "--crop")) crops = v;
         else if (!strcmp(k, "--win")) W = atoi(v);
+        else if (!strcmp(k, "--um")) um = atof(v);
         else goto usage;
     }
+    if ((gpu < 0) == !cpu) { fprintf(stderr, "predict: name the device: --gpu G, or --cpu for the CPU reference net (hours per crop)\n"); return 2; }
     long long b[6];
+    if (crops) {
+        if (!ctp || !ck || !out || boxs || sscanf(crops, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) goto usage;
+        return cmd_crop(ctp, ck, out, b, gpu, W < 0 ? 0 : W, um, overwrite);
+    }
+    if (W < 0) W = 256;
     if (!ctp || !ck || !out || !boxs || sscanf(boxs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6 || (W && (W < 128 || W % 32)))
         goto usage;
     const int64_t lo[3] = {b[0], b[1], b[2]}, n[3] = {b[3], b[4], b[5]};
@@ -230,17 +393,16 @@ static int cmd_predict(int argc, char **argv)
     zarr_close(z);
     return bad;
 usage:
-    fprintf(stderr, "usage: ultra predict --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx --out ARRAY [--gpu G] [--win 256 | 0: the largest that fits the GPU]\n");
+    fprintf(stderr, "usage: ultra predict --ckpt CKPT --ct ARRAY (--gpu G | --cpu)\n"
+                    "         --crop z0,y0,x0,nz,ny,nx --out GROUP [--win W] [--um UM] [--overwrite]   the prize mode: one crop of at most 2.5 mm a side\n"
+                    "         --box z0,y0,x0,nz,ny,nx --out ARRAY [--win 256 | 0: the largest that fits the GPU]   a box in overlapping tiles, for looking\n");
     return 2;
 }
-ULTRA_CMD(predict, cmd_predict, "predict: --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx --out ARRAY [--gpu G] [--win 256 | 0: the largest that fits the GPU]: p_ink of a checkpoint over a box, as a u8 zarr array");
+ULTRA_CMD(predict, cmd_predict, "predict: --ckpt CKPT --ct ARRAY (--gpu G | --cpu) (--crop z0,y0,x0,nz,ny,nx --out GROUP [--win W] [--um UM] [--overwrite] | --box z0,y0,x0,nz,ny,nx --out ARRAY [--win 256 | 0]): p_ink of a checkpoint over one prize crop (OME-Zarr, completion marker last) or a box");
 
 /* the tiles cover the box exactly once (disjoint kept ranges, union [0, n)), each kept range lies PMARGIN inside its window except at
    the box's ends; and a box that one window holds equals that window's own inference (random-init net on the CPU reference, a
    synthetic CT on disk) */
-#include <ftw.h>
-#include <unistd.h>
-static int prm(const char *p, const struct stat *, int f, struct FTW *) { return f == FTW_DP ? rmdir(p) : unlink(p); }
 static int test_predict(void)
 {
     int bad = 0;
@@ -309,3 +471,117 @@ static int test_predict(void)
     return bad;
 }
 ULTRA_TEST(predict);
+
+/* the prize mode reads only its crop: a crop inside a larger array gives the same bytes as that crop alone (an array of its own,
+   the larger array's CT outside the crop made different, so any read beyond the crop would show); the result does not depend on how
+   far the window extends (the crop padded to the next multiple of 32 against --win 128); the CPU reference net, random weights.
+   Then the command itself (below) */
+static int pcrop_run(int dev)
+{
+    int bad = 0;
+    char d[96], e[112];
+    snprintf(d, sizeof d, "/tmp/ultra_test_pcrop.%d.zarr", (int)getpid());
+    snprintf(e, sizeof e, "%s.alone", d);
+    const int64_t S[3] = {160, 160, 160}, lo[3] = {37, 21, 50}, n[3] = {70, 64, 90};
+    const size_t V = (size_t)S[0] * S[1] * S[2], Vc = (size_t)n[0] * n[1] * n[2];
+    uint8_t *ct = malloc(V), *c = malloc(Vc), *o[3] = {malloc(Vc), malloc(Vc), malloc(Vc)};
+    for (int64_t z = 0; z < S[0]; z++)
+        for (int64_t y = 0; y < S[1]; y++)
+            for (int64_t x = 0; x < S[2]; x++) {
+                const int in = z >= lo[0] && z < lo[0] + n[0] && y >= lo[1] && y < lo[1] + n[1] && x >= lo[2] && x < lo[2] + n[2];
+                uint8_t v = (uint8_t)(100 + 60 * sin(0.3 * z) * cos(0.2 * y + 0.1 * x) + (x * 7 + y * 3 + z) % 11);
+                if (!in) v = (uint8_t)(255 - v / 2);   /* outside the crop: other CT */
+                if ((x * 13 + y * 7 + z) % 97 == 0) v = 0;   /* a few zero voxels for zfill */
+                ct[(z * S[1] + y) * S[2] + x] = v;
+                if (in) c[((z - lo[0]) * n[1] + y - lo[1]) * n[2] + x - lo[2]] = v;
+            }
+    zarr *z = zarr_create(d, 0, S, (const int[3]){64, 64, 64}, 0, 8.64, nullptr), *za = zarr_create(e, 0, n, (const int[3]){64, 64, 64}, 0, 8.64, nullptr);
+    bad |= !z || !za || zarr_write(z, (int64_t[3]){0, 0, 0}, S, ct) || zarr_write(za, (int64_t[3]){0, 0, 0}, n, c);
+    if (z) zarr_close(z);
+    if (za) zarr_close(za);
+    z = zarr_open(d, nullptr, 0), za = zarr_open(e, nullptr, 0);
+    net *m = net_open(dev, 1);
+    if (m && net_gnet(m)) gnet_keep(net_gnet(m), 0);
+    bad |= !z || !za || predict_crop(m, z, lo, n, 0, 0.3, o[0]) || predict_crop(m, za, (int64_t[3]){0, 0, 0}, n, 0, 0.3, o[1]) ||
+           predict_crop(m, za, (int64_t[3]){0, 0, 0}, n, 128, 0.3, o[2]);
+    size_t d1 = 0, d2 = 0, nz = 0;
+    for (size_t v = 0; v < Vc; v++) d1 += o[0][v] != o[1][v], d2 += o[1][v] != o[2][v], nz += o[0][v] != 0;
+    printf("  predict_crop: crop in a larger array vs alone: %zu of %zu voxels differ; window 96x64x96 vs 128^3: %zu differ (%zu non-zero)\n", d1, Vc, d2, nz);
+    bad |= d1 || d2 || !nz;
+    if (dev >= 0) {   /* the z-slab path gives the same bytes */
+        pcrop_slab = 32;
+        bad |= predict_crop(m, z, lo, n, 0, 0.3, o[2]);
+        pcrop_slab = 0;
+        size_t d3 = 0;
+        for (size_t v = 0; v < Vc; v++) d3 += o[0][v] != o[2][v];
+        printf("  predict_crop: z-slabs of 32 vs one window: %zu of %zu voxels differ\n", d3, Vc);
+        bad |= d3 != 0;
+    }
+    /* the command: a checkpoint with an ink prior; the group (array 0 = the same bytes, .zgroup, multiscales), its marker; a rerun is
+       refused, --overwrite computes it again, a run that stopped (no marker) is cleared, a directory not ours is refused, a checkpoint
+       without an ink prior and a call without --gpu / --cpu are refused */
+    {
+        char ckp[128], og[128], mk[160], a0[160];
+        snprintf(ckp, sizeof ckp, "%s.ckpt", d), snprintf(og, sizeof og, "%s.out", d), snprintf(mk, sizeof mk, "%s/%s", og, PDONE);
+        snprintf(a0, sizeof a0, "%s/0", og);
+        ckpt *k = ckpt_new();
+        net_save(m, k);
+        k->header = strdup("ink_prior 0.3\n");
+        bad |= ckpt_write(k, ckp) != 0;
+        net_close(m);   /* one net per thread: the command opens its own */
+        m = nullptr;
+        char box[96];
+        snprintf(box, sizeof box, "%lld,%lld,%lld,%lld,%lld,%lld", (long long)lo[0], (long long)lo[1], (long long)lo[2], (long long)n[0], (long long)n[1], (long long)n[2]);
+        char dv[16];
+        snprintf(dv, sizeof dv, "%d", dev);
+        char *av[] = {"predict", "--ckpt", ckp, "--ct", d, "--crop", box, "--out", og, "--cpu", nullptr, nullptr, nullptr};
+        int na = 10;
+        if (dev >= 0) av[9] = "--gpu", av[10] = dv, na = 11;
+        const int r1 = cmd_predict(na, av);
+        zarr *zo = zarr_open(a0, nullptr, 0);
+        uint8_t *rb = malloc(Vc);
+        int same = zo && !zarr_read(zo, (int64_t[3]){0, 0, 0}, n, rb) && !memcmp(rb, o[0], Vc);
+        if (zo) zarr_close(zo);
+        struct stat st;
+        char zg[160];
+        snprintf(zg, sizeof zg, "%s/.zgroup", og);
+        const int meta = !stat(zg, &st) && !stat(mk, &st);
+        const int r2 = cmd_predict(na, av);   /* complete: refused */
+        av[na] = "--overwrite";
+        const int r3 = cmd_predict(na + 1, av);
+        unlink(mk);   /* a run that stopped */
+        const int r4 = cmd_predict(na, av) || stat(mk, &st);
+        nftw(og, prm, 16, FTW_DEPTH | FTW_PHYS);
+        mkdir(og, 0777);   /* not ours */
+        const int r5 = cmd_predict(na + 1, av);
+        rmdir(og);
+        char *av2[] = {"predict", "--ckpt", ckp, "--ct", d, "--crop", box, "--out", og, nullptr};
+        const int r6 = cmd_predict(9, av2);   /* no device named */
+        k->header[0] = 'x';   /* no ink prior */
+        bad |= ckpt_write(k, ckp) != 0;
+        const int r7 = cmd_predict(na, av);
+        printf("  predict --crop: rc %d, output %s the in-memory crop, group + marker %s; rerun %d (refused), --overwrite %d, stopped run %d, "
+               "foreign dir %d, no device %d, no prior %d\n", r1, same ? "equals" : "DIFFERS FROM", meta ? "present" : "MISSING", r2, r3, r4, r5, r6, r7);
+        bad |= r1 || !same || !meta || !r2 || r3 || r4 || !r5 || !r6 || !r7;
+        nftw(og, prm, 16, FTW_DEPTH | FTW_PHYS);
+        unlink(ckp);
+        ckpt_free(k);
+        free(rb);
+    }
+    if (m) net_close(m);
+    if (z) zarr_close(z);
+    if (za) zarr_close(za);
+    free(ct), free(c), free(o[0]), free(o[1]), free(o[2]);
+    nftw(d, prm, 16, FTW_DEPTH | FTW_PHYS);
+    nftw(e, prm, 16, FTW_DEPTH | FTW_PHYS);
+    return bad;
+}
+static int test_predict_crop(void) { return pcrop_run(-1); }
+ULTRA_TEST(predict_crop);
+/* the same on the GPU net, and its z-slab path against one window */
+static int test_gpredict_crop(void)
+{
+    GPU_TEST_DEV(dev);
+    return pcrop_run(dev);
+}
+ULTRA_TEST(gpredict_crop);
