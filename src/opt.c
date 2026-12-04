@@ -312,11 +312,11 @@ static void pr_sample(void *c_, int b)
 }
 static double ordered(const double *x, int n, int stride) { double s = 0; for (int i = 0; i < n; i++) s += x[(size_t)i * stride]; return s; }
 
-void opt_step(opt *o, float *p, const float *g, float *ema)
+int opt_step(opt *o, float *p, const float *g, float *ema)
 {
     sctx c = {o, p, g, ema, 0, 0, 0};
     par(&o->P, o->npc, pc_finite, &c);
-    for (int i = 0; i < o->npc; i++) if (o->part[i] == 0) return;
+    for (int i = 0; i < o->npc; i++) if (o->part[i] == 0) return 0;
     const int64_t t = o->t + 1;
     c.c1 = (float)(1.0 / (1.0 - pow(B1, (double)t))); c.c2 = (float)(1.0 / (1.0 - pow(B2, (double)t)));
     par(&o->P, o->npc, pc_grad, &c);
@@ -345,6 +345,7 @@ void opt_step(opt *o, float *p, const float *g, float *ema)
     par(&o->P, o->npc, pc_apply, &c);
     if (o->kind == 2) o->S[DIST] = sqrt(ordered(o->part, o->npc, 1));
     o->t = t;
+    return 1;
 }
 
 /* state: doubles [kind, n, t, lr, S, gv (nseg)], then floats m (n), v (nv), row (nr), and for kind 2 x0 (n), probe (4 np) */

@@ -353,7 +353,8 @@ ULTRA_C double setloss_r(const uint16_t *logit, const uint8_t *set, const uint8_
     loss_k<<<(unsigned)nb, 256>>>(logit, set, weight, V, &d->sw, seed, g, &d->sum, &d->none, vlo, vhi, voff);
     gpu_down(&h, d, 24);
     gpu_reset(mark);
-    if (h.none) {   /* not a number: the caller sees a non-finite loss (and skips the step) */
+    if (h.none) {   /* not a number: the caller sees a non-finite loss. Those voxels have no gradient and the rest is finite, so the optimiser would
+                       step: train.c skips the step itself on a non-finite labelled loss (counted in skip.step; health's nonfinite rule fails on it) */
         fprintf(stderr, "setloss: loss refused: %llu weighted voxels have a class set with none of the %d classes in it\n", h.none, (int)NK);
         const unsigned long long inf = 0x7ff0000000000000ull;   /* by its bits: fast math may assume no infinity */
         double r;

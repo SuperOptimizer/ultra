@@ -44,9 +44,11 @@ static int line(cfg *c, char **t, int nt)
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
         return nt == 2 && *t[1] >= '0' && *t[1] <= '9' && !*e ? 0 : -1;
     }
-    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws", "ssl_kg", "ssl_gq", "spec_var", "ssl_global", "recompute", "eval_raw", "slab"};
-    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws, &c->ssl_kg, &c->ssl_gq, &c->spec_var, &c->ssl_global, &c->recompute, &c->eval_raw, &c->slab};
-    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, -1, 0, 64, -1, 0, -1}, hi[] = {[30] = 15, [10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1, [31] = 0};   /* hi 0: no bound */
+    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws", "ssl_kg", "ssl_gq", "spec_var", "ssl_global", "recompute", "eval_raw", "slab", "resume_data_change", "test_margin_um", "held_regions"};
+    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws, &c->ssl_kg, &c->ssl_gq, &c->spec_var, &c->ssl_global, &c->recompute, &c->eval_raw, &c->slab, &c->resume_data_change, &c->test_margin_um, &c->held_regions};
+    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, -1, 0, 64, -1, 0, -1, 0, 0, 0}, hi[sizeof keys / sizeof *keys] = {[30] = 15, [10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1, [31] = 0, [35] = 1, [37] = 1};   /* hi 0: no bound */
+    /* hi is sized to the keys: a key past the last bound reads 0 (no bound), not past the array */
+    static_assert(sizeof lo / sizeof *lo == sizeof keys / sizeof *keys, "a lower bound per key");
     for (int i = 0; i < (int)(sizeof keys / sizeof *keys); i++) {
         double v;
         if (strcmp(t[0], keys[i])) continue;
@@ -87,7 +89,7 @@ cfg *cfg_parse(const char *text)
 {
     cfg *c = calloc(1, sizeof *c);
     *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 0, .opt = 2, .arenas = 1, .rows = 3, .intro_every = 500, .reserved = 1,
-            .w_tgt = 1, .places = 1, .mon_every = 100, .trip_stop = 1, .ssl_dq_from = -1, .sd_terms = 3, .tgt_kinds = 1u << WK_INK, .watch_every = 500, .watch_draws = 64, .recompute = -1};
+            .w_tgt = 1, .places = 1, .mon_every = 100, .trip_stop = 1, .ssl_dq_from = -1, .sd_terms = 3, .tgt_kinds = 1u << WK_INK, .watch_every = 500, .watch_draws = 64, .recompute = -1, .test_margin_um = CFG_TEST_MARGIN_UM, .held_regions = 1};
     char *buf = strdup(text), *save = nullptr;
     int ln = 0;
     for (char *l = strtok_r(buf, "\n", &save); l; l = strtok_r(nullptr, "\n", &save)) {
@@ -121,6 +123,31 @@ cfg *cfg_load(const char *path)
     cfg *c = cfg_parse(t);
     free(t);
     return c;
+}
+
+/* what a resume must keep (train.c): the training data (every sample line: path, split, z range, in order; test_margin_um), the head rows and
+   the target kinds. 0: the same, or the cfg says resume_data_change 1; else 1 and the first difference in why */
+int cfg_resume_check(const char *old_text, const cfg *c, char *why, size_t n)
+{
+    if (c->resume_data_change) return 0;
+    cfg *o = old_text ? cfg_parse(old_text) : nullptr;
+    int d = 0;
+    if (!o) d = (snprintf(why, n, "the resumed checkpoint's cfg %s, so its training data cannot be compared", old_text ? "does not parse in this build" : "is not recorded"), 1);
+    else if (o->nsamples != c->nsamples) d = (snprintf(why, n, "the cfg has %d sample lines, the resumed checkpoint's %d", c->nsamples, o->nsamples), 1);
+    for (int i = 0; o && !d && i < c->nsamples; i++) {
+        const typeof(c->samples[0]) *a = &o->samples[i], *b = &c->samples[i];
+        if (strcmp(a->path, b->path) || a->test != b->test || a->z0 != b->z0 || a->z1 != b->z1) {
+            snprintf(why, n, "sample line %d is '%s %s %lld %lld', the resumed checkpoint's '%s %s %lld %lld'", i + 1, b->path, b->test ? "test" : "train",
+                     (long long)b->z0, (long long)b->z1, a->path, a->test ? "test" : "train", (long long)a->z0, (long long)a->z1);
+            d = 1;
+        }
+    }
+    if (o && !d && o->rows != c->rows) d = (snprintf(why, n, "rows %d, the resumed checkpoint's %d", c->rows, o->rows), 1);
+    if (o && !d && o->tgt_kinds != c->tgt_kinds) d = (snprintf(why, n, "tgt_kinds differ from the resumed checkpoint's"), 1);
+    if (o && !d && o->held_regions != c->held_regions) d = (snprintf(why, n, "held_regions %d, the resumed checkpoint's %d", c->held_regions, o->held_regions), 1);
+    if (o && !d && o->test_margin_um != c->test_margin_um) d = (snprintf(why, n, "test_margin_um %d, the resumed checkpoint's %d", c->test_margin_um, o->test_margin_um), 1);
+    cfg_free(o);
+    return d;
 }
 
 void cfg_free(cfg *c)
@@ -171,11 +198,25 @@ int test_cfg(void)
     c = cfg_parse("zarr_cache /data/zc\n");   /* the disk cache of zarr arrays read over https (data.c ct_open); none by default */
     bad |= !c || !c->zarr_cache || strcmp(c->zarr_cache, "/data/zc");
     cfg_free(c);
+    /* a resume's data check: the same text passes; a changed sample split, z range, path, count, rows or margin is refused unless
+       resume_data_change 1; other keys may change */
+    {
+        const char *base = "sample /a train\nsample /b test\nrows 3\nsteps 10\n";
+        const char *same[] = {"sample /a train\nsample /b test\nrows 3\nsteps 20\nlog_every 5\n", "sample /a train\nsample /b test\nsample /c train\nresume_data_change 1\n"};
+        const char *diff[] = {"sample /a train\nsample /b train\n", "sample /a train\n", "sample /a train\nsample /c test\n", "sample /a train\nsample /b test\nrows 19\n",
+                              "sample /a train\nsample /b test\ntest_margin_um 0\n", "sample /a train 0 10\nsample /b test\n"};
+        char why[300];
+        for (int i = 0; i < 2; i++) { c = cfg_parse(same[i]); bad |= !c || cfg_resume_check(base, c, why, sizeof why) != 0; cfg_free(c); }
+        for (int i = 0; i < 6; i++) { c = cfg_parse(diff[i]); bad |= !c || cfg_resume_check(base, c, why, sizeof why) != 1; cfg_free(c); }
+        c = cfg_parse(base);
+        bad |= !c || cfg_resume_check("chanels 3\n", c, why, sizeof why) != 1 || cfg_resume_check(nullptr, c, why, sizeof why) != 1 || c->test_margin_um != CFG_TEST_MARGIN_UM;
+        cfg_free(c);
+    }
     /* typos, bad values and every removed architecture / optimiser / sampler key are refused */
     const char *e[] = {"stpes 5\n", "steps abc\n", "steps 0\n", "opt 3\n", "seed -1\n", "sample /x val\n", "channels 32\n", "lr 1e-3\n",
                        "warmup 10\n", "precision fp4\n", "dilations 1 2\n", "size 8 8 8 1\n", "batch 1\n", "holdout 0.1\n", "threads 4\n", "rows 4\n", "rows 33\n", "ssl_global 100\n", "ssl_global 32\n",
                        "sample /x train 5\n", "sample /x train 9 9\n", "sample /x test -1 4\n", "sample /x 1 2\n", "eval_tiles -1\n", "slab -2\n",
-                       "reserved\n", "reserved yes\n", "reserved allow refuse\n",
+                       "reserved\n", "reserved yes\n", "reserved allow refuse\n", "resume_data_change 2\n", "test_margin_um -1\n",
 
                        "w_sd 2\n", "w_mgm -1\n", "places 0\n", "tgt_kinds ink,colour\n", "tgt_kinds\n", "ssl_eq a b\n"};
     for (int i = 0; i < (int)(sizeof e / sizeof *e); i++) { c = cfg_parse(e[i]); bad |= c != nullptr; cfg_free(c); }

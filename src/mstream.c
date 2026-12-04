@@ -187,7 +187,7 @@ static int load_jsonl(mrun *r, const char *path)
 typedef struct { const char *file, *col, *key; double mul; } lmap;
 static const lmap legacy[] = {
     {"log.tsv", "loss", "loss.tgt", 1}, {"log.tsv", "s/step", "time.step_s", 1}, {"log.tsv", "Mvox/s", "thru.mvox_s", 1},
-    {"log.tsv", "loader_wait_%", "loader.wait_share", 0.01}, {"log.tsv", "non-finite", "nonfinite.tgt", 1},
+    {"log.tsv", "loader_wait_%", "loader.wait_share", 0.01}, {"log.tsv", "non-finite", "nonfinite.tgt", 1}, {"log.tsv", "skipped", "skip.step", 1},
     {"ssl.tsv", "dino_koleo", "loss.dino", 1}, {"ssl.tsv", "ibot", "loss.ibot", 1}, {"ssl.tsv", "mgm", "loss.mgm", 1},
     {"ssl.tsv", "places/step", "ssl.places", 1}, {"ssl.tsv", "arenas/step", "ssl.arenas", 1}, {"ssl.tsv", "bad_draws", "loader.bad_draws", 1},
     {"ssl.tsv", "ssl_wait_s/step", "loader.ssl_wait_share", -1},   /* -1: divided by the row's s/step */

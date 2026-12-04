@@ -46,6 +46,17 @@ static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int st
     return r;
 }
 
+/* a run directory that already holds a run: its log or its checkpoint */
+static int has_run(const char *out)
+{
+    char p[1100];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/log.tsv", out);
+    if (!stat(p, &st)) return 1;
+    snprintf(p, sizeof p, "%s/ckpt.bin", out);
+    return !stat(p, &st);
+}
+
 /* windows of side n (WIN in a real run); resume: a checkpoint of this run to continue from */
 int train_run(const cfg *c, const int n[3], const char *out, const char *resume, int gpu)
 {
@@ -53,40 +64,70 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     const double t00 = now();
     ckpt *rk = resume ? ckpt_read(resume) : nullptr;
     if (resume && !rk) { fprintf(stderr, "train: cannot read checkpoint %s\n", resume); return 1; }
+    /* a start at step 0 writes log.tsv / eval.tsv afresh: never over another run's (a crashed run restarted by mistake, an init run into the
+       directory of the run it starts from). Resume that run, or give another --out */
+    if (!rk && has_run(out)) {
+        fprintf(stderr, "train: %s already holds a run (log.tsv or ckpt.bin): resume it with --resume, or give another --out\n", out);
+        return 1;
+    }
     /* the metrics stream (mon.h): the manifest, the schema of this run (what is n/a and why), then a record per log row, monitor row,
        introspection step, eval and event. Opened before the data so that a failed start ends the stream with its reason */
     const int tgt = c->w_tgt || (!c->w_sd && !c->w_mgm);   /* labelled windows: data_open below */
     mon *mo = mon_open(out, c, rk ? atoi(ckpt_key(rk, "step")) : 0, resume, gpu, targc, targv);
     mon_def_train(mo, c->w_sd ? c->sd_terms : 0, c->w_mgm, tgt, gpu);   /* the schema record is written after ssl_train_open: ssl-d's watch declares its keys there */
 #define FAIL_START(why) do { mon_end(mo, 0, 1, why); mon_close(mo); } while (0)
+    /* cfg init (weights only, step 0); a resume continues its own run and ignores it */
+    ckpt *ik = c->init && !rk ? ckpt_read(c->init) : nullptr;
+    if (c->init && !rk && !ik) { fprintf(stderr, "train: cannot read the init checkpoint %s\n", c->init); FAIL_START("cannot read the init checkpoint"); return 1; }
     /* the reserved switch before any data is opened (its limits follow the mode, the SSL loader's included), its line on stdout and in the
-       stream; a resumed checkpoint's saw_reserved carries over or is refused; run.json's saw_reserved follows every checkpoint */
-    if (reserved_begin(c, rk ? ckpt_key(rk, "saw_reserved") : nullptr, mo)) {
-        ckpt_free(rk);
-        FAIL_START("reserved refuse: the resumed checkpoint saw reserved regions");
+       stream; the saw_reserved of the checkpoint the weights come from (the resumed one, or the init one) carries over or is refused;
+       run.json's saw_reserved follows every checkpoint */
+    if (reserved_begin(c, rk ? ckpt_key(rk, "saw_reserved") : ik ? ckpt_key(ik, "saw_reserved") : nullptr, mo)) {
+        ckpt_free(rk), ckpt_free(ik);
+        FAIL_START(ik ? "reserved refuse: the init checkpoint saw reserved regions" : "reserved refuse: the resumed checkpoint saw reserved regions");
         return 1;
+    }
+    /* a resume continues the run it was started as: its training data (sample lines, their split and z ranges, test_margin_um), head rows and
+       target kinds as the checkpoint's cfg has them, unless the cfg says resume_data_change 1 */
+    if (rk) {
+        char why[600];
+        if (cfg_resume_check(ckpt_cfg(rk), c, why, sizeof why)) {
+            fprintf(stderr, "train: refused: %s (resume_data_change 1 in the cfg allows it)\n", why);
+            ckpt_free(rk);
+            FAIL_START("the cfg's training data differs from the resumed checkpoint's");
+            return 1;
+        }
     }
     mon_reserved(mo, reserved_saw());
     /* the labelled windows (w_tgt); a run of self-distillation alone has none */
     data *d = tgt ? data_open(c, n) : nullptr;
     if (!d && tgt) { ckpt_free(rk); FAIL_START("data_open failed"); return 1; }
     const double topen = now() - t00;
-    if (c->w_mgm && c->rows < REF_ROW_GREY + SSL_BINS) { fprintf(stderr, "train: w_mgm needs the grey row group: rows %d or more\n", REF_ROW_GREY + SSL_BINS); data_close(d); ckpt_free(rk); FAIL_START("w_mgm needs rows 19 or more"); return 1; }
+    if (c->w_mgm && c->rows < REF_ROW_GREY + SSL_BINS) { fprintf(stderr, "train: w_mgm needs the grey row group: rows %d or more\n", REF_ROW_GREY + SSL_BINS); data_close(d); ckpt_free(rk), ckpt_free(ik); FAIL_START("w_mgm needs rows 19 or more"); return 1; }
     net *m = net_open_k(gpu, c->seed, c->rows);
-    if (!m) { data_close(d); ckpt_free(rk); FAIL_START("net_open failed"); return 1; }
-    if (c->spec_var && gpu < 0) { net_close(m); data_close(d); ckpt_free(rk); FAIL_START("spec_var needs the GPU net"); return 1; }
+    if (!m) { data_close(d); ckpt_free(rk), ckpt_free(ik); FAIL_START("net_open failed"); return 1; }
+    if (c->spec_var && gpu < 0) { net_close(m); data_close(d); ckpt_free(rk), ckpt_free(ik); FAIL_START("spec_var needs the GPU net"); return 1; }
     net_set_spec(m, c->spec_var);   /* before the first pack (gnet_pcv) */
-    net_opt(m, c->opt);
     int step = 0;
-    if (c->init && !rk) {   /* weights only: step 0 and a fresh optimiser */
-        ckpt *ik = ckpt_read(c->init);
-        if (!ik) { net_close(m); data_close(d); FAIL_START("cannot read the init checkpoint"); return 1; }
+    if (ik) {   /* weights only: step 0 and a fresh optimiser */
+        /* net_load reads the optimiser state as the checkpoint's kind has it (then dropped): the init checkpoint's kind first */
+        const char *ko = ckpt_key(ik, "opt");
+        net_opt(m, ko && atoi(ko) >= 0 && atoi(ko) <= 2 ? atoi(ko) : c->opt);
         net_load(m, ik);
+        /* the weights were trained for the checkpoint's spec variant, which net_load takes: the cfg must say the same, or the stored cfg and
+           every later resume would name another function than the weights compute */
+        if (net_spec(m) != c->spec_var) {
+            fprintf(stderr, "train: refused: the init checkpoint's spec variant is %d, the cfg's spec_var %d\n", net_spec(m), c->spec_var);
+            net_close(m); data_close(d); ckpt_free(ik);
+            FAIL_START("spec_var differs from the init checkpoint's");
+            return 1;
+        }
         net_set_seed(m, c->seed);   /* net_load set the checkpoint's seed: this run keeps its own rounding streams */
-        net_opt(m, c->opt);
-        fprintf(stderr, "train: init from %s (its step %s): the net's weights only, step 0, a fresh optimiser\n", c->init, ckpt_key(ik, "step") ? ckpt_key(ik, "step") : "?");
+        fprintf(stderr, "train: init from %s (its step %s, saw_reserved %s): the net's weights only, step 0, a fresh optimiser\n", c->init,
+                ckpt_key(ik, "step") ? ckpt_key(ik, "step") : "?", ckpt_key(ik, "saw_reserved") ? ckpt_key(ik, "saw_reserved") : "not recorded");
         ckpt_free(ik);
     }
+    net_opt(m, c->opt);
     if (rk) {
         net_load(m, rk);
         step = atoi(ckpt_key(rk, "step"));
@@ -116,7 +157,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         if (evr && !step) fprintf(evr, "# the raw weights (not the inference EMA)\n# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\n");
     }
     if (!step) {
-        fprintf(log, "# step\tloss\ts/step\tMvox/s\tloader_wait_%%\tnon-finite\n");
+        fprintf(log, "# step\tloss\ts/step\tMvox/s\tloader_wait_%%\tnon-finite\tskipped\n");
         if (!d) fprintf(log, "# no labelled windows (w_tgt 0): loss is nan; Mvox/s counts the self-distillation arenas, their losses are in ssl.tsv\n");
         fprintf(ev, "# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\n");
     }
@@ -125,13 +166,14 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     loader *l = d ? loader_open(d, (uint64_t)step * na, data_loaders(d), data_loaders(d) + 1) : nullptr;   /* one window ahead per loader: host RAM (data_open's estimate) */
     ssl_stats ss = {};
     double t0 = now(), w0 = 0, lsum = 0, vox = 0;
-    int nl = 0, bad = 0, ns = 0;
+    int nl = 0, bad = 0, ns = 0, skips = 0, nskipev = 0;
     int sn[3] = {0, 0, 0}, sS = 0;   /* cfg slab: the last window shape and its slab size (0: whole) */
     if (c->slab && !net_gnet(m)) fprintf(stderr, "train: cfg slab ignored on the CPU reference net\n");
     for (int s = step; s < c->steps; s++) {
         const int in = io && mon_intro_due(mo, s + 1);
         if (in) intro_begin(io);
         if (acc) net_accum(m, 0);
+        int lbad = 0;   /* a labelled window of this step has a non-finite loss */
         for (int k = 0; k < na; k++) {
             win w = {};
             loader_next(l, &w);
@@ -152,7 +194,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             const double loss = sS ? gnet_grad_slab(net_gnet(m), w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40, sS)
                                    : net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40);
             if (fp_isfinite(loss)) lsum += loss, nl++;
-            else if (bad++ < 4) mon_event(mo, s + 1, "nonfinite", "labelled window %d of step %d (window %llu): loss %g", k, s, (unsigned long long)((uint64_t)s * na + k), loss);
+            else if (lbad = 1, bad++ < 4) mon_event(mo, s + 1, "nonfinite", "labelled window %d of step %d (window %llu): loss %g", k, s, (unsigned long long)((uint64_t)s * na + k), loss);
             vox += (double)w.n[0] * w.n[1] * w.n[2];
             win_free(&w);
             if (acc) net_accum(m, 1);
@@ -174,15 +216,23 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         if (acc) net_accum(m, 2);
         if (st) ssl_train_snap(st);
         if (in) intro_pre_apply(io);   /* the gradient summed over all arenas is final here (after GA_END) */
-        net_apply(m);
-        if (st) ss.head_skips += ssl_train_after(st);
+        /* the optimiser's step, skipped (nothing moves: weights, optimiser state and its step count, the heads and the teacher) when a labelled
+           window's loss is non-finite (a labelling error, setloss: its gradient alone can be finite) or the summed gradient is (net_apply).
+           Counted in log.tsv's skipped column and skip.step, which health's nonfinite rule fails on */
+        const int took = !lbad && net_apply(m);
+        if (!took) {
+            skips++;
+            if (nskipev++ < 4) mon_event(mo, s + 1, "skip", "optimiser step %d skipped: %s", s, lbad ? "a labelled window's loss is non-finite" : "the gradient is non-finite");
+            if (nskipev <= 4) fprintf(stderr, "train: optimiser step %d skipped (%s)\n", s, lbad ? "a labelled window's loss is non-finite" : "the gradient is non-finite");
+        }
+        if (st && took) ss.head_skips += ssl_train_after(st);
         const int done = s + 1;
         if (in) intro_post_apply(io), intro_write(io, mo, done);
         else intro_ms(io);
         ns++;
         if (done % c->log_every == 0 || done == c->steps) {
             const double t = now(), wt = l ? loader_wait(l) : 0;
-            fprintf(log, "%d\t%.6f\t%.3f\t%.4f\t%.2f\t%d\n", done, nl ? lsum / nl : NAN, (t - t0) / ns, vox / (t - t0) * 1e-6, 100 * (wt - w0) / (t - t0), bad);
+            fprintf(log, "%d\t%.6f\t%.3f\t%.4f\t%.2f\t%d\t%d\n", done, nl ? lsum / nl : NAN, (t - t0) / ns, vox / (t - t0) * 1e-6, 100 * (wt - w0) / (t - t0), bad, skips);
             fflush(log);
             /* the step record: this loop's values, ssl_train_log's (it puts its own), the device's memory and time split */
             mon_put(mo, "step", "loss.tgt", nl ? lsum / nl : NAN);   /* every window non-finite: NaN, which health reports */
@@ -195,6 +245,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             mon_put(mo, "step", "thru.mvox_s", vox / (t - t0) * 1e-6);
             mon_put(mo, "step", "loader.wait_share", (wt - w0) / (t - t0));
             mon_put(mo, "step", "nonfinite.tgt", bad);
+            mon_put(mo, "step", "skip.step", skips);
             if (gpu >= 0) {
                 size_t fr = 0, tot = 0;
                 if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) mon_put(mo, "step", "dev.mem_free_gb", fr * 1e-9), mon_put(mo, "step", "dev.mem_total_gb", tot * 1e-9);
@@ -202,7 +253,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             intro_put_ms(io, mo);
             if (st) ssl_train_log(st, done, &ss, ns, t - t0), ss = (ssl_stats){};
             mon_row(mo, "step", done);
-            t0 = t, w0 = wt, lsum = 0, nl = 0, vox = 0, bad = 0, ns = 0;
+            t0 = t, w0 = wt, lsum = 0, nl = 0, vox = 0, bad = 0, ns = 0, skips = 0;
         }
         /* the collapse monitors (docs/SSL.md 6). A trip stops the run before this step's checkpoint: the last one written is the last good
            one, from which the run continues with w_sd 0 (the MGM + targets fallback) */
@@ -255,6 +306,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             }
         }
         if (done % c->eval_every == 0 && d && data_neval(d)) {
+            const double te = now();
             const evalres r = eval_run(m, d, 0);
             fprintf(ev, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\n", done, r.auc, r.ap, r.npos, r.nneg, r.void_mass, r.void_mean, r.pfrac, r.ce);
             fflush(ev);
@@ -271,7 +323,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
                     fflush(evr);
                 }
             }
-            t0 = now(), w0 = l ? loader_wait(l) : 0;
+            t0 += now() - te;   /* the eval's time out of the interval's step time and throughput (the interval keeps its steps and voxels) */
         }
         if (done % c->ckpt_every == 0 || done == c->steps) {
             const double tc = now();
@@ -585,7 +637,7 @@ static int test_train_reserved(void)
     c = cfg_parse(t);
     r[3] = c && train_run(c, n, ra, p, -1) != 0 && saw_of(ra) == 1;
     cfg_free(c);
-    snprintf(t, sizeof t, "sample %s train\nsteps 2\n%s", rc, common);
+    snprintf(t, sizeof t, "sample %s train\nsteps 2\nresume_data_change 1\n%s", rc, common);   /* another sample than the run's: said so */
     c = cfg_parse(t);
     r[4] = c && !train_run(c, n, ra, p, -1) && saw_of(ra) == 1 && run_saw(ra) % 10 == 1;
     /* the checkpoint's manifest names it */
@@ -600,6 +652,71 @@ static int test_train_reserved(void)
     return 0;
 }
 ULTRA_TEST(train_reserved);
+
+/* trainprov: what a start or resume carries and refuses (CPU, one step each). init from a saw_reserved checkpoint: refused under refuse, and
+   under allow the run's checkpoint and run.json say saw_reserved 1; init from a checkpoint of another spec variant than the cfg's: refused;
+   a step-0 start into a directory that holds a run: refused, its log kept; a resume whose sample lines differ: refused, and taken with
+   resume_data_change 1 */
+static char pv[6][64];
+static void test_trainprov_clean(void) { for (int i = 0; i < 6; i++) rmrf(pv[i]); }
+static int test_trainprov(void)
+{
+    atexit(test_trainprov_clean);
+    const char *nm[6] = {"res.zarr", "clean.zarr", "a", "b", "c", "d"};
+    for (int i = 0; i < 6; i++) snprintf(pv[i], sizeof pv[i], "/tmp/ultra_test_trprov_%s.%d", nm[i], (int)getpid());
+    test_trainprov_clean();
+    CHECK(!data_synth(pv[0], "PHerc0125/volumes/20250821151825-9.362um", 13894 - 8) && !data_synth(pv[1], "PHerc0343P/volumes/20250521134555-8.640um", 0));
+    const int n[3] = {32, 32, 32};
+    const char *common = "seed 3\nlog_every 1\neval_every 100\nckpt_every 1\nloaders 1\n";
+    char t[1024], ka[160], kc[160], p[200];
+    snprintf(ka, sizeof ka, "%s/ckpt.bin", pv[2]), snprintf(kc, sizeof kc, "%s/ckpt.bin", pv[4]);
+    int r[8] = {};
+    /* a: one step on the reserved sample under allow: saw_reserved 1 */
+    snprintf(t, sizeof t, "sample %s train\nsteps 1\n%s", pv[0], common);
+    cfg *c = cfg_parse(t);
+    r[0] = c && !train_run(c, n, pv[2], nullptr, -1) && saw_of(pv[2]) == 1;
+    cfg_free(c);
+    /* b: init from a on the clean sample under refuse: refused, no checkpoint */
+    snprintf(t, sizeof t, "sample %s train\nsteps 1\nreserved refuse\ninit %s\n%s", pv[1], ka, common);
+    c = cfg_parse(t);
+    r[1] = c && train_run(c, n, pv[3], nullptr, -1) != 0 && saw_of(pv[3]) == -1;
+    cfg_free(c);
+    /* c: the same under allow: the flag carries into the checkpoint and run.json */
+    snprintf(t, sizeof t, "sample %s train\nsteps 1\ninit %s\n%s", pv[1], ka, common);
+    c = cfg_parse(t);
+    r[2] = c && !train_run(c, n, pv[4], nullptr, -1) && saw_of(pv[4]) == 1 && run_saw(pv[4]) % 10 == 1;
+    /* a second step-0 start into c: refused, c's log and checkpoint kept */
+    r[3] = c && train_run(c, n, pv[4], nullptr, -1) != 0 && saw_of(pv[4]) == 1;
+    cfg_free(c);
+    /* resume c with another sample line: refused; with resume_data_change 1: taken */
+    snprintf(t, sizeof t, "sample %s train\nsample %s test\nsteps 2\n%s", pv[1], pv[1], common);
+    c = cfg_parse(t);
+    r[4] = c && train_run(c, n, pv[4], kc, -1) != 0;
+    cfg_free(c);
+    snprintf(t, sizeof t, "sample %s train\nsteps 2\nresume_data_change 1\n%s", pv[0], common);
+    c = cfg_parse(t);
+    ckpt *k = nullptr;
+    r[5] = c && !train_run(c, n, pv[4], kc, -1) && (k = ckpt_read(kc)) && atoi(ckpt_key(k, "step")) == 2;
+    ckpt_free(k), cfg_free(c);
+    /* d: init from a checkpoint whose weights are of spec variant 1 with the cfg's spec_var 0: refused */
+    k = ckpt_read(ka);
+    const ckpt_t *sv = k ? ckpt_get(k, "spec") : nullptr;
+    if (sv && sv->n == 1) sv->d[0] = 1;
+    snprintf(p, sizeof p, "%s/spec1.bin", pv[2]);
+    r[6] = sv && !ckpt_write(k, p);
+    ckpt_free(k);
+    snprintf(t, sizeof t, "sample %s train\nsteps 1\ninit %s\n%s", pv[1], p, common);
+    c = cfg_parse(t);
+    r[7] = c && train_run(c, n, pv[5], nullptr, -1) != 0 && saw_of(pv[5]) == -1;
+    cfg_free(c);
+    printf("  trainprov: saw run %d, init refused under refuse %d, init carries saw %d, step-0 into a run refused %d, resume with other samples refused %d, "
+           "taken with resume_data_change %d, spec checkpoint %d, init of another spec refused %d\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    data_reserved_set(0), data_saw_reset();
+    test_trainprov_clean();
+    for (int i = 0; i < 8; i++) CHECK(r[i]);
+    return 0;
+}
+ULTRA_TEST(trainprov);
 
 /* trainlock: train_lock waits for a holder (a child with the lock for 1.5 s) instead of failing, and under a holding ancestor runs at once */
 #include <sys/wait.h>

@@ -369,6 +369,7 @@ const mon_metric mon_train[] = {
     {"step", "d3.spread_t", "1", "teacher d_3 features at the mapped cells: spread across tokens", MN_IBOT},
     {"step", "d3.rms_t", "1", "teacher d_3 features at the mapped cells: RMS", MN_IBOT},
     {"step", "nonfinite.tgt", "count", "labelled windows with a non-finite loss in the interval", MN_TGT},
+    {"step", "skip.step", "count", "optimiser steps skipped in the interval (a labelled window's loss or the summed gradient non-finite): nothing moved", MN_ALL},
     {"step", "skip.heads", "count", "head optimiser steps skipped for a non-finite head gradient in the interval", MN_SD},
     {"step", "dev.mem_free_gb", "GB", "device memory free at the row (cudaMemGetInfo)", MN_GPU},
     {"step", "dev.mem_total_gb", "GB", "device memory in all", MN_GPU},

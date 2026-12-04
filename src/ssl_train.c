@@ -177,6 +177,10 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     if (resume) {
         const ckpt_t *k = ckpt_get(resume, "ssl_next");
         if (k && k->n == 2) memcpy(&t->next, k->d, 8);
+        /* the best probe's AUC so far: ckpt-best.bin is replaced only by a better probe after a resume too (an init run is called without
+           its checkpoint here and starts at 0) */
+        const ckpt_t *b = ckpt_get(resume, "ssl_best");
+        if (b && b->n == 2) memcpy(&t->best_auc, b->d, 8);
     }
     if (c->w_sd && !g->dT) gteacher_update(g, 0.f);
     t->keep = c->watch_every ? 0x3f : 1 << 3 | 1 << 5;
@@ -1171,6 +1175,8 @@ void ssl_train_save(ssl_train *t, ckpt *k)
     float f[2];
     memcpy(f, &t->next, 8);
     ckpt_add(k, "ssl_next", (int[]){2}, 1, f);
+    memcpy(f, &t->best_auc, 8);   /* the best probe's AUC so far (a double in two floats' bytes) */
+    ckpt_add(k, "ssl_best", (int[]){2}, 1, f);
 }
 
 /* ---------------- ssltrain: the step's composition on synthetic draws ----------------

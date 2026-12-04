@@ -40,7 +40,7 @@ enum { SSL_MON_EVERY = 100 };
 int  ssl_train_monitor(ssl_train *, int step);
 /* after ssl_train_monitor: 1 when the watch's last ink probe is new and the best so far (its step and AUCs out): train.c then keeps
    the weights as ckpt-best.bin */
-int  ssl_train_best(ssl_train *, int *step, double *auc, double *auc137);
+int  ssl_train_best(ssl_train *, int *step, double *auc, double *auc137);   /* the best AUC so far is in the checkpoint (ssl_train_save) and survives a resume */
 void ssl_train_save(ssl_train *, ckpt *);   /* the heads (ssl_save) and the loader's next draw */
 void ssl_train_close(ssl_train *);
 size_t ssl_train_maxvox(const ssl_train *);   /* the arena budget in voxels */

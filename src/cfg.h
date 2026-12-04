@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 /* Run settings: one "key value" text file; unknown key = error. Serialised verbatim in every checkpoint (text). The network, its
@@ -46,6 +47,14 @@ typedef struct cfg {
                            half the free space of DIR at the first open, one budget for every array; nullptr: none */
     char *health_stop;   /* health rules (health.h ids, comma-separated) whose FAIL in the in-process check at each mon row stops the run (exit 4); nullptr:
                             "collapse,nonfinite" (without collapse when trip_stop is 0, whose arms continue through trips); "none": no stop */
+    int resume_data_change;   /* 1: a resume may change the training data, head rows or target kinds (cfg_resume_check); 0 (default): refused */
+    /* labelled voxels of a training sample within this many um of a test sample's labelled voxels on the same scan are taken out of its training
+       targets (data.c, the test exclusion): the inference crop of NETSPEC 5 (2.5 mm) by default, the context one prediction of a test voxel
+       reads and longer than the ink's spatial correlation (a letter); 0: the test voxels themselves (rounded out to the exclusion grid) */
+    int test_margin_um;
+    /* 1 (default): the held-out regions of holdout.c (the Paris4 slab) are kept out of every training sample, on their scan and, through the
+       registration records, on the scroll's other scans, as a test sample's evaluation zone is; 0: not (a run that trains on everything) */
+    int held_regions;
     unsigned tgt_kinds;                                       /* bit WK_* (wdesc.h) per target kind of tgt_kinds a,b,...; default ink */
     int nsamples;
     /* sample PATH [train|test [Z0 Z1]]: with a z range (the sample's own voxels, Z1 exclusive; volume pairs only, docs/DATA.md 9) a train sample
@@ -53,7 +62,9 @@ typedef struct cfg {
     struct { char *path; int test; int64_t z0, z1; } samples[CFG_SAMPLES];
 } cfg;
 
+enum { CFG_TEST_MARGIN_UM = 2500 };
 cfg *cfg_parse(const char *text);    /* nullptr and a message on stderr on error */
+int cfg_resume_check(const char *old_text, const cfg *c, char *why, size_t n);   /* train.c: 1 when a resume would change the training data */
 cfg *cfg_load(const char *path);
 void cfg_free(cfg *);
 

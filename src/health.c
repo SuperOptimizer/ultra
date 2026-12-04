@@ -19,7 +19,7 @@
 const hrule health_rules[] = {
     {"run_state", "the run is alive and advancing, or ended with status 0. fail: an end event with a non-zero status, or the process gone "
                   "without an end event; warn: no record for longer than max(120 s, 20 x the median log interval)"},
-    {"nonfinite", "no metric is NaN / inf, no labelled window loss is non-finite, no head step was skipped. fail at the first such value"},
+    {"nonfinite", "no metric is NaN / inf, no labelled window loss is non-finite, no optimiser or head step was skipped. fail at the first such value"},
     {"gaps", "every metric the schema declares for a record kind (not n/a in this run) is in every record of that kind. warn: a logging "
              "gap (the code path that fills it did not run or was not wired)"},
     {"dead_metric", "a loss, gradient RMS, count or collapse monitor that is ON reads the same value in every row (3 or more rows), or "
@@ -227,13 +227,15 @@ static void r_nonfinite(const mrun *r, hcheck *c)
             break;
         }
     }
-    const char *cnt[] = {"nonfinite.tgt", "skip.heads"};
-    for (int k = 0; k < 2; k++) {
+    const char *cnt[] = {"nonfinite.tgt", "skip.heads", "skip.step"};
+    for (int k = 0; k < 3; k++) {
         const mseries *s = on(r, cnt[k]);
         for (int i = 0; s && i < s->n; i++)
             if (s->st[i] == MS_VAL && s->v[i] > 0) {
                 ev(c, "%s=%g@%d ", s->key, s->v[i], s->step[i]);
-                set(c, H_FAIL, s->step[i], k ? "a head gradient went non-finite: the heads' lr, the taps' values" : "the window that produced it (log the window ids)", "%s > 0", s->key);
+                set(c, H_FAIL, s->step[i], k == 1 ? "a head gradient went non-finite: the heads' lr, the taps' values"
+                                         : k == 2 ? "the backbone's step was skipped (the skip events say why): a non-finite gradient (fp4 overflow?) or labelled loss"
+                                                  : "the window that produced it (log the window ids)", "%s > 0", s->key);
                 break;
             }
     }
@@ -1146,6 +1148,7 @@ typedef struct {
     int w_sd, w_mgm, w_tgt, gpu, steps;
     int end;               /* 0 end status 0, 1 end status 3, 2 no end (pid = a dead process), 3 no end, stale file (pid alive), 4 live (no end, fresh) */
     int nan_at;            /* loss.mgm NaN at this step */
+    int skip_at;           /* skip.step 1 at this step (a skipped optimiser step: every loss finite) */
     int gap;               /* grad.raw.dense left out of the mon rows */
     int mgm0;              /* mon.loss.mgm always 0 (the mgm1 case) */
     int dino3;             /* mon.loss.dino 3x loss.dino */
@@ -1227,7 +1230,7 @@ static void synth_run(const char *dir, const synth *x)
         mon_put(m, "step", "loader.bad_draws", x->bad ? 2 : 0), mon_put(m, "step", "ssl.places", 1), mon_put(m, "step", "ssl.arenas", 3);
         mon_put(m, "step", "count.mgm_vox", 4e6 + 1e5 * hn(&z)), mon_put(m, "step", "count.ibot_rows", 1800 + 50 * hn(&z));
         mon_put(m, "step", "count.dino_pairs", 18), mon_put(m, "step", "count.koleo_tok", 2);
-        mon_put(m, "step", "nonfinite.tgt", 0), mon_put(m, "step", "skip.heads", 0);
+        mon_put(m, "step", "nonfinite.tgt", 0), mon_put(m, "step", "skip.heads", 0), mon_put(m, "step", "skip.step", s == x->skip_at ? 1 : 0);
         mon_put(m, "step", "d3.spread_s", 0.8 + 0.01 * hn(&z)), mon_put(m, "step", "d3.rms_s", 1.1 + 0.01 * hn(&z));
         mon_put(m, "step", "d3.spread_t", 0.7 + 0.01 * hn(&z)), mon_put(m, "step", "d3.rms_t", 1.0 + 0.01 * hn(&z));
         mon_put(m, "step", "dev.mem_free_gb", x->mem > 0 ? 4 - (4 - x->mem) * u : 4), mon_put(m, "step", "dev.mem_total_gb", 16);
@@ -1429,7 +1432,7 @@ static int test_health(void)
     typedef struct { const char *name, *rule; int v, first; synth x; } fcase;
     fcase cs[] = {
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
-        {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
+        {"nan", "nonfinite", H_FAIL, 500, ok}, {"skipstep", "nonfinite", H_FAIL, 600, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
         {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"balout", "balancer", H_WARN, 400, ok}, {"balspike", "balancer", H_OK, -1, ok}, {"edgenoctl", "shortcuts", H_OK, -1, ok}, {"edgeleak", "shortcuts", H_FAIL, -1, ok}, {"edgectl", "shortcuts", H_OK, -1, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
@@ -1451,6 +1454,7 @@ static int test_health(void)
     CS("gone").end = 2;
     CS("stale").end = 3;
     CS("nan").nan_at = 500;
+    CS("skipstep").skip_at = 600;
     CS("gap").gap = 1;
     CS("mgm0").mgm0 = 1;
     CS("mgm0c").mgm0 = 1;

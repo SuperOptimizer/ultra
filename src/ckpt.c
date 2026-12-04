@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <libgen.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -65,7 +67,7 @@ int ckpt_write(const ckpt *c, const char *path)
     if (!f) return -1;
     uLong crc = crc32(0, nullptr, 0);
     int ok = 1;
-#define PUT(p, n) do { ok &= fwrite(p, 1, n, f) == (size_t)(n); crc = crc32(crc, (const Bytef *)(p), (uInt)(n)); } while (0)
+#define PUT(p, n) do { ok &= fwrite(p, 1, n, f) == (size_t)(n); crc = crc32_z(crc, (const Bytef *)(p), (z_size_t)(n)); } while (0)
     const uint32_t hl = (uint32_t)strlen(c->header), nt = (uint32_t)c->nt;
     PUT("ULTRACK1", 8);
     PUT(&hl, 4);
@@ -82,8 +84,15 @@ int ckpt_write(const ckpt *c, const char *path)
     }
     const uint32_t cr = (uint32_t)crc;
     ok &= fwrite(&cr, 4, 1, f) == 1;
+    /* on disk before the rename, and the rename itself on disk after it: a power cut or a pod kill leaves the old checkpoint or the
+       new one, never a renamed file whose blocks were not written yet */
+    ok &= fflush(f) == 0 && fsync(fileno(f)) == 0;
     ok &= fclose(f) == 0;
     if (!ok || rename(tmp, path)) { remove(tmp); return -1; }
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", path);
+    const int dfd = open(dirname(dir), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) fsync(dfd), close(dfd);   /* a directory that cannot be synced (some network filesystems): the file itself is */
     return 0;
 }
 
@@ -101,7 +110,7 @@ ckpt *ckpt_read(const char *path)
     uint32_t cr;
     if (!rd || sz < 20) goto bad;
     memcpy(&cr, b + sz - 4, 4);
-    if (cr != (uint32_t)crc32(crc32(0, nullptr, 0), b, (uInt)(sz - 4)) || memcmp(b, "ULTRACK1", 8)) goto bad;
+    if (cr != (uint32_t)crc32_z(crc32(0, nullptr, 0), b, (z_size_t)(sz - 4)) || memcmp(b, "ULTRACK1", 8)) goto bad;   /* crc32_z: files over 4 GiB */
     const uint8_t *p = b + 8, *e = b + sz - 4;
 #define NEED(n) if ((size_t)(e - p) < (size_t)(n)) goto bad
     uint32_t hl, nt;

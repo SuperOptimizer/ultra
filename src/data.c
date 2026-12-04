@@ -7,6 +7,8 @@
 #include "label.h"
 #include "mon.h"
 #include "norm.h"
+#include "holdout.h"
+#include "ssl_data.h"
 #include <ftw.h>
 #include <limits.h>
 #include <math.h>
@@ -68,6 +70,8 @@ typedef struct {
     int32_t (*bc)[T_N];            /* training-zone kind counts per block, in units of 1 / SOFT_U voxel (a soft voxel: b - 1 to ink, 255 - b to papyrus) */
     double cnt[T_N];
     int64_t (*to)[3], nto;         /* evaluation tile origins */
+    hxgrid xg;                     /* the test exclusion (holdout.h): cells of a training sample whose labels are taken out (xg.g nullptr: none) */
+    int64_t xcl;                   /* band voxels the exclusion took out (the streaming pass; 0 from the sampler cache) */
 } sample;
 struct data {
     const cfg *c;
@@ -163,8 +167,8 @@ int reserved_begin(const cfg *c, const char *init_saw, mon *m)
         if (m) mon_event(m, -1, "reserved", "%s", L);
     } else if (m) mon_event(m, -1, "reserved", "reserved refuse: no read reaches a reserved range");
     if (init_saw && atoi(init_saw)) {
-        if (!allow) return fprintf(stderr, "reserved: refused: the init checkpoint saw reserved regions (saw_reserved 1) and this run is reserved refuse\n"), 1;
-        data_saw_mark("the init checkpoint saw reserved regions");
+        if (!allow) return fprintf(stderr, "reserved: refused: the checkpoint the weights come from (resumed or init) saw reserved regions (saw_reserved 1) and this run is reserved refuse\n"), 1;
+        data_saw_mark("the checkpoint the weights come from (resumed or init) saw reserved regions");
     }
     return 0;
 }
@@ -288,7 +292,8 @@ int data_loaders(const data *d) { return d->loaders; }
 /* a box of the sample read through zarr (zero outside the sample) with its target kinds. The squared distance to the nearest material voxel
    (CT >= T_void), truncated at (R_void + 1)^2, by an exact separable min-plus over |k| <= R on the box padded by R on every side: the same
    kinds as the transform over the whole sample (only distances <= R_void^2 decide a kind, and those come from within the padding) */
-typedef struct { int64_t lo[3], m[3]; uint8_t *ct, *kind, *ink, *dep, *soft; } box;   /* soft: nullptr when the sample has none */
+typedef struct { int64_t lo[3], m[3]; uint8_t *ct, *kind, *ink, *dep, *soft; int64_t xcl; } box;   /* soft: nullptr when the sample has none; xcl: band voxels
+                                                                                                   the test exclusion took out */
 static void box_free(box *b) { free(b->ct), free(b->kind), free(b->ink), free(b->dep), free(b->soft); }
 
 typedef struct { const sample *s; const uint8_t *ct; uint8_t *d; int64_t P[3]; int ax; } edt_ctx;
@@ -394,6 +399,7 @@ static void box_read(const sample *s, const int64_t lo[3], const int64_t m[3], b
         fprintf(stderr, "data: %s: read failed\n", s->id);
         exit(1);
     }
+    b->xcl = hx_clear(&s->xg, lo, m, b->ink, b->dep, b->soft);   /* the test exclusion: no target in its cells (dep 0) */
     edt_ctx e = {s, cp, d, {P[0], P[1], P[2]}, 0};
     par(P[0] * P[1], edt_x, &e);
     e.ax = 1, par(P[0], edt_yz, &e);
@@ -496,8 +502,10 @@ static int stream(sample *s)
         box_read(s, (int64_t[3]){z0, 0, 0}, (int64_t[3]){S[0] - z0 < SLAB ? S[0] - z0 : SLAB, S[1], S[2]}, &b);
         count_ctx c = {s, &b, &g, flag, z0 / BS};
         par((b.m[0] + BS - 1) / BS * s->bn[1] * s->bn[2], count_block, &c);
+        s->xcl += b.xcl;
         box_free(&b);
     }
+    if (s->xg.g) fprintf(stderr, "data: %s: the test exclusion took %lld band voxels out of its targets\n", s->id, (long long)s->xcl);
     for (int64_t t = 0; t < g.nt[0] * g.nt[1] * g.nt[2]; t++) {
         if (!flag[t]) continue;
         s->to = realloc(s->to, (s->nto + 1) * sizeof *s->to);
@@ -633,7 +641,8 @@ static uint64_t cache_key(const sample *s, const char *path)
         k = rng(&k) ^ dsig;
     }
     const int64_t v[] = {s->crc, s->test, s->ec[0], s->ec[1], s->ec[2], s->tvoid, s->rvoid, s->band[0], s->band[1], s->deep[0], s->deep[1], BS, SPLIT_MODE, s->z[3] != nullptr, SOFT_U,
-                         s->vol, s->kt[0], s->kt[1], s->test ? s->zr[0] : 0, s->test ? s->zr[1] : 0};   /* a training pair's table is the whole volume's */
+                         s->vol, s->kt[0], s->kt[1], s->test ? s->zr[0] : 0, s->test ? s->zr[1] : 0,   /* a training pair's table is the whole volume's */
+                         (int64_t)s->xg.sig, s->xg.n[0], s->xg.n[1], s->xg.n[2]};   /* the test exclusion's cells */
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) k = rng(&k) ^ (uint64_t)v[i];
     return k;
 }
@@ -737,9 +746,56 @@ static int arr_at(const char *path, const char *name, const char *url, char *f, 
     fprintf(stderr, "data: %s/%s absent: %s from %s\n", path, name, name, f);
     return 1;
 }
-static int load(const char *path, int test, const int64_t zr[2], const int n[3], sample *s)
+/* The guard on what the sample reads, not only on what its attributes say (rev-data 4): every array it opens (the ct link's target or the URL
+   ct_open falls back to, ct_url, soft's link or soft_url, soft_tab_url, the table links), against a box that also holds where ct_origin and
+   the arrays' shape put the sample (a ct_origin group, a volume pair); a box_level0 that disagrees with them (stale after a re-link) is
+   refused. REFUSE refuses a hit; ALLOW marks the run for a training sample. 0 / -1 */
+static int guard_reads(const sample *s, const char *path, int lk, int hasbox, int test)
+{
+    const int64_t f = (int64_t)1 << s->level;
+    double hb[6];
+    int known = lk || s->vol;
+    for (int a = 0; a < 3; a++) {
+        /* a pair's arrays start at its box (pair.c: 0, the whole level): their shape gives the extent */
+        const double o = s->vol ? (hasbox ? s->box[2 * a] : 0) : (double)(s->co[a] * f);
+        hb[2 * a] = o, hb[2 * a + 1] = o + (double)(s->S[a] * f);
+        if (known && hasbox && (hb[2 * a] < s->box[2 * a] - f || hb[2 * a + 1] > s->box[2 * a + 1] + f)) {
+            fprintf(stderr, "data: %s: refused: box_level0 axis %d is %.0f..%.0f, but %s put the sample at %.0f..%.0f (level-0 voxels): stale attributes\n", path, a,
+                    s->box[2 * a], s->box[2 * a + 1], s->vol ? "the arrays' shape" : "ct_origin and the arrays' shape", hb[2 * a], hb[2 * a + 1]);
+            return -1;
+        }
+        if (known && hasbox) hb[2 * a] = fmin(hb[2 * a], s->box[2 * a]), hb[2 * a + 1] = fmax(hb[2 * a + 1], s->box[2 * a + 1]);
+        else if (hasbox) hb[2 * a] = s->box[2 * a], hb[2 * a + 1] = s->box[2 * a + 1];
+    }
+    known |= hasbox;
+    char rp[6][PATH_MAX], f2[1100];
+    const char *what[9] = {}, *nm[9] = {};
+    int nw = 0;
+    snprintf(f2, sizeof f2, "%s/ct", path);
+    if (realpath(f2, rp[0])) what[nw] = rp[0], nm[nw++] = "the ct link's target";
+    else what[nw] = s->cturl && *s->cturl ? s->cturl : s->source, nm[nw++] = "the ct URL read";
+    what[nw] = s->cturl, nm[nw++] = "ct_url";
+    what[nw] = s->softurl[0], nm[nw++] = "soft_url";
+    what[nw] = s->softurl[1], nm[nw++] = "soft_tab_url";
+    what[nw] = s->softat, nm[nw++] = "the soft array read";
+    for (int k = 0; k < 2; k++) {
+        snprintf(f2, sizeof f2, "%s/%s", path, k ? "soft_tab" : "ct_tab");
+        if (realpath(f2, rp[1 + k])) what[nw] = rp[1 + k], nm[nw++] = k ? "the soft_tab link's target" : "the ct_tab link's target";
+    }
+    for (int i = 0; i < nw; i++) {
+        if (!what[i] || !*what[i]) continue;
+        char why[400];
+        if (!data_reserved_hit(what[i], known ? hb : nullptr, why, sizeof why)) continue;
+        if (!data_reserved_allow()) { fprintf(stderr, "data: %s: refused: %s %s: %s\n", path, nm[i], what[i], why); return -1; }
+        if (!test) data_saw_mark(why);
+    }
+    return 0;
+}
+
+static int load(const char *path, int test, const int64_t zr[2], const int n[3], sample *s, hxgrid *xg)
 {
     *s = (sample){.test = test, .zr = {zr[0], zr[1]}};
+    if (xg) s->xg = *xg, *xg = (hxgrid){};   /* the test exclusion's cells (data_open): the sample's now */
     json *a = zarr_attrs(path);
     if (!a) { fprintf(stderr, "data: %s: no group attributes\n", path); return -1; }
     s->source = str(a, "source_url");
@@ -834,11 +890,29 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
     }
     /* windows rarely share chunks: a box's edge chunks decode only the volcomp substreams it needs (zarr_partial) */
     for (int k = 0; k < 4; k++) if (s->z[k]) zarr_partial(s->z[k], 1);
+    if (guard_reads(s, path, lk, hasbox, test)) return -1;
+    /* a volume pair's soft store must be whole where the sample is used (rev-data 3): its unwritten shards read as fill 0, which is p = 0 (confident
+       papyrus) on every material voxel. A shard of ct with no soft shard over it, in the training zone (outside the z range) of a training pair
+       or the evaluation zone (inside it) of a test pair, refuses the sample; a remote store (https) is not listed. Only a sharded soft store is
+       checked: a teacher's store is written shard by shard, every shard (the published ones and their copies hold a shard wherever ct has one),
+       while an unsharded array written by zarr_write leaves all-zero chunks out, so an absent chunk there is zeros, not unwritten */
+    if (s->vol && s->z[3] && strstr(zarr_codec(s->z[3]), "sharding")) {
+        snprintf(f, sizeof f, "%s/ct", path);
+        const int ranged = zr[1] > zr[0];
+        const int64_t miss = hx_missing_z(f, sa, ranged ? zr[0] : 0, ranged ? zr[1] : 0, test && ranged);
+        if (miss > 0) {
+            fprintf(stderr, "data: %s: refused: %lld shards of its ct have no shard of soft (%s) in the %s zone: a store still being written?\n", path, (long long)miss, sa,
+                    test ? "evaluation" : "training");
+            return -1;
+        }
+        if (miss < 0) fprintf(stderr, "data: %s: the completeness of soft (%s) against ct is not checked (not both local arrays)\n", path, sa);
+    }
     /* the inference crop (NETSPEC 5: 2.5 mm, the largest multiple of 8 voxels within it: 288 at 8.64 um, 264 at 9.362 um) on a window padded to
        a multiple of 32; tests with a smaller training window use that */
     const int crop = 8 * (int)floor(2500 / (8 * s->voxel_um)), side = (crop + 31) / 32 * 32;
     for (int a = 0; a < 3; a++) s->ec[a] = side <= n[a] ? crop : n[a], s->en[a] = side <= n[a] ? side : n[a];
     for (int a = 0; a < 3; a++) s->bn[a] = (s->S[a] + BS - 1) / BS;
+    char tabp[2][1100] = {};   /* the table arrays opened */
     if (s->vol) {
         if (!s->z[3]) { fprintf(stderr, "data: %s: a volume pair needs an array soft\n", path); return -1; }
         for (int a = 0; a < 2; a++) {   /* the table arrays: ct_tab / soft_tab if the group has them, else the arrays themselves */
@@ -853,6 +927,7 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
             if (mn >= 0) snprintf(f, sizeof f, "%s", ta);
             else if (a) snprintf(f, sizeof f, "%s", sa);
             else snprintf(f, sizeof f, "%s/ct", path);
+            snprintf(tabp[a], sizeof tabp[a], "%s", f);
             if (!(s->zt[a] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
             for (s->kt[a] = 0; s->kt[a] < 4; s->kt[a]++) {   /* 2^kt times coarser, the last plane rounded up or down */
                 int ok = 1;
@@ -860,6 +935,16 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
                 if (ok) break;
             }
             if (s->kt[a] == 4) { fprintf(stderr, "data: %s: %s is not the array's grid nor 2, 4 or 8 times coarser\n", path, f); return -1; }
+        }
+        /* the training masses come from the soft table: whole over ct's table in the training zone, as soft is over ct above */
+        if (!test && s->kt[0] == s->kt[1] && strcmp(tabp[1], sa) && strstr(zarr_codec(s->zt[1]), "sharding")) {
+            const int ranged = zr[1] > zr[0], k = s->kt[0];
+            const int64_t miss = hx_missing_z(tabp[0], tabp[1], ranged ? zr[0] >> k : 0, ranged ? (zr[1] + ((int64_t)1 << k) - 1) >> k : 0, 0);
+            if (miss > 0) {
+                fprintf(stderr, "data: %s: refused: %lld shards of its ct table (%s) have no shard of its soft table (%s): a store still being written?\n", path,
+                        (long long)miss, tabp[0], tabp[1]);
+                return -1;
+            }
         }
     }
     cache_name(path, s->test, f, sizeof f);
@@ -886,6 +971,7 @@ static void sfree(sample *s)
     for (int k = 0; k < 4; k++) if (s->z[k]) zarr_close(s->z[k]);
     for (int k = 0; k < 2; k++) if (s->zt[k]) zarr_close(s->zt[k]);
     free(s->object), free(s->source), free(s->cturl), free(s->softurl[0]), free(s->softurl[1]), free(s->softat), free(s->path), free(s->teacher), free(s->bc), free(s->to);
+    hx_grid_free(&s->xg);
 }
 void data_close(data *d)
 {
@@ -893,6 +979,326 @@ void data_close(data *d)
     for (int i = 0; i < d->ns; i++) sfree(&d->s[i]);
     free(d->s), free(d->ev), free(d->cum), free(d);
 }
+
+/* ---- the test exclusion (holdout.h, docs/DATA.md 10) ----
+   Where a cfg trains and tests on one scan, the test label groups' labelled voxels (dep != 0) plus cfg test_margin_um, and the test volume
+   pairs' evaluation zones (their z range as the cfg draws it: the slab's edge is the user's, no margin), are taken out of every training label
+   group on that scan (its targets there are none), and a training volume pair on it must hold all of them inside its own held-out z range.
+   A sample's place on the scan: ct_origin, else box_level0, at its level */
+typedef struct { char scan[256]; int ok, vol, level; int64_t org[3], S[3]; double um, box[6]; } xinfo;
+static int xinfo_read(const char *path, xinfo *I)
+{
+    *I = (xinfo){};
+    json *a = zarr_attrs(path);
+    if (!a) return -1;
+    const char *src = json_str(json_get(a, "source_url"), nullptr);
+    const json *co = json_get(a, "ct_origin"), *b = json_get(a, "box_level0");
+    I->vol = !strcmp(json_str(json_get(a, "targets"), ""), "volume");
+    I->level = (int)json_num(json_get(a, "level"), 0);
+    I->um = json_num(json_get(a, "voxel_size_um"), 0);
+    const int hasbox = b && b->n == 3;
+    for (int i = 0; i < 6 && hasbox; i++) I->box[i] = json_num(json_at(json_at(b, i / 2), i % 2), 0);
+    for (int d = 0; d < 3; d++) I->org[d] = co && co->n == 3 ? (int64_t)json_num(json_at(co, d), 0) : hasbox ? (int64_t)I->box[2 * d] >> I->level : 0;
+    I->ok = src && *src && (co && co->n == 3 || hasbox) && I->um > 0;
+    if (src) hx_scan_key(src, I->scan, sizeof I->scan);
+    json_free(a);
+    if (!I->ok || I->vol) return 0;
+    char p[1100];
+    snprintf(p, sizeof p, "%s/dep", path);
+    zarr *z = zarr_open(p, nullptr, 0);
+    if (!z) return I->ok = 0, 0;
+    memcpy(I->S, zarr_shape(z), sizeof I->S);
+    zarr_close(z);
+    return 0;
+}
+/* where the scans' registration records are (ssl_data.h SSLD_XFORMS; the tests point it at their own) */
+static const char *excl_xforms = SSLD_XFORMS;
+/* what is held out of training: a test sample's footprint (label groups: band voxels, with the margin; pairs: the evaluation zone, without), or a
+   region of holdout.c's table (without), each on its own scan */
+typedef struct { char scan[256], scroll[256]; hfoot F; int margin; char name[200]; } xitem;
+typedef struct { char scan[256]; int item, st; hfoot F; } xmapped;   /* an item carried to another scan (st: hx_map_open's) */
+/* xg[i]: sample i's exclusion grid (training label groups); 0, or -1 with a message (a refusal) */
+static int excl_plan(const cfg *c, hxgrid *xg)
+{
+    const double t0 = now();
+    const int N = c->nsamples;
+    xinfo *I = calloc(N ? N : 1, sizeof *I);
+    char (*scroll)[256] = calloc(N ? N : 1, sizeof *scroll);
+    int bad = 0;
+    for (int i = 0; i < N; i++) xinfo_read(c->samples[i].path, &I[i]), hx_scan_scroll(I[i].scan, scroll[i], sizeof scroll[i]);   /* an unreadable group: load refuses it */
+    /* the items: every test sample with a training sample on its scroll, and the held regions of the scrolls trained on */
+    xitem *X = calloc((size_t)N + 16, sizeof *X);
+    int nx = 0;
+    for (int j = 0; j < N && !bad; j++) {
+        if (!c->samples[j].test || !*I[j].scan) continue;
+        int ntr = 0;
+        for (int k = 0; k < N; k++) ntr += !c->samples[k].test && !strcmp(scroll[k], scroll[j]);
+        if (!ntr) continue;
+        if (!I[j].ok) {
+            fprintf(stderr, "data: %s: refused: a test sample on the scroll of training samples (%s) whose place on its scan (ct_origin or box_level0, level, "
+                    "voxel_size_um%s) is not known: the test exclusion needs it\n", c->samples[j].path, scroll[j], I[j].vol ? "" : ", a local dep array");
+            bad = 1;
+            break;
+        }
+        xitem *x = &X[nx];
+        snprintf(x->scan, sizeof x->scan, "%s", I[j].scan), snprintf(x->scroll, sizeof x->scroll, "%s", scroll[j]);
+        const char *sl = strrchr(c->samples[j].path, '/');
+        snprintf(x->name, sizeof x->name, "the test sample %s", sl ? sl + 1 : c->samples[j].path);
+        if (I[j].vol) {   /* a test pair: its evaluation zone (the z range, else the whole volume) */
+            const int64_t L = I[j].level, b0 = (int64_t)I[j].box[0];   /* the z range is in the pair's own voxels: from its box's level-0 z */
+            const int64_t z0 = c->samples[j].z1 > c->samples[j].z0 ? b0 + (c->samples[j].z0 << L) : b0,
+                          z1 = c->samples[j].z1 > c->samples[j].z0 ? b0 + (c->samples[j].z1 << L) : (int64_t)I[j].box[1];
+            hx_foot_box(&x->F, (const int64_t[3]){z0, (int64_t)I[j].box[2], (int64_t)I[j].box[4]}, (const int64_t[3]){z1, (int64_t)I[j].box[3], (int64_t)I[j].box[5]});
+        } else if (hx_foot_group(c->samples[j].path, I[j].org, I[j].level, &x->F)) { bad = 1; break; }
+        else x->margin = 1;
+        nx++;
+    }
+    for (int r = 0; c->held_regions && !bad; r++) {
+        const char *sc, *why;
+        hbox hb;
+        if (hx_held(r, &sc, &hb, &why)) break;
+        xitem *x = &X[nx];
+        snprintf(x->scan, sizeof x->scan, "%s", sc), hx_scan_scroll(sc, x->scroll, sizeof x->scroll);
+        int ntr = 0;
+        for (int k = 0; k < N; k++) ntr += !c->samples[k].test && !strcmp(scroll[k], x->scroll);
+        if (!ntr) continue;
+        snprintf(x->name, sizeof x->name, "%s", why);
+        hx_foot_box(&x->F, hb.lo, hb.hi);
+        nx++;
+    }
+    /* every training sample against the items of its scroll: on its own scan as they are, on another scan through the registration records */
+    xmapped *M = nullptr;
+    int nm = 0;
+    const hfoot **fp = calloc((size_t)nx + 1, sizeof *fp), **fz = calloc((size_t)nx + 1, sizeof *fz);
+    for (int j = 0; j < N && !bad; j++) {
+        if (c->samples[j].test || !*I[j].scan) continue;
+        int nf = 0, nz = 0;
+        char names[1024] = "";
+        const char *sl = strrchr(c->samples[j].path, '/');
+        sl = sl ? sl + 1 : c->samples[j].path;
+        for (int k = 0; k < nx && !bad; k++) {
+            if (strcmp(X[k].scroll, scroll[j])) continue;
+            if (!I[j].ok) {
+                fprintf(stderr, "data: %s: refused: %s is on its scroll and its place on its scan (ct_origin or box_level0, level, voxel_size_um%s) is not known: "
+                        "the test exclusion needs it\n", c->samples[j].path, X[k].name, I[j].vol ? "" : ", a local dep array");
+                bad = 1;
+                break;
+            }
+            const hfoot *f = &X[k].F;
+            if (strcmp(X[k].scan, I[j].scan)) {   /* another scan of the scroll */
+                int q = 0;
+                while (q < nm && (M[q].item != k || strcmp(M[q].scan, I[j].scan))) q++;
+                if (q == nm) {
+                    M = realloc(M, (size_t)(nm + 1) * sizeof *M);
+                    M[nm] = (xmapped){.item = k};
+                    snprintf(M[nm].scan, sizeof M[nm].scan, "%s", I[j].scan);
+                    hxmap mp;
+                    M[nm].st = hx_map_open(excl_xforms, X[k].scan, I[j].scan, &mp);
+                    if (!M[nm].st) {
+                        hx_map_foot(&mp, &X[k].F, &M[nm].F);
+                        fprintf(stderr, "data: %s carried from scan %s to scan %s through %s%s%s\n", X[k].name, X[k].scan, I[j].scan, mp.dir[0], mp.n > 1 ? " and " : "", mp.n > 1 ? mp.dir[1] : "");
+                    }
+                    hx_map_close(&mp);
+                    nm++;
+                }
+                if (M[q].st) {
+                    fprintf(stderr, "data: %s: refused: %s is on scan %s of its scroll, and %s under %s/%s/transforms joins that scan to this sample's %s: "
+                            "where it lies here is not known\n", c->samples[j].path, X[k].name, X[k].scan, M[q].st > 0 ? "no registration record" : "a registration record that cannot be read",
+                            excl_xforms, scroll[j], I[j].scan);
+                    bad = 1;
+                    break;
+                }
+                f = &M[q].F;
+            }
+            if (X[k].margin) fp[nf++] = f;
+            else fz[nz++] = f;
+            snprintf(names + strlen(names), sizeof names - strlen(names), "%s%s", *names ? ", " : "", X[k].name);
+        }
+        if (bad || !(nf + nz)) continue;
+        const double m = c->test_margin_um / I[j].um;   /* voxels of the sample's level */
+        if (!I[j].vol) {
+            hxgrid zg = {};
+            if (hx_grid(fp, nf, I[j].org, I[j].level, I[j].S, m, &xg[j]) || hx_grid(fz, nz, I[j].org, I[j].level, I[j].S, 0, &zg)) {
+                fprintf(stderr, "data: %s: no memory for its exclusion grid\n", c->samples[j].path);
+                hx_grid_free(&zg);
+                bad = 1;
+                break;
+            }
+            hx_grid_or(&xg[j], &zg);
+            if (xg[j].g) fprintf(stderr, "data: %s: test exclusion: %lld cells of %d^3 voxels take no targets (labels within %d um of %s)\n",
+                                 sl, (long long)xg[j].ncell, HX_CELL, c->test_margin_um, names);
+            continue;
+        }
+        /* a training pair trains everywhere but its z range: every item (a label footprint widened by the margin) that meets the pair's own
+           extent must lie inside that range */
+        const int64_t L = I[j].level, ml = (int64_t)ceil(c->test_margin_um / (I[j].um / (double)((int64_t)1 << L)));   /* the margin in level-0 voxels */
+        const int ranged = c->samples[j].z1 > c->samples[j].z0;
+        const int64_t b0 = (int64_t)I[j].box[0], h0 = ranged ? b0 + (c->samples[j].z0 << L) : 0, h1 = ranged ? b0 + (c->samples[j].z1 << L) : 0;
+        for (int k = 0; k < nf + nz && !bad; k++)
+            for (size_t q = 0; q < (k < nf ? fp[k] : fz[k - nf])->n && !bad; q++) {
+                const hbox *hb = &(k < nf ? fp[k] : fz[k - nf])->b[q];
+                const int64_t mz = k < nf ? ml : 0;
+                int64_t lo[3], hi[3], in = 1;
+                for (int a = 0; a < 3; a++) {   /* the part on the pair's own box */
+                    lo[a] = hb->lo[a] - mz > (int64_t)I[j].box[2 * a] ? hb->lo[a] - mz : (int64_t)I[j].box[2 * a];
+                    hi[a] = hb->hi[a] + mz < (int64_t)I[j].box[2 * a + 1] ? hb->hi[a] + mz : (int64_t)I[j].box[2 * a + 1];
+                    in &= lo[a] < hi[a];
+                }
+                if (in && (lo[0] < h0 || hi[0] > h1)) {
+                    fprintf(stderr, "data: %s: refused: a training volume pair that meets level-0 z %lld..%lld of %s (with test_margin_um %d for labels) outside its held-out z "
+                            "range%s: give the pair a z range that holds it\n", sl, (long long)lo[0], (long long)hi[0], names, (int)(k < nf ? c->test_margin_um : 0),
+                            ranged ? "" : " (it has none)");
+                    bad = 1;
+                }
+            }
+    }
+    for (int k = 0; k < nx; k++) hx_foot_free(&X[k].F);
+    for (int q = 0; q < nm; q++) hx_foot_free(&M[q].F);
+    free(M), free(X), free(fp), free(fz), free(scroll), free(I);
+    int ng = 0;
+    for (int i = 0; i < N; i++) ng += xg[i].g != nullptr;
+    if (ng) fprintf(stderr, "data: the test exclusion of %d training samples planned in %.1f s\n", ng, now() - t0);
+    return bad ? -1 : 0;
+}
+
+/* ultra holdout --cfg FILE [--margin-um M,...]: the overlap table of a cfg's samples. For each scan with test and training label groups: every
+   training group's band voxels (dep != 0), the voxels of them that are band voxels of a test group (exactly, groups of one level), and what the
+   loader's test exclusion takes out of it at each margin (its cells: rounded out) */
+typedef struct { uint64_t *k; size_t m; } vset;
+static uint64_t vkey(const int64_t v[3]) { return (uint64_t)v[0] << 42 | (uint64_t)v[1] << 21 | (uint64_t)v[2]; }
+static void vset_add(vset *s, uint64_t k)
+{
+    size_t h = (size_t)(rng(&(uint64_t){k}) & (s->m - 1));
+    while (s->k[h] != UINT64_MAX && s->k[h] != k) h = (h + 1) & (s->m - 1);
+    s->k[h] = k;
+}
+static int vset_has(const vset *s, uint64_t k)
+{
+    for (size_t h = (size_t)(rng(&(uint64_t){k}) & (s->m - 1));; h = (h + 1) & (s->m - 1)) {
+        if (s->k[h] == k) return 1;
+        if (s->k[h] == UINT64_MAX) return 0;
+    }
+}
+typedef struct { const int64_t *org; vset *set; int64_t n; } vfill;
+static void vfill_cb(void *u_, const int64_t v[3])
+{
+    vfill *u = u_;
+    u->n++;
+    if (u->set) vset_add(u->set, vkey((const int64_t[3]){u->org[0] + v[0], u->org[1] + v[1], u->org[2] + v[2]}));
+}
+enum { HM = 8 };   /* margins of one table */
+typedef struct { const int64_t *org; const vset *t[64]; int nt, lv[64], level; int64_t n, hit[64], any; const hxgrid *g[HM]; int ng; int64_t ex[HM]; } vcount;
+static void vcount_cb(void *u_, const int64_t v[3])
+{
+    vcount *u = u_;
+    u->n++;
+    const uint64_t k = vkey((const int64_t[3]){u->org[0] + v[0], u->org[1] + v[1], u->org[2] + v[2]});
+    int any = 0;
+    for (int i = 0; i < u->nt; i++) if (u->t[i] && u->lv[i] == u->level && vset_has(u->t[i], k)) u->hit[i]++, any = 1;
+    u->any += any;
+    for (int m = 0; m < u->ng; m++) {
+        const hxgrid *g = u->g[m];
+        u->ex[m] += g->g && g->g[((v[0] / HX_CELL) * g->n[1] + v[1] / HX_CELL) * g->n[2] + v[2] / HX_CELL];
+    }
+}
+static int cmd_holdout(int argc, char **argv)
+{
+    const char *cp = nullptr, *ms = nullptr;
+    int plan = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--plan")) plan = 1;
+        else if (i + 1 < argc && !strcmp(argv[i], "--cfg")) cp = argv[++i];
+        else if (i + 1 < argc && !strcmp(argv[i], "--margin-um")) ms = argv[++i];
+        else goto usage;
+    }
+    if (!cp) goto usage;
+    cfg *c = cfg_load(cp);
+    if (!c) return 1;
+    if (plan) {   /* the loader's own step (data_open), nothing read beyond it: which training samples lose which cells, at the cfg's margin */
+        hxgrid *xg = calloc(c->nsamples ? c->nsamples : 1, sizeof *xg);
+        const int r = excl_plan(c, xg);
+        printf("# training sample\tcells excluded (of %d^3 voxels)\tits band voxels (dep != 0)\tof them excluded\n", HX_CELL);
+        for (int i = 0; i < c->nsamples && !r; i++) {
+            if (xg[i].g) {
+                vcount u = {.org = (const int64_t[3]){}, .g = {&xg[i]}, .ng = 1};
+                hx_each_dep(c->samples[i].path, vcount_cb, &u);
+                printf("%s\t%lld\t%lld\t%lld (%.2f%%)\n", c->samples[i].path, (long long)xg[i].ncell, (long long)u.n, (long long)u.ex[0], u.n ? 100.0 * u.ex[0] / u.n : 0.0);
+                fflush(stdout);
+            }
+            hx_grid_free(&xg[i]);
+        }
+        for (int i = 0; i < c->nsamples; i++) hx_grid_free(&xg[i]);
+        free(xg), cfg_free(c);
+        return r ? 1 : 0;
+    }
+    double mg[HM];
+    int nm = 0;
+    char mb[256];
+    snprintf(mb, sizeof mb, "%s", ms ? ms : "0,500,2500");
+    for (char *t = strtok(mb, ","); t && nm < HM; t = strtok(nullptr, ",")) mg[nm++] = atof(t);
+    const int N = c->nsamples;
+    xinfo *I = calloc(N ? N : 1, sizeof *I);
+    for (int i = 0; i < N; i++) xinfo_read(c->samples[i].path, &I[i]);
+    char *done = calloc(N ? N : 1, 1);
+    printf("# ultra holdout %s: per scan with test and training label groups. band: voxels with dep != 0. exact: band voxels that are band voxels of a test group\n"
+           "# (one level). excluded@M: band voxels in the test exclusion's cells at test_margin_um M (what the loader takes out)\n", cp);
+    for (int i = 0; i < N; i++) {
+        if (done[i] || !*I[i].scan) continue;
+        int nt = 0, ntr = 0;
+        for (int j = i; j < N; j++)
+            if (!strcmp(I[j].scan, I[i].scan)) done[j] = 1, nt += c->samples[j].test && !I[j].vol, ntr += !c->samples[j].test && !I[j].vol;
+        if (!nt || !ntr) continue;
+        printf("\n## scan %s\n", I[i].scan);
+        vset *T = calloc(N, sizeof *T);
+        hfoot *F = calloc(N, sizeof *F);
+        const hfoot **fp = calloc(N, sizeof *fp);
+        int tj[64], ntj = 0;
+        for (int j = i; j < N; j++) {
+            if (strcmp(I[j].scan, I[i].scan) || !c->samples[j].test || I[j].vol || !I[j].ok || ntj == 64) continue;
+            vfill vf = {I[j].org, nullptr, 0};
+            if (hx_each_dep(c->samples[j].path, vfill_cb, &vf)) { printf("  %s: cannot read its dep array\n", c->samples[j].path); continue; }
+            T[j].m = 16;
+            while (T[j].m < 2 * (size_t)vf.n + 16) T[j].m *= 2;
+            T[j].k = malloc(T[j].m * 8);
+            memset(T[j].k, 0xff, T[j].m * 8);
+            vf.set = &T[j], vf.n = 0;
+            hx_each_dep(c->samples[j].path, vfill_cb, &vf);
+            hx_foot_group(c->samples[j].path, I[j].org, I[j].level, &F[j]);
+            fp[ntj] = &F[j], tj[ntj++] = j;
+            const char *sl = strrchr(c->samples[j].path, '/');
+            printf("test\t%s\tband %lld\n", sl ? sl + 1 : c->samples[j].path, (long long)vf.n);
+        }
+        printf("train\tband");
+        for (int k = 0; k < ntj; k++) { const char *sl = strrchr(c->samples[tj[k]].path, '/'); printf("\texact:%s", sl ? sl + 1 : c->samples[tj[k]].path); }
+        printf("\texact:any");
+        for (int m = 0; m < nm; m++) printf("\texcluded@%g", mg[m]);
+        printf("\n");
+        for (int j = i; j < N; j++) {
+            if (strcmp(I[j].scan, I[i].scan) || c->samples[j].test || I[j].vol || !I[j].ok) continue;
+            hxgrid g[HM] = {};
+            vcount vc = {.org = I[j].org, .nt = ntj, .level = I[j].level, .ng = nm};
+            for (int k = 0; k < ntj; k++) vc.t[k] = &T[tj[k]], vc.lv[k] = I[tj[k]].level;
+            for (int m = 0; m < nm; m++) hx_grid(fp, ntj, I[j].org, I[j].level, I[j].S, mg[m] / I[j].um, &g[m]), vc.g[m] = &g[m];
+            const char *sl = strrchr(c->samples[j].path, '/');
+            if (hx_each_dep(c->samples[j].path, vcount_cb, &vc)) { printf("%s\tcannot read its dep array\n", sl ? sl + 1 : c->samples[j].path); continue; }
+            printf("%s\t%lld", sl ? sl + 1 : c->samples[j].path, (long long)vc.n);
+            for (int k = 0; k < ntj; k++) printf("\t%lld (%.2f%%)", (long long)vc.hit[k], vc.n ? 100.0 * vc.hit[k] / vc.n : 0);
+            printf("\t%lld (%.2f%%)", (long long)vc.any, vc.n ? 100.0 * vc.any / vc.n : 0);
+            for (int m = 0; m < nm; m++) printf("\t%lld (%.2f%%)", (long long)vc.ex[m], vc.n ? 100.0 * vc.ex[m] / vc.n : 0), hx_grid_free(&g[m]);
+            printf("\n");
+            fflush(stdout);
+        }
+        for (int j = 0; j < N; j++) free(T[j].k), hx_foot_free(&F[j]);
+        free(T), free(F), free(fp);
+    }
+    free(done), free(I);
+    cfg_free(c);
+    return 0;
+usage:
+    fprintf(stderr, "usage: ultra holdout --cfg FILE [--margin-um M,M,... (default 0,500,2500)] [--plan (the loader's exclusion at the cfg's test_margin_um)]\n");
+    return 2;
+}
+ULTRA_CMD(holdout, cmd_holdout, "holdout: --cfg FILE [--margin-um M,...]: train/test overlap of label groups on one scan, and the test exclusion's take");
 
 data *data_open(const cfg *c, const int n[3])
 {
@@ -905,12 +1311,23 @@ data *data_open(const cfg *c, const int n[3])
     d->c = c, d->loaders = nl;
     memcpy(d->n, n, sizeof d->n);
     d->s = calloc(c->nsamples ? c->nsamples : 1, sizeof *d->s);
+    hxgrid *xg = calloc(c->nsamples ? c->nsamples : 1, sizeof *xg);
+    if (excl_plan(c, xg)) {
+        for (int i = 0; i < c->nsamples; i++) hx_grid_free(&xg[i]);
+        free(xg), free(d->s), free(d);
+        return nullptr;
+    }
     for (int i = 0; i < c->nsamples; i++) {
-        const int r = load(c->samples[i].path, c->samples[i].test, (int64_t[2]){c->samples[i].z0, c->samples[i].z1}, n, &d->s[d->ns]);
+        const int r = load(c->samples[i].path, c->samples[i].test, (int64_t[2]){c->samples[i].z0, c->samples[i].z1}, n, &d->s[d->ns], &xg[i]);
         d->ns++;
-        if (r) { data_close(d); return nullptr; }
+        if (r) {
+            for (int j = i + 1; j < c->nsamples; j++) hx_grid_free(&xg[j]);
+            free(xg), data_close(d);
+            return nullptr;
+        }
         for (int k = 0; k < T_N; k++) d->cnt[k] += d->s[i].cnt[k];
     }
+    free(xg);
     /* class weights: inverse kind frequency in the training zones, the rarest supervised kind at 255 */
     double mn = DBL_MAX;
     for (int k = T_VOID; k <= T_MAT; k++) if (d->cnt[k] > 0 && d->cnt[k] < mn) mn = d->cnt[k];
@@ -946,7 +1363,7 @@ int data_neval(const data *d) { return d->ne; }
 
 char *data_manifest(const data *d)
 {
-    char *out = malloc(4096 * (2 * d->ns + 2));
+    char *out = malloc(4096 * (4 * d->ns + 2));   /* each snprintf below writes at most 4096 bytes, at most 4 a sample */
     size_t len = 0;
     for (int i = 0; i < d->ns; i++) {
         const sample *s = &d->s[i];
@@ -960,6 +1377,9 @@ char *data_manifest(const data *d)
                         s->box[5], s->mm2, s->id, s->tvoid, s->rvoid, s->band[0], s->band[1], s->air, s->pap, s->noise, s->blur);
         if (s->z[3]) len += snprintf(out + len, 4096, "soft\t%s\t%.3000s\n", s->id, s->teacher ? s->teacher : "?");   /* the teacher's volume, as ultra xfer recorded it */
         if (s->z[3]) len += snprintf(out + len, 4096, "soft_read\t%s\t%.3000s\n", s->id, s->softat ? s->softat : "?");   /* the store this run read it from */
+        if (s->xg.g)   /* the test exclusion: what of its labels this run did not train on */
+            len += snprintf(out + len, 4096, "exclude\t%s\t%lld cells of %d^3 voxels within test_margin_um %d of the test samples' labels on its scan\n", s->id,
+                            (long long)s->xg.ncell, HX_CELL, d->c->test_margin_um);
     }
     len += snprintf(out + len, 4096, "class_weight %.6g %.6g %.6g %.6g\nink_prior %.9g\nwindow %d %d %d\naugment", d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK],
                     d->cw[T_MAT], data_ink_prior(d), d->n[0], d->n[1], d->n[2]);
@@ -1615,17 +2035,28 @@ static const char *syn_path(void)   /* per process: test runs of other builds sh
     snprintf(p, sizeof p, "/tmp/ultra_test_synth.%d.zarr", (int)getpid());
     return p;
 }
+static const char *syn2_path(void)   /* the same planted sample on another scan (SRC2): a test sample that shares no scan with SYN */
+{
+    static char p[64];
+    snprintf(p, sizeof p, "/tmp/ultra_test_synth2.%d.zarr", (int)getpid());
+    return p;
+}
 static void syn_rm(void)
 {
     char f[1100];
-    rmrf(syn_path());
-    cache_name(syn_path(), 0, f, sizeof f);
-    unlink(f);
-    cache_name(syn_path(), 1, f, sizeof f);
-    unlink(f);
+    for (int k = 0; k < 2; k++) {
+        const char *s = k ? syn2_path() : syn_path();
+        rmrf(s);
+        cache_name(s, 0, f, sizeof f);
+        unlink(f);
+        cache_name(s, 1, f, sizeof f);
+        unlink(f);
+    }
 }
 #define SYN syn_path()
 #define SRC "PHerc0343P/volumes/20250521134555-8.640um"
+#define SYN2 syn2_path()
+#define SRC2 "PHercTEST2/volumes/20250521134556-8.640um"   /* another scroll: scans of one scroll are matched through their records */
 
 static int brute_kind(int z, int y, int x)   /* the target rule, brute force on the planted sample (T_void 80, R_void 2, band 1..3) */
 {
@@ -1784,10 +2215,30 @@ static int test_targets(void)
         win_free(&w), win_free(&k);
     }
     for (int k = T_VOID; k <= T_MAT; k++) if (nk[k] > 1000) CHECK(fabs(sw[k] / nk[k] - d->cw[k]) < 0.05 * d->cw[k] + 0.01);
-    /* evaluation tiles come from `test` samples only: the same sample a second time as a test sample. The crops (here the window, 32 x 32 x 64)
-       step over its whole labelled box, exactly those holding band voxels; kinds, ink and dep as in the sample; the training zone is unchanged */
+    /* the same sample a second time as a test sample: the test exclusion takes every label of the training sample out (it is the test sample's),
+       and the run has no supervised voxels; with test_margin_um 0 too */
     char ex[1200];
-    snprintf(ex, sizeof ex, "sample %s test\n", SYN);
+    for (int k = 0; k < 2; k++) {
+        snprintf(ex, sizeof ex, "sample %s test\n%s", SYN, k ? "test_margin_um 0\n" : "");
+        cfg *cs = tcfg(SYN, ex);
+        data *ds = data_open(cs, (int[3]){32, 32, 64});
+        CHECK(ds && ds->cnt[T_INK] == 0 && ds->cnt[T_PAP] == 0 && ds->s[0].xg.g && d->cnt[T_INK] > 0 && d->cnt[T_PAP] > 0);   /* void and material stay */
+        char *mx = data_manifest(ds);
+        CHECK(strstr(mx, "\nexclude\t"));
+        free(mx);
+        for (int i = 0; i < 8; i++) {   /* and no window of it has a band target */
+            win w;
+            data_window(ds, (uint64_t)i, &w);
+            for (size_t v = 0; v < (size_t)32 * 32 * 64; v++) CHECK(!w.wt[v] || (w.set[v] != SETS[T_INK] && w.set[v] != SETS[T_PAP]));
+            win_free(&w);
+        }
+        data_close(ds);
+        cfg_free(cs);
+    }
+    /* evaluation tiles come from `test` samples only: the same sample on another scan as a test sample. The crops (here the window, 32 x 32 x 64)
+       step over its whole labelled box, exactly those holding band voxels; kinds, ink and dep as in the sample; the training zone is unchanged */
+    CHECK(!data_synth(SYN2, SRC2, 0));
+    snprintf(ex, sizeof ex, "sample %s test\n", SYN2);
     cfg *c2 = tcfg(SYN, ex);
     data *d2 = data_open(c2, (int[3]){32, 32, 64});
     CHECK(d2 && d2->ns == 2 && !d2->s[0].test && d2->s[1].test && d2->cum[d2->nb - 1] == d->cum[d->nb - 1]);
@@ -1841,6 +2292,98 @@ static int test_targets(void)
 }
 ULTRA_TEST(targets);
 
+/* holdscan: the test exclusion across scans of one scroll and the held regions (rev-data 5, 6). A test sample on another scan of the training
+   sample's scroll: refused with no registration record; with a record (an identity, here) the training sample loses its labels as on one
+   scan, and through two records to a common fixed scan too. The Paris4 slab: a training group inside it has no band target (held_regions 0:
+   all of them), one above it keeps them; a group on the 137 keV scan placed by its record inside the slab loses them, refused with no record;
+   a training pair inside it is refused without a z range that holds it */
+static char hsd[4][64];
+static void hs_clean(void) { for (int i = 0; i < 4; i++) rmrf(hsd[i]); }
+static void hs_rec(const char *root, const char *scroll, const char *mv, const char *fx, double tz)
+{
+    char q[400];
+    snprintf(q, sizeof q, "%s/%s", root, scroll), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/%s/transforms", root, scroll), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/%s/transforms/%s_to_%s", root, scroll, mv, fx), mkdir(q, 0700);
+    snprintf(q, sizeof q, "%s/%s/transforms/%s_to_%s/transform.json", root, scroll, mv, fx);
+    FILE *f = fopen(q, "w");
+    if (f) fprintf(f, "{\"transformation_matrix\": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, %.1f]]}\n", tz), fclose(f);
+}
+static int64_t hs_band(const char *extra, int *ok)   /* ink + papyrus voxels of a cfg's training data; ok: data_open took it */
+{
+    cfg *c = cfg_parse(extra);
+    data *d = c ? data_open(c, (int[3]){32, 32, 64}) : nullptr;
+    *ok = d != nullptr;
+    const int64_t n = d ? (int64_t)(d->cnt[T_INK] + d->cnt[T_PAP]) : -1;
+    data_close(d), cfg_free(c);
+    return n;
+}
+static int test_holdscan(void)
+{
+    atexit(hs_clean);
+    const char *nm[4] = {"a", "b", "c", "x"};
+    for (int i = 0; i < 4; i++) snprintf(hsd[i], sizeof hsd[i], "/tmp/ultra_test_hs_%s.%d", nm[i], (int)getpid());
+    hs_clean();
+    mkdir(hsd[3], 0700);
+    const char *keep = excl_xforms;
+    excl_xforms = hsd[3];
+    char t[1024];
+    int ok;
+    /* a: train on scan ...555 of PHercTEST3; b: the same labels as a test sample on scan ...557 */
+    CHECK(!data_synth(hsd[0], "PHercTEST3/volumes/20250521134555-8.640um", 0) && !data_synth(hsd[1], "PHercTEST3/volumes/20250521134557-8.640um", 0));
+    snprintf(t, sizeof t, "sample %s train\nseed 5\n", hsd[0]);
+    const int64_t all = hs_band(t, &ok);
+    snprintf(t, sizeof t, "sample %s train\nsample %s test\nseed 5\n", hsd[0], hsd[1]);
+    const int64_t n0 = hs_band(t, &ok);
+    const int r0 = ok;
+    hs_rec(hsd[3], "PHercTEST3", "20250521134557", "20250521134555", 0);
+    const int64_t n1 = hs_band(t, &ok);
+    const int r1 = ok;
+    /* two records to a common fixed scan ...559 */
+    char q[400];
+    snprintf(q, sizeof q, "%s/PHercTEST3/transforms/20250521134557_to_20250521134555", hsd[3]);
+    rmrf(q);
+    hs_rec(hsd[3], "PHercTEST3", "20250521134557", "20250521134559", 0);
+    hs_rec(hsd[3], "PHercTEST3", "20250521134555", "20250521134559", 0);
+    const int64_t n2 = hs_band(t, &ok);
+    const int r2 = ok;
+    printf("  holdscan: band voxels trained on: alone %lld; with the test sample on another scan: no record %s, one record %lld, two records %lld\n",
+           (long long)all, r0 ? "taken" : "refused", (long long)n1, (long long)n2);
+    CHECK(all > 0 && !r0 && n0 == -1 && r1 && n1 == 0 && r2 && n2 == 0);
+    /* the Paris4 slab (level-0 z 28080..56316 of the 78 keV scan) */
+    rmrf(hsd[0]), rmrf(hsd[1]);
+    const char *P78 = "PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr/0", *P137 = "PHercParis4/volumes/20260323153942-2.400um-0.2m-137keV-masked.zarr/0";
+    CHECK(!data_synth(hsd[0], P78, 40000) && !data_synth(hsd[1], P78, 60000) && !data_synth(hsd[2], P137, 0));
+    int64_t s[6];
+    int k[6];
+    snprintf(t, sizeof t, "sample %s train\nseed 5\n", hsd[0]), s[0] = hs_band(t, &k[0]);                       /* inside: nothing */
+    snprintf(t, sizeof t, "sample %s train\nseed 5\nheld_regions 0\n", hsd[0]), s[1] = hs_band(t, &k[1]);      /* the switch off */
+    snprintf(t, sizeof t, "sample %s train\nseed 5\n", hsd[1]), s[2] = hs_band(t, &k[2]);                       /* above it: all */
+    snprintf(t, sizeof t, "sample %s train\nseed 5\n", hsd[2]), s[3] = hs_band(t, &k[3]);                       /* 137 keV, no record: refused */
+    hs_rec(hsd[3], "PHercParis4", "20260323153942", "20260411134726", 42124);
+    s[4] = hs_band(t, &k[4]);                                                                                   /* placed at z 42124: nothing */
+    rmrf(hsd[0]);
+    CHECK(!data_synth_pair(hsd[0], P78, 40000, 0));
+    snprintf(t, sizeof t, "sample %s train\nseed 5\n", hsd[0]), hs_band(t, &k[5]);                               /* a pair in it, no z range */
+    /* a pair across the slab's end (level-0 z 56284..56348): refused without a z range, taken with z 0..32 held (56284..56316) */
+    rmrf(hsd[0]);
+    CHECK(!data_synth_pair(hsd[0], P78, 56316 - 32, 0));
+    int ke;
+    snprintf(t, sizeof t, "sample %s train\nseed 5\n", hsd[0]), hs_band(t, &ke);
+    snprintf(t, sizeof t, "sample %s train 0 32\nseed 5\n", hsd[0]);
+    int pr;
+    hs_band(t, &pr);
+    pr &= !ke;
+    printf("  holdscan: Paris4 slab: inside %lld (%s), held_regions 0 %lld, above %lld; 137 keV no record %s, through its record %lld; a pair inside %s, "
+           "across its end with z 0..32 held %s (and without, refused)\n", (long long)s[0], k[0] ? "taken" : "refused", (long long)s[1], (long long)s[2], k[3] ? "taken" : "refused",
+           (long long)s[4], k[5] ? "taken" : "refused", pr ? "taken" : "refused");
+    CHECK(k[0] && s[0] == 0 && k[1] && s[1] == all && k[2] && s[2] == all && !k[3] && k[4] && s[4] == 0 && !k[5] && pr);
+    excl_xforms = keep;
+    hs_clean();
+    return 0;
+}
+ULTRA_TEST(holdscan);
+
 /* the sampler cache: written by the first open, used by the next (same tables), rebuilt when the attributes or the arrays change; a 9.362 um
    sample's evaluation crop is 264 voxels padded to 288 */
 static int test_cache(void)
@@ -1871,7 +2414,8 @@ static int test_cache(void)
         char ft[1100], t[2048];
         struct stat s2;
         cache_name(SYN, 1, ft, sizeof ft);
-        snprintf(t, sizeof t, "sample %s train\nsample %s test\nseed 5\n", SYN, SYN);   /* (a run needs a training sample) */
+        CHECK(!data_synth(SYN2, SRC2, 0));
+        snprintf(t, sizeof t, "sample %s train\nsample %s test\nseed 5\n", SYN2, SYN);   /* (a run needs a training sample: on another scan, which the test sample's labels do not change) */
         cfg *ct = cfg_parse(t);
         data *e = data_open(ct, (int[3]){32, 32, 64});
         CHECK(e && strcmp(f, ft) && !stat(ft, &s2) && !stat(f, &st) && st.st_mtim.tv_sec == t0.tv_sec && st.st_mtim.tv_nsec == t0.tv_nsec);
@@ -2110,6 +2654,45 @@ static int test_guard(void)
         data_close(d);
         cfg_free(c);
     }
+    /* the guard on what is read (guard_reads): a clean source_url whose ct_url names a prize volume past its limit, whose ct link resolves into a
+       prize scroll's unlisted scan, or whose box_level0 disagrees with its ct_origin: refused under refuse; under allow the ct_url one trains and
+       marks the run */
+    char gd[96], gp[300], gl[1100];
+    snprintf(gd, sizeof gd, "/tmp/ultra_test_gpath.%d", (int)getpid());
+    for (int k = 0; k < 4; k++) {
+        syn_rm();
+        rmrf(gd);
+        CHECK(!data_synth(SYN, SRC, k == 2 ? 100 : 12652 - SZ + 1));
+        snprintf(gl, sizeof gl, "%s/.zattrs", SYN);
+        uint8_t *raw;
+        const int64_t rn = http_get(gl, &raw);
+        CHECK(rn > 1);
+        const char *ins = k == 2 ? "\"ct_origin\":[0,0,0]," : k == 1 ? "" : "\"ct_url\":\"https://x/PHerc0191/volumes/20250821151635-9.362um.zarr/0\",";
+        FILE *f = fopen(gl, "w");
+        CHECK(f);
+        fprintf(f, "{%s%.*s", ins, (int)(rn - 1), (const char *)raw + 1);
+        fclose(f);
+        free(raw);
+        if (k == 1) {   /* ct moved under a prize scroll's unlisted scan, the group's ct a link to it */
+            snprintf(gp, sizeof gp, "%s/PHerc0125/volumes/20260101120000-2.400um.zarr", gd);
+            char mk[400];
+            snprintf(mk, sizeof mk, "%s/PHerc0125", gd), mkdir(gd, 0777), mkdir(mk, 0777);
+            snprintf(mk, sizeof mk, "%s/PHerc0125/volumes", gd), mkdir(mk, 0777), mkdir(gp, 0777);
+            snprintf(gl, sizeof gl, "%s/ct", SYN);
+            snprintf(mk, sizeof mk, "%s/0", gp);
+            CHECK(!rename(gl, mk) && !symlink(mk, gl));
+        }
+        if (k == 3) data_reserved_set(1), data_saw_reset();   /* the ct_url case under allow */
+        cfg *c = tcfg(SYN, "");
+        data *d = data_open(c, (int[3]){32, 32, 32});
+        printf("  guard_reads: %s: %s\n", (const char *[]){"ct_url past the limit", "ct link into an unlisted prize scan", "stale box_level0", "ct_url under allow"}[k],
+               d ? (reserved_saw() ? "taken, the run marked" : "taken") : "refused");
+        CHECK(k == 3 ? d && reserved_saw() : !d);
+        data_close(d);
+        cfg_free(c);
+        data_reserved_set(0), data_saw_reset();
+    }
+    rmrf(gd);
     syn_rm();
     return 0;
 }

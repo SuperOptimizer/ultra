@@ -22,7 +22,12 @@ on stdout and as a `reserved` event in metrics.jsonl (`reserved_begin`). The fla
 (`saw_reserved 0|1`; `ultra train --manifest` prints it) and into run.json (`mon_reserved` after each checkpoint), and it carries over
 from an init or resume checkpoint. Under `refuse` a run refuses an init / resume checkpoint with `saw_reserved 1` and any sample whose
 attributes say saw_reserved. A store written by a run should copy the flag into its attributes. Tests: `reserved`, `cfg`, `mon_reserved`,
-`train_reserved` (the last lands with the trainer hook in train.c).
+`train_reserved`, `trainprov` (init: refused under refuse, the flag carried under allow).
+
+The sample guard checks what a sample reads, not only its `source_url` (`guard_reads` in data.c, since 2026-12-04): the ct link's target
+(or the URL `ct_open` falls back to), `ct_url`, the soft array read, `soft_url`, `soft_tab_url` and the table links, each against a box
+that also holds where `ct_origin` and the arrays' shape put the sample; a `box_level0` that disagrees with `ct_origin` and the shape (a
+stale box after a re-link) is refused in either mode. Test: `guard`.
 
 **Size-only matches** (norm.c `eval_index`). A store whose path names none of the 13 prize scrolls is still matched to one by its z size
 (within 1 at its level), so that a renamed copy of a prize volume stays guarded. Since 2026-12-02 a size-only match that carries a 14-digit
@@ -591,7 +596,10 @@ section 6, nothing new:
 | CT < T_void within R_void of material | none (the ring, as everywhere) |
 | CT ≥ T_void (material) | the teacher's p = b / 255: {ink} with probability p, else {papyrus}, drawn per window (section 7). b = 0 is p = 0, "no ink" |
 
-The teacher's 0 is a value, not a gap: inside the scroll every material voxel has a target. Whether the teacher's ink outside the material
+The teacher's 0 is a value, not a gap: inside the scroll every material voxel has a target. An unwritten shard reads as that 0 too, so
+the loader refuses a pair whose sharded soft store lacks a shard over a shard of ct in the zone the sample is used in (outside its z range for
+training, inside it for a test pair), and likewise soft_tab against ct_tab for training (`hx_missing_z`, since 2026-12-04). Stores read over
+https are not listed and not checked; an unsharded soft array is not checked (zarr_write leaves all-zero chunks out). Test: `holdout`. Whether the teacher's ink outside the material
 should count was measured (`ultra pairstat`, 16 boxes of 256³ drawn as training windows are, T_void 59, R_void 2, PHercParis4 2026-12-02):
 
 | kind by the CT | share of voxels | teacher > 0 | teacher ≥ 0.5 | share of the teacher's mass |
@@ -693,3 +701,38 @@ previous finder (gap-side search, no continuity check) the old build stays reada
 
 A sample's table is a streaming pass over its whole linked CT box at the first open (about 3 min for PHerc0814's 7 Gvox box on 8 cores;
 the large Paris4 and 1667 boxes take longer); it is cached beside the group (`X.sampler`, `X.test.sampler`).
+
+**The test exclusion** (src/holdout.c, data.c `excl_plan`; since 2026-12-04, rev-data finding 1). Test and training groups of one scan
+overlap: segments traced twice on one sheet put the same voxels in two groups (PHerc1667 w029-test's band voxels are 16 % of w028-train's),
+and a validation canvas borders its own segment's training side. So `data_open` takes out of every training label group the band voxels
+within cfg `test_margin_um` (default 2500, the inference crop of NETSPEC 5: the context one prediction reads, and longer than a letter) of
+any test label group's band voxels (`dep != 0`) on the same scan (scroll and volume id), and within the evaluation zone of a test volume
+pair (its z range as drawn, no margin). Taken out means no target: those voxels are as unlabelled material. The rounding is outward only
+(16^3-voxel cells, footprints in 16^3 cells; a cell is out when any point of it can lie within the margin). A training volume pair on such
+a scan must hold every test footprint (plus the margin for label groups) that meets its box inside its own held-out z range (in the
+pair's own voxels from its `box_level0`), or the run is refused; a group whose place on its scan is unknown (no `ct_origin` /
+`box_level0`) is refused when its scroll has test and training samples.
+
+**Across scans and the held regions** (rev-data 5, 6; since 2026-12-04). Test footprints and zones are matched on the whole scroll, not
+only the scan: one on scan A reaches a training sample on scan B of the same scroll through the registration records under
+`/vesuvius/nas/volcomp/<scroll>/transforms` (`<moving id>_to_<fixed id>`: one record either way, or two records onto a common fixed scan).
+A box is carried by its corners plus the record's largest field displacement, rounded out (`hx_map_box`; test `holdmap`: no mapped point
+outside, at most about 11 voxels past them on a 0.5x scale with a 3.2 voxel field). With no record (or the volcomp tree not mounted) such a
+training sample is refused: where the test labels lie on its scan is not known. Besides the test samples, a table of **held regions**
+(src/holdout.c) is held out of every training sample like a test zone (no margin): today the Paris4 slab, level-0 z 28080..56316 of the
+78 keV scan, every y and x. So a crop-scan pair (137 keV, 1.129 um) added as training data is refused unless its own z range holds the
+slab's image (the crops lie inside it: such a pair has nothing left to train on), and a label group whose band reaches into the slab from
+above (`zhold` holds a column by its mesh point, the deep band reaches up to 16 voxels further; rev-data 6) loses those voxels: on segs11 at
+test_margin_um 0 that is 1,655 (202309292209-train) and 10,306 (202310121844-train) band voxels more than the test groups already take, none
+elsewhere. cfg `held_regions 0` turns the table off (a run that trains on everything); a resume must keep it. Test: `holdscan` (a test sample
+on another scan: refused without a record, its labels out through one record and through two; the slab: a group inside it has no band
+target, one above keeps all, a 137 keV group placed into it by its record has none and is refused without the record, a pair across the
+slab's end is taken only with its slab part held). The sampler
+cache key includes the excluded cells; the checkpoint manifest has an `exclude` line per training sample that lost cells.
+`ultra holdout --cfg FILE [--margin-um 0,500,2500]` prints the overlap table of one scan (each training group's band voxels, the exact
+overlap with each test group, what each margin takes out); `--plan` runs the loader's own plan (the cfg's margin, other scans, held
+regions) and prints each training group's excluded cells and band voxels. On segs11 (2026-12-04) the
+exact overlaps are w029-test in w028-train 1,195,048 voxels (15.9 %), w028-test in w023-train 53,803, and same-segment rounding of
+114-29,950 voxels elsewhere; at 2500 um the exclusion takes 0-61 % of a training group's band voxels (PHerc0009B 61 %, PHerc0814 53 %,
+PHerc1667 18-47 %, two small Paris4 groups all of theirs), at 500 um 0-47 %, at 0 um 0-21 %. Other scans of the same scroll are not
+matched (that needs a registration). Tests: `holdout`, `targets`.

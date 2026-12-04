@@ -151,11 +151,11 @@ void net_accum(net *n, int op)
     } else if (op == GA_ADD) for (size_t i = 0; i < np; i++) n->acc[i] += n->r->g[i];
     else memcpy(n->r->g, n->acc, np * 8);
 }
-void net_apply(net *n)
+int net_apply(net *n)
 {
-    if (n->gn) { gnet_apply(n->gn); return; }
+    if (n->gn) return gnet_apply(n->gn);
     for (size_t i = 0; i < n->r->np; i++) n->g[i] = (float)n->r->g[i];
-    opt_step(n->o, n->r->p, n->g, n->ema);
+    return opt_step(n->o, n->r->p, n->g, n->ema);
 }
 void net_infer(net *n, const uint8_t *ct, const int s[3], uint8_t *prob)
 {
@@ -209,8 +209,16 @@ static int test_net(void)
     ckpt_free(c);
     int bad = memcmp(a->r->p, b->r->p, a->r->np * 4) || memcmp(a->ema, b->ema, a->r->np * 4) || a->seed != b->seed;
     const double la = net_grad(a, ct, set, wt, s, 1), lb = net_grad(b, ct, set, wt, s, 1);
-    net_apply(a); net_apply(b);
-    bad |= la != lb || memcmp(a->r->p, b->r->p, a->r->np * 4) || memcmp(a->ema, b->ema, a->r->np * 4);
+    const int ta = net_apply(a), tb = net_apply(b);
+    bad |= la != lb || memcmp(a->r->p, b->r->p, a->r->np * 4) || memcmp(a->ema, b->ema, a->r->np * 4) || ta != 1 || tb != 1;
+    /* a non-finite gradient: net_apply says it skipped, and nothing moved */
+    net_grad(a, ct, set, wt, s, 2);
+    a->r->g[a->r->np / 2] = fp_from64(0x7ff8000000000000ull);   /* NaN by its bits (fast math) */
+    float *p0 = malloc(a->r->np * 4);
+    memcpy(p0, a->r->p, a->r->np * 4);
+    const int ts = net_apply(a);
+    bad |= ts != 0 || memcmp(p0, a->r->p, a->r->np * 4);
+    free(p0);
     net_infer(a, ct, s, pa);
     int sum = 0;   /* the K planes of each voxel sum to about 255 */
     for (size_t v = 0; v < V; v++) { const int t = pa[v] + pa[V + v] + pa[2 * V + v]; sum += ct[v] ? t < 253 || t > 257 : t != 0; }   /* masked voxels: 0 */
@@ -218,7 +226,8 @@ static int test_net(void)
     memset(pb, 1, sizeof pb);
     net_infer(b, ct, s, pb);
     for (size_t i = 0; i < 3 * V; i++) bad |= pb[i] != 0;
-    printf("  net: loss %.4f then %.4f; save / load / continue %s; %d voxels whose planes do not sum to 255 +- 2\n", l0, la, bad ? "DIFFER" : "identical", sum);
+    printf("  net: loss %.4f then %.4f; save / load / continue %s; a NaN gradient's step %s; %d voxels whose planes do not sum to 255 +- 2\n", l0, la,
+           bad ? "DIFFER" : "identical", ts ? "TAKEN" : "skipped and reported", sum);
     net_close(a); net_close(b);
     return bad || sum;
 }
