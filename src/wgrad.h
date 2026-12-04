@@ -9,10 +9,17 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* The window is done in wgrad_slabs slabs of output planes, s = 0 .. in order, each a wgrad_prep then a wgrad_mm: the workspace
-   holds the operands of one slab only */
+/* Training slabs (gl, nullptr = none): the window n is planes z0 .. z0 + n[0] - 1 of a larger one of Dg planes (the gy operand's SR
+   keys are the larger window's; Dg = 0: n[0], z0 unused); only output planes zlo .. zhi - 1 of n count (zhi = 0: n[0]); they read
+   x planes zlo - 1 .. zhi, so the window holds a plane of halo either side where the larger one does; acc: the first chunk adds
+   into G and gb (a later training slab of the same conv) */
+typedef struct { int z0, Dg, zlo, zhi, acc; } wgrad_glob;
+/* The window (its planes zlo .. zhi - 1) is done in wgrad_slabs chunks of output planes, s = 0 .. in order, each a wgrad_prep then
+   a wgrad_mm: the workspace holds the operands of one chunk only */
 int wgrad_slabs(int ci, int co, const int n[3]);
+int wgrad_slabs_g(int ci, int co, const int n[3], const wgrad_glob *gl);
 size_t wgrad_ws(int ci, int co, const int n[3]);   /* workspace bytes */
+size_t wgrad_ws_g(int ci, int co, const int n[3], const wgrad_glob *gl);
 /* pre-pass of slab s into ws: gy MX4 [co], x MX4 [ci], or in two tensors (a concat never built): x the first xh channels, x1 the
    rest (xh = 0: all in x); seed: SR seed of the gy operand */
 /* wm (or nullptr): the skip mask of grid n as wgrad_mask wrote it (gy and x are zero at masked voxels, NETSPEC 5): segments that
@@ -21,8 +28,11 @@ size_t wgrad_maskbytes(const int n[3]);
 void wgrad_mask(const uint8_t *mk, const int n[3], void *wm);   /* mk: a byte per voxel of n, non-zero = masked */
 void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
                 void *ws, int s, const void *wm);
+void wgrad_prep_g(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
+                  void *ws, int s, const void *wm, const wgrad_glob *gl);
 /* GEMM and reductions of slab s from ws, summed into (s = 0: stored to) G fp32 [27][ci][co], gb double [co] */
 void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s, const void *wm);
+void wgrad_mm_g(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s, const void *wm, const wgrad_glob *gl);
 #ifdef __cplusplus
 }
 #endif

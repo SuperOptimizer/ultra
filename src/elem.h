@@ -41,6 +41,12 @@ enum { NK = 3 };   /* classes of the ink task (NETSPEC 4) */
    a double partial in a fixed tree order, the partials summed in order on the host); g = dL/dlogits, MX4 32 channels (rows >= NK
    zero), exact SR with seed, key v 4 + word */
 double setloss(const uint16_t *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g);
+/* training slabs: setloss of the window's voxels with the larger window's normaliser sw (its weight sum, setloss_wsum; < 0: this
+   window's), only voxels vlo .. vhi - 1 adding to the returned loss (g is written at every voxel), SR keys (v + voff) 4 + word;
+   the slabs' returned losses add up to the larger window's */
+double setloss_r(const uint16_t *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g, long long sw,
+                 size_t vlo, size_t vhi, size_t voff);
+unsigned long long setloss_wsum(const uint8_t *weight, size_t V);   /* sum of the weight bytes */
 /* prob [NK][V] = round(255 p_k) of the softmax of the logits (double, C round) */
 void probs(const uint16_t *logit, size_t V, uint8_t *prob);   /* of the fp16 logit planes */
 #ifdef __cplusplus

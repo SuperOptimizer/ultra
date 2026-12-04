@@ -206,7 +206,8 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
             for (int j = 0; j < 16; j++) am = amax_u(am, v[j]);
             am = max(am, __shfl_xor_sync(0xffffffffu, am, 1));
             const int e = mx_exp(__uint_as_float(am));
-            const size_t row = (size_t)(cb + p.cb0) * V + vv[r];   /* the SR key counts output blocks of the whole conv (cb0: this launch's first) */
+            /* the SR key counts output blocks of the whole conv (cb0: this launch's first) and voxels of the whole window (Vg, z0) */
+            const size_t row = p.Vg ? (size_t)(cb + p.cb0) * p.Vg + (size_t)p.z0 * H * W + vv[r] : (size_t)(cb + p.cb0) * V + vv[r];
             unsigned w[2];
             mx4_enc16(v, exp2i(-e), p.seed, row * 4 + 2 * qd, w);
             if (ok) {
@@ -447,7 +448,8 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
                         unsigned w;
                         if (p.seed) {
                             uint32_t hh[4];
-                            sr_hash4(p.seed, ((size_t)(cb + p.cb0) * V + (ok ? vr : 0)) * 4 + cq, hh);   /* blocks of the whole conv (cb0) */
+                            const size_t kv = p.Vg ? (size_t)(cb + p.cb0) * p.Vg + (size_t)p.z0 * H * W : (size_t)(cb + p.cb0) * V;   /* conv_k's key */
+                            sr_hash4(p.seed, (kv + (ok ? vr : 0)) * 4 + cq, hh);
                             w = sr_e2m1_word(v, exp2i(-e), hh);
                         } else w = cvt_e2m1x8(v, exp2i(-e));
                         if (ok) {

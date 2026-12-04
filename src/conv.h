@@ -29,6 +29,8 @@ typedef struct {
     uint32_t seed;          /* output rounding: 0 RN, else exact SR (key (blk V + v) 4 + word) */
     int cb0;                /* the launch computes output blocks cb0 .. cb0 + co / 32 - 1 of a wider conv (w points at block cb0's
                                weights): the SR key's block; y, mask and res are this launch's own (0: the whole conv) */
+    int z0;                 /* training slabs: the window is planes z0 .. of a larger one of Vg voxels, whose SR keys the output */
+    size_t Vg;              /* takes: key ((cb0 + blk) Vg + z0 H W + v) 4 + word; Vg = 0: this window's own keys (z0 unused) */
     const uint8_t *tskip;   /* the skip mask (NETSPEC 5) per tile, or nullptr. 1: every voxel of the tile is masked: zeros are written and
                                nothing is computed. Tiles with some masked voxels (2) are computed whole: the caller zeroes their
                                masked voxels afterwards (elem.h mzero_mx, mzero_f) */

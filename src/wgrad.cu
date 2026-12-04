@@ -37,7 +37,7 @@ __device__ __forceinline__ void cp_async4(void *s, const void *g, bool ok)
 template <bool SK>
 __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, int co, const uint8_t *__restrict__ x, const uint8_t *__restrict__ x1, int xh,
                                               int ci, int D, int H, int W, int relu,
-                                              uint32_t seed, int zx, int Dx, int zg, int Dg, uint8_t *__restrict__ gq, uint8_t *__restrict__ xq,
+                                              uint32_t seed, int Dk, int zo, int zx, int Dx, int zg, int Dg, uint8_t *__restrict__ gq, uint8_t *__restrict__ xq,
                                               double *__restrict__ gbp, const uint8_t *__restrict__ sf)
 {
     /* the workspace holds planes zx .. zx + Dx - 1 (row Rl of it = row R of the window); gy only of planes zg .. zg + Dg - 1 */
@@ -114,7 +114,7 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
         for (int k = 0; k < 4; k++) {
             if (isg) {
                 uint32_t hh[4];
-                sr_hash4(seed, (((uint64_t)c * D + z) * H + y) * W + 32 * xb + 8 * k, hh);
+                sr_hash4(seed, (((uint64_t)c * Dk + z + zo) * H + y) * W + 32 * xb + 8 * k, hh);   /* the larger window's (Dk, zo) */
                 ow[((lane & 7) * 4 + k) * 4] = sr_e2m1_word(v + 8 * k, m, hh);
             } else ow[((lane & 7) * 4 + k) * 4] = cvt_e2m1x8(v + 8 * k, m);
         }
@@ -319,12 +319,21 @@ static int nchunk(int ci, int co)
    next slab: 2 / SLAB more pre-pass work). Measured, training step at 256^3 on a PRO 6000 slice: one slab 340 ms, 96 planes 343,
    48 planes 341 - 346, 24 planes 348; the weight gradients alone at 288^3: 11 planes + 4 %, 5 planes + 15 % */
 typedef struct { int ns, Dg, Dx; size_t NB, rows; } slabs;   /* count, output planes, workspace planes, their blocks and gy segments */
-static slabs plan(int ci, int co, const int n[3])
+/* output planes that count: zlo .. zhi - 1 */
+static void range(const int n[3], const wgrad_glob *gl, int *zlo, int *zhi)
+{
+    *zlo = gl ? gl->zlo : 0;
+    *zhi = gl && gl->zhi ? gl->zhi : n[0];
+}
+static slabs plan(int ci, int co, const int n[3], const wgrad_glob *gl)
 {
     (void)ci; (void)co;
     slabs p;
-    p.ns = (n[0] + SLAB - 1) / SLAB;
-    p.Dg = (n[0] + p.ns - 1) / p.ns;
+    int zlo, zhi;
+    range(n, gl, &zlo, &zhi);
+    const int L = zhi > zlo ? zhi - zlo : 1;
+    p.ns = (L + SLAB - 1) / SLAB;
+    p.Dg = (L + p.ns - 1) / p.ns;
     p.Dx = p.Dg + 2 < n[0] ? p.Dg + 2 : n[0];
     p.NB = (size_t)p.Dx * n[1] * 2 * ((n[2] + 63) / 64);
     p.rows = (size_t)p.Dg * n[1] * ((n[2] + SEG - 1) / SEG);
@@ -341,40 +350,51 @@ static wsp split(void *ws, int ci, int co, const slabs *p)
     w.part = (float *)(w.gbq + (p->rows + GBR - 1) / GBR * co);
     return w;
 }
-/* slab s: output planes zg .. zg + Dg - 1, workspace planes zx .. zx + Dx - 1 */
-static void slab(const slabs *p, const int n[3], int s, int *zg, int *Dg, int *zx, int *Dx)
+/* chunk s: output planes zg .. zg + Dg - 1, workspace planes zx .. zx + Dx - 1 */
+static void slab(const slabs *p, const int n[3], const wgrad_glob *gl, int s, int *zg, int *Dg, int *zx, int *Dx)
 {
-    *zg = s * p->Dg;
-    *Dg = *zg + p->Dg < n[0] ? p->Dg : n[0] - *zg;
+    int zlo, zhi;
+    range(n, gl, &zlo, &zhi);
+    *zg = zlo + s * p->Dg;
+    *Dg = *zg + p->Dg < zhi ? p->Dg : zhi - *zg;
     *zx = *zg ? *zg - 1 : 0;
     *Dx = (*zg + *Dg + 1 < n[0] ? *zg + *Dg + 1 : n[0]) - *zx;
 }
-ULTRA_C int wgrad_slabs(int ci, int co, const int n[3]) { return plan(ci, co, n).ns; }
-ULTRA_C size_t wgrad_ws(int ci, int co, const int n[3])
+ULTRA_C int wgrad_slabs_g(int ci, int co, const int n[3], const wgrad_glob *gl) { return plan(ci, co, n, gl).ns; }
+ULTRA_C int wgrad_slabs(int ci, int co, const int n[3]) { return wgrad_slabs_g(ci, co, n, nullptr); }
+ULTRA_C size_t wgrad_ws_g(int ci, int co, const int n[3], const wgrad_glob *gl)
 {
-    const slabs q = plan(ci, co, n);
+    const slabs q = plan(ci, co, n, gl);
     const size_t p = (size_t)(ci / 32) * (co / 32);
     return q.NB * co * 17 + 3 * q.NB * ci * 17 + (q.rows + (q.rows + GBR - 1) / GBR) * co * 8 + (p > NCH ? p : NCH) * 27 * 4096 + 1024;
+}
+ULTRA_C size_t wgrad_ws(int ci, int co, const int n[3]) { return wgrad_ws_g(ci, co, n, nullptr); }
+ULTRA_C void wgrad_prep_g(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
+                          void *ws, int s, const void *wm, const wgrad_glob *gl)
+{
+    const slabs p = plan(ci, co, n, gl);
+    const wsp w = split(ws, ci, co, &p);
+    int zg, Dg, zx, Dx;
+    slab(&p, n, gl, s, &zg, &Dg, &zx, &Dx);
+    const int Dk = gl && gl->Dg ? gl->Dg : n[0], zo = gl && gl->Dg ? gl->z0 : 0;
+    const dim3 gr((unsigned)(Dx * n[1] * ((n[2] + SEG - 1) / SEG)), (unsigned)(co > ci ? co / 32 : ci / 32));
+    const size_t sm = ((2 * SEG + 2) * 33 + 32) * 4;
+    if (wm) prep_k<true><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, Dk, zo, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp,
+                                         (const uint8_t *)wm);
+    else prep_k<false><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, Dk, zo, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp, nullptr);
 }
 ULTRA_C void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
                         void *ws, int s, const void *wm)
 {
-    const slabs p = plan(ci, co, n);
-    const wsp w = split(ws, ci, co, &p);
-    int zg, Dg, zx, Dx;
-    slab(&p, n, s, &zg, &Dg, &zx, &Dx);
-    const dim3 gr((unsigned)(Dx * n[1] * ((n[2] + SEG - 1) / SEG)), (unsigned)(co > ci ? co / 32 : ci / 32));
-    const size_t sm = ((2 * SEG + 2) * 33 + 32) * 4;
-    if (wm) prep_k<true><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp,
-                                         (const uint8_t *)wm);
-    else prep_k<false><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp, nullptr);
+    wgrad_prep_g(gy, co, x, x1, xh, ci, relu, n, seed, ws, s, wm, nullptr);
 }
-ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s, const void *wm)
+ULTRA_C void wgrad_mm_g(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s, const void *wm, const wgrad_glob *gl)
 {
-    const slabs p = plan(ci, co, n);
+    const slabs p = plan(ci, co, n, gl);
     const wsp w = split(ws, ci, co, &p);
     int zg, Dg, zx, Dx;
-    slab(&p, n, s, &zg, &Dg, &zx, &Dx);
+    slab(&p, n, gl, s, &zg, &Dg, &zx, &Dx);
+    const int add = s > 0 || (gl && gl->acc);
     const int H = n[1], rows = Dg * H * ((n[2] + SEG - 1) / SEG), nj = (rows + GBR - 1) / GBR, nch = nchunk(ci, co);
     static int attr[64];
     int dev;
@@ -392,7 +412,11 @@ ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double
     while (ys > 8 && (long)nzs * np * ((H + ys - 1) / ys) < 4L * nch) ys = (ys + 1) / 2;
     if (wm) wg_k<true><<<gr, WG_T, WG_SM>>>(w.gq, co, w.xq, ci, Dg, H, np, nch, zg - zx, Dx, ys, w.part, (const uint8_t *)wm + mseg(n) + (size_t)zg * H * np);
     else wg_k<false><<<gr, WG_T, WG_SM>>>(w.gq, co, w.xq, ci, Dg, H, np, nch, zg - zx, Dx, ys, w.part, nullptr);
-    wred_k<<<(unsigned)((27 * ci * co + 255) / 256), 256>>>(w.part, ci, co, nch, s > 0, G);
+    wred_k<<<(unsigned)((27 * ci * co + 255) / 256), 256>>>(w.part, ci, co, nch, add, G);
     gbr_k<<<dim3((unsigned)nj, (unsigned)(co / 32)), 256>>>(w.gbp, co, rows, w.gbq);
-    gbs_k<<<(unsigned)(co / 32), 32>>>(w.gbq, co, nj, s > 0, gb);
+    gbs_k<<<(unsigned)(co / 32), 32>>>(w.gbq, co, nj, add, gb);
+}
+ULTRA_C void wgrad_mm(int co, int ci, const int n[3], void *ws, float *G, double *gb, int s, const void *wm)
+{
+    wgrad_mm_g(co, ci, n, ws, G, gb, s, wm, nullptr);
 }

@@ -268,7 +268,7 @@ __global__ void wsum_k(const uint8_t *w, size_t V, unsigned long long *sum)
    zero gradient and counted in *none: the host then refuses the loss, as ref.c does */
 __global__ void __launch_bounds__(256) loss_k(const uint16_t *__restrict__ lg, const uint8_t *__restrict__ set, const uint8_t *__restrict__ wt,
                                               size_t V, const unsigned long long *sw, uint32_t seed, uint8_t *__restrict__ g, double *__restrict__ sum,
-                                              unsigned long long *none)
+                                              unsigned long long *none, size_t vlo, size_t vhi, size_t voff)
 {
     __shared__ float r[256];
     const size_t v = (size_t)blockIdx.x * 256 + threadIdx.x;
@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(256) loss_k(const uint16_t *__restrict__ lg, c
                 if (!(S >> k & 1)) ZN += e[k];
             }
             const float iz = 1.f / Z, pn = ZN * iz, ps = pn / ZS, wn = (float)w * nrm;
-            loss = (float)w * (pn < 0.5f ? -log1pf(-pn) : (m - ms) + (logf(Z) - logf(ZS)));
+            loss = v >= vlo && v < vhi ? (float)w * (pn < 0.5f ? -log1pf(-pn) : (m - ms) + (logf(Z) - logf(ZS))) : 0.f;
             const bool all = (S & ((1u << NK) - 1)) == (1u << NK) - 1;   /* S = every class: the gradient is +0, as the host's */
 #pragma unroll
             for (int k = 0; k < NK; k++) {
@@ -312,7 +312,7 @@ __global__ void __launch_bounds__(256) loss_k(const uint16_t *__restrict__ lg, c
         for (int k = 0; k < NK; k++) am = amax_u(am, gz[k]);
         const int ex = mx_exp(__uint_as_float(am));
         uint32_t hh[4];
-        sr_hash4(seed, v * 4, hh);
+        sr_hash4(seed, (v + voff) * 4, hh);
         *(uint4 *)(g + v * 16) = make_uint4(sr_e2m1_word(gz, exp2i(-ex), hh), 0u, 0u, 0u);
         g[V * 16 + v] = (uint8_t)(ex + 127);
     }
@@ -324,13 +324,32 @@ __global__ void __launch_bounds__(256) loss_k(const uint16_t *__restrict__ lg, c
     }
     if (!threadIdx.x) atomicAdd(sum, (double)r[0]);
 }
+ULTRA_C unsigned long long setloss_wsum(const uint8_t *weight, size_t V)
+{
+    const size_t mark = gpu_mark();
+    unsigned long long *d = (unsigned long long *)gpu_alloc(8), h;
+    GPU_CK(cudaMemsetAsync(d, 0, 8, 0));
+    wsum_k<<<(unsigned)nblk(V), 256>>>(weight, V, d);
+    gpu_down(&h, d, 8);
+    gpu_reset(mark);
+    return h;
+}
 ULTRA_C double setloss(const uint16_t *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g)
+{
+    return setloss_r(logit, set, weight, V, seed, g, -1, 0, V, 0);
+}
+ULTRA_C double setloss_r(const uint16_t *logit, const uint8_t *set, const uint8_t *weight, size_t V, uint32_t seed, uint8_t *g, long long sw,
+                         size_t vlo, size_t vhi, size_t voff)
 {
     const size_t nb = nblk(V), mark = gpu_mark();
     struct { unsigned long long sw; double sum; unsigned long long none; } *d = (decltype(d))gpu_alloc(24), h;
     GPU_CK(cudaMemsetAsync(d, 0, 24, 0));
-    wsum_k<<<(unsigned)nb, 256>>>(weight, V, &d->sw);
-    loss_k<<<(unsigned)nb, 256>>>(logit, set, weight, V, &d->sw, seed, g, &d->sum, &d->none);
+    if (sw < 0) wsum_k<<<(unsigned)nb, 256>>>(weight, V, &d->sw);
+    else {
+        const unsigned long long s = (unsigned long long)sw;
+        gpu_up(&d->sw, &s, 8);
+    }
+    loss_k<<<(unsigned)nb, 256>>>(logit, set, weight, V, &d->sw, seed, g, &d->sum, &d->none, vlo, vhi, voff);
     gpu_down(&h, d, 24);
     gpu_reset(mark);
     if (h.none) {   /* not a number: the caller sees a non-finite loss (and skips the step) */
