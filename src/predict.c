@@ -45,7 +45,69 @@ static void *wread_run(void *a)
     r->t = pnow() - t;
     return nullptr;
 }
-static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, double ipi, uint8_t *out)
+/* the output written while the net runs: each window's kept block is one chunk of the output array (chunks of WIN - 64, on the
+   tiles' grid), queued to a pool of writer threads that compress and store it (zarr_write of distinct chunks runs concurrently); the
+   queue holds at most a block per writer and two more, then the net waits for room */
+typedef struct { int64_t lo[3], n[3]; uint8_t *b; } wblk;
+typedef struct {
+    zarr *zo;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    wblk *q;
+    int cap, head, len, stop, fail, nth;
+    pthread_t th[16];
+    double tw;   /* seconds the net waited for room */
+} wpool;
+static void *wpool_run(void *a)
+{
+    wpool *p = a;
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        while (!p->len && !p->stop) pthread_cond_wait(&p->cv, &p->mu);
+        if (!p->len) { pthread_mutex_unlock(&p->mu); return nullptr; }
+        const wblk w = p->q[p->head];
+        p->head = (p->head + 1) % p->cap, p->len--;
+        pthread_cond_broadcast(&p->cv);
+        pthread_mutex_unlock(&p->mu);
+        const int rc = zarr_write(p->zo, w.lo, w.n, w.b);
+        free(w.b);
+        if (rc) { pthread_mutex_lock(&p->mu); p->fail = 1; pthread_mutex_unlock(&p->mu); }
+    }
+}
+static void wpool_open(wpool *p, zarr *zo)
+{
+    *p = (wpool){.zo = zo};
+    const long t = ultra_threads();
+    p->nth = t < 1 ? 1 : t > 16 ? 16 : (int)t;
+    p->cap = p->nth + 2;
+    p->q = calloc((size_t)p->cap, sizeof *p->q);
+    pthread_mutex_init(&p->mu, nullptr), pthread_cond_init(&p->cv, nullptr);
+    for (int i = 0; i < p->nth; i++) pthread_create(&p->th[i], nullptr, wpool_run, p);
+}
+static void wpool_put(wpool *p, const int64_t lo[3], const int64_t n[3], uint8_t *b)
+{
+    const double t = pnow();
+    pthread_mutex_lock(&p->mu);
+    while (p->len == p->cap) pthread_cond_wait(&p->cv, &p->mu);
+    p->q[(p->head + p->len) % p->cap] = (wblk){{lo[0], lo[1], lo[2]}, {n[0], n[1], n[2]}, b};
+    p->len++;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    p->tw += pnow() - t;
+}
+static int wpool_close(wpool *p)   /* drains the queue; 0, or -1 if a write failed */
+{
+    pthread_mutex_lock(&p->mu);
+    p->stop = 1;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    for (int i = 0; i < p->nth; i++) pthread_join(p->th[i], nullptr);
+    pthread_mutex_destroy(&p->mu), pthread_cond_destroy(&p->cv);
+    free(p->q);
+    return p->fail ? -1 : 0;
+}
+/* p_ink over the box: into out (the box's u8 array), or streamed into the output array zo (out nullptr; zo's chunks WIN - 64) */
+static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, double ipi, uint8_t *out, zarr *zo)
 {
     int64_t w[3][512], k0[3][512], k1[3][512];
     int nt[3];
@@ -60,6 +122,8 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
     /* the prior correction (data.h) on the kept voxels only, as they are copied: one table lookup per voxel */
     uint16_t *T = ipi > 0 && ipi < 1 ? malloc(65536 * sizeof *T) : nullptr;
     if (T) ink_prior_table(ipi, T);
+    wpool wp;
+    if (!out) wpool_open(&wp, zo);
     wread rd[2] = {};
     pthread_t th;
     int bad = 0;
@@ -77,15 +141,17 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
             net_infer(m, ct[u & 1], wn, prob);
             ti += pnow() - c, c = pnow();
             const uint8_t *pi = prob + 2 * V, *pp = prob + V;
-            const int64_t L = k1[2][k] - k0[2][k];
+            const int64_t L = k1[2][k] - k0[2][k], bo[3] = {k0[0][i], k0[1][j], k0[2][k]}, bn[3] = {k1[0][i] - bo[0], k1[1][j] - bo[1], L};
+            uint8_t *blk = out ? nullptr : malloc((size_t)bn[0] * bn[1] * bn[2]);
             for (int64_t zz = k0[0][i]; zz < k1[0][i]; zz++)
                 for (int64_t yy = k0[1][j]; yy < k1[1][j]; yy++) {
                     const size_t src = ((size_t)(zz - w[0][i]) * W + (size_t)(yy - w[1][j])) * W + (size_t)(k0[2][k] - w[2][k]);
-                    uint8_t *o = out + ((size_t)zz * n[1] + yy) * n[2] + k0[2][k];
+                    uint8_t *o = out ? out + ((size_t)zz * n[1] + yy) * n[2] + k0[2][k] : blk + ((size_t)(zz - bo[0]) * bn[1] + (yy - bo[1])) * L;
                     if (!T) memcpy(o, pi + src, (size_t)L);
                     else
                         for (int64_t x = 0; x < L; x++) o[x] = (uint8_t)T[pi[src + x] << 8 | pp[src + x]];   /* p_ink on the training zone's ink prior */
                 }
+            if (blk) wpool_put(&wp, bo, bn, blk);
             tc += pnow() - c;
         }
         if (t && t < NT) {
@@ -95,7 +161,15 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
         }
         if (t < NT) tr += rd[t & 1].t, bad = rd[t & 1].rc != 0;
     }
-    fprintf(stderr, "predict: %d windows of %d^3: read %.2f s (on the reader thread, the net waited %.2f s of it), net %.2f s, keep %.2f s\n", NT, W, tr, tw, ti, tc);
+    double tq = 0;
+    if (!out) {
+        tq = wp.tw;
+        const double c = pnow();
+        bad |= wpool_close(&wp) != 0;
+        tq += pnow() - c;
+    }
+    fprintf(stderr, "predict: %d windows of %d^3: read %.2f s (on the reader thread, the net waited %.2f s of it), net %.2f s, keep %.2f s, "
+                    "writes waited for %.2f s\n", NT, W, tr, tw, ti, tc, tq);
     free(ct[0]), free(ct[1]), free(prob), free(T);
     return bad ? -1 : 0;
 }
@@ -119,27 +193,25 @@ static int cmd_predict(int argc, char **argv)
     if (!ctp || !ck || !out || !boxs || sscanf(boxs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6 || W < 128 || W % 32)
         goto usage;
     const int64_t lo[3] = {b[0], b[1], b[2]}, n[3] = {b[3], b[4], b[5]};
-    if (n[0] < 1 || n[1] < 1 || n[2] < 1 || (double)n[0] * n[1] * n[2] > 4e9) { fprintf(stderr, "predict: box sides 1 .. , at most 4 Gvox\n"); return 2; }
+    if (n[0] < 1 || n[1] < 1 || n[2] < 1) { fprintf(stderr, "predict: box sides 1 ..\n"); return 2; }
     zarr *z = zarr_open(ctp, nullptr, 0);
     if (!z) return 1;
     net *m = feat_net(ck, 1, gpu, nullptr);
     if (!m) return 1;
     if (net_gnet(m)) gnet_keep(net_gnet(m), 0);   /* no feature is read after a window: its activations are freed as they are consumed */
-    uint8_t *o = calloc((size_t)n[0] * n[1] * n[2], 1);
     const double t0 = pnow();
     const double ipi = ckpt_ink_prior(ck);
     if (!(ipi > 0 && ipi < 1)) fprintf(stderr, "predict: %s has no ink prior (ink_prior or class_weight line): p_ink is not prior-corrected\n", ck);
-    if (predict_box(m, z, lo, n, W, ipi, o)) { fprintf(stderr, "predict: cannot read %s\n", ctp); return 1; }
     char at[8192];
     snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"ckpt\": \"%s\", \"ct\": \"%s\", \"box_zyx\": [%lld, %lld, %lld], \"size_zyx\": [%lld, %lld, %lld],"
              " \"win\": %d, \"margin\": %d, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink), inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", ck, ctp,
              b[0], b[1], b[2], b[3], b[4], b[5], W, PMARGIN, ipi > 0 && ipi < 1 ? ipi : -1.0);
-    const int ch[3] = {128, 128, 128};
+    const int S = W - 2 * PMARGIN, ch[3] = {S, S, S};   /* one chunk per window's kept block: written as the windows finish */
     zarr *zo = zarr_create(out, 0, n, ch, 1, zarr_voxel_um(z), at);
-    const int bad = !zo || zarr_write(zo, (int64_t[3]){0, 0, 0}, n, o);
+    const int bad = !zo || predict_box(m, z, lo, n, W, ipi, nullptr, zo);
+    if (bad) fprintf(stderr, "predict: cannot read %s or write %s\n", ctp, out);
     if (zo) zarr_close(zo);
     printf("predict: %s box %lld,%lld,%lld size %lld,%lld,%lld -> %s, %.1f s (%s)\n", ctp, b[0], b[1], b[2], b[3], b[4], b[5], out, pnow() - t0, gpu < 0 ? "cpu" : "gpu");
-    free(o);
     net_close(m);
     zarr_close(z);
     return bad;
@@ -183,7 +255,7 @@ static int test_predict(void)
     net *m = net_open(-1, 1);
     const int64_t lo[3] = {40, 40, 40}, n[3] = {64, 64, 64};
     uint8_t *o = malloc(64 * 64 * 64), *wct = malloc(128 * 128 * 128), *prob = malloc((size_t)3 * 128 * 128 * 128);
-    bad |= !z || predict_box(m, z, lo, n, 128, NAN, o);
+    bad |= !z || predict_box(m, z, lo, n, 128, NAN, o, nullptr);
     bad |= zarr_read(z, (int64_t[3]){8, 8, 8}, (int64_t[3]){128, 128, 128}, wct);
     zfill(wct, (const int[3]){128, 128, 128});
     net_infer(m, wct, (const int[3]){128, 128, 128}, prob);
@@ -196,6 +268,26 @@ static int test_predict(void)
             }
     printf("  predict: tiles cover every box once; one-window box vs that window's inference: max |difference| %d of 255\n", dmax);
     bad |= dmax > 1;
+    /* the streamed output (writer pool, chunks of a window's kept block, an edge chunk short) against the in-memory box, two windows */
+    {
+        const int64_t n2[3] = {64, 100, 64};
+        const size_t V2 = (size_t)n2[0] * n2[1] * n2[2];
+        uint8_t *a = malloc(V2), *b2 = malloc(V2);
+        char d2[128];
+        snprintf(d2, sizeof d2, "%s.out", d);
+        zarr *zo = zarr_create(d2, 0, n2, (const int[3]){64, 64, 64}, 1, 9.6, nullptr);
+        bad |= !z || !zo || predict_box(m, z, lo, n2, 128, 0.2, a, nullptr) || predict_box(m, z, lo, n2, 128, 0.2, nullptr, zo);
+        if (zo) zarr_close(zo);
+        zo = zarr_open(d2, nullptr, 0);
+        bad |= !zo || zarr_read(zo, (int64_t[3]){0, 0, 0}, n2, b2);
+        size_t diff = 0;
+        for (size_t v = 0; v < V2; v++) diff += abs(a[v] - b2[v]) > 1;
+        printf("  predict: streamed output vs in-memory box: %zu of %zu voxels differ by more than 1\n", diff, V2);
+        bad |= diff != 0;
+        if (zo) zarr_close(zo);
+        free(a), free(b2);
+        nftw(d2, prm, 16, FTW_DEPTH | FTW_PHYS);
+    }
     net_close(m);
     if (z) zarr_close(z);
     free(ct), free(o), free(wct), free(prob);
