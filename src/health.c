@@ -898,7 +898,8 @@ static void r_shortcuts(const mrun *r, hcheck *c)
     }
     /* the edge probe (position leak, SSL.md 2): judged against a MEASURED CONTROL at the same scoring margin, the untrained net's value
        (ssl-d's watch logs q.edge_margin, q.edge_ctrl, q.edge_ctrl_se). Near the box edge zero padding gives position away by architecture
-       (ssl-e-2's sweep, random init: margin 32 0.801, 64 0.612, 96 0.514 +- 0.007 = chance), so neither chance nor the run's first record
+       (ssl-e-2's sweep, random init, win 256, arm all: margin 32 0.801, 64 0.612, 88 0.622 +- 0.019; at 96 the bottleneck reads 0.5 only
+       because each scored 32-voxel cell then holds both labels, an artefact), so neither chance nor the run's first record
        is a fair baseline there. Without a logged control the probe is evidence only, no verdict */
     {
         const mseries *a = on(r, "q.edge_auc"), *s = on(r, "q.edge_auc_se"), *cm = on(r, "q.edge_ctrl"), *cs = on(r, "q.edge_ctrl_se"), *mg = on(r, "q.edge_margin");
@@ -1315,12 +1316,12 @@ static void synth_run(const char *dir, const synth *x)
             if (x->sid_z > 0 || x->erank) {
                 mon_put(m, "q", "q.scroll_id_acc", 0.30 + (u - 0.1) / 0.9 * (x->sid_z > 0 ? x->sid_z : 0.5) * 0.02 * sqrt(2.0)), mon_put(m, "q", "q.scroll_id_chance", 0.25), mon_put(m, "q", "q.scroll_id_se", 0.02);
                 mon_put(m, "q", "q.erank_global", x->erank ? 100 - 60 * u : 100 + hn(&z));
-                /* edge: 1 glob160b's rise near the box edge (0.868 -> 0.885, se 0.002) with no control logged: evidence only; 2 at margin 96
-                   with the untrained control 0.514 +- 0.007 (ssl-e-2) and the probe at 0.60: a leak; 3 the same probe at 0.52: no leak */
+                /* edge: 1 glob160b's rise near the box edge (0.868 -> 0.885, se 0.002) with no control logged: evidence only; 2 at margin 88
+                   with the untrained control 0.622 +- 0.019 (ssl-e-2) and the probe at 0.80: a leak; 3 the same probe at 0.63: no leak */
                 if (x->edge == 1) mon_put(m, "q", "q.edge_auc", 0.868 + 0.017 * u), mon_put(m, "q", "q.edge_auc_se", 0.002);
                 if (x->edge >= 2) {
-                    mon_put(m, "q", "q.edge_auc", x->edge == 2 ? 0.60 : 0.52), mon_put(m, "q", "q.edge_auc_se", 0.007);
-                    mon_put(m, "q", "q.edge_ctrl", 0.514), mon_put(m, "q", "q.edge_ctrl_se", 0.007), mon_put(m, "q", "q.edge_margin", 96);
+                    mon_put(m, "q", "q.edge_auc", x->edge == 2 ? 0.80 : 0.63), mon_put(m, "q", "q.edge_auc_se", 0.019);
+                    mon_put(m, "q", "q.edge_ctrl", 0.622), mon_put(m, "q", "q.edge_ctrl_se", 0.019), mon_put(m, "q", "q.edge_margin", 88);
                 }
                 mon_row(m, "q", s);
             }
