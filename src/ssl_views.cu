@@ -17,7 +17,14 @@ extern "C" {   /* C headers without their own guards */
 #define TID ((size_t)blockIdx.x * blockDim.x + threadIdx.x)
 static unsigned nblk(size_t n) { return (unsigned)((n + 255) / 256); }
 
+enum { SV_NREG = 2 * 64, SV_NVC = 2 * 64 };   /* a step's regions (a place's box and a pair's other scan) and globals: ssl_train's MAXP places */
+typedef struct { const ssld_sample *s; uint64_t i, seed; int k; uint8_t *d; size_t cap; unsigned stamp; } sreg;
+typedef struct { const ssld_sample *s; uint64_t i, seed; int j, has_ref; uint8_t *tch, *ref; uint32_t *hist; size_t cap; } sview_c;
 struct sviews {
+    sreg reg[SV_NREG];                 /* within a step (sviews_step): the regions, one slot each */
+    sview_c vc[SV_NVC];                /* within a step: the globals made (tch, ref, fill) */
+    int cache_on;
+    unsigned clk;
     float *F, *U, *A, *B;              /* the work cube: the value, the unsharp copy, two scratch planes for the blurs */
     uint8_t *rg, *mask, *view;         /* the region u8; the view's token mask; a view of n^3 for sviews_host */
     uint32_t *hist;                    /* [256] the gather's grey histogram; [256] the fill */
@@ -125,7 +132,7 @@ __global__ void sv_fill_k(uint32_t *hist)
     hist[256] = f;
 }
 /* ct from tch at the same arena place: masked tokens' real voxels set to the fill */
-__global__ void sv_mask_k(const uint8_t *__restrict__ tch, uint8_t *ct, const uint8_t *__restrict__ mask, const uint32_t *__restrict__ hist, int n, int T, int tok,
+__global__ void sv_mask_k(const uint8_t *tch, uint8_t *ct, const uint8_t *__restrict__ mask, const uint32_t *__restrict__ hist, int n, int T, int tok,
                           int a1, int a2, int o0, int o1, int o2)
 {
     const size_t i = TID, V = (size_t)n * n * n;
@@ -134,6 +141,18 @@ __global__ void sv_mask_k(const uint8_t *__restrict__ tch, uint8_t *ct, const ui
     const size_t p = ((size_t)(o0 + i0) * a1 + (size_t)(o1 + i1)) * a2 + (size_t)(o2 + i2);
     const uint8_t v = tch[p];
     ct[p] = v && mask && mask[((size_t)(i0 / tok) * T + (size_t)(i1 / tok)) * T + (size_t)(i2 / tok)] ? (uint8_t)hist[256] : v;   /* no mask: a copy */
+}
+
+/* a cube of n^3 (a cached view) into an arena at o; with mask, the real voxels of masked tokens set to the fill (hist[256]) */
+__global__ void sv_place_k(const uint8_t *__restrict__ src, uint8_t *dst, const uint8_t *__restrict__ mask, const uint32_t *__restrict__ hist, int n, int T, int tok,
+                           int a1, int a2, int o0, int o1, int o2)
+{
+    const size_t i = TID, V = (size_t)n * n * n;
+    if (i >= V) return;
+    const int i0 = (int)(i / ((size_t)n * n)), i1 = (int)(i / n % n), i2 = (int)(i % n);
+    const uint8_t v = src[i];
+    dst[((size_t)(o0 + i0) * a1 + (size_t)(o1 + i1)) * a2 + (size_t)(o2 + i2)] =
+        v && mask && mask[((size_t)(i0 / tok) * T + (size_t)(i1 / tok)) * T + (size_t)(i2 / tok)] ? (uint8_t)hist[256] : v;
 }
 
 /* ---- host side ---- */
@@ -153,6 +172,8 @@ void sviews_close(sviews *v)
     if (!v) return;
     cudaFree(v->F), cudaFree(v->U), cudaFree(v->A), cudaFree(v->B), cudaFree(v->rg), cudaFree(v->mask), cudaFree(v->view), cudaFree(v->hist), cudaFree(v->taps);
     cudaFree(v->raw[0]), cudaFree(v->raw[1]);
+    for (int r = 0; r < SV_NREG; r++) cudaFree(v->reg[r].d);
+    for (int c = 0; c < SV_NVC; c++) cudaFree(v->vc[c].tch), cudaFree(v->vc[c].ref), cudaFree(v->vc[c].hist);
     free(v);
 }
 void sviews_sync(void) { GPU_CK(cudaDeviceSynchronize()); }
@@ -163,6 +184,35 @@ static int grow(sviews *v, size_t M)
     v->F = (float *)dmal(M * 4), v->U = (float *)dmal(M * 4), v->A = (float *)dmal(M * 4), v->B = (float *)dmal(M * 4), v->rg = (uint8_t *)dmal(M);
     v->cap = v->F && v->U && v->A && v->B && v->rg ? M : 0;
     return v->cap ? 0 : -1;
+}
+int sviews_reserve(sviews *v, int n, int box, int places)
+{
+    const size_t m = (size_t)n + 2 * SSLD_PAD, b = (size_t)box + 2 * SSLD_PAD;   /* rad <= SSLD_PAD: eq_radius of the constants in use is at most 12, + 2 */
+    if (grow(v, m * m * m)) return -1;
+    for (int k = 0; k < 2; k++)
+        if (b * b * b > v->rcap[k]) {
+            cudaFree(v->raw[k]);
+            v->raw[k] = (uint8_t *)dmal(b * b * b), v->rcap[k] = v->raw[k] ? b * b * b : 0;
+            if (!v->raw[k]) return -1;
+        }
+    /* a step's cache: a region slot per place, its two globals (tch, ref, fill) */
+    const size_t B3 = b * b * b, N3 = (size_t)n * n * n;
+    for (int r = 0; r < places && r < SV_NREG; r++)
+        if (B3 > v->reg[r].cap) {
+            cudaFree(v->reg[r].d);
+            if (!(v->reg[r].d = (uint8_t *)dmal(B3))) return v->reg[r].cap = 0, -1;
+            v->reg[r].cap = B3;
+        }
+    for (int c = 0; c < 2 * places && c < SV_NVC; c++) {
+        sview_c *e = &v->vc[c];
+        if (N3 > e->cap) {
+            cudaFree(e->tch), cudaFree(e->ref);
+            e->tch = (uint8_t *)dmal(N3), e->ref = (uint8_t *)dmal(N3), e->cap = e->tch && e->ref ? N3 : 0;
+        }
+        if (!e->hist) e->hist = (uint32_t *)dmal(257 * 4);
+        if (!e->cap || !e->hist) return -1;
+    }
+    return 0;
 }
 static int up_regions(sviews *v, const ssld_sample *s)
 {
@@ -227,20 +277,23 @@ static void steps(const ssld_view *w, int rad, long long *start, long long st[3]
         st[a] = (rev ? -1 : 1) * s[P[a]], *start += (rad + (rev ? n - 1 : 0)) * s[P[a]];
     }
 }
-int sviews_put(sviews *v, const ssld_sample *s, int j, uint8_t *d_ct, uint8_t *d_tch, uint8_t *d_ref, const int an[3], const int o[3])
+/* the view of w out of a region on the device into dst (an arena of sides an at o): look, shifts, gather with noise (hist: its grey histogram,
+   nullptr none); ref: the cube through the base filter (none: the u8 cube), gathered without noise */
+static int make_view(sviews *v, const ssld_sample *s, const ssld_view *w, const uint8_t *reg, uint8_t *dst, const int an[3], const int o[3], uint32_t *hist, int ref)
 {
-    const ssld_view *w = &s->v[j];
-    const uint8_t *raw = w->src ? s->raw1 : s->raw;
-    if (!raw) return fprintf(stderr, "sviews: draw %llu view %d has no region (ssld_opt.views_gpu was off?)\n", (unsigned long long)s->i, j), -1;
-    if (up_regions(v, s)) return fprintf(stderr, "sviews: no device memory for the regions\n"), -1;
     const int n = w->n, rb = eq_radius(&w->base), rl = eq_radius(&w->look), rad = (rb > rl ? rb : rl) + 2, m = n + 2 * rad;
     const size_t M = (size_t)m * m * m, V = (size_t)n * n * n;
     if (grow(v, M)) return fprintf(stderr, "sviews: no device memory for a %d^3 cube\n", m), -1;
     const int64_t *ro = w->src ? s->raw1_o : s->raw_o, *rm = w->src ? s->raw1_m : s->raw_m;
-    sv_cut_k<<<nblk(M), 256>>>(v->raw[w->src], ro[0], ro[1], ro[2], rm[0], rm[1], rm[2], w->o[0] - rad, w->o[1] - rad, w->o[2] - rad, m, v->rg, v->F);
+    sv_cut_k<<<nblk(M), 256>>>(reg, ro[0], ro[1], ro[2], rm[0], rm[1], rm[2], w->o[0] - rad, w->o[1] - rad, w->o[2] - rad, m, v->rg, v->F);
     long long start, st[3];
     steps(w, rad, &start, st);
-    /* the view: look, shifts, gather with noise; the histogram for the fill */
+    if (ref) {
+        const float *rf = nullptr;
+        if (!ident(&w->base)) look(v, &w->base, m), rf = v->F;
+        sv_gather_k<<<nblk(V), 256>>>(v->rg, rf, n, start, st[0], st[1], st[2], 0, 0, dst, an[1], an[2], o[0], o[1], o[2], nullptr);
+        return 0;
+    }
     look(v, &w->look, m);
     float *a = v->F, *b = v->U;
     for (int ax = 0; ax < 3; ax++) {
@@ -252,31 +305,104 @@ int sviews_put(sviews *v, const ssld_sample *s, int j, uint8_t *d_ct, uint8_t *d
         float *x = a; a = b, b = x;
     }
     const float sn = (float)(w->noise * sqrt(3.0) / 65536);
+    if (hist) GPU_CK(cudaMemsetAsync(hist, 0, 257 * 4, 0));
+    sv_gather_k<<<nblk(V), 256>>>(v->rg, a, n, start, st[0], st[1], st[2], sn, w->h, dst, an[1], an[2], o[0], o[1], o[2], hist);
+    return 0;
+}
+static int mask_up(sviews *v, const ssld_view *w)   /* the view's token mask on the device (v->mask) */
+{
+    const int T = w->n / SSLD_TOK;
+    const size_t TT = (size_t)T * T * T;
+    if (TT > v->tcap) { cudaFree(v->mask); v->mask = (uint8_t *)dmal(TT), v->tcap = v->mask ? TT : 0; }
+    if (!v->mask) return fprintf(stderr, "sviews: no device memory\n"), -1;
+    GPU_CK(cudaMemcpy(v->mask, w->mask, TT, cudaMemcpyHostToDevice));
+    return 0;
+}
+/* the region a view is cut from, on the device: within a step (sviews_step) one slot per region, kept for the step's other views of the
+   sample; outside a step the last sample's alone (tests and benches remake their samples at the same addresses) */
+static const uint8_t *region(sviews *v, const ssld_sample *s, int k)
+{
+    const uint8_t *src = k ? s->raw1 : s->raw;
+    const int64_t *m = k ? s->raw1_m : s->raw_m;
+    if (!src) return nullptr;
+    if (!v->cache_on) return up_regions(v, s) ? nullptr : v->raw[k];
+    const size_t N = (size_t)m[0] * (size_t)m[1] * (size_t)m[2];
+    int lru = 0;
+    for (int r = 0; r < SV_NREG; r++) {
+        sreg *g = &v->reg[r];
+        if (g->s == s && g->i == s->i && g->seed == s->seed && g->k == k) { g->stamp = ++v->clk; return g->d; }
+        if (!v->reg[lru].s) continue;
+        if (!g->s || g->stamp < v->reg[lru].stamp) lru = r;
+    }
+    sreg *g = &v->reg[lru];
+    if (N > g->cap) { cudaFree(g->d); g->d = (uint8_t *)dmal(N), g->cap = g->d ? N : 0; }
+    if (!g->d) return nullptr;
+    GPU_CK(cudaMemcpy(g->d, src, N, cudaMemcpyHostToDevice));
+    g->s = s, g->i = s->i, g->seed = s->seed, g->k = k, g->stamp = ++v->clk;
+    return g->d;
+}
+void sviews_step(sviews *v)
+{
+    for (int r = 0; r < SV_NREG; r++) v->reg[r].s = nullptr;
+    for (int c = 0; c < SV_NVC; c++) v->vc[c].s = nullptr;
+    v->cache_on = 1;
+}
+/* within a step: a global's view, ref and fill made once (the teacher's tch, the student's ct and the MGM target are all cut from it) */
+static sview_c *cached(sviews *v, const ssld_sample *s, int j, const uint8_t *reg, int ref)
+{
+    const ssld_view *w = &s->v[j];
+    sview_c *e = nullptr;
+    for (int c = 0; c < SV_NVC && !e; c++)
+        if (v->vc[c].s == s && v->vc[c].i == s->i && v->vc[c].seed == s->seed && v->vc[c].j == j) e = &v->vc[c];
+    const size_t V = (size_t)w->n * w->n * w->n;
+    const int cube[3] = {w->n, w->n, w->n}, zero[3] = {0, 0, 0};
+    if (!e) {
+        for (int c = 0; c < SV_NVC && !e; c++) if (!v->vc[c].s) e = &v->vc[c];
+        if (!e) return nullptr;   /* more globals in a step than the cache holds: made each time */
+        if (V > e->cap) {
+            cudaFree(e->tch), cudaFree(e->ref);
+            e->tch = (uint8_t *)dmal(V), e->ref = (uint8_t *)dmal(V), e->cap = e->tch && e->ref ? V : 0;
+        }
+        if (!e->hist) e->hist = (uint32_t *)dmal(257 * 4);
+        if (!e->cap || !e->hist) return nullptr;
+        if (make_view(v, s, w, reg, e->tch, cube, zero, e->hist, 0)) return nullptr;
+        sv_fill_k<<<1, 1>>>(e->hist);
+        e->s = s, e->i = s->i, e->seed = s->seed, e->j = j, e->has_ref = 0;
+    }
+    if (ref && !e->has_ref) {
+        if (make_view(v, s, w, reg, e->ref, cube, zero, nullptr, 1)) return nullptr;
+        e->has_ref = 1;
+    }
+    return e;
+}
+int sviews_put(sviews *v, const ssld_sample *s, int j, uint8_t *d_ct, uint8_t *d_tch, uint8_t *d_ref, const int an[3], const int o[3])
+{
+    const ssld_view *w = &s->v[j];
+    const uint8_t *reg = region(v, s, w->src);
+    if (!reg) return fprintf(stderr, "sviews: draw %llu view %d: no region on the device (ssld_opt.views_gpu off, or no memory)\n", (unsigned long long)s->i, j), -1;
+    const int n = w->n, T = n / SSLD_TOK;
+    const size_t V = (size_t)n * n * n;
+    const int masked = d_ct && w->global && w->masked && w->nmask && w->mask;
+    sview_c *e = v->cache_on && w->global ? cached(v, s, j, reg, d_ref != nullptr) : nullptr;
+    if (e) {   /* from the step's cache: placed into the arenas */
+        if (masked && mask_up(v, w)) return -1;
+        if (d_tch) sv_place_k<<<nblk(V), 256>>>(e->tch, d_tch, nullptr, e->hist, n, T, SSLD_TOK, an[1], an[2], o[0], o[1], o[2]);
+        if (d_ct) sv_place_k<<<nblk(V), 256>>>(e->tch, d_ct, masked ? v->mask : nullptr, e->hist, n, T, SSLD_TOK, an[1], an[2], o[0], o[1], o[2]);
+        if (d_ref) sv_place_k<<<nblk(V), 256>>>(e->ref, d_ref, nullptr, e->hist, n, T, SSLD_TOK, an[1], an[2], o[0], o[1], o[2]);
+        GPU_CK(cudaGetLastError());
+        return 0;
+    }
     uint8_t *vt = d_tch ? d_tch : d_ct;   /* the unmasked view lands in tch, or straight in ct */
     if (vt) {
-        GPU_CK(cudaMemsetAsync(v->hist, 0, 257 * 4, 0));
-        sv_gather_k<<<nblk(V), 256>>>(v->rg, a, n, start, st[0], st[1], st[2], sn, w->h, vt, an[1], an[2], o[0], o[1], o[2], v->hist);
-        if (d_ct && d_tch && w->global && w->masked && w->nmask && w->mask) {
-            const int T = n / SSLD_TOK;
-            const size_t TT = (size_t)T * T * T;
-            if (TT > v->tcap) { cudaFree(v->mask); v->mask = (uint8_t *)dmal(TT), v->tcap = v->mask ? TT : 0; }
-            if (!v->mask) return fprintf(stderr, "sviews: no device memory\n"), -1;
-            GPU_CK(cudaMemcpy(v->mask, w->mask, TT, cudaMemcpyHostToDevice));
+        if (make_view(v, s, w, reg, vt, an, o, v->hist, 0)) return -1;
+        if (masked) {   /* ct masked from tch, or in place when only ct is asked for */
+            if (mask_up(v, w)) return -1;
             sv_fill_k<<<1, 1>>>(v->hist);
-            sv_mask_k<<<nblk(V), 256>>>(d_tch, d_ct, v->mask, v->hist, n, T, SSLD_TOK, an[1], an[2], o[0], o[1], o[2]);
+            sv_mask_k<<<nblk(V), 256>>>(vt, d_ct, v->mask, v->hist, n, T, SSLD_TOK, an[1], an[2], o[0], o[1], o[2]);   /* elementwise: vt may be d_ct */
         } else if (d_ct && d_tch)   /* unmasked: ct is tch */
             sv_mask_k<<<nblk(V), 256>>>(d_tch, d_ct, nullptr, v->hist, n, 1, 1, an[1], an[2], o[0], o[1], o[2]);
     }
-    /* ref: the cube through the base filter (none: the u8 cube), gathered without noise */
-    if (d_ref) {
-        const float *rf = nullptr;
-        if (!ident(&w->base)) {
-            sv_cut_k<<<nblk(M), 256>>>(v->raw[w->src], ro[0], ro[1], ro[2], rm[0], rm[1], rm[2], w->o[0] - rad, w->o[1] - rad, w->o[2] - rad, m, v->rg, v->F);
-            look(v, &w->base, m);
-            rf = v->F;
-        }
-        sv_gather_k<<<nblk(V), 256>>>(v->rg, rf, n, start, st[0], st[1], st[2], 0, 0, d_ref, an[1], an[2], o[0], o[1], o[2], nullptr);
-    }
+    if (d_ref && make_view(v, s, w, reg, d_ref, an, o, nullptr, 1)) return -1;
     GPU_CK(cudaGetLastError());
     return 0;
 }

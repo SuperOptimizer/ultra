@@ -85,6 +85,10 @@ static double gaus(uint64_t *s)
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 static int identity(const eq_filter *e) { return e->g == 1 && e->o == 0 && e->sb < 0.05 && e->c == 0; }
 static int test_noiseless;   /* tests: every view drawn without noise (the plan sets it, so ssld_load's second plan keeps it) */
+/* views made on the device (ssld_opt.views_gpu), unless this thread's draw asks for host views (ssld_draw_views) */
+struct ssld_src;
+static _Thread_local int host_views;
+static int vgpu_of(const struct ssld_src *S);
 
 /* ---- the held-out list: scans and scrolls that stay out of training whole, as yardsticks (docs/SSL.md, "Ink target order" 2 and "Yardsticks,
    ranked" 2; the leave-one-scroll-out scroll, "Ink target order" 3). Matched like the reserved table, by scroll directory and volume id in the
@@ -1480,7 +1484,7 @@ static int pair_view(const ssld_src *S, ssld_sample *s, uint64_t h)
     }
     free(L), free(row);
     w->src = 1, w->base = o->eq, w->h = h;
-    if (!rc && S->o.views_gpu) {   /* the device makes the view: keep the resampled region */
+    if (!rc && vgpu_of(S)) {   /* the device makes the view: keep the resampled region */
         const size_t MM3 = (size_t)M * M * M;
         if (!(s->raw1 = malloc(MM3))) return -1;
         memcpy(s->raw1, rs, MM3);
@@ -1501,7 +1505,7 @@ static int views_make(const ssld_src *S, const sbuf *b, const eq_filter *base, s
         if (s->pair && j == 1) { const int rc = pair_view(S, s, hj); if (rc) return rc; continue; }
         ssld_view *w = &s->v[j];
         w->src = 0, w->base = *base, w->h = hj;
-        if (S && S->o.views_gpu) continue;   /* made on the device (ssl_views) */
+        if (vgpu_of(S)) continue;   /* made on the device (ssl_views) */
         const int rc = view_make(b, base, w, hj);
         if (rc) return rc;
     }
@@ -1541,6 +1545,11 @@ static int tok_nz_raw(const ssld_sample *s, const ssld_view *w, int64_t t)
                 nz += r[(v[0] * rm[1] + v[1]) * rm[2] + v[2]] != 0;
             }
     return nz;
+}
+int ssld_tok_real(const ssld_sample *s, int j, int64_t t)
+{
+    const ssld_view *w = &s->v[j];
+    return w->ref ? tok_nz(w, t) : tok_nz_raw(s, w, t);
 }
 static void score_data(ssld_sample *s)
 {
@@ -1614,8 +1623,8 @@ int ssld_load(const ssld_src *S, ssld_sample *s)
         return -2;
     }
     const size_t BN = (size_t)b.m[0] * (size_t)b.m[1] * (size_t)b.m[2];
-    b.v = S->o.views_gpu ? malloc(BN) : scratch(SCR_BOX, BN);   /* views_gpu: the sample keeps it (raw) for the device */
-    if (!b.v || !v->z) { if (S->o.views_gpu) free(b.v); return -1; }
+    b.v = vgpu_of(S) ? malloc(BN) : scratch(SCR_BOX, BN);   /* views_gpu: the sample keeps it (raw) for the device */
+    if (!b.v || !v->z) { if (vgpu_of(S)) free(b.v); return -1; }
     if (b.o[0] + b.m[0] > v->rlim) {   /* only under ALLOW (zlim > rlim): the draw saw what REFUSE keeps out */
         snprintf(why, sizeof why, "draw %llu reads z %ld..%ld of %s at level %d, past the reserved limit %ld", (unsigned long long)s->i, (long)b.o[0],
                  (long)(b.o[0] + b.m[0]), v->path, v->level, (long)v->rlim);
@@ -1628,7 +1637,7 @@ int ssld_load(const ssld_src *S, ssld_sample *s)
         ssld_free(s);
         rc = plan_k(S, i, k, b.v, b.o, b.m, s);
     }
-    if (S->o.views_gpu) {   /* the region goes with the sample (made on the device by ssl_views), after the plan that frees the sample */
+    if (vgpu_of(S)) {   /* the region goes with the sample (made on the device by ssl_views), after the plan that frees the sample */
         s->raw = b.v;
         for (int a = 0; a < 3; a++) s->raw_o[a] = b.o[a], s->raw_m[a] = b.m[a];
     }
@@ -1649,6 +1658,14 @@ int ssld_draw(const ssld_src *S, uint64_t i, ssld_sample *s)
         if (k) ssld_free(s);
         rc = ssld_draw_k(S, i, k, s);
     }
+    return rc;
+}
+static int vgpu_of(const struct ssld_src *S) { return S && S->o.views_gpu && !host_views; }
+int ssld_draw_views(const ssld_src *S, uint64_t i, ssld_sample *s)
+{
+    host_views = 1;
+    const int rc = ssld_draw(S, i, s);
+    host_views = 0;
     return rc;
 }
 

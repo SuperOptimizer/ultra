@@ -133,12 +133,16 @@ int ssld_load(const ssld_src *, ssld_sample *);                /* reads the box 
 /* both; a draw whose box comes out empty (the stores' coarse levels mark data where level 0 has none, so the non-mask table can place a box
    in nothing) is planned again on the stream (i, k), k = 1 .. SSLD_REPLACE, and records k in `replaced` (the manifest has it) */
 int ssld_draw(const ssld_src *, uint64_t i, ssld_sample *);
-int ssld_draw_k(const ssld_src *, uint64_t i, int k, ssld_sample *);   /* the plan and load of try k alone (remaking a manifest line) */
+int ssld_draw_k(const ssld_src *, uint64_t i, int k, ssld_sample *);
+/* ssld_draw with the views made on the host whatever views_gpu says (a few draws that need host views: the trainer's drift crops, the watch) */
+int ssld_draw_views(const ssld_src *, uint64_t i, ssld_sample *);   /* the plan and load of try k alone (remaking a manifest line) */
 enum { SSLD_EMPTY = -4, SSLD_REPLACE = 16 };
 void ssld_free(ssld_sample *);
 /* token t of view a -> token of view b at the same physical place, -1 outside b (any two views of one draw) */
 void ssld_cellmap(const ssld_view *a, const ssld_view *b, int32_t *map);
 /* "ssl\t<i>\t<seed>\t<volume>\t<level>\t<z0> <y0> <x0>\t<side>\t<redraws>": with the corpus index, everything needed to remake the draw */
+/* the real voxels (ref not 0) of token t of view j: from ref on the host path, from the region it is cut from under views_gpu (the same count) */
+int ssld_tok_real(const ssld_sample *, int j, int64_t t);
 int ssld_manifest(const ssld_sample *, char *line, size_t n);   /* ... "\t<offset redraws> <mask redraws> <times placed again> <smallest crop live share>"; a pair adds
    "\tpair\t<other volume>\t<its level>\t<record>\t<gside>\t<z0 z1 y0 y1 x0 x1 read from the other volume>" */
 /* the manifest's first line: "ssld_head\tseed S\theld LIST\texclude LIST\teq FILE\tlong_every N\tcorpus_root DIR\tpair_every N\txforms DIR\tpair_mask M" (the held-out list in force) */

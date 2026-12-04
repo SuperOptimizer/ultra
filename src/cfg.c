@@ -34,6 +34,11 @@ static int line(cfg *c, char **t, int nt)
         c->reserved = !strcmp(t[1], "allow");
         return 0;
     }
+    if (!strcmp(t[0], "ssl_views")) {   /* where the SSL loader's views are made (ssl_views.h): cpu (the default) | gpu */
+        if (nt != 2 || (strcmp(t[1], "cpu") && strcmp(t[1], "gpu"))) return -1;
+        c->ssl_views = !strcmp(t[1], "gpu");
+        return 0;
+    }
     if (!strcmp(t[0], "seed")) {
         char *e;
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
@@ -137,7 +142,7 @@ int test_cfg(void)
     cfg_free(c);
     c = cfg_parse("sample /x\n");
     bad |= !c || c->opt != 2 || c->seed != 1 || c->loaders != 0 || c->samples[0].test || c->rows != 3 || c->eval_tiles != 0 || c->samples[0].z1 != 0 ||
-           c->reserved != 1;
+           c->reserved != 1 || c->ssl_views != 0;
     cfg_free(c);
     c = cfg_parse("sample /v train 100 228\nsample /v test 100 228\neval_tiles 64\n");
     bad |= !c || c->nsamples != 2 || c->samples[0].test || c->samples[0].z0 != 100 || c->samples[0].z1 != 228 || !c->samples[1].test || c->samples[1].z1 != 228 || c->eval_tiles != 64;
@@ -148,6 +153,12 @@ int test_cfg(void)
     cfg_free(c);
     c = cfg_parse("reserved allow\n");
     bad |= !c || c->reserved != 1;
+    cfg_free(c);
+    c = cfg_parse("ssl_views gpu\n");   /* views on the device; cpu by default (the parse above) */
+    bad |= !c || c->ssl_views != 1;
+    cfg_free(c);
+    c = cfg_parse("ssl_views maybe\n");
+    bad |= c != nullptr;
     cfg_free(c);
     /* the self-distillation keys */
     c = cfg_parse("w_sd 1\nw_mgm 1\nw_tgt 0\nplaces 3\nlong_every 4\nssl_eq /e.json\nssl_held\ntgt_kinds ink,fibre\nssl_global 160\n");

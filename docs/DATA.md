@@ -542,7 +542,14 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   3.5e-7 differ by one grey level and none by more, with and without equalisation constants; pairs exact; with noise the difference has
   sqrt 2 times the view's noise spread, 0.999..1.005). Measured on the desk (8 loader threads, local copy, load 30-45): 3.2-3.3 draws / s
   on the host path against 19-20 with the views on card 0, and about 2.9 against 0.64 CPU-seconds a draw (open included); the device spends
-  about 40 ms a draw (the region's upload and the kernels). The trainer's use (device arenas instead of host ones) is ssl_train's.
+  about 40 ms a draw (the region's upload and the kernels). In training (cfg `ssl_views gpu`; `cpu` stays the default): the prep thread
+  builds the step's crops, rows, masks and counts but no host arena bytes, and keeps the samples; `run_prep` makes each arena on the device
+  (`dA`, one byte a voxel inside the budget) with `sviews_put` and runs `gnet_fwd_dev` / `gteacher_fwd_dev`, the MGM target written straight
+  into its device buffer. Within a step (`sviews_step`) each sample's region goes up once and each global is made once (tch, ref, fill) and
+  placed into the teacher's arena, the student's (masked) and the target. The drift crops and the watch draw host views (`ssld_draw_views`);
+  `mask_noise` needs host views and is refused. Test `gsslviews` (a step with device views equals the step with host arenas on the same
+  inputs: DINO + KoLeo, iBOT and MGM within 1e-5). Measured on the desk, card 0, fix1's settings, 20 steps: 2.72 s / step with host views
+  (loader wait 0.16 s) against 2.66 with device views (wait 0), and 761 against 385 CPU-seconds for the run.
 - **Descriptor** (`src/wdesc.h`): `{ct, level, box, tgt, tgt_level, kind}`; this loader fills ct, level, box, tgt_level = level, tgt = "" and
   `kind` = `WK_NONE`. Manifest: a header line
   `ssld_head seed S held LIST exclude LIST eq FILE long_every N corpus_root DIR pair_every N xforms DIR pair_mask M` (the held-out list in force), then per draw

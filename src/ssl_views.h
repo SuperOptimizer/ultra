@@ -13,6 +13,12 @@ extern "C" {
 typedef struct sviews sviews;
 sviews *sviews_open(int dev);     /* on device dev (cudaSetDevice; -1: the current one); nullptr without a device */
 void sviews_close(sviews *);
+/* its device work for views of side up to n cut from boxes of side up to box (+ SSLD_PAD context), and a step's cache for `places` places
+   (a region and two globals each), made now (a trainer's budget is measured after): 0, or -1 without the memory */
+int sviews_reserve(sviews *, int n, int box, int places);
+/* a trainer's step begins: within it each sample's region is uploaded once and each global made once (tch, ref and fill), then placed into
+   every arena that asks for it (the teacher's, the student's, the MGM target). Outside a step (tests, benches) nothing is kept */
+void sviews_step(sviews *);
 /* view j of sample s into device arenas of sides an at crop origin o (z, y, x): ct (the student's input: masked tokens set to the view's
    median grey, CT 0 stays 0), tch (globals: unmasked), ref (globals: no look, shift or noise); any may be nullptr. The sample's raw regions
    are uploaded once and kept until another sample comes. 0, or -1 (a message on stderr) */

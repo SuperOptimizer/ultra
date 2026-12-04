@@ -428,7 +428,7 @@ static void held_open(sslw *w, const char *cache)
     const int cached = !held_load(w, cache, idx, nd);
     for (int d = 0; !cached && d < nd; d++) {
         ssld_sample sm = {};
-        if (ssld_draw(w->S, idx[d], &sm) || !sm.v[0].tch || !sm.v[1].tch) { ssld_free(&sm); continue; }   /* unreadable: its pair is left out */
+        if (ssld_draw_views(w->S, idx[d], &sm) || !sm.v[0].tch || !sm.v[1].tch) { ssld_free(&sm); continue; }   /* unreadable: its pair is left out (host views whatever ssl_views says) */
         for (int a = 0; a < 2; a++) {
             const size_t V = (size_t)sm.v[a].n * sm.v[a].n * sm.v[a].n;
             w->hct[w->nh] = malloc(V);

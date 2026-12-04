@@ -16,6 +16,7 @@ typedef struct cfg {
     int spec_var;                                             /* A/B: spec variant bits emulated by weight masks (net_gpu.c gnet_pcv; 0: NETSPEC); kept in the checkpoint */
     int rows;                                                 /* head rows K (ref.h's row groups): 3 (ink), 19, 21, 24 */
     int reserved;                                             /* `reserved allow` (1, the default: the whole-task phase) | `refuse` (0): data.h */
+    int ssl_views;                                            /* `ssl_views gpu` (1): the SSL views made on the device (ssl_views.h); `cpu` (0, the default) */
     /* self-distillation (docs/SSL.md 5; src/ssl_train.c): loss families 0 / 1 (the balancer sets their scale), source places of the
        two-view loader per step, its long-range draw every long_every draws (0: never; 512^3 training arenas need more than 16 GB) */
     int w_sd, w_mgm, w_tgt, places, long_every;

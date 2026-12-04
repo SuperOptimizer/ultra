@@ -20,6 +20,7 @@
 #   --image IMG       default ghcr.io/superoptimizer/ufsm-hostfs:current
 #   --name NAME       pod name (default u-pod-<time>; nothing that names the project or the user)
 #   --volume GB       a /workspace volume of GB (default 0: none; /workspace is a network FS on some hosts, build on /root)
+#   --disk GB         the container disk (default 20; the pod's local disk: data a run reads, e.g. a corpus subset, belongs here)
 #   --pod ID          use this running pod instead of creating one (it is then never terminated)
 #   --keep            leave the pod running at the end (stop / remove it yourself: runpodctl remove pod ID); the deadline
 #                     still removes it
@@ -36,13 +37,13 @@
 set -uo pipefail
 GPU="NVIDIA RTX PRO 4500 Blackwell"; CLOUD=SECURE; IMAGE=ghcr.io/superoptimizer/ufsm-hostfs:current; NAME=u-pod-$(date +%m%d-%H%M)
 CUDA=13.1,13.2; DC=; VOL=0; POD=; KEEP=0; TEST=1; BENCH=1; MAXP=1.00; KEYF=$HOME/runpod2; PUB=$HOME/.ssh/id_ed25519.pub; PRIV=$HOME/.ssh/id_ed25519
-DEADLINE=150; MCCD=$(readlink -f "$HOME/.local/mcc")
+DEADLINE=150; MCCD=$(readlink -f "$HOME/.local/mcc"); DISK=20
 while [ $# -gt 0 ]; do
   case $1 in
     --gpu) GPU=$2; shift;; --cloud) CLOUD=$2; shift;; --image) IMAGE=$2; shift;; --name) NAME=$2; shift;;
     --volume) VOL=$2; shift;; --pod) POD=$2; shift;; --keep) KEEP=1;; --no-test) TEST=0;; --no-bench) BENCH=0;;
     --max-price) MAXP=$2; shift;; --cuda) CUDA=$2; shift;; --dc) DC=$2; shift;;
-    --deadline) DEADLINE=$2; shift;; --mcc) MCCD=$(readlink -f "$2"); shift;;
+    --deadline) DEADLINE=$2; shift;; --mcc) MCCD=$(readlink -f "$2"); shift;; --disk) DISK=$2; shift;;
     *) sed -n '2,/^set -uo/p' "$0" | sed '$d'; exit 2;;
   esac; shift
 done
@@ -76,7 +77,7 @@ if [ -z "$POD" ]; then
   vol=; [ "$VOL" != 0 ] && vol="volumeInGb: $VOL, volumeMountPath: \"/workspace\","
   cv=$(echo "$CUDA" | sed 's/[^,][^,]*/"&"/g'); dc=; [ -n "$DC" ] && dc="dataCenterId: \"$DC\","
   j=$(gql "$(q "mutation { podFindAndDeployOnDemand(input: {name: \"$NAME\", imageName: \"$IMAGE\", cloudType: $CLOUD, gpuTypeId: \"$GPU\",
-      gpuCount: 1, containerDiskInGb: 20, $vol $dc allowedCudaVersions: [$cv], ports: \"22/tcp\", supportPublicIp: true, startSsh: false, dockerArgs: \"\",
+      gpuCount: 1, containerDiskInGb: $DISK, $vol $dc allowedCudaVersions: [$cv], ports: \"22/tcp\", supportPublicIp: true, startSsh: false, dockerArgs: \"\",
       env: [{key: \"PUBLIC_KEY\", value: \"$pk\"}]}) { id costPerHr machine { gpuDisplayName } } }")")
   echo "$j" > "$L/create.json"
   POD=$(jq -r '.data.podFindAndDeployOnDemand.id // empty' <<< "$j")

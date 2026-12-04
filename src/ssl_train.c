@@ -22,6 +22,7 @@ void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t 
 #include "ssl_head.h"
 #include "ssl_head_k.h"   /* the centre (struct ssl), for the monitor */
 #include "ssl_data.h"
+#include "ssl_views.h"
 #include "ssl_watch.h"
 #include "mon.h"
 #include "zarr.h"
@@ -98,6 +99,10 @@ struct ssl_train {
     sslw *w;               /* the learning-quality records (ssl_watch.h); nullptr: off */
     uint8_t *did;          /* device: the MGM crop-id plane of an arena (the watch's per-source MGM) */
     double *tl;            /* host: per-token losses of the last student call (ssl_tok_losses) */
+    /* cfg ssl_views gpu: the views are made on the device (ssl_views.h) straight into dA, an arena of up to maxvox voxels; the prep
+       thread keeps the step's samples (their regions) instead of building host arenas */
+    sviews *sv;
+    uint8_t *dA;
 };
 
 static uint64_t fs_seed(uint64_t step, int i) { return (step + 1) * 0x9E3779B97F4A7C15ull ^ (uint64_t)(i + 1) * 0xD1B54A32D192ED03ull; }
@@ -141,6 +146,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         return nullptr;
     }
     if (c->places > MAXP) { fprintf(stderr, "ssl_train: places %d (at most %d)\n", c->places, (int)MAXP); return nullptr; }
+    if (c->ssl_views && c->mask_noise) { fprintf(stderr, "ssl_train: mask_noise needs the host views (ssl_views cpu)\n"); return nullptr; }
     ssl_train *t = calloc(1, sizeof *t);
     t->c = *c;
     t->g = g;
@@ -175,7 +181,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     if (c->w_sd) relbufs(t);   /* no teacher in the checkpoint (a warm start): it starts as the student */
     ssld_opt o = {.roots = c->ssl_roots ? c->ssl_roots : "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .corpus_root = c->corpus_root, .index = c->ssl_index,
                   .norm_dir = c->ssl_norm ? c->ssl_norm : "/vesuvius/ultra/norm", .eq_json = c->ssl_eq, .exclude = c->ssl_exclude,
-                  .held = c->ssl_held, .seed = c->seed, .long_every = c->long_every};
+                  .held = c->ssl_held, .seed = c->seed, .long_every = c->long_every, .views_gpu = c->ssl_views};
     ssld_scale(&o, c->ssl_global);   /* smaller globals: box, locals, edge and masks in proportion (0 or 224: the standard draw) */
     t->S = ssld_open(&o);
     if (!t->S) { ssl_close(t->s); free(t); return nullptr; }
@@ -208,13 +214,23 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         fprintf(stderr, "ssl_train: first-use device allocations %.2f GB (measured on a 64^3 window)\n", ((double)f0 - (double)f1) * 1e-9);
         free(w0);
     }
+    /* ssl_views gpu: the views' device work (their largest cube and the regions of the largest box) made before the budget is measured */
+    if (c->ssl_views) {
+        const int lng = c->long_every > 0;
+        t->sv = sviews_open(g->dev);
+        if (!t->sv || sviews_reserve(t->sv, lng ? 512 : o.std.box ? o.std.global : 224, lng ? 512 : o.std.box ? o.std.box : 384, c->places)) {
+            fprintf(stderr, "ssl_train: ssl_views gpu: no device memory for the views' work\n");
+            ssl_train_close(t);
+            return nullptr;
+        }
+    }
     size_t fr, tot;
     GPU_CK(cudaMemGetInfo(&fr, &tot));
     const int probe[3] = {224, 224, 480};
-    const double bpv = arena_bytes(t, probe, 0) / (double)vol3(probe);   /* seeds the packer's voxel cap; pack_fit checks every arena exactly */
+    const double bpv = arena_bytes(t, probe, 0) / (double)vol3(probe) + (c->ssl_views ? 1 : 0);   /* seeds the packer's voxel cap (pack_fit checks every arena exactly); ssl_views gpu: dA, a byte a voxel */
     const double avail = (double)fr + (double)g->cap - 64.0 * 2 * (1 << 20);
     t->maxvox = avail > 0 ? (size_t)(avail / bpv) : 0;
-    t->avail = avail;
+    t->avail = avail - (c->ssl_views ? (double)t->maxvox : 0);   /* an arena's budget beside dA */
     const size_t gs = c->ssl_global ? (size_t)c->ssl_global : 224, need = c->long_every ? (size_t)512 * 512 * 512 : gs * gs * gs;
     if (t->maxvox < need) {
         fprintf(stderr, "ssl_train: %.2f GB free hold arenas of %.1f Mvox, a crop needs %.1f (long_every 0 on a 16 GB card)\n", avail * 1e-9,
@@ -223,6 +239,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         return nullptr;
     }
     bufs(t);
+    if (c->ssl_views) t->dA = dnew(t->maxvox);
     if (c->w_sd) drift_open(t);
     char p[1100];
     snprintf(p, sizeof p, "%s/ssl.tsv", out);
@@ -255,8 +272,9 @@ void ssl_train_close(ssl_train *t)
     if (t->S) ssld_close(t->S);
     sslw_close(t->w);
     ssl_close(t->s);
-    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk, t->did};
-    for (int i = 0; i < 8; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
+    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk, t->did, t->dA};
+    for (int i = 0; i < 9; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
+    sviews_close(t->sv);
     free(t->tl);
     if (t->log) fclose(t->log);
     if (t->man) fclose(t->man);
@@ -386,6 +404,8 @@ struct sprep {
     hbuf *hb[HB_N];
     ssl_stats st;           /* the counts known before the device runs */
     ssld_sample *vsm;       /* per place only its source volume (.vol): the watch's per-source losses */
+    ssld_sample *sm;        /* ssl_views gpu: the step's samples (their regions), kept for the device part; own: freed with the slot */
+    int nsm, own;
 };
 
 static uint8_t *pbuf(sprep *q, int kind, int a, size_t n)
@@ -400,8 +420,13 @@ static uint8_t *pbuf(sprep *q, int kind, int a, size_t n)
     }
     return hb_get(&q->hb[kind][a], n);
 }
-static void prep_clear(sprep *q)   /* the step's lists; the arena buffers are kept */
+static void prep_clear(sprep *q)   /* the step's lists (and kept samples); the arena buffers are kept */
 {
+    if (q->own) {
+        for (int p = 0; p < q->nsm; p++) ssld_free(&q->sm[p]);
+        free(q->sm);
+    }
+    q->sm = nullptr, q->nsm = 0, q->own = 0;
     free(q->gc); free(q->lc); free(q->gan); free(q->lan); free(q->mcnt);
     free(q->srow); free(q->scell); free(q->tcell); free(q->acell); free(q->arow); free(q->rbeg); free(q->vsm);
     q->vsm = nullptr;
@@ -424,21 +449,20 @@ static void man_add(sprep *q, uint64_t step, const char *line)
     if (q->nman + n >= q->cman) { q->cman = 2 * (q->nman + n); q->man = realloc(q->man, q->cman); }
     q->nman += (size_t)snprintf(q->man + q->nman, q->cman - q->nman, "%llu\t%s\n", (unsigned long long)step, line);
 }
-/* a global's token mask over its voxels into the arena (rows of SSLD_TOK bytes per token) and the count of its masked voxels with a target */
-static size_t mask_put(uint8_t *MK, const int an[3], const ssld_view *v, const int o[3])
+/* a global's token mask over its voxels into the arena (rows of SSLD_TOK bytes per token) and the count of its masked voxels with a target
+   (ref not 0: ssld_tok_real, from ref or, under ssl_views gpu, from the region the view is cut from) */
+static size_t mask_put(uint8_t *MK, const int an[3], const ssld_sample *s, int j, const int o[3])
 {
+    const ssld_view *v = &s->v[j];
     const int n = v->n, T = n / SSLD_TOK;
     size_t m = 0;
-    for (int z = 0; z < n; z++)
+    for (int z = 0; MK && z < n; z++)
         for (int y = 0; y < n; y++) {
-            const uint8_t *mt = v->mask + ((size_t)(z / SSLD_TOK) * T + (size_t)(y / SSLD_TOK)) * T, *rf = v->ref + ((size_t)z * n + y) * n;
-            uint8_t *row = MK ? MK + ((size_t)(o[0] + z) * an[1] + (size_t)(o[1] + y)) * an[2] + o[2] : nullptr;
-            for (int t = 0; t < T; t++) {
-                if (row) memset(row + t * SSLD_TOK, mt[t], SSLD_TOK);
-                if (!mt[t]) continue;
-                for (int x = t * SSLD_TOK; x < (t + 1) * SSLD_TOK; x++) m += rf[x] != 0;
-            }
+            const uint8_t *mt = v->mask + ((size_t)(z / SSLD_TOK) * T + (size_t)(y / SSLD_TOK)) * T;
+            uint8_t *row = MK + ((size_t)(o[0] + z) * an[1] + (size_t)(o[1] + y)) * an[2] + o[2];
+            for (int t = 0; t < T; t++) memset(row + t * SSLD_TOK, mt[t], SSLD_TOK);
         }
+    for (int64_t t = 0; t < (int64_t)T * T * T; t++) if (v->mask[t]) m += (size_t)ssld_tok_real(s, j, t);
     return m;
 }
 /* the host part of a step on P samples (draws or a test's). The samples are only read; the caller frees them */
@@ -535,8 +559,10 @@ static void prep_build(const ssl_train *t, sprep *q, ssld_sample *sm, int P, uin
     }
     q->nrow = nrow;
     st->ibot_rows = nrow, st->dino_pairs = c->w_sd ? 2 * P + 2 * nl : 0, st->koleo_tok = c->w_sd ? ng : 0;
-    /* the teacher's arenas (unmasked globals) */
-    if (c->w_sd)
+    /* the teacher's arenas (unmasked globals); ssl_views gpu: the views are made on the device by run_prep, here only the masks, the crop
+       ids and the counts */
+    const int dev = t->sv != nullptr;
+    if (c->w_sd && !dev)
         for (int k = 0; k < nga; k++) {
             const size_t V = vol3(gan[k]);
             uint8_t *A = pbuf(q, HB_TA, k, V);
@@ -549,15 +575,17 @@ static void prep_build(const ssl_train *t, sprep *q, ssld_sample *sm, int P, uin
     uint8_t *vm = nullptr;
     for (int a = 0; a < nga; a++) {
         const size_t V = vol3(gan[a]);
-        uint8_t *A = pbuf(q, HB_SA, a, V), *TG = c->w_mgm ? pbuf(q, HB_TG, a, V) : nullptr, *MK = c->w_mgm ? pbuf(q, HB_MK, a, V) : nullptr;
-        memset(A, 0, V);
+        uint8_t *A = dev ? nullptr : pbuf(q, HB_SA, a, V), *TG = c->w_mgm && !dev ? pbuf(q, HB_TG, a, V) : nullptr, *MK = c->w_mgm ? pbuf(q, HB_MK, a, V) : nullptr;
+        if (A) memset(A, 0, V);
         uint8_t *ID = c->w_mgm && t->did ? pbuf(q, HB_ID, a, V) : nullptr;
-        if (TG) memset(TG, 0, V), memset(MK, 0, V);
+        if (TG) memset(TG, 0, V);
+        if (MK) memset(MK, 0, V);
         if (ID) memset(ID, 0, V);
         for (int i = 0; i < ng; i++) {
             if (gc[i].c.arena != a) continue;
             const ssld_view *v = gc[i].v;
-            if (c->mask_noise && v->masked && v->mask) {   /* cfg mask_noise: masked voxels drawn around the fill instead of the constant */
+            if (dev) {}
+            else if (c->mask_noise && v->masked && v->mask) {   /* cfg mask_noise: masked voxels drawn around the fill instead of the constant */
                 const size_t n = (size_t)v->n, T = n / SSLD_TOK, N3 = n * n * n;
                 double m = 0, s2 = 0, k = 0;   /* the spread of the view's unmasked non-zero voxels */
                 for (size_t x = 0; x < N3; x++) {
@@ -579,7 +607,7 @@ static void prep_build(const ssl_train *t, sprep *q, ssld_sample *sm, int P, uin
                 arena_put(A, gan[a], vm, gc[i].c.n, gc[i].c.o);
             } else arena_put(A, gan[a], c->ibot_mode >= 2 && v->tch ? v->tch : v->ct, gc[i].c.n, gc[i].c.o);
             if (!c->w_mgm) continue;
-            arena_put(TG, gan[a], v->ref, gc[i].c.n, gc[i].c.o);
+            if (TG) arena_put(TG, gan[a], v->ref, gc[i].c.n, gc[i].c.o);
             if (ID) {   /* the crop-id plane: place + 1 over each crop (0: separators), for the per-source MGM sums */
                 const size_t n3 = (size_t)v->n * v->n * v->n;
                 vm = realloc(vm, n3);
@@ -587,14 +615,14 @@ static void prep_build(const ssl_train *t, sprep *q, ssld_sample *sm, int P, uin
                 arena_put(ID, gan[a], vm, gc[i].c.n, gc[i].c.o);
             }
             if (!v->masked || !v->mask) continue;
-            const double m = (double)mask_put(MK, gan[a], v, gc[i].c.o);
+            const double m = (double)mask_put(MK, gan[a], &sm[gc[i].p], gc[i].a, gc[i].c.o);
             q->mcnt[a] += m, q->mtot += m;
         }
     }
     free(vm);
     st->mgm_vox = q->mtot;
     /* the student's locals */
-    for (int a = 0; a < nla; a++) {
+    for (int a = 0; a < nla && !dev; a++) {
         const size_t V = vol3(lan[a]);
         uint8_t *A = pbuf(q, HB_LA, a, V);
         memset(A, 0, V);
@@ -604,6 +632,29 @@ static void prep_build(const ssl_train *t, sprep *q, ssld_sample *sm, int P, uin
     for (int i = 0; i < nl; i++) lc[i].v = nullptr;
 }
 
+/* ssl_views gpu: global arena k made on the device into dA: the teacher's (unmasked views), or the student's (masked; ibot_mode >= 2 unmasked)
+   with the MGM target straight into tg */
+static int put_globals(ssl_train *t, const sprep *q, int k, int teacher)
+{
+    const cfg *c = &t->c;
+    const size_t V = vol3(q->gan[k]);
+    const int mgm = !teacher && c->w_mgm;
+    GPU_CK(cudaMemsetAsync(t->dA, 0, V, 0));
+    if (mgm) GPU_CK(cudaMemsetAsync(t->tg, 0, V, 0));
+    for (int i = 0; i < q->ng; i++) {
+        if (q->gc[i].c.arena != k) continue;
+        const int un = teacher || c->ibot_mode >= 2;
+        if (sviews_put(t->sv, &q->sm[q->gc[i].p], q->gc[i].a, un ? nullptr : t->dA, un ? t->dA : nullptr, mgm ? t->tg : nullptr, q->gan[k], q->gc[i].c.o)) return -1;
+    }
+    return 0;
+}
+static int put_locals(ssl_train *t, const sprep *q, int a)
+{
+    GPU_CK(cudaMemsetAsync(t->dA, 0, vol3(q->lan[a]), 0));
+    for (int i = 0; i < q->nl; i++)
+        if (q->lc[i].c.arena == a && sviews_put(t->sv, &q->sm[q->lc[i].p], q->lc[i].a, t->dA, nullptr, nullptr, q->lan[a], q->lc[i].c.o)) return -1;
+    return 0;
+}
 /* the device part of a step built by prep_build */
 static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
 {
@@ -617,10 +668,13 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
     const double mtot = q->mtot;
     *st = q->st;
     ssl_begin(t->s, step, c->w_sd ? 2 * P + 2 * nl : 1, c->w_sd ? ng : 1);
+    if (t->sv) sviews_step(t->sv);   /* ssl_views gpu: each sample's region uploaded once, each global made once this step */
     /* 3. the teacher */
     if (c->w_sd) {
         for (int k = 0; k < nga; k++) {
-            gteacher_fwd(g, q->hb[HB_TA][k].p, gan[k], 3);
+            if (!t->sv) gteacher_fwd(g, q->hb[HB_TA][k].p, gan[k], 3);
+            else if (put_globals(t, q, k, 1)) return -1;
+            else gteacher_fwd_dev(g, t->dA, gan[k], 3);
             gnet_tap(g, 5, t->d5);
             gnet_tap_mask(g, 5, t->m5);
             const int n5[3] = {gan[k][0] / 32, gan[k][1] / 32, gan[k][2] / 32};
@@ -650,8 +704,9 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
     int k = k0;
     for (int a = 0; a < nga; a++, k++) {
         const size_t V = vol3(gan[a]);
+        if (t->sv && put_globals(t, q, a, 0)) return -1;   /* ssl_views gpu: the student's arena in dA, the MGM target in tg */
         if (c->w_mgm) {
-            gpu_up(t->tg, q->hb[HB_TG][a].p, V);
+            if (!t->sv) gpu_up(t->tg, q->hb[HB_TG][a].p, V);
             gpu_up(t->mk, q->hb[HB_MK][a].p, V);
             if (t->did) {
                 gpu_up(t->did, q->hb[HB_ID][a].p, V);
@@ -659,7 +714,8 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             }
         }
         const uint64_t fs = step | (uint64_t)k << 40;
-        gnet_fwd(g, nullptr, q->hb[HB_SA][a].p, nullptr, nullptr, gan[a], fs, c->w_mgm ? -1 : 3);
+        if (t->sv) gnet_fwd_dev(g, nullptr, t->dA, nullptr, nullptr, gan[a], fs, c->w_mgm ? -1 : 3);
+        else gnet_fwd(g, nullptr, q->hb[HB_SA][a].p, nullptr, nullptr, gan[a], fs, c->w_mgm ? -1 : 3);
         if (c->w_sd) {
             const int n5[3] = {gan[a][0] / 32, gan[a][1] / 32, gan[a][2] / 32};
             gnet_tap(g, 5, t->d5);
@@ -722,7 +778,9 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             const int s = lc[i].c.n[0] / 32, p = lc[i].p;
             tok[nt++] = (ssl_tok){{lc[i].c.o[0] / 32, lc[i].c.o[1] / 32, lc[i].c.o[2] / 32, s, s, s}, {slot0[p], slot0[p] + 1}, p, 0};
         }
-        gnet_fwd(g, nullptr, q->hb[HB_LA][a].p, nullptr, nullptr, lan[a], step | (uint64_t)k << 40, 5);
+        if (t->sv && put_locals(t, q, a)) { free(tok); return -1; }
+        if (t->sv) gnet_fwd_dev(g, nullptr, t->dA, nullptr, nullptr, lan[a], step | (uint64_t)k << 40, 5);
+        else gnet_fwd(g, nullptr, q->hb[HB_LA][a].p, nullptr, nullptr, lan[a], step | (uint64_t)k << 40, 5);
         const int n5[3] = {lan[a][0] / 32, lan[a][1] / 32, lan[a][2] / 32};
         gnet_tap(g, 5, t->d5);
         gnet_tap_mask(g, 5, t->m5);
@@ -742,6 +800,7 @@ static int run(ssl_train *t, ssld_sample *sm, int P, uint64_t step, int k0, ssl_
 {
     sprep q = {};
     prep_build(t, &q, sm, P, step);
+    q.sm = sm, q.nsm = P, q.own = 0;   /* the caller's samples (ssl_views gpu reads their regions) */
     const int r = run_prep(t, &q, k0, st);
     prep_free(&q);
     return r;
@@ -790,8 +849,11 @@ static void *prep_thread(void *arg)
             if (!q->fail && ssld_manifest(&sm[p], line, sizeof line) > 0) man_add(q, step, line);
         }
         if (!q->fail) prep_build(t, q, sm, P, step);
-        for (int p = 0; p < got; p++) ssld_free(&sm[p]);
-        free(sm);
+        if (!q->fail && t->sv) q->sm = sm, q->nsm = got, q->own = 1;   /* ssl_views gpu: the device part makes the views from them */
+        else {
+            for (int p = 0; p < got; p++) ssld_free(&sm[p]);
+            free(sm);
+        }
         q->next = next;
         pthread_mutex_lock(&Q->mu);
         Q->ready[s] = 1;
@@ -977,7 +1039,7 @@ static void drift_open(ssl_train *t)
 {
     for (uint64_t k = 0; k < 64 && t->dn < DRIFT_N; k++) {
         ssld_sample sm;
-        if (ssld_draw(t->S, ((uint64_t)1 << 61) + k, &sm)) { ssld_free(&sm); continue; }
+        if (ssld_draw_views(t->S, ((uint64_t)1 << 61) + k, &sm)) { ssld_free(&sm); continue; }   /* host views whatever ssl_views says */
         for (int a = 0; a < sm.ng && t->dn < DRIFT_N; a++) drift_add(t, sm.v[a].tch, sm.v[a].n);
         ssld_free(&sm);
     }
@@ -1198,6 +1260,79 @@ static int test_ssltrain(void)
     return bad;
 }
 ULTRA_TEST(ssltrain);
+
+/* gsslviews: the step with the views made on the device (cfg ssl_views gpu) is the step with host arenas, on the same inputs. Synthetic
+   samples carry a raw region (a 128^3 cube) and views that are plain sub-cubes of it (identity look and base, no shift, noise or symmetry),
+   their host ct / tch / ref made as view_make makes them (masked tokens at the median grey of the view's real voxels; ref = tch). The two
+   steps from the same net and heads must give the same DINO + KoLeo, iBOT and MGM (1e-5). */
+static void synth_raw(ssld_sample *s, int p, uint64_t *z)
+{
+    enum { R = 128 };
+    memset(s, 0, sizeof *s);
+    s->nv = 4, s->ng = 2;
+    s->raw = malloc((size_t)R * R * R);
+    for (size_t i = 0; i < (size_t)R * R * R; i++) { *z = *z * 6364136223846793005ull + 1442695040888963407ull; s->raw[i] = (uint8_t)(40 + (*z >> 56) % 180 + 20 * p); }
+    for (int a = 0; a < 3; a++) s->raw_o[a] = 0, s->raw_m[a] = R;
+    const int ng = 64, T = ng / SSLD_TOK, nt = T * T * T;
+    const int o0[3] = {16 + 8 * p, 24, 32};   /* both globals at the same place: the cell map is the identity */
+    for (int a = 0; a < 4; a++) {
+        ssld_view *v = &s->v[a];
+        const int n = a < 2 ? ng : 32;
+        const size_t V = (size_t)n * n * n;
+        v->n = n, v->global = a < 2, v->look = v->base = EQ_IDENTITY, v->h = (uint64_t)(a + 1);
+        for (int k = 0; k < 3; k++) v->o[k] = a < 2 ? o0[k] : 8 * (a + k) + 40 * p;
+        v->ct = malloc(V);
+        for (int zz = 0; zz < n; zz++)
+            for (int y = 0; y < n; y++) memcpy(v->ct + ((size_t)zz * n + y) * n, s->raw + (((size_t)(v->o[0] + zz)) * R + (size_t)(v->o[1] + y)) * R + v->o[2], (size_t)n);
+        if (a >= 2) continue;
+        v->tch = malloc(V), v->ref = malloc(V), v->mask = calloc((size_t)nt, 1);
+        memcpy(v->tch, v->ct, V), memcpy(v->ref, v->ct, V);
+        v->masked = 1;
+        for (int u = 0; u < nt; u++) v->mask[u] = (u * 7 + a + p) % 3 == 0, v->nmask += v->mask[u];
+        long h[256] = {}, tot = 0, acc = 0;   /* the fill: view_make's median of the real voxels */
+        for (size_t i = 0; i < V; i++) h[v->tch[i]]++;
+        for (int g = 1; g < 256; g++) tot += h[g];
+        v->fill = 1;
+        for (int g = 1; g < 256 && tot; g++) if ((acc += h[g]) * 2 >= tot) { v->fill = (uint8_t)g; break; }
+        for (size_t i = 0; i < V; i++) {
+            const size_t zz = i / ((size_t)n * n), y = i / n % n, x = i % n;
+            if (v->ct[i] && v->mask[(zz / SSLD_TOK * T + y / SSLD_TOK) * T + x / SSLD_TOK]) v->ct[i] = v->fill;
+        }
+    }
+    for (int a = 0; a < 2; a++) {
+        s->map[a] = malloc((size_t)nt * 4); s->score[a] = calloc((size_t)nt, 1);
+        for (int u = 0; u < nt; u++) s->map[a][u] = u, s->score[a][u] = s->v[a].mask[u], s->nscore[a] += s->score[a][u];
+    }
+}
+static int sstep_views(int dev, int gpu_views, ssl_stats *st)
+{
+    net *m;
+    ssl_train *t = stest_open(dev, (size_t)1 << 24, 1, 1, 0.f, nullptr, &m);
+    if (gpu_views) t->sv = sviews_open(dev), t->dA = dnew(t->maxvox);
+    ssld_sample sm[2];
+    uint64_t z = 77;
+    for (int p = 0; p < 2; p++) synth_raw(&sm[p], p, &z);
+    gnet_grad_accum(t->g, GA_BEGIN);
+    const int r = !gpu_views || t->sv ? run(t, sm, 2, 3, 0, st) : -1;
+    gnet_grad_accum(t->g, GA_END);
+    for (int p = 0; p < 2; p++) ssld_free(&sm[p]);
+    ssl_train_close(t);
+    net_close(m);
+    return r;
+}
+static int test_gsslviews(void)
+{
+    GPU_TEST_DEV(dev);
+    ssl_stats a, b;
+    const int ra = sstep_views(dev, 0, &a), rb = sstep_views(dev, 1, &b);
+    printf("  host arenas: DINO+KoLeo %.9f, iBOT %.9f, MGM %.9f (%.0f masked voxels with a target); views on the device: %.9f, %.9f, %.9f (%.0f)\n", a.dino, a.ibot,
+           a.mgm, a.mgm_vox, b.dino, b.ibot, b.mgm, b.mgm_vox);
+    int bad = ra || rb;
+    bad |= !fp_le(fabs(a.dino - b.dino), 1e-5 * fabs(a.dino)) || !fp_le(fabs(a.ibot - b.ibot), 1e-5 * fabs(a.ibot)) || !fp_le(fabs(a.mgm - b.mgm), 1e-5 * fabs(a.mgm));
+    bad |= a.mgm_vox != b.mgm_vox || !fp_lt(0, a.dino) || !fp_lt(0, a.ibot) || !fp_lt(0, a.mgm);
+    return bad;
+}
+ULTRA_TEST(gsslviews);
 
 
 /* ---------------- ibotfit: the dense head alone can fit a fixed teacher ----------------
