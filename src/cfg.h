@@ -67,7 +67,7 @@ typedef struct cfg {
     struct { char *path; int test; int64_t z0, z1; } samples[CFG_SAMPLES];
 } cfg;
 
-enum { CFG_TEST_MARGIN_UM = 2500 };
+enum { CFG_TEST_MARGIN_UM = 500 };   /* user 2026-12-04: 0.5 mm (2.5 mm cost 50-60 % of some groups; 0 already removes every exact overlap) */
 cfg *cfg_parse(const char *text);    /* nullptr and a message on stderr on error */
 int cfg_resume_check(const char *old_text, const cfg *c, char *why, size_t n);   /* train.c: 1 when a resume would change the training data */
 cfg *cfg_load(const char *path);

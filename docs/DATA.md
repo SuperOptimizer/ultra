@@ -724,7 +724,7 @@ the large Paris4 and 1667 boxes take longer); it is cached beside the group (`X.
 **The test exclusion** (src/holdout.c, data.c `excl_plan`; since 2026-12-04, rev-data finding 1). Test and training groups of one scan
 overlap: segments traced twice on one sheet put the same voxels in two groups (PHerc1667 w029-test's band voxels are 16 % of w028-train's),
 and a validation canvas borders its own segment's training side. So `data_open` takes out of every training label group the band voxels
-within cfg `test_margin_um` (default 2500, the inference crop of NETSPEC 5: the context one prediction reads, and longer than a letter) of
+within cfg `test_margin_um` (default 500: about the context the net uses per voxel; chosen by the user 2026-12-04 over 2500, the inference crop, which took 50-60 % of PHerc0814 and PHerc0009B training) of
 any test label group's band voxels (`dep != 0`) on the same scan (scroll and volume id), and within the evaluation zone of a test volume
 pair (its z range as drawn, no margin). Taken out means no target: those voxels are as unlabelled material. The rounding is outward only
 (16^3-voxel cells, footprints in 16^3 cells; a cell is out when any point of it can lie within the margin). A training volume pair on such
