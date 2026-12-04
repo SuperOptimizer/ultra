@@ -10,13 +10,16 @@
 #include <stdlib.h>
 
 /* wg_k's unit depth in planes and prefetch distance in rows (smem: (3 + PD) (LZ + 2) 3 + (1 + PD) LZ pairs of 1088 B) */
+#ifndef WG_NCH
+#define WG_NCH 512   /* partials at most (with more block pairs: one each); 27 x 4 KiB each */
+#endif
 #ifndef WG_LZ
 #define WG_LZ 4
 #endif
 #ifndef WG_PD
 #define WG_PD 1
 #endif
-enum { NCH = 256, GBR = 2048, SEG = 64, SLAB = 48 };
+enum { NCH = WG_NCH, GBR = 2048, SEG = 64, SLAB = 48 };
 
 /* Operand tensor: per pair b2 = R np + p (R = z H + y, np = ceil(W / 64)) of 32-x blocks xb = 2 p + h and 32 channels, 1024 B
    then (after all pairs) 64 scale bytes. Word w (values 32 xb + 8 w ..) of channel c, lane L = (c & 7) 4 + w, slot q = c >> 3:
@@ -311,8 +314,17 @@ static int nchunk(int ci, int co)
     static int nsm[64];
     const int dev = gpu_dev_index(64);   /* a per-device table of 64 */
     if (!nsm[dev]) GPU_CK(cudaDeviceGetAttribute(&nsm[dev], cudaDevAttrMultiProcessorCount, dev));
-    const int p = ci / 32 * (co / 32), k = (nsm[dev] < NCH ? nsm[dev] : NCH) / p;
-    return k < 1 ? 1 : k;
+    const int p = ci / 32 * (co / 32), n = nsm[dev], km = NCH / p < 1 ? 1 : NCH / p;
+    /* the chunk count whose CTAs (p of them a chunk) fill their waves best, within the partials' budget (p k <= max(p, NCH)) and three
+       waves; ties to fewer chunks. One chunk a pair left the wide deep convs a fraction of a wave (82 SMs: e2a, u1 48 CTAs, 59 %; e3a,
+       u2 96, two waves, 59 %; measured there: e2a 2.06 -> 1.60 ms, u1 2.08 -> 1.52, e3a, u2 1.06 -> 0.82) */
+    int best = 1;
+    double be = 0;
+    for (int k = 1; k <= km && (k == 1 || p * k <= 3 * n); k++) {   /* at most three waves: more chunks only cut the units shorter */
+        const double e = (double)p * k / ((double)((p * k + n - 1) / n) * n);
+        if (e > be + 1e-9) be = e, best = k;
+    }
+    return best;
 }
 /* Slabs: at most SLAB output planes each, the workspace holding them and one input plane either side (prepared again by the
    next slab: 2 / SLAB more pre-pass work). Measured, training step at 256^3 on a PRO 6000 slice: one slab 340 ms, 96 planes 343,
