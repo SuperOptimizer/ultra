@@ -39,6 +39,7 @@ typedef struct { int C, n[3]; size_t V, es; void *f; uint8_t *q; } ref_t;
 typedef struct ref {
     int mode, threads;
     int K;                      /* head rows in use (ref_rows_ok); logits are [K][V] */
+    int spec;                   /* A/B spec variant bits (cfg spec_var; net_gpu.c gnet_pcv; the GPU net only), 0: NETSPEC */
     uint32_t run;
     size_t np, nw, nwq;         /* parameters; of them conv weights (W_0 .. W_43); conv-layout weights (27 ci co per conv) */
     size_t soff;                /* s[8] */

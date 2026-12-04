@@ -13,6 +13,7 @@ typedef struct cfg {
     int eval_tiles;                                           /* at most so many evaluation tiles, spread evenly over the test samples' (0: all of them) */
     int opt;                                                  /* 0 AdamW, 1 NorMuon, 2 adaptive Muon (the paired first run): net_opt */
     int intro_every;                                          /* introspection (intro.h, docs/MONITOR.md) every this many steps; 0 off; default 500 */
+    int spec_var;                                             /* A/B: spec variant bits emulated by weight masks (net_gpu.c gnet_pcv; 0: NETSPEC); kept in the checkpoint */
     int rows;                                                 /* head rows K (ref.h's row groups): 3 (ink), 19, 21, 24 */
     int reserved;                                             /* `reserved allow` (1, the default: the whole-task phase) | `refuse` (0): data.h */
     /* self-distillation (docs/SSL.md 5; src/ssl_train.c): loss families 0 / 1 (the balancer sets their scale), source places of the

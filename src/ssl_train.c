@@ -80,6 +80,7 @@ struct ssl_train {
     size_t roff[REF_NCONV], rlen[REF_NCONV];
     double *cen0;          /* the centre at the previous monitor read */
     double avail;          /* device bytes for an arena (the budget of ssl_train_open) */
+    int keep;              /* gnet_keep: the levels readable after a teacher forward (3, 5; every level when the watch reads features) */
     int said;
     /* teacher drift: the teacher's global embeddings of a fixed set of crops (DRIFT_N teacher views of draws far from the run's),
        compared with the previous monitor read: how stale a queued teacher row may be */
@@ -126,6 +127,7 @@ static void bufs(ssl_train *t)
 }
 
 static void drift_open(ssl_train *);
+static double arena_bytes(const ssl_train *, const int an[3], int loc);
 ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ckpt *resume, struct mon *mon)
 {
     if (!c->w_sd && !c->w_mgm) return nullptr;
@@ -167,6 +169,8 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         if (k && k->n == 2) memcpy(&t->next, k->d, 8);
     }
     if (c->w_sd && !g->dT) gteacher_update(g, 0.f);
+    t->keep = c->watch_every ? 0x3f : 1 << 3 | 1 << 5;
+    gnet_keep(g, t->keep);
     if (c->w_sd) relbufs(t);   /* no teacher in the checkpoint (a warm start): it starts as the student */
     ssld_opt o = {.roots = c->ssl_roots ? c->ssl_roots : "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .corpus_root = c->corpus_root, .index = c->ssl_index,
                   .norm_dir = c->ssl_norm ? c->ssl_norm : "/vesuvius/ultra/norm", .eq_json = c->ssl_eq, .exclude = c->ssl_exclude,
@@ -205,7 +209,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     size_t fr, tot;
     GPU_CK(cudaMemGetInfo(&fr, &tot));
     const int probe[3] = {224, 224, 480};
-    const double bpv = (double)gnet_bytes(g->r, probe, 1, t->taps) / (double)vol3(probe) + extra_bpv();
+    const double bpv = arena_bytes(t, probe, 0) / (double)vol3(probe);   /* seeds the packer's voxel cap; pack_fit checks every arena exactly */
     const double avail = (double)fr + (double)g->cap - 64.0 * 2 * (1 << 20);
     t->maxvox = avail > 0 ? (size_t)(avail / bpv) : 0;
     t->avail = avail;
@@ -226,7 +230,8 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     snprintf(p, sizeof p, "%s/ssl_mon.tsv", out);
     t->mon = fopen(p, resume ? "a" : "w");
     if (!t->log || !t->man || !t->mon) { fprintf(stderr, "ssl_train: cannot write in %s\n", out); ssl_train_close(t); return nullptr; }
-    if (!resume) {
+    fseek(t->log, 0, SEEK_END);
+    if (ftell(t->log) == 0) {   /* a new file (a fresh run, or a resume into a new directory): the headers */
         char h[2048];
         ssld_manifest_head(t->S, h, sizeof h);
         fprintf(t->man, "%s\n", h);
@@ -326,14 +331,28 @@ static void tokw(ssl_train *t, const ssld_sample *sm, const ssl_tok *tok, int nt
 /* pack n crops (arena.h), then check each arena's exact layout (gnet_bytes plus the tap and MGM buffers) against the device budget:
    the budget's bytes a voxel come from one probe shape, and thin arenas (locals tiled along one axis) need more a voxel; a pack that
    does not fit is redone at a 10 % smaller voxel cap. The crops get their places (cr[i].c); returns the arenas, -1 if none fits */
-static int pack_fit(const ssl_train *t, crop *cr, int n, acrop *ac, int (*an)[3])
+/* the device bytes of an arena of sides an: the most any call run on it needs (gnet_bytes_call: the liveness plan of that call kind),
+   plus the trainer's tap and MGM buffers. Global arenas: the teacher's forward to d_3 keeping levels 3 and 5 (with w_sd) and the
+   student's whole forward and backward (w_mgm) or stopped at d_3; local arenas (loc): the student stopped at the bottleneck */
+static double arena_bytes(const ssl_train *t, const int an[3], int loc)
+{
+    const ref *r = t->g->r;
+    double b;
+    if (loc) b = (double)gnet_bytes_call(r, an, 1, 5, 1 << 5, 0);
+    else {
+        b = (double)gnet_bytes_call(r, an, 1, t->c.w_mgm ? -1 : 3, t->taps, 0);
+        if (t->c.w_sd) b = fmax(b, (double)gnet_bytes_call(r, an, 0, 3, 0, t->keep));
+    }
+    return b + extra_bpv() * (double)vol3(an);
+}
+static int pack_fit(const ssl_train *t, crop *cr, int n, acrop *ac, int (*an)[3], int loc)
 {
     int na = -1;
     for (size_t cap = t->maxvox; cap >= (size_t)32 * 32 * 32; cap = cap / 10 * 9) {
         for (int i = 0; i < n; i++) ac[i] = cr[i].c;
         na = arena_pack(ac, n, cap, an);
         int fit = na >= 0;
-        for (int k = 0; fit && k < na; k++) fit = (double)gnet_bytes(t->g->r, an[k], 1, t->taps) + extra_bpv() * (double)vol3(an[k]) <= t->avail;
+        for (int k = 0; fit && k < na; k++) fit = arena_bytes(t, an[k], loc) <= t->avail;
         if (fit) break;
         if (na < 0) return -1;
     }
@@ -448,15 +467,15 @@ static void prep_build(const ssl_train *t, sprep *q, ssld_sample *sm, int P, uin
         }
     /* pack, then check each arena's exact layout (gnet_bytes) against the device budget: the budget's bytes a voxel come from one probe
        shape and arenas of other shapes can need more; a pack that does not fit is redone with a smaller voxel cap */
-    const int nga = pack_fit(t, gc, ng, ac, gan);
-    const int nla = c->w_sd && (c->sd_terms & 1) && nl ? pack_fit(t, lc, nl, ac, lan) : 0;
+    const int nga = pack_fit(t, gc, ng, ac, gan, 0);
+    const int nla = c->w_sd && (c->sd_terms & 1) && nl ? pack_fit(t, lc, nl, ac, lan, 1) : 0;
     if (!((ssl_train *)t)->said++) {   /* the first step's arenas against the budget, once (the prep thread: the first step only, no race) */
         for (int k = 0; k < nga; k++)
             fprintf(stderr, "ssl_train: global arena %d: %dx%dx%d, %.2f GB of %.2f GB\n", k, gan[k][0], gan[k][1], gan[k][2],
-                    ((double)gnet_bytes(t->g->r, gan[k], 1, t->taps) + extra_bpv() * (double)vol3(gan[k])) * 1e-9, t->avail * 1e-9);
+                    arena_bytes(t, gan[k], 0) * 1e-9, t->avail * 1e-9);
         for (int k = 0; k < nla; k++)
             fprintf(stderr, "ssl_train: local arena %d: %dx%dx%d, %.2f GB\n", k, lan[k][0], lan[k][1], lan[k][2],
-                    ((double)gnet_bytes(t->g->r, lan[k], 1, t->taps) + extra_bpv() * (double)vol3(lan[k])) * 1e-9);
+                    arena_bytes(t, lan[k], 1) * 1e-9);
     }
     free(ac);
     if (nga < 0 || nla < 0) { fprintf(stderr, "ssl_train: crops do not fit the arena budget\n"); abort(); }
@@ -1647,7 +1666,7 @@ static int test_sslbalstep(void)
     ssl_cfg sc = ssl_defaults();
     sc.hid = 64, sc.kg = 64, sc.kd = 64, sc.dq = 0, sc.max_slot = 4, sc.max_tok = 8, sc.max_row = 64, sc.bal_step = 1;
     ssl *s = ssl_open(&sc, -1, 3);
-    double worst = 0, last = 0;
+    double worst = 0, last = 0, all_ss = 0, all_n = 0;
     uint64_t z = 5;
     for (int t = 0; t < 400; t++) {
         ssl_begin(s, (uint64_t)t, 1, 1);
@@ -1656,14 +1675,16 @@ static int test_sslbalstep(void)
         const double r1 = 3e-4 * j, r2 = 4e-5 / j, n1 = 1127 * 192, n2 = 1035 * 192;   /* a global arena's and a local arena's taps */
         const double f1 = ssl_balance(s, SSL_GLOBAL, r1 * r1 * n1, (size_t)n1), f2 = ssl_balance(s, SSL_GLOBAL, r2 * r2 * n2, (size_t)n2);
         const double comb = sqrt((f1 * f1 * r1 * r1 * n1 + f2 * f2 * r2 * r2 * n2) / (n1 + n2));
+        all_ss += f1 * f1 * r1 * r1 * n1 + f2 * f2 * r2 * r2 * n2, all_n += n1 + n2;
         if (t >= 100) worst = fmax(worst, fabs(comb - 1));
         last = comb;
-        if (t == 399) {   /* the monitor's rms_after is the previous step's combined RMS after the scale: the same quantity */
+        if (t == 399) {   /* the monitor's rms_after: the combined RMS after the scale over every step folded since the last read */
             ssl_begin(s, 400, 1, 1);
             ssl_mon m = {};
             ssl_monitor(s, &m);
-            printf("  monitor rms_after (global) %.4f against the computed %.4f\n", m.rms_after[SSL_GLOBAL], comb);
-            if (!(fabs(m.rms_after[SSL_GLOBAL] - comb) < 1e-6 * comb)) worst = 1;
+            const double want = sqrt(all_ss / all_n);
+            printf("  monitor rms_after (global) %.4f against the computed %.4f over the 400 steps\n", m.rms_after[SSL_GLOBAL], want);
+            if (!(fabs(m.rms_after[SSL_GLOBAL] - want) < 1e-6 * want)) worst = 1;
         }
     }
     printf("  two calls a step (raw RMS 3e-4 and 4e-5, +-10 %% jitter): combined RMS after the shared scale %.4f, worst |rms - 1| after 100 steps %.3f\n", last, worst);
@@ -1739,3 +1760,27 @@ static int test_gsslwq(void)
     return bad;
 }
 ULTRA_TEST(gsslwq);
+/* sslbalmode: heads saved with a per-call balancer and loaded into a per-step one (or back) start the balancer's EMA afresh; the same
+   mode carries it */
+static int test_sslbalmode(void)
+{
+    int bad = 0;
+    for (int to = 0; to < 2; to++) {
+        ssl_cfg a = ssl_defaults();
+        a.hid = 64, a.kg = 64, a.kd = 64, a.dq = 0, a.max_slot = 4, a.max_tok = 8, a.max_row = 64, a.bal_step = 0;
+        ssl *s = ssl_open(&a, -1, 3);
+        for (int t = 0; t < 5; t++) ssl_balance(s, SSL_GLOBAL, 1e-6 * 1000, 1000);
+        ckpt *k = ckpt_new();
+        ssl_save(s, k);
+        ssl_cfg b = a;
+        b.bal_step = to;
+        ssl *u = ssl_open(&b, -1, 3);
+        ssl_load(u, k);
+        const long bt = u->bt[SSL_GLOBAL];
+        printf("  saved per call, loaded %s: the global slot's EMA count %ld (%s)\n", to ? "per step" : "per call", bt, to ? "want 0" : "want 5");
+        bad |= to ? bt != 0 : bt != 5;
+        ssl_close(s), ssl_close(u), ckpt_free(k);
+    }
+    return bad;
+}
+ULTRA_TEST(sslbalmode);

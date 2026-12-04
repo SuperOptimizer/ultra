@@ -72,11 +72,14 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     if (c->w_mgm && c->rows < REF_ROW_GREY + SSL_BINS) { fprintf(stderr, "train: w_mgm needs the grey row group: rows %d or more\n", REF_ROW_GREY + SSL_BINS); data_close(d); ckpt_free(rk); FAIL_START("w_mgm needs rows 19 or more"); return 1; }
     net *m = net_open_k(gpu, c->seed, c->rows);
     if (!m) { data_close(d); ckpt_free(rk); FAIL_START("net_open failed"); return 1; }
+    if (c->spec_var && gpu < 0) { net_close(m); data_close(d); ckpt_free(rk); FAIL_START("spec_var needs the GPU net"); return 1; }
+    net_set_spec(m, c->spec_var);   /* before the first pack (gnet_pcv) */
     net_opt(m, c->opt);
     int step = 0;
     if (rk) {
         net_load(m, rk);
         step = atoi(ckpt_key(rk, "step"));
+        if (net_spec(m) != c->spec_var) { net_close(m); data_close(d); ckpt_free(rk); FAIL_START("spec_var differs from the resumed checkpoint's"); return 1; }
     }
     ssl_train *st = ssl_train_open(c, m, out, rk, mo);   /* w_sd / w_mgm: the self-distillation part of every step; it puts into the stream too */
     ckpt_free(rk);

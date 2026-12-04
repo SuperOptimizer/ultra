@@ -494,7 +494,7 @@ void ssl_begin(ssl *s, uint64_t step, int npair, int nkoleo)
             s->brms[k] = sqrt(ms);
             s->bv[k] = (double)B2 * s->bv[k] + (1.0 - (double)B2) * ms;
             s->bt[k]++;
-            s->baf[k] = sqrt(s->bsa[k] / s->bnn[k]);
+            s->baf[k] += s->bsa[k], s->bafn[k] += s->bnn[k];
             s->bss[k] = s->bnn[k] = s->bsa[k] = 0;
         }
     const double f = s->c.tt_steps > 0 && step < (uint64_t)s->c.tt_steps ? (double)step / s->c.tt_steps : 1;
@@ -924,7 +924,8 @@ void ssl_monitor(ssl *s, ssl_mon *m)
     m->koleo_clip = s->kclip; m->tok_empty = s->tok0; m->koleo_n = s->nn_n;
     s->kclip = s->tok0 = 0;
     memcpy(m->rms, s->brms, sizeof m->rms);
-    memcpy(m->rms_after, s->baf, sizeof m->rms_after);
+    for (int k = 0; k < SSL_NL; k++) m->rms_after[k] = s->bafn[k] > 0 ? sqrt(s->baf[k] / s->bafn[k]) : 0;   /* over the steps since the last read */
+    memset(s->baf, 0, sizeof s->baf), memset(s->bafn, 0, sizeof s->bafn);
     memcpy(m->scale, s->bsc, sizeof m->scale);
     memcpy(m->loss, s->loss, sizeof m->loss);
     s->ng = s->nd = s->agree_n = s->nn_n = s->xagree_n = 0;
@@ -959,6 +960,8 @@ void ssl_save(ssl *s, ckpt *c)
     else opt_state(s->o[1], (char *)ob + opt_state(s->o[0], ob));
     put(c, "ssl_opt", ob, no);
     free(ob);
+    const float bm = (float)s->c.bal_step;   /* the balancer's mode its EMA was built in (ssl_load resets it on a change) */
+    put(c, "ssl_balmode", &bm, 4);
     double *st = malloc(ns), *w = st;
     *w++ = s->c.kg; *w++ = s->c.emb; *w++ = s->c.queue; *w++ = s->qn; *w++ = s->qpos;
     memcpy(w, s->cen, (size_t)s->c.kg * 8); w += s->c.kg;
@@ -1008,6 +1011,17 @@ void ssl_load(ssl *s, const ckpt *c)
     memset(s->bt, 0, sizeof s->bt);
     memcpy(s->bv, w, (size_t)nl * 8); w += nl;
     for (int i = 0; i < nl; i++) s->bt[i] = (long)*w++;
+    {   /* an EMA built in the other mode (per call against per step, which differ by the step's element count) is not carried: it would
+           scale wrongly for the hundreds of steps it takes to forget (fix2 at its resume from fix1: about 600). A checkpoint without the
+           tag was built per call */
+        const ckpt_t *bm = ckpt_get(c, "ssl_balmode");
+        const int mode = bm && bm->n == 1 ? (int)bm->d[0] : 0;
+        if (mode != s->c.bal_step) {
+            memset(s->bv, 0, sizeof s->bv), memset(s->bt, 0, sizeof s->bt);
+            fprintf(stderr, "ssl_load: the checkpoint's balancer was built %s, this run balances %s: its EMA starts afresh\n", mode ? "per step" : "per call",
+                    s->c.bal_step ? "per step" : "per call");
+        }
+    }
     if (w[0] != s->c.dq) { fprintf(stderr, "ssl_load: the checkpoint's dense queue has another length\n"); exit(1); }
     s->dqn = (int)w[1]; s->dqpos = (int)w[2]; w += 3;
     memcpy(s->queue, w, (size_t)s->c.queue * s->c.emb * 4);

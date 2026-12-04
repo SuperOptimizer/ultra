@@ -14,6 +14,10 @@ typedef struct net net;                          /* NETSPEC 7 */
 net   *net_open(int gpu, uint64_t seed);         /* gpu < 0: CPU reference; 3 head rows (the ink group) */
 net   *net_open_k(int gpu, uint64_t seed, int K);   /* K head rows (ref.h: 3, 19, 21, 24, 32; cfg "rows") */
 void   net_close(net *);
+/* A/B spec variant bits (cfg spec_var, net_gpu.c gnet_pcv; GPU net only): set before the first step; net_load takes the checkpoint's
+   (tensor "spec", absent: 0), net_save stores it */
+int    net_spec(const net *);
+void   net_set_spec(net *, int);
 /* a checkpoint of another head row count (tensor "K"; none: 3) loads exactly into the rows both have (the row groups are separate
    softmaxes): ref_remap of "p" and "ema", the other rows keep this net's initialisation; its optimiser state (laid out for its own
    parameter count) is then not loaded and the optimiser starts afresh, which net_load says on stderr */

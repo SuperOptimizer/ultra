@@ -217,10 +217,23 @@ int gnet_apply(gnet *g)
     g->wok = 0;
     return gopt_step(g->go, g->dP, g->dg, g->dE);
 }
+/* A/B: r->spec (cfg spec_var, in the checkpoint) bits emulate spec variants by weight masks in gpack.cu: 1 u_l = a 1x1x1 conv
+   then nearest up-sampling, 2 e_la (l >= 1) = a stride-2 3^3 conv from e_{l-1}, 4 a 1x1x1 head, 8 level-0 width 16 */
 gpack_cv gnet_pcv(const ref *r, int i)
 {
     const refcv *c = &r->cv[i];
-    return (gpack_cv){c->ci, c->co, c->rows, c->w, c->g, c->b, c->kind == RK_RB ? (long)(r->soff + c->l - 1) : -1, ws_gain(c->relu) / sqrt(27.0 * c->ci)};
+    gpack_cv p = {c->ci, c->co, c->rows, c->w, c->g, c->b, c->kind == RK_RB ? (long)(r->soff + c->l - 1) : -1, ws_gain(c->relu) / sqrt(27.0 * c->ci), 0, 0};
+    const int sb = r->spec;
+    if ((sb & 1) && c->kind == RK_U) { p.vm |= GPK_C | GPK_TIE; p.wl = c->co / 8; }
+    if ((sb & 2) && c->kind == RK_EA && c->l >= 1) { p.vm |= GPK_S2; p.wl = c->ci / 8; }
+    if ((sb & 4) && i == REF_HEAD) p.vm |= GPK_C;
+    if (sb & 8) {   /* level-0 tensors: e_0a, e_0b, d_0a, d_0b out (u_0's rows unfold onto level 0); read by e_0b, e_1a (fold), d_0a, d_0b, head */
+        const int out0 = (c->lev == 0 && i != REF_HEAD) || (c->kind == RK_U && c->l == 0);
+        const int in0 = (c->lev == 0 && i != 0) || (c->kind == RK_EA && c->l == 1);
+        if (out0) p.vm |= GPK_O16;
+        if (in0) p.vm |= GPK_I16;
+    }
+    return p;
 }
 /* every conv standardised and packed from the device parameters P (wb: the backward-data weights too) */
 static void dpack(gnet *g, const float *P, int wb)

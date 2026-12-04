@@ -37,6 +37,8 @@ net *net_open_k(int gpu, uint64_t seed, int K)
     return n;
 }
 gnet *net_gnet(net *n) { return n->gn; }
+int net_spec(const net *n) { return n->r->spec; }
+void net_set_spec(net *n, int s) { n->r->spec = s; if (n->gn) gnet_stale(n->gn); }
 void net_opt(net *n, int kind)
 {
     if (n->gn) { gnet_opt(n->gn, kind, n->r->p, n->ema); return; }
@@ -79,6 +81,8 @@ void net_save(const net *n, ckpt *c)
     const float ver = NET_VERSION, K = (float)n->r->K;
     put(c, "net", &ver, 4);
     put(c, "K", &K, 4);
+    const float sv = (float)n->r->spec;
+    put(c, "spec", &sv, 4);
     if (n->gn && n->gn->dT) {   /* the self-distillation teacher (net_gpu.h), once it exists */
         float *t = malloc(n->r->np * 4);
         gteacher_down(n->gn, t);
@@ -116,6 +120,10 @@ void net_load(net *n, const ckpt *c)
                 "the optimiser starts afresh\n", K, n->r->K, (K < n->r->K ? K : n->r->K) - 1);
     }
     get(c, "seed", &n->seed, 8);
+    const ckpt_t *svt = ckpt_get(c, "spec");   /* the spec variant the weights were trained for (absent: 0); the checkpoint's wins */
+    const int sv = svt && svt->n == 1 ? (int)svt->d[0] : 0;
+    if (sv != n->r->spec) fprintf(stderr, "net_load: the checkpoint's spec variant is %d (the net was opened with %d): using %d\n", sv, n->r->spec, sv);
+    n->r->spec = sv;
     if (n->gn) {
         gnet_up(n->gn, n->r->p, n->ema);
         if (K == n->r->K) gopt_restore(n->gn->go, s, ns);

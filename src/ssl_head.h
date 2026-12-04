@@ -215,7 +215,7 @@ typedef struct {
     long   koleo_n;        /* KoLeo rows since the last read (those with a neighbour: koleo_clip's and koleo_nn's denominator) */
     long   tok_empty;      /* student global tokens pooled over no cell (an all-skip crop box) since the last read: no KoLeo, not queued */
     double rms[SSL_NL];    /* each loss's last raw gradient RMS at its entry tensor (before the balancer) */
-    double rms_after[SSL_NL];   /* bal_step: the previous step's combined RMS after the balancer per slot, over all its calls of that step
+    double rms_after[SSL_NL];   /* bal_step: the combined RMS after the balancer per slot over all its calls of the steps since the last read
                               (global: its global and local arenas; MGM: its arenas, before the trainer's share weights); 1 by design; 0: none */
     double scale[SSL_NL];  /* the scale the balancer last applied to it (rms x scale: the RMS that reached the backbone; 0: the slot
                               has had no gradient yet; 1 with the balancer off) */
