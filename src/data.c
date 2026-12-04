@@ -1,4 +1,5 @@
 #include "data.h"
+#include <sys/statvfs.h>
 #include "ultra.h"
 #include "http.h"
 #include "json.h"
@@ -55,6 +56,9 @@ typedef struct {
     int64_t co[3];                 /* "ct_origin" (ultra label --link-ct): ct is the scan's whole level, the sample's voxel v is ct voxel v + co */
     char *path;                    /* the sample group as the cfg names it */
     int level;                     /* a volume pair's level of its CT volume (attribute "level"; 0 without) */
+    char *cturl;                   /* "ct_url", else "source_url": where ct is read from when the group's ct link is absent (ct_open) */
+    char *softurl[2];              /* "soft_url", "soft_tab_url": where soft / soft_tab are read from when the group's link does not resolve (arr_at) */
+    char *softat;                  /* where soft was read from (the link's target, or soft_url), for the manifest */
     char *teacher;                 /* a soft sample's "soft_fine" attribute (the probability volume ultra xfer read), for the manifest */
     int deep[2];                   /* "band_deep" (ultra label --face sheet): labelled voxels at these depths are {papyrus} whatever the label; deep[1] < deep[0]: none */
     int test, ax, tvoid, rvoid, band[2], ec[3], en[3];   /* ec: evaluation crop per axis, en: its window (ec padded to 32) */
@@ -686,6 +690,38 @@ static int cache_load(sample *s, const char *f, uint64_t key)
 
 /* ---- opening a sample ---- */
 static char *str(const json *j, const char *k) { const char *v = json_str(json_get(j, k), nullptr); return v ? strdup(v) : nullptr; }
+/* the group's ct array; where the local link is absent (a group shipped without its CT, e.g. to a pod) the array at the sample's URL:
+   attribute "ct_url", else "source_url" (a labelled group's source_url names the CT level it links, a pair's the level it pairs; a
+   "file://" prefix is a local path). Reads go through the zarr chunk cache; with the cfg key `zarr_cache DIR` the fetched objects are also
+   kept on disk there, up to half the free space of DIR at the open */
+static const char *zcache_dir;   /* the cfg's zarr_cache, set by data_open */
+static zarr *ct_open(const sample *s, const char *f)
+{
+    struct stat st;
+    if (!lstat(f, &st) && !stat(f, &st)) return zarr_open(f, nullptr, 0);   /* the link (or array) is there and resolves */
+    const char *u = s->cturl && *s->cturl ? s->cturl : s->source;
+    if (!u || !*u) return nullptr;
+    if (!strncmp(u, "file://", 7)) u += 7;
+    const char *cd = zcache_dir;
+    struct statvfs fs;
+    const int64_t cap = cd && *cd && !statvfs(cd, &fs) ? (int64_t)fs.f_bavail * (int64_t)fs.f_frsize / 2 : 0;
+    zarr *z = zarr_open(u, cap > 0 ? cd : nullptr, cap);
+    fprintf(stderr, "data: %s absent: ct from %s%s%s\n", f, u, cap > 0 ? ", disk cache " : "", cap > 0 ? cd : "");
+    return z;
+}
+/* the array NAME of group PATH: the group's own entry (a link, usually to a local copy) where it resolves, else the URL the attribute
+   NAME_url gives (a local path, file:// or https; e.g. a pair's soft targets linked to the desk's /data copy, the NAS store as the
+   fallback). Writes the path to open into f; 0 when neither is there */
+static int arr_at(const char *path, const char *name, const char *url, char *f, size_t n)
+{
+    struct stat st;
+    snprintf(f, n, "%s/%s", path, name);
+    if (!stat(f, &st)) return 1;
+    if (!url || !*url) return 0;
+    snprintf(f, n, "%s", strncmp(url, "file://", 7) ? url : url + 7);
+    fprintf(stderr, "data: %s/%s absent: %s from %s\n", path, name, name, f);
+    return 1;
+}
 static int load(const char *path, int test, const int64_t zr[2], const int n[3], sample *s)
 {
     *s = (sample){.test = test, .zr = {zr[0], zr[1]}};
@@ -699,6 +735,7 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
     s->air = json_num(json_get(a, "scan_air"), NAN), s->pap = json_num(json_get(a, "scan_papyrus"), NAN);
     s->noise = json_num(json_get(a, "scan_noise"), NAN), s->blur = json_num(json_get(a, "scan_blur"), NAN);
     s->teacher = str(a, "soft_fine");
+    s->cturl = str(a, "ct_url"), s->softurl[0] = str(a, "soft_url"), s->softurl[1] = str(a, "soft_tab_url");
     s->path = strdup(path), s->level = (int)json_num(json_get(a, "level"), 0);
     s->vol = !strcmp(json_str(json_get(a, "targets"), ""), "volume");
     const json *b = json_get(a, "box_level0"), *bd = json_get(a, "band"), *co = json_get(a, "ct_origin");
@@ -755,7 +792,7 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
     for (int k = 0; k < 3; k++) {
         if (s->vol && k) continue;   /* a volume pair has no ink and no dep: its targets are its soft array's */
         snprintf(f, sizeof f, "%s/%s", path, (const char *[]){"ct", "ink", "dep"}[k]);
-        if (!(s->z[k] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
+        if (!(s->z[k] = k ? zarr_open(f, nullptr, 0) : ct_open(s, f))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
     }
     for (int k = 0; k < 3; k++) {   /* with ct_origin the box is ink's and ct holds it at the origin */
         if (s->vol && k) continue;
@@ -767,12 +804,16 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
     }
     /* soft targets (ultra xfer, docs/DATA.md 7) are optional: read when the group has an array "soft". The guard above has already passed on
        the group's source and box, which is all it looks at: a soft sample is refused exactly where a hard one is */
-    for (int v3 = 0; v3 < 2 && !s->z[3]; v3++) {
-        snprintf(f, sizeof f, "%s/soft/%s", path, v3 ? "zarr.json" : ".zarray");
+    char sa[1100];
+    const int has_soft = arr_at(path, "soft", s->softurl[0], sa, sizeof sa);
+    for (int v3 = 0; v3 < 2 && !s->z[3] && has_soft; v3++) {
+        snprintf(f, sizeof f, "%s/%s", sa, v3 ? "zarr.json" : ".zarray");
         const int64_t mn = http_get(f, &raw);
         if (mn < 0) continue;
         free(raw);
-        snprintf(f, sizeof f, "%s/soft", path);
+        snprintf(f, sizeof f, "%s", sa);
+        char rp[PATH_MAX];
+        s->softat = strdup(realpath(sa, rp) ? rp : sa);
         if (!(s->z[3] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
         for (int d = 0; d < 3; d++) if (zarr_shape(s->z[3])[d] != s->S[d]) { fprintf(stderr, "data: %s: array shapes differ\n", path); return -1; }
     }
@@ -784,11 +825,17 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
     if (s->vol) {
         if (!s->z[3]) { fprintf(stderr, "data: %s: a volume pair needs an array soft\n", path); return -1; }
         for (int a = 0; a < 2; a++) {   /* the table arrays: ct_tab / soft_tab if the group has them, else the arrays themselves */
-            snprintf(f, sizeof f, "%s/%s/zarr.json", path, a ? "soft_tab" : "ct_tab");
-            int64_t mn = http_get(f, &raw);
-            if (mn < 0) snprintf(f, sizeof f, "%s/%s/.zarray", path, a ? "soft_tab" : "ct_tab"), mn = http_get(f, &raw);
-            if (mn >= 0) free(raw);
-            snprintf(f, sizeof f, "%s/%s", path, a ? (mn < 0 ? "soft" : "soft_tab") : (mn < 0 ? "ct" : "ct_tab"));
+            char ta[1100];
+            int64_t mn = -1;
+            if (arr_at(path, a ? "soft_tab" : "ct_tab", a ? s->softurl[1] : nullptr, ta, sizeof ta)) {
+                snprintf(f, sizeof f, "%s/zarr.json", ta);
+                mn = http_get(f, &raw);
+                if (mn < 0) snprintf(f, sizeof f, "%s/.zarray", ta), mn = http_get(f, &raw);
+                if (mn >= 0) free(raw);
+            }
+            if (mn >= 0) snprintf(f, sizeof f, "%s", ta);
+            else if (a) snprintf(f, sizeof f, "%s", sa);
+            else snprintf(f, sizeof f, "%s/ct", path);
             if (!(s->zt[a] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
             for (s->kt[a] = 0; s->kt[a] < 4; s->kt[a]++) {   /* 2^kt times coarser, the last plane rounded up or down */
                 int ok = 1;
@@ -821,7 +868,7 @@ static void sfree(sample *s)
 {
     for (int k = 0; k < 4; k++) if (s->z[k]) zarr_close(s->z[k]);
     for (int k = 0; k < 2; k++) if (s->zt[k]) zarr_close(s->zt[k]);
-    free(s->object), free(s->source), free(s->path), free(s->teacher), free(s->bc), free(s->to);
+    free(s->object), free(s->source), free(s->cturl), free(s->softurl[0]), free(s->softurl[1]), free(s->softat), free(s->path), free(s->teacher), free(s->bc), free(s->to);
 }
 void data_close(data *d)
 {
@@ -835,6 +882,7 @@ data *data_open(const cfg *c, const int n[3])
     for (int a = 0; a < 3; a++) if (n[a] < 32 || n[a] % 32) { fprintf(stderr, "data: window sides must be multiples of 32\n"); return nullptr; }
     if (mem_refuse2(mem_need(n, c->loaders), mem_available("/proc/meminfo"), cgroup_headroom("/proc/self/cgroup", "/sys/fs/cgroup"))) return nullptr;
     zarr_cache_cap(ZCACHE);
+    zcache_dir = c->zarr_cache && *c->zarr_cache ? c->zarr_cache : nullptr;
     data *d = calloc(1, sizeof *d);
     d->c = c;
     memcpy(d->n, n, sizeof d->n);
@@ -893,6 +941,7 @@ char *data_manifest(const data *d)
                         s->id, s->crc, split, s->object ? s->object : "?", s->source, s->voxel_um, s->box[0], s->box[1], s->box[2], s->box[3], s->box[4],
                         s->box[5], s->mm2, s->id, s->tvoid, s->rvoid, s->band[0], s->band[1], s->air, s->pap, s->noise, s->blur);
         if (s->z[3]) len += snprintf(out + len, 4096, "soft\t%s\t%.3000s\n", s->id, s->teacher ? s->teacher : "?");   /* the teacher's volume, as ultra xfer recorded it */
+        if (s->z[3]) len += snprintf(out + len, 4096, "soft_read\t%s\t%.3000s\n", s->id, s->softat ? s->softat : "?");   /* the store this run read it from */
     }
     len += snprintf(out + len, 4096, "class_weight %.6g %.6g %.6g %.6g\nink_prior %.9g\nwindow %d %d %d\naugment", d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK],
                     d->cw[T_MAT], data_ink_prior(d), d->n[0], d->n[1], d->n[2]);
@@ -1603,6 +1652,56 @@ static int test_deep(void)
     return bad || !nd;
 }
 ULTRA_TEST(deep);
+
+/* ct_open: a group shipped without its ct (the array moved elsewhere) opens through its "ct_url" attribute (a file:// URL here; an https
+   URL takes the same path through zarr_open) and gives the same windows; without the attribute and without the array it is refused */
+static int test_cturl(void)
+{
+    syn_rm();
+    CHECK(!data_synth(SYN, SRC, 0));
+    cfg *c = tcfg(SYN, "");
+    data *d = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d);
+    win w0[3] = {};
+    for (int i = 0; i < 3; i++) data_window(d, (uint64_t)i, &w0[i]);
+    data_close(d);
+    char ct[1100], moved[1100], za[1100], cachef[1100];
+    snprintf(ct, sizeof ct, "%s/ct", SYN), snprintf(moved, sizeof moved, "%s.ctstore", SYN), snprintf(za, sizeof za, "%s/.zattrs", SYN);
+    cache_name(SYN, 0, cachef, sizeof cachef);
+    unlink(cachef);   /* the table is rebuilt from the moved array */
+    CHECK(!rename(ct, moved));
+    d = data_open(c, (int[3]){32, 32, 64});
+    const int refused = d == nullptr;   /* no ct, no ct_url: source_url (a name, not an array) does not open */
+    if (d) data_close(d);
+    FILE *f = fopen(za, "r");
+    char txt[16384];
+    const size_t n = f ? fread(txt, 1, sizeof txt - 1, f) : 0;
+    if (f) fclose(f);
+    txt[n] = 0;
+    char *b = strchr(txt, '{');
+    CHECK(b);
+    char out[17500];
+    snprintf(out, sizeof out, "{\"ct_url\": \"file://%s\", %s", moved, b + 1);
+    f = fopen(za, "w");
+    CHECK(f);
+    fputs(out, f), fclose(f);
+    d = data_open(c, (int[3]){32, 32, 64});
+    int same = d != nullptr;
+    for (int i = 0; i < 3 && d; i++) {
+        win w = {};
+        data_window(d, (uint64_t)i, &w);
+        same &= !memcmp(w.ct, w0[i].ct, (size_t)32 * 32 * 64) && !memcmp(w.set, w0[i].set, (size_t)32 * 32 * 64);
+        win_free(&w);
+    }
+    if (d) data_close(d);
+    for (int i = 0; i < 3; i++) win_free(&w0[i]);
+    printf("  cturl: without ct and ct_url %s; through ct_url (file://) %s\n", refused ? "refused" : "OPENED (wrong)", same ? "the same windows" : "DIFFERENT or failed");
+    rmrf(moved);
+    cfg_free(c);
+    syn_rm();
+    return !refused || !same;
+}
+ULTRA_TEST(cturl);
 
 static int test_targets(void)
 {
@@ -2357,6 +2456,68 @@ static int test_pair(void)
     return 0;
 }
 ULTRA_TEST(pair);
+
+/* arr_at: a pair whose soft / soft_tab links do not resolve (the local copy absent) opens them through "soft_url" / "soft_tab_url"
+   (a local path and a file:// URL here) and gives the same windows (the soft targets are their set / wt); without the attributes it is refused */
+static int test_softurl(void)
+{
+    pair_rm();
+    CHECK(!data_synth_pair(SYN, "PHercParis4/volumes/20260411134726-2.400um", 0, 1));
+    char t[2400];
+    snprintf(t, sizeof t, "sample %s train\nseed 5\n", SYN);
+    cfg *c = cfg_parse(t);
+    data *d = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d);
+    win w0[3] = {};
+    for (int i = 0; i < 3; i++) data_window(d, (uint64_t)i, &w0[i]);
+    data_close(d);
+    char sf[2][1100], mv[2][1100], za[1100], cf[1100];
+    for (int a = 0; a < 2; a++) {
+        snprintf(sf[a], sizeof sf[a], "%s/%s", SYN, a ? "soft_tab" : "soft"), snprintf(mv[a], sizeof mv[a], "%s.%s", SYN, a ? "softtabstore" : "softstore");
+        CHECK(!rename(sf[a], mv[a]));
+    }
+    cache_name(SYN, 0, cf, sizeof cf);
+    unlink(cf);
+    d = data_open(c, (int[3]){32, 32, 64});
+    const int refused = d == nullptr;
+    if (d) data_close(d);
+    snprintf(za, sizeof za, "%s/.zattrs", SYN);
+    FILE *f = fopen(za, "r");
+    char txt[16384];
+    const size_t n = f ? fread(txt, 1, sizeof txt - 1, f) : 0;
+    if (f) fclose(f);
+    txt[n] = 0;
+    char *b = strchr(txt, '{');
+    CHECK(b);
+    char out[19000];
+    snprintf(out, sizeof out, "{\"soft_url\": \"%s\", \"soft_tab_url\": \"file://%s\", %s", mv[0], mv[1], b + 1);
+    f = fopen(za, "w");
+    CHECK(f);
+    fputs(out, f), fclose(f);
+    d = data_open(c, (int[3]){32, 32, 64});
+    int same = d != nullptr;
+    if (d) {   /* the manifest names the store read */
+        char *m = data_manifest(d), want[1200];
+        snprintf(want, sizeof want, "\nsoft_read\t");
+        same &= strstr(m, want) && strstr(m, ".softstore\n");
+        free(m);
+    }
+    for (int i = 0; i < 3 && d; i++) {
+        win w = {};
+        data_window(d, (uint64_t)i, &w);
+        const size_t V = (size_t)32 * 32 * 64;
+        same &= !memcmp(w.ct, w0[i].ct, V) && !memcmp(w.set, w0[i].set, V) && !memcmp(w.wt, w0[i].wt, V);   /* a pair's soft targets are in set / wt */
+        win_free(&w);
+    }
+    if (d) data_close(d);
+    for (int i = 0; i < 3; i++) win_free(&w0[i]);
+    printf("  softurl: without soft links and urls %s; through soft_url / soft_tab_url %s\n", refused ? "refused" : "OPENED (wrong)", same ? "the same windows" : "DIFFERENT or failed");
+    for (int a = 0; a < 2; a++) rmrf(mv[a]);
+    cfg_free(c);
+    pair_rm();
+    return !refused || !same;
+}
+ULTRA_TEST(softurl);
 /* The reserved switch (data.h). REFUSE (the process default) refuses and marks nothing; ALLOW refuses nothing and marks the run for what REFUSE
    would have refused: a box past the limit (data_guard), a read past it (norm_read), a training sample reaching it, a training sample whose
    attributes (or their "teacher") say saw_reserved; an evaluation sample past it is taken unmarked. reserved_begin: the mode from cfg, the init

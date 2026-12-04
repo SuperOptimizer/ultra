@@ -50,8 +50,8 @@ static int line(cfg *c, char **t, int nt)
         *dst[i] = (int)v;
         return 0;
     }
-    static const char *skeys[] = {"ssl_roots", "corpus_root", "ssl_index", "ssl_norm", "ssl_eq", "ssl_exclude", "ssl_held", "watch", "health_stop"};
-    char **sdst[] = {&c->ssl_roots, &c->corpus_root, &c->ssl_index, &c->ssl_norm, &c->ssl_eq, &c->ssl_exclude, &c->ssl_held, &c->watch, &c->health_stop};
+    static const char *skeys[] = {"ssl_roots", "corpus_root", "ssl_index", "ssl_norm", "ssl_eq", "ssl_exclude", "ssl_held", "watch", "health_stop", "zarr_cache"};
+    char **sdst[] = {&c->ssl_roots, &c->corpus_root, &c->ssl_index, &c->ssl_norm, &c->ssl_eq, &c->ssl_exclude, &c->ssl_held, &c->watch, &c->health_stop, &c->zarr_cache};
     for (int i = 0; i < (int)(sizeof skeys / sizeof *skeys); i++) {
         if (strcmp(t[0], skeys[i])) continue;
         if (nt > 2) return -1;
@@ -122,7 +122,7 @@ void cfg_free(cfg *c)
 {
     if (!c) return;
     for (int i = 0; i < c->nsamples; i++) free(c->samples[i].path);
-    free(c->ssl_roots); free(c->corpus_root); free(c->ssl_index); free(c->ssl_norm); free(c->ssl_eq); free(c->ssl_exclude); free(c->ssl_held); free(c->watch); free(c->health_stop);
+    free(c->ssl_roots); free(c->corpus_root); free(c->ssl_index); free(c->ssl_norm); free(c->ssl_eq); free(c->ssl_exclude); free(c->ssl_held); free(c->watch); free(c->health_stop); free(c->zarr_cache);
     free(c->text);
     free(c);
 }
@@ -156,6 +156,9 @@ int test_cfg(void)
     cfg_free(c);
     c = cfg_parse("steps 1\n");
     bad |= !c || c->w_sd || c->w_mgm || c->w_tgt != 1 || c->places != 1 || c->long_every || c->tgt_kinds != 1u << WK_INK;
+    cfg_free(c);
+    c = cfg_parse("zarr_cache /data/zc\n");   /* the disk cache of zarr arrays read over https (data.c ct_open); none by default */
+    bad |= !c || !c->zarr_cache || strcmp(c->zarr_cache, "/data/zc");
     cfg_free(c);
     /* typos, bad values and every removed architecture / optimiser / sampler key are refused */
     const char *e[] = {"stpes 5\n", "steps abc\n", "steps 0\n", "opt 3\n", "seed -1\n", "sample /x val\n", "channels 32\n", "lr 1e-3\n",

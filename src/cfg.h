@@ -34,6 +34,8 @@ typedef struct cfg {
        64); the probe records from the spec file `watch` (nullptr: no probe) */
     int watch_every, watch_draws;
     char *watch;
+    char *zarr_cache;   /* `zarr_cache DIR`: a disk cache for zarr arrays read over https (a group whose ct link is absent, data.c ct_open), capped at
+                           half the free space of DIR at the open; nullptr: none */
     char *health_stop;   /* health rules (health.h ids, comma-separated) whose FAIL in the in-process check at each mon row stops the run (exit 4); nullptr:
                             "collapse,nonfinite" (without collapse when trip_stop is 0, whose arms continue through trips); "none": no stop */
     unsigned tgt_kinds;                                       /* bit WK_* (wdesc.h) per target kind of tgt_kinds a,b,...; default ink */
