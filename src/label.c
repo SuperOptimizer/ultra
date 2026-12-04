@@ -27,7 +27,7 @@ enum {
 #define NONE 0xFFFF
 #define REACH(J) ((J)->reach > 1 ? (J)->reach : 1)
 
-typedef struct { double px, ink, fpx, fink, wpx[10], zb[8][2]; int64_t n, nf; } rowstat;   /* wpx: no-face mm2 by find_face's why (1..6), [0]: CT 0 at the mesh point; zb: labelled, no-face mm2 by z eighth of the box */
+typedef struct { double px, ink, fpx, fink, wpx[12], zb[8][2], srcmm[4]; int64_t n, nf; } rowstat;   /* srcmm: face mm2 by source (net mode: 1 CT, 2 net + CT agree, 3 net only) */   /* wpx: no-face mm2 by find_face's why (1..6), [0]: CT 0 at the mesh point; zb: labelled, no-face mm2 by z eighth of the box */
 typedef struct {
     const float *g[3]; int gw, gh; double s, co;   /* tifxyz x, y, z (level-0 voxels, < 0 unset); canvas px (r, c) = grid ((c + co) s, (r + co) s) */
     const uint8_t *lab, *msk; int W, H;            /* canvas */
@@ -47,12 +47,17 @@ typedef struct {
                                                       from it is another sheet's (NAN: no check) */
     float *face;                                   /* per canvas px: face t, NAN = none */
     uint8_t *why;                                  /* per canvas px, sheet mode: 0 face or not labelled, else find_face / sheet_face's why */
+    int wantdrop;                                  /* --face-map 1: keep dropf */
     int sideonly;                                  /* sheet: the sheet-side finder (default; 0 = --finder old: the run within 2 voxels on either
                                                       side, one pass). Two passes: faces (pass 1), sheet_post's continuity check, bands (pass 2) */
     int pass;                                      /* the sheet-side finder's pass, 1 or 2 */
     double sreach, step;                           /* sheet-side finder: its reach behind the mesh (voxels, measured: lprof_finish) and the
                                                       continuity step limit (voxels, measured: sheet_post) */
+    float *dropf;                                  /* --face-map 1, sheet-side finder: the face of a px refused as far or unattached (NAN otherwise) */
     int8_t *jdm; uint8_t *bth;                     /* per px: where the face's run starts behind the mesh (half voxels), back - front (quarter voxels) */
+    const uint8_t *net;                            /* --face-source net:STORE: the recto net's probability (u8 = 255 p) on the CT box, or nullptr */
+    float *netf; uint8_t *netc, *src;              /* net mode, per px: the net's refined face (NAN none), its peak height (u8), the face's source */
+    double nspread, noff;                          /* net mode: |net - CT face - noff| above nspread is a disagreement (measured: net_post) */
     _Atomic(_Atomic uint16_t *) *work; int64_t nc[3];  /* per voxel: dist2 * 20 << 12 | ink << 8 | dep, min wins; NONE = untouched */
     rowstat *rs;
 } job;
@@ -81,14 +86,13 @@ static double now(void)
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-static float tri(const job *J, double z, double y, double x)
+static float tri_b(const job *J, const uint8_t *c, double z, double y, double x)
 {
     const int64_t *n = J->n;
     if (!fp_isfinite(z) || !fp_isfinite(y) || !fp_isfinite(x) || z < 0 || y < 0 || x < 0 || z > n[0] - 1 || y > n[1] - 1 || x > n[2] - 1) return 0;
     int64_t z0 = (int64_t)z, y0 = (int64_t)y, x0 = (int64_t)x;
     int64_t z1 = z0 + (z0 < n[0] - 1), y1 = y0 + (y0 < n[1] - 1), x1 = x0 + (x0 < n[2] - 1);
     float fz = (float)(z - z0), fy = (float)(y - y0), fx = (float)(x - x0);
-    const uint8_t *c = J->ct;
 #define V(a, b, d) (float)c[((a) * n[1] + (b)) * n[2] + (d)]
     float c00 = V(z0, y0, x0) + fx * (V(z0, y0, x1) - V(z0, y0, x0)), c01 = V(z0, y1, x0) + fx * (V(z0, y1, x1) - V(z0, y1, x0));
     float c10 = V(z1, y0, x0) + fx * (V(z1, y0, x1) - V(z1, y0, x0)), c11 = V(z1, y1, x0) + fx * (V(z1, y1, x1) - V(z1, y1, x0));
@@ -96,6 +100,7 @@ static float tri(const job *J, double z, double y, double x)
     float a = c00 + fy * (c01 - c00), b = c10 + fy * (c11 - c10);
     return a + fz * (b - a);
 }
+static float tri(const job *J, double z, double y, double x) { return tri_b(J, J->ct, z, y, x); }
 static float tri_at(const job *J, const double P[3], const double N[3], double t)
 {
     return tri(J, P[0] + t * N[0], P[1] + t * N[1], P[2] + t * N[2]);
@@ -267,7 +272,8 @@ static float gk[13];
    dip inside the run between the mesh and the face, deeper than a quarter of the prominence but not a contact); the why map also
    records NF_ERODED (the ink edge eroded away) and NF_NOMESH (no valid mesh point under a supervised px) */
 /* NF_UNATT (the sheet-side finder): a face that does not connect to the anchors through steps of at most the step limit (sheet_post) */
-enum { NF_MASK = 1, NF_DARK, NF_BRIGHT, NF_OTHER, NF_FAR, NF_PLY, NF_N, NF_ERODED = NF_N, NF_NOMESH, NF_UNATT, NF_CODES };
+/* NF_DISAGREE (net mode): the net's face and the CT finder's lie farther apart than the measured spread (net_post) */
+enum { NF_MASK = 1, NF_DARK, NF_BRIGHT, NF_OTHER, NF_FAR, NF_PLY, NF_N, NF_ERODED = NF_N, NF_NOMESH, NF_UNATT, NF_DISAGREE, NF_CODES };
 /* the search on samples t = c + K (-10 + 0.5 i): K = 1, c = 0 is the rule above. near < 0: the first crossing; else the crossing nearest
    sample `near` among samples i0..i1 */
 static double face_scan(const job *J, const double P[3], const double N[3], int *why, double c, int K, int i0, int i1, int near)
@@ -380,7 +386,7 @@ static double sheet_face_w(const job *J, const double P[3], const double N[3], i
         }
     }
     const double tf = K * (-10 + 0.5 * (l - 1) + 0.5 * (iso - g[l - 1]) / (g[l] - g[l - 1]));
-    if (!fp_isnan(J->tfar) && tf < J->tfar) { *why = NF_FAR; return NAN; }
+    if (!fp_isnan(J->tfar) && tf < J->tfar) { *why = NF_FAR, *tb = tf; return NAN; }   /* *tb: the refused face, for the dropped-face map */
     *why = 0;
     /* the back face; where the run merges into the next sheet (not closed inside the profile) the band stops at f + 2: no deep negatives */
     *tb = r + 1 > b ? tf + 2 : K * (-10 + 0.5 * r + 0.5 * (g[r] - iso) / (g[r] - g[r + 1]));
@@ -389,6 +395,54 @@ static double sheet_face_w(const job *J, const double P[3], const double N[3], i
 
 /* the old finder: the run within 2 voxels of the mesh on either side */
 static double sheet_face(const job *J, const double P[3], const double N[3], int *why, double *tb) { return sheet_face_w(J, P, N, why, tb, 4, 0, nullptr); }
+
+/* --face-source net:STORE (sheet-side finder only): the recto net's face of a column. The net's probability along the normal every 0.25
+   voxel over the finder's measured window: from the far cut (the segment's gap distance in front of the mesh; the reach when there is no
+   clear gap) to the sheet-side reach behind it. The peak: the local maximum with p >= 1/2 (the net's own decision level) nearest the
+   segment's reference face, inside the window (not at its ends), refined by a parabola; *conf = its height in u8. The face: the CT half-rise nearest the peak (the
+   net marks the recto surface; the CT says where in that neighbourhood the papyrus starts; distances x the reach K). NAN where there is no peak or no crossing. The face
+   search's measured window is the CT finder's, so the two look for the same sheet */
+static double net_face(const job *J, const double P[3], const double N[3], uint8_t *conf)
+{
+    const int K = REACH(J);
+    const double t0 = fp_isnan(J->tfar) ? -J->sreach : J->tfar, t1 = J->sreach;
+    enum { NMAX = 1024 };
+    const int n = (int)((t1 - t0) * 4) + 1;
+    *conf = 0;
+    if (n < 3 || n > NMAX) return NAN;
+    float pr[NMAX];
+    for (int i = 0; i < n; i++) pr[i] = tri_b(J, J->net, P[0] + (t0 + 0.25 * i) * N[0], P[1] + (t0 + 0.25 * i) * N[1], P[2] + (t0 + 0.25 * i) * N[2]);
+    /* the peak nearest the segment's reference face (tfm, the median CT face; the mesh where there is none): the window holds the
+       rectos of the sheets behind too */
+    const double tr = fp_isnan(J->tfm) ? 0 : J->tfm;
+    int k = -1;
+    for (int i = 1; i < n - 1; i++)
+        if (pr[i] >= 127.5f && pr[i] >= pr[i - 1] && pr[i] > pr[i + 1] && (k < 0 || fabs(t0 + 0.25 * i - tr) < fabs(t0 + 0.25 * k - tr))) k = i;
+    if (k < 0) return NAN;
+    *conf = (uint8_t)lrintf(pr[k] > 255 ? 255 : pr[k]);
+    const float den = pr[k - 1] - 2 * pr[k] + pr[k + 1];
+    double d = den != 0 ? 0.5 * (pr[k - 1] - pr[k + 1]) / den : 0;
+    d = d < -1 ? -1 : d > 1 ? 1 : d;
+    const double tp = t0 + 0.25 * (k + d);
+    /* the CT about the peak, samples every 0.25 voxel (papyrus at +t): hi = its maximum from 1 voxel toward air to 3 into the papyrus,
+       lo = its minimum 3 to 6 voxels toward air, iso = (hi + lo) / 2; the face = the upward crossing of iso (going +t) nearest the peak
+       within 3 voxels either way (a peak may sit a voxel or two into the gap or into the sheet) */
+    const int w1 = 4 * K, w3 = 12 * K, w6 = 24 * K;
+    float hi = -FLT_MAX, lo = FLT_MAX, ct[2 * 12 * 8 + 2];
+    if (w3 > 12 * 8) return NAN;
+    for (int j = -w1; j <= w3; j++) { const float v = tri_at(J, P, N, tp + 0.25 * j); hi = v > hi ? v : hi; }
+    for (int j = w3; j <= w6; j++) { const float v = tri_at(J, P, N, tp - 0.25 * j); lo = v < lo ? v : lo; }
+    if (masked_at(J, P, N, tp - 0.25 * w6) || !(hi > lo)) return NAN;
+    const float iso = (hi + lo) / 2;
+    for (int j = -w3; j <= w3; j++) ct[j + w3] = tri_at(J, P, N, tp + 0.25 * j);
+    double best = NAN;
+    for (int j = -w3; j < w3; j++)
+        if (ct[j + w3] < iso && ct[j + w3 + 1] >= iso) {
+            const double t = tp + 0.25 * j + 0.25 * (iso - ct[j + w3]) / (ct[j + w3 + 1] - ct[j + w3]);
+            if (fp_isnan(best) || fabs(t - tp) < fabs(best - tp)) best = t;
+        }
+    return best;
+}
 
 static _Atomic uint16_t *wchunk(job *J, size_t ci)
 {
@@ -444,11 +498,12 @@ static void column(const job *J, int r, int c, rowstat *S)
     const double zf = 8 * (P[0] + J->wo[0]) / J->bn[0];
     const int zb = zf < 0 ? 0 : zf > 7 ? 7 : (int)zf;
     if (J->sideonly && J->pass == 2) {
-        if (fp_isnan(J->face[i])) {
-            if (J->why[i] == NF_UNATT) S->wpx[NF_UNATT] += a, S->zb[zb][1] += a;
+        if (fp_isnan(J->face[i])) {   /* net mode: the no-face reasons are known only now (net_post may have rescued or refused a face) */
+            if (J->net ? J->why[i] < NF_CODES : J->why[i] == NF_UNATT) S->wpx[J->why[i]] += a, S->zb[zb][1] += a;
             return;
         }
         S->nf++, S->fpx += a, S->fink += ink * a;
+        if (J->src) S->srcmm[J->src[i]] += a;
         band_write(J, P, N, J->face[i], J->face[i] + J->bth[i] / 4.0, ink);
         return;
     }
@@ -458,9 +513,12 @@ static void column(const job *J, int r, int c, rowstat *S)
     double tf = J->meshface ? (masked_at(J, P, N, 0) ? NAN : 0)
               : J->sheet && J->sideonly ? sheet_face_w(J, P, N, &why, &tb, (int)lrint(2 * J->sreach), 1, &jd)
               : J->sheet ? sheet_face(J, P, N, &why, &tb) : find_face(J, P, N, &why);
+    if (J->net) J->netf[i] = (float)net_face(J, P, N, &J->netc[i]);
     if (fp_isnan(tf)) {
-        S->wpx[why] += a, S->wpx[0] += (why == NF_MASK && masked_at(J, P, N, 0)) * a, S->zb[zb][1] += a;
+        if (!J->net) S->wpx[why] += a, S->zb[zb][1] += a;   /* net mode: counted in pass 2 */
+        S->wpx[0] += (why == NF_MASK && masked_at(J, P, N, 0)) * a;
         if (J->why) J->why[i] = (uint8_t)why;
+        if (J->dropf && why == NF_FAR) J->dropf[i] = (float)tb;
         return;
     }
     J->face[i] = (float)tf;
@@ -527,10 +585,86 @@ static double sheet_post(job *J, int64_t *na, int64_t *nk, int64_t *nr)
         }
     }
     for (size_t i = 0; i < (size_t)W * H; i++)
-        if (!acc[i] && !fp_isnan(J->face[i])) J->face[i] = NAN, J->why[i] = NF_UNATT, (*nr)++;
+        if (!acc[i] && !fp_isnan(J->face[i])) {
+            if (J->dropf) J->dropf[i] = J->face[i];
+            J->face[i] = NAN, J->why[i] = NF_UNATT, (*nr)++;
+        }
     free(acc);
     J->step = S;
     return S;
+}
+
+/* net mode, between pass 1 and the continuity check: the net's faces against the CT finder's. Offset and spread are measured on the
+   anchors (CT faces whose run starts within 2 voxels behind the mesh, the most reliable CT faces) where the net has a face too: noff = the
+   median of net - CT, nspread = the end of the peak of |net - CT - noff| about 0 (below). Then per
+   supervised px: both faces and |net - CT - noff| <= nspread: the net's face (source 2; back face as the CT run's); both and farther apart:
+   no target (NF_DISAGREE; the net's face in the dropped-face map); the net's only: the net's face (source 3), back face at f + 2 (no deep
+   negatives without a measured back face), not an anchor (the continuity check must join it to one); the CT's only: the CT face (source 1).
+   Fewer than 100 anchor pairs: the net is not used (every face the CT's). Returns the pairs */
+static int64_t net_post(job *J)
+{
+    const size_t np = (size_t)J->W * J->H;
+    enum { NBIN = 4000 };   /* 0.01 voxel bins, +-20 voxels */
+    int64_t *h = calloc(NBIN + 1, sizeof *h), nh = 0;
+    for (size_t i = 0; i < np; i++)
+        if (!fp_isnan(J->face[i]) && J->jdm[i] <= 4 && !fp_isnan(J->netf[i])) {
+            const double d = J->netf[i] - J->face[i];
+            h[d <= -20 ? 0 : d >= 20 ? NBIN : (int)((d + 20) * 100)]++, nh++;
+        }
+    if (nh < 100) {
+        printf("net faces: %lld anchor pairs (< 100): not used\n", (long long)nh);
+        for (size_t i = 0; i < np; i++) J->src[i] = !fp_isnan(J->face[i]);
+        J->noff = J->nspread = NAN;
+        free(h);
+        return nh;
+    }
+    int64_t c = 0;
+    int k = 0;
+    for (; k < NBIN && (c += h[k]) < (nh + 1) / 2; k++) {}
+    J->noff = (k + 0.5) * 0.01 - 20;
+    memset(h, 0, (NBIN + 1) * sizeof *h);
+    for (size_t i = 0; i < np; i++)
+        if (!fp_isnan(J->face[i]) && J->jdm[i] <= 4 && !fp_isnan(J->netf[i])) {
+            const double d = fabs(J->netf[i] - J->face[i] - J->noff);
+            h[d >= 40 ? NBIN : (int)(d * 100)]++;
+        }
+    /* the spread: where the histogram of |net - CT - noff| in bins of K / 4 voxels stops falling (the first bin no fuller than the next):
+       the faces on the same sheet sit in the peak at 0, the ones on other sheets in the floor past it (w044 on the 9.362 scan: half the
+       anchor pairs within 0.25 voxel, the floor about 0.2 % a bin from 2.25 voxels on, the next sheet's bump at 4-5 voxels) */
+    const int bw = 25 * REACH(J);
+    k = 0;
+    for (int64_t cur = -1;; k++) {
+        int64_t sb = 0;
+        for (int q = k * bw; q < (k + 1) * bw && q < NBIN; q++) sb += h[q];
+        if (cur >= 0 && sb >= cur) break;
+        cur = sb;
+        if ((k + 1) * bw >= NBIN) { k++; break; }
+    }
+    J->nspread = k * bw * 0.01;   /* the upper edge of the last falling bin */
+    free(h);
+    int64_t n[4] = {0}, ndis = 0;
+    for (size_t i = 0; i < np; i++) {
+        J->src[i] = 0;
+        if (J->msk[i] <= 127) continue;
+        const float ct = J->face[i], nt = J->netf[i];
+        if (fp_isnan(nt)) { J->src[i] = !fp_isnan(ct); n[J->src[i]]++; continue; }
+        if (!fp_isnan(ct)) {
+            if (fabs(nt - ct - J->noff) <= J->nspread) {
+                const double tb = ct + J->bth[i] / 4.0 - nt, th = 4 * tb;
+                J->face[i] = nt, J->bth[i] = (uint8_t)(th < 0 ? 0 : th > 255 ? 255 : lrint(th)), J->src[i] = 2, n[2]++;
+            } else {
+                if (J->dropf) J->dropf[i] = nt;
+                J->face[i] = NAN, J->why[i] = NF_DISAGREE, ndis++;
+            }
+            continue;
+        }
+        if (J->why[i] == NF_MASK) { n[0]++; continue; }   /* the CT reaches the mask: the half-rise there is not the papyrus's */
+        J->face[i] = nt, J->bth[i] = 8, J->jdm[i] = 127, J->src[i] = 3, J->why[i] = 0, n[3]++;
+    }
+    printf("net faces: %lld anchor pairs; net - CT median %+.2f voxels, spread (where the histogram of |difference - median| stops falling) %.2f; px: CT only %lld,"
+           " net + CT agree %lld, net only %lld, disagree (no target) %lld, neither %lld\n", (long long)nh, J->noff, J->nspread, (long long)n[1],
+           (long long)n[2], (long long)n[3], (long long)ndis, (long long)n[0]);
+    return nh;
 }
 
 static uint16_t work_at(const job *J, int64_t z, int64_t y, int64_t x)
@@ -553,12 +687,19 @@ static int build(job *J)
     J->face = malloc(sizeof(float) * J->W * J->H);
     J->why = J->sheet ? calloc((size_t)J->W * J->H, 1) : nullptr;
     J->jdm = J->sheet && J->sideonly ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->dropf = J->sheet && J->sideonly && J->wantdrop ? malloc(sizeof(float) * J->W * J->H) : nullptr;
+    for (size_t q = 0; J->dropf && q < (size_t)J->W * J->H; q++) J->dropf[q] = NAN;
     J->bth = J->sheet && J->sideonly ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->netf = J->net ? malloc(sizeof(float) * J->W * J->H) : nullptr;
+    for (size_t q = 0; J->netf && q < (size_t)J->W * J->H; q++) J->netf[q] = NAN;
+    J->netc = J->net ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->src = J->net ? calloc((size_t)J->W * J->H, 1) : nullptr;
     J->rs = calloc(J->H, sizeof *J->rs);
     J->pass = 1;
     par(J->H, row, J);
     if (J->sheet && J->sideonly) {
         int64_t na, nk, nr;
+        if (J->net) net_post(J);
         const double S = sheet_post(J, &na, &nk, &nr);
         printf("sheet-side finder: step limit %.2f voxels; anchors %lld, joined %lld, refused %lld\n", S, (long long)na, (long long)nk, (long long)nr);
         J->pass = 2;
@@ -569,7 +710,7 @@ static int build(job *J)
 static void unbuild(job *J)
 {
     for (int64_t i = 0; i < J->nc[0] * J->nc[1] * J->nc[2]; i++) free((void *)J->work[i]);
-    free(J->work), free(J->face), free(J->why), free(J->jdm), free(J->bth), free(J->rs);
+    free(J->work), free(J->face), free(J->why), free(J->jdm), free(J->bth), free(J->dropf), free(J->rs), free(J->netf), free(J->netc), free(J->src);
 }
 
 /* ---- overlays ---- */
@@ -717,7 +858,7 @@ static int slices(const job *J, const char *base)
 enum { TS = 512 };
 typedef struct {
     job *J;
-    zarr *z, *zi, *zd;
+    zarr *z, *zi, *zd, *zn;   /* zn: the net store (net mode), read per tile with the CT */
     int64_t M, ts, nt[3], tz, *start, nb, ni;   /* ts: the tile side (TS) */
     uint32_t *col;
     uint8_t *img;
@@ -745,6 +886,15 @@ static uint8_t *tile_read(tjob *X, job *L)
         return nullptr;
     }
     L->ct = b;
+    if (X->zn) {
+        uint8_t *nb = malloc((size_t)L->n[0] * L->n[1] * L->n[2]);
+        if (!nb || zarr_read(X->zn, L->lo, L->n, nb)) {
+            free(nb), free(b);
+            X->fail = 1;
+            return nullptr;
+        }
+        L->net = nb;
+    }
     return b;
 }
 static void rs_add(rowstat *a, const rowstat *b)
@@ -752,6 +902,7 @@ static void rs_add(rowstat *a, const rowstat *b)
     a->px += b->px, a->ink += b->ink, a->fpx += b->fpx, a->fink += b->fink, a->n += b->n, a->nf += b->nf;
     for (int k = 0; k < NF_CODES; k++) a->wpx[k] += b->wpx[k];
     for (int k = 0; k < 8; k++) a->zb[k][0] += b->zb[k][0], a->zb[k][1] += b->zb[k][1];
+    for (int k = 0; k < 4; k++) a->srcmm[k] += b->srcmm[k];
 }
 static void tile_run(int k, void *u)
 {
@@ -776,7 +927,7 @@ static void tile_run(int k, void *u)
         if (fp_isnan(L.face[i])) o[0] = o[1] = v / 2, o[2] = (uint8_t)(v / 2 + 100);
         else o[0] = o[1] = o[2] = v;
     }
-    if (!p2) free((void *)L.ct);
+    if (!p2) free((void *)L.ct), free((void *)L.net);
     pthread_mutex_lock(&X->mu);
     rs_add(&X->J->rs[0], &S);
     pthread_mutex_unlock(&X->mu);
@@ -808,16 +959,17 @@ static void flush_chunk(int k, void *u)   /* work chunk (cz, k) into ink and dep
     pthread_mutex_unlock(&X->mu);
 }
 /* the tiled pass over J (box lo / n, canvas, mesh set; no CT in RAM), reading z, writing zi / zd; the slab overlay into *img (W/4 x H/4 rgb) */
-static int build_tiled(job *J, zarr *z, zarr *zi, zarr *zd, int64_t ts, uint8_t **img, int64_t *nb, int64_t *ni)
+static int build_tiled(job *J, zarr *z, zarr *zn, zarr *zi, zarr *zd, int64_t ts, uint8_t **img, int64_t *nb, int64_t *ni)
 {
     for (int k = 0; k < 13; k++) gk[k] = (float)exp(-(k - 6) * (k - 6) / 8.0);
     float gs = 0;
     for (int k = 0; k < 13; k++) gs += gk[k];
     for (int k = 0; k < 13; k++) gk[k] /= gs;
-    tjob X = {.J = J, .z = z, .zi = zi, .zd = zd, .ts = ts, .M = (int64_t)MARGIN * REACH(J), .iw = J->W / 4, .ih = J->H / 4, .mu = PTHREAD_MUTEX_INITIALIZER};
+    tjob X = {.J = J, .z = z, .zn = zn, .zi = zi, .zd = zd, .ts = ts, .M = (int64_t)MARGIN * REACH(J), .iw = J->W / 4, .ih = J->H / 4, .mu = PTHREAD_MUTEX_INITIALIZER};
     for (int d = 0; d < 3; d++) X.nt[d] = (J->n[d] + ts - 1) / ts, J->wo[d] = 0, J->bn[d] = J->n[d], J->nc[d] = (J->n[d] + CH - 1) / CH;
     const int64_t nt = X.nt[0] * X.nt[1] * X.nt[2];
     if (!J->bhi) J->blo = BLO, J->bhi = BHI;
+    J->net = zn ? (const uint8_t *)"" : nullptr;   /* net mode on (the tiles carry their own net box) */
     /* columns by the tile of their mesh point (counting sort); the papyrus side is not known yet, and P does not depend on it */
     J->side = 1;
     X.start = calloc(nt + 1, sizeof *X.start);
@@ -861,7 +1013,7 @@ static int build_tiled(job *J, zarr *z, zarr *zi, zarr *zd, int64_t ts, uint8_t 
             const int r = (int)(X.col[q] / (uint32_t)L.W), c = (int)(X.col[q] % (uint32_t)L.W);
             if (r % st == st / 2 && c % st == st / 2) lprof_col(&L, r, c, &Lp);
         }
-        free((void *)L.ct);
+        free((void *)L.ct), free((void *)L.net);
     }
     if (X.fail || lprof_finish(J, &Lp)) {
         free(X.start), free(X.col);
@@ -871,7 +1023,13 @@ static int build_tiled(job *J, zarr *z, zarr *zi, zarr *zd, int64_t ts, uint8_t 
     J->face = malloc(sizeof(float) * J->W * J->H);
     J->why = J->sheet ? calloc((size_t)J->W * J->H, 1) : nullptr;
     J->jdm = J->sheet && J->sideonly ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->dropf = J->sheet && J->sideonly && J->wantdrop ? malloc(sizeof(float) * J->W * J->H) : nullptr;
+    for (size_t q = 0; J->dropf && q < (size_t)J->W * J->H; q++) J->dropf[q] = NAN;
     J->bth = J->sheet && J->sideonly ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->netf = J->net ? malloc(sizeof(float) * J->W * J->H) : nullptr;
+    for (size_t q = 0; J->netf && q < (size_t)J->W * J->H; q++) J->netf[q] = NAN;
+    J->netc = J->net ? calloc((size_t)J->W * J->H, 1) : nullptr;
+    J->src = J->net ? calloc((size_t)J->W * J->H, 1) : nullptr;
     for (size_t i = 0; i < (size_t)J->W * J->H; i++) J->face[i] = NAN;
     J->rs = calloc(J->H, sizeof *J->rs);
     X.img = *img = calloc((size_t)X.iw * X.ih * 3 + 1, 1);
@@ -879,6 +1037,7 @@ static int build_tiled(job *J, zarr *z, zarr *zi, zarr *zd, int64_t ts, uint8_t 
     if (J->sheet && J->sideonly) {   /* pass 1: the faces of every tile, then the continuity check; the bands follow in pass 2 */
         for (X.tz = 0; X.tz < X.nt[0] && !X.fail; X.tz++) par((int)(X.nt[1] * X.nt[2]), tile_run, &X);
         int64_t na, nk, nr;
+        if (J->net && !X.fail) net_post(J);
         const double S = sheet_post(J, &na, &nk, &nr);
         printf("sheet-side finder: step limit %.2f voxels; anchors %lld, joined %lld, refused %lld\n", S, (long long)na, (long long)nk, (long long)nr);
         J->pass = 2;
@@ -1144,6 +1303,74 @@ static int test_sheetpost(void)
 }
 ULTRA_TEST(sheetpost);
 
+/* net_face on planar layers (the sheetface set-up) with a net box of Gaussian peaks (sigma 1 voxel, height 255 x h) along z: the face is
+   the CT half-rise nearest the chosen peak, the peak the one nearest the reference face; a peak below p = 1/2 gives none. A layer of 120
+   from voxel 34 against 45 crosses the half-rise 82.5 at t = 1.5 (trilinear between voxel centres 33 and 34) */
+static void net_case(uint8_t *nb, int B, const double (*pk)[2], int np)   /* peaks {z, height}, z from the centre 32 */
+{
+    for (int z = 0; z < B; z++) {
+        double v = 0;
+        for (int k = 0; k < np; k++) v = fmax(v, 255 * pk[k][1] * exp(-0.5 * (z - 32 - pk[k][0]) * (z - 32 - pk[k][0])));
+        memset(nb + (size_t)z * B * B, (int)lrint(v), (size_t)B * B);
+    }
+}
+static int test_netface(void)
+{
+    enum { B = 64 };
+    uint8_t *ct = malloc((size_t)B * B * B), *nb = malloc((size_t)B * B * B);
+    job J = {.ct = ct, .net = nb, .n = {B, B, B}, .sheet = 1, .iso = 75, .reach = 1, .tfm = 1, .tfar = NAN, .sreach = 10};
+    const double P[3] = {32, 32, 32}, N[3] = {1, 0, 0};
+    struct { const char *name; double lay[2][3]; int nl; double pk[2][2]; int np; double tf; } c[] = {
+        {"one sheet, the net peak on its face", {{1.5, 3.5, 120}}, 1, {{1, 1}}, 1, 1.5},
+        {"the net peak 1.5 voxels into the gap", {{1.5, 3.5, 120}}, 1, {{-0.5, 1}}, 1, 1.5},
+        {"the net peak below p = 1/2", {{1.5, 3.5, 120}}, 1, {{1, 0.4}}, 1, NAN},
+        {"two sheets, peaks on both: the nearer", {{1.5, 3.5, 120}, {7.5, 9.5, 120}}, 2, {{1, 0.9}, {7, 1}}, 2, 1.5},
+    };
+    int bad = 0;
+    for (size_t k = 0; k < sizeof c / sizeof *c; k++) {
+        sheet_case(ct, B, (const double (*)[3])c[k].lay, c[k].nl);
+        net_case(nb, B, (const double (*)[2])c[k].pk, c[k].np);
+        uint8_t conf = 0;
+        const double tf = net_face(&J, P, N, &conf);
+        const int ok = fp_isnan(c[k].tf) ? fp_isnan(tf) : fabs(tf - c[k].tf) <= 0.3;
+        printf("  netface: %-40s tf %6.2f peak %3d (want %s%.2f) %s\n", c[k].name, tf, conf, fp_isnan(c[k].tf) ? "none " : "", c[k].tf, ok ? "ok" : "WRONG");
+        bad |= !ok;
+    }
+    free(ct), free(nb);
+    return bad;
+}
+ULTRA_TEST(netface);
+
+/* net_post: anchors in rows 0-1 whose net faces lie 0.00-0.19 voxel from the CT's (offset about 0.1, spread 0.5 where the histogram stops
+   falling); row 2 (not anchors): columns 0-19 agree (0.3), 20-39 disagree (3 voxels: no target), 40-59 have no CT face (the net's, src 3) */
+static int test_netpost(void)
+{
+    enum { W = 60, H = 3 };
+    float face[W * H], netf[W * H];
+    int8_t jdm[W * H] = {0};
+    uint8_t why[W * H] = {0}, bth[W * H], src[W * H] = {0}, msk[W * H];
+    memset(bth, 12, sizeof bth), memset(msk, 255, sizeof msk);
+    for (int r = 0; r < 2; r++)
+        for (int c = 0; c < W; c++) face[r * W + c] = 1, netf[r * W + c] = 1 + 0.01f * (c % 20);
+    for (int c = 0; c < W; c++) {
+        const int i = 2 * W + c;
+        jdm[i] = 10, face[i] = c < 40 ? 2 : NAN, netf[i] = c < 20 ? 2.3f : c < 40 ? 5 : 2.5f, why[i] = c < 40 ? 0 : NF_DARK;
+    }
+    job J = {.W = W, .H = H, .face = face, .netf = netf, .jdm = jdm, .why = why, .bth = bth, .src = src, .msk = msk, .reach = 1};
+    const int64_t np = net_post(&J);
+    int bad = np != 2 * W || fabs(J.noff - 0.1) > 0.02 || fabs(J.nspread - 0.5) > 1e-9;
+    for (int c = 0; c < W; c++) {
+        const int i = 2 * W + c;
+        bad |= c < 20 ? src[i] != 2 || fabsf(face[i] - 2.3f) > 1e-6f || bth[i] != 11
+             : c < 40 ? src[i] != 0 || !fp_isnan(face[i]) || why[i] != NF_DISAGREE
+                      : src[i] != 3 || fabsf(face[i] - 2.5f) > 1e-6f || jdm[i] != 127 || bth[i] != 8 || why[i] != 0;
+    }
+    for (int c = 0; c < 2 * W; c++) bad |= src[c] != 2;
+    printf("  netpost: %lld anchor pairs, offset %.2f, spread %.2f (want 120, 0.10, 0.50) %s\n", (long long)np, J.noff, J.nspread, bad ? "WRONG" : "ok");
+    return bad;
+}
+ULTRA_TEST(netpost);
+
 /* --hold A and / or --zhold Z with --split: a canvas column is held when A marks it (> 127) or its mesh point (the nearest mesh node of
    the column's grid position; a missing node counts as held) lies below level-0 z Z (zhold < 0: no z rule). The train side keeps the
    columns not held, the test side only the held ones: the others get mask 0. Returns the labelled (mask > 127) columns held */
@@ -1205,6 +1432,7 @@ static int label(int argc, char **argv)
     int level = 0, reach = 0, ck = -1, linkct = 0;   /* reach 0: from the voxel size; ck -1: the canvas level from the CT level */
     const char *face = "ct";
     const char *ctof = nullptr;
+    const char *fsrc = "ct", *ftag = "";   /* --face-source ct|net:STORE (sheet, sheet-side finder); --face-source-tag TEXT: the net's provenance */
     for (int i = 1; i < argc; i += 2) {
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
         if (!v) goto usage;
@@ -1228,11 +1456,15 @@ static int label(int argc, char **argv)
         else if (!strcmp(k, "--contact")) contact = !strcmp(v, "dip") ? 1 : !strcmp(v, "none") ? 0 : -1;
         else if (!strcmp(k, "--link-ct")) linkct = atoi(v) != 0;
         else if (!strcmp(k, "--face")) face = v;
+        else if (!strcmp(k, "--face-source")) fsrc = v;
+        else if (!strcmp(k, "--face-source-tag")) ftag = v;
         else goto usage;
     }
     if (!ct || !mesh || !labp || !mskp || !out || !normp || level < 0 || level > 5 || zhold < -1 || isob < 0 || contact < 0 || finder < 0 || (!holdp && zhold < 0) != !split || (split && strcmp(split, "train") && strcmp(split, "test")) ||
-        (linkct && ctof) || ck > 8 || (strcmp(face, "ct") && strcmp(face, "mesh") && strcmp(face, "sheet")))
+        (linkct && ctof) || ck > 8 || (strcmp(face, "ct") && strcmp(face, "mesh") && strcmp(face, "sheet")) ||
+        (strcmp(fsrc, "ct") && (strncmp(fsrc, "net:", 4) || !fsrc[4] || strcmp(face, "sheet") || !finder)) || strchr(ftag, '"') || strchr(ftag, '\\'))
         goto usage;
+    const char *netp = strncmp(fsrc, "net:", 4) ? nullptr : fsrc + 4;
     /* the canvas level of a published label set: the coarsest whose px is at most half a CT voxel (a canvas px of level 0 is about one voxel
        of the label scan's level 0), so that a voxel centre lies within 0.35 voxel of some column and the band has no holes (Algorithm 5) */
     if (ck < 0) ck = level > 0 ? level - 1 : 0;
@@ -1246,7 +1478,7 @@ static int label(int argc, char **argv)
     /* --face sheet: the fixed band of the mesh ink segments (lead's ruling 2026-12-02, the fragments' rule): ink / no ink on [f - 1, f + 2]
        voxels about the CT-found front face f, no ink deeper in the same sheet (band_deep [3, 16], cut per column at the back face); the
        levels are the scan's measured ones. Written from [f - 2, f + 17) */
-    if (J.sheet) J.blo = -8, J.bhi = 68, J.air = ns.air, J.pap = ns.pap, J.bulkiso = isob, J.contact = contact, J.sideonly = finder;
+    if (J.sheet) J.blo = -8, J.bhi = 68, J.air = ns.air, J.pap = ns.pap, J.bulkiso = isob, J.contact = contact, J.sideonly = finder, J.wantdrop = fmap;
     char p[4200];
     snprintf(p, sizeof p, "%s/meta.json", mesh);
     FILE *f = fopen(p, "rb");
@@ -1299,6 +1531,14 @@ static int label(int argc, char **argv)
     const int64_t *shape = zarr_shape(z);
     double um = zarr_voxel_um(z);
     J.um0 = um / (1 << level);
+    zarr *zn = netp ? zarr_open(netp, nullptr, 0) : nullptr;
+    if (netp) {
+        const int64_t *ns3 = zn ? zarr_shape(zn) : nullptr;
+        if (!ns3 || ns3[0] != shape[0] || ns3[1] != shape[1] || ns3[2] != shape[2]) {
+            fprintf(stderr, "label: --face-source %s: not an array of the CT level's shape (%ld, %ld, %ld)\n", fsrc, shape[0], shape[1], shape[2]);
+            return 1;
+        }
+    }
     /* the search distances are voxels of the 8.64 um scans they were set on: on a finer level the same physical reach is K voxels per voxel */
     if (!reach) reach = um > 0 && lrint(8.64 / um) > 1 ? (int)lrint(8.64 / um) : 1;
     J.reach = reach;
@@ -1323,7 +1563,7 @@ static int label(int argc, char **argv)
            J.lo[0], J.lo[1], J.lo[2], J.n[0], J.n[1], J.n[2], nv / 1e9, J.W, J.H);
     printf("face search reach %d (8.64 um / voxel size, or --reach)\n", reach);
     char ctlink[4200] = "";
-    uint8_t *ctb = nullptr, *img = nullptr;
+    uint8_t *ctb = nullptr, *img = nullptr, *netb = nullptr;
     int64_t nb = 0, ni = 0;
     const int ch[3] = {CH, CH, CH};
     if (linkct) {   /* the tiled pass: ct is a link to the scan's level (attribute ct_origin), ink and dep sparse */
@@ -1340,8 +1580,9 @@ static int label(int argc, char **argv)
         snprintf(p, sizeof p, "%s/ct", out);
         int bad = !zi || !zd || symlink(ctlink, p);
         if (bad) fprintf(stderr, "label: cannot create %s\n", out);
-        else if (build_tiled(&J, z, zi, zd, TS, &img, &nb, &ni)) bad = 1, fprintf(stderr, "label: tiled pass failed (CT read, no labelled column or no papyrus contrast)\n");
+        else if (build_tiled(&J, z, zn, zi, zd, TS, &img, &nb, &ni)) bad = 1, fprintf(stderr, "label: tiled pass failed (CT read, no labelled column or no papyrus contrast)\n");
         zarr_close(zi), zarr_close(zd), zarr_close(z);
+        if (zn) zarr_close(zn);
         if (bad) return 1;
     } else {
         if (ctof) {   /* another label on the same mesh piece: this sample's ct is that sample's (same level, same box), linked, not written again */
@@ -1369,6 +1610,15 @@ static int label(int argc, char **argv)
         }
         J.ct = ctb;
         zarr_close(z);
+        if (zn) {
+            netb = malloc(nv);
+            if (!netb || zarr_read(zn, J.lo, J.n, netb)) {
+                fprintf(stderr, "label: net store read failed\n");
+                return 1;
+            }
+            J.net = netb;
+            zarr_close(zn);
+        }
         printf("read CT %.1f s\n", now() - t0);
         if (build(&J)) {
             fprintf(stderr, "label: no labelled column / no papyrus contrast\n");
@@ -1383,8 +1633,9 @@ static int label(int argc, char **argv)
     rowstat T = {0};
     for (int r = 0; r < J.H; r++) rs_add(&T, &J.rs[r]);
     printf("labelled %ld px = %.2f mm2 (ink %.2f mm2); face found %ld px = %.1f %% = %.2f mm2 (ink %.2f mm2); band voxels %ld (ink %ld); %.1f s\n"
-           "no face, mm2: profile reaches the mask (CT 0) %.2f (CT 0 at the mesh point itself %.2f), stays below iso %.2f, stays at or above iso %.2f, crossings fail the checks %.2f, farther than the segment's gap %.2f, second ply %.2f, refused by the continuity check %.2f\n",
-           T.n, T.px, T.ink, T.nf, 100.0 * T.nf / (T.n ? T.n : 1), T.fpx, T.fink, nb, ni, now() - t0, T.wpx[1], T.wpx[0], T.wpx[2], T.wpx[3], T.wpx[4], T.wpx[5], T.wpx[6], T.wpx[NF_UNATT]);
+           "no face, mm2: profile reaches the mask (CT 0) %.2f (CT 0 at the mesh point itself %.2f), stays below iso %.2f, stays at or above iso %.2f, crossings fail the checks %.2f, farther than the segment's gap %.2f, second ply %.2f, refused by the continuity check %.2f, net and CT disagree %.2f\n",
+           T.n, T.px, T.ink, T.nf, 100.0 * T.nf / (T.n ? T.n : 1), T.fpx, T.fink, nb, ni, now() - t0, T.wpx[1], T.wpx[0], T.wpx[2], T.wpx[3], T.wpx[4], T.wpx[5], T.wpx[6], T.wpx[NF_UNATT], T.wpx[NF_DISAGREE]);
+    if (J.src) printf("face source, mm2: CT only %.2f, net and CT agree %.2f, net only %.2f\n", T.srcmm[1], T.srcmm[2], T.srcmm[3]);
     double fq[5] = {NAN, NAN, NAN, NAN, NAN}, far2 = NAN;   /* sheet: the found face's depth t along +N from the mesh, voxels: p5 p25 p50 p75 p95; share |t| > 2 */
     if (J.sheet && J.face) {
         size_t nf = 0;
@@ -1402,8 +1653,21 @@ static int label(int argc, char **argv)
         snprintf(fp, sizeof fp, "%.4000s_face_%dx%d.f32", out, J.W, J.H);
         FILE *ff = fmap ? fopen(fp, "wb") : nullptr;
         if (ff) fwrite(J.face, sizeof *J.face, (size_t)J.W * J.H, ff), fclose(ff);
+        if (fmap && J.src) {   /* net mode: the face's source per px (0 none, 1 CT, 2 net + CT agree, 3 net only) and the net's peak height (u8) */
+            snprintf(fp, sizeof fp, "%.4000s_src_%dx%d.u8", out, J.W, J.H);
+            ff = fopen(fp, "wb");
+            if (ff) fwrite(J.src, 1, (size_t)J.W * J.H, ff), fclose(ff);
+            snprintf(fp, sizeof fp, "%.4000s_netpk_%dx%d.u8", out, J.W, J.H);
+            ff = fopen(fp, "wb");
+            if (ff) fwrite(J.netc, 1, (size_t)J.W * J.H, ff), fclose(ff);
+        }
+        if (J.dropf) {   /* the faces refused as far, unattached or (net mode) in disagreement, where they were */
+            snprintf(fp, sizeof fp, "%.4000s_dropface_%dx%d.f32", out, J.W, J.H);
+            ff = fopen(fp, "wb");
+            if (ff) fwrite(J.dropf, sizeof *J.dropf, (size_t)J.W * J.H, ff), fclose(ff);
+        }
         /* per px: 0 face found or not supervised; 1 mask, 2 dark, 3 no front face (bright to the gap), 4 contact, 5 far, 6 second ply,
-           7 eroded ink edge, 8 no mesh point */
+           7 eroded ink edge, 8 no mesh point, 9 unattached, 10 net and CT disagree */
         snprintf(fp, sizeof fp, "%.4000s_why_%dx%d.u8", out, J.W, J.H);
         for (size_t i = 0; J.why && i < (size_t)J.W * J.H; i++) if (J.msk[i] == 1) J.why[i] = NF_ERODED;
         ff = (fmap || wmap) && J.why ? fopen(fp, "wb") : nullptr;
@@ -1430,6 +1694,14 @@ static int label(int argc, char **argv)
                  " \"no_face_share\": %.5f, \"iso_source\": \"%s\", \"iso_peak\": %.2f, \"iso_gap\": %.2f, \"face_depth_p5_p25_p50_p75_p95\": [%.2f, %.2f, %.2f, %.2f, %.2f],"
                  " \"face_depth_over_2\": %.4f, \"finder\": \"%s\", \"finder_reach\": %.2f, \"finder_step\": %.2f,", T.px > 0 ? 1 - T.fpx / T.px : 0.0, fp_isnan(J.iso_peak) ? "bulk" : "local",
                  fp_isnan(J.iso_peak) ? -1.0 : J.iso_peak, fp_isnan(J.iso_gap) ? -1.0 : J.iso_gap, JN(fq[0]), JN(fq[1]), JN(fq[2]), JN(fq[3]), JN(fq[4]), JN(far2), J.sideonly ? "sheet side" : "old", J.sideonly ? J.sreach : -1.0, J.sideonly ? J.step : -1.0);
+        const size_t e2 = strlen(ex);
+        if (netp)
+            snprintf(ex + e2, sizeof ex - e2, " \"face_source\": \"net\", \"face_net_store\": \"%s\", \"face_net_tag\": \"%s\", \"face_net_rule\": \"the net's"
+                     " probability peak (p >= 0.5) within the finder's window, refined to the CT half-rise toward air; kept where it agrees with the CT"
+                     " finder within the measured spread or where the CT finder has none; no target where they disagree\", \"face_net_offset\": %.2f,"
+                     " \"face_net_spread\": %.2f, \"face_src_mm2\": {\"ct\": %.4f, \"net_ct\": %.4f, \"net\": %.4f}, \"face_net_disagree_mm2\": %.4f,",
+                     netp, ftag, JN(J.noff), JN(J.nspread), T.srcmm[1], T.srcmm[2], T.srcmm[3], T.wpx[NF_DISAGREE]);
+        else snprintf(ex + e2, sizeof ex - e2, " \"face_source\": \"ct\",");
     }
     snprintf(at, sizeof at,
              "{\"tool\": \"ultra label\", \"commit\": \"%s\", \"source_url\": \"%s/%d\", \"source_local\": \"%s/%d\", \"level\": %d,"
@@ -1464,14 +1736,15 @@ static int label(int argc, char **argv)
     rc |= linkct ? render_slab(&J, p, img) : render_slab(&J, p, nullptr) || slices(&J, base);
     printf("overlays %s_%s.png, %.1f s\n", base, linkct ? "slab" : "{slab,z,zc,y,yc,x,xc}", now() - t0);
     unbuild(&J);
-    free(ctb), free(lab), free(msk), free(g[0]), free(g[1]), free(g[2]);
+    free(ctb), free(netb), free(lab), free(msk), free(g[0]), free(g[1]), free(g[2]);
     return rc;
 usage:
     fprintf(stderr, "usage: ultra label --ct VOLUME.zarr --mesh TIFXYZ --label TIF|ZARR --mask TIF|ZARR --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K]\n"
-                    "       [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--contact none|dip] [--face-map 1] [--why-map 1]\n");
+                    "       [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--contact none|dip] [--face-map 1] [--why-map 1]\n"
+                    "       [--face-source ct|net:STORE [--face-source-tag TEXT]] (sheet, sheet-side finder; STORE: u8 = 255 p recto probability, the CT level's shape)\n");
     return 2;
 }
-ULTRA_CMD(label, label, "training sample from a registered fragment label or a published segment label set: label --ct ZARR --mesh TIFXYZ --label TIF|ZARR --mask TIF|ZARR --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--contact none|dip] [--face-map 1] [--why-map 1]");
+ULTRA_CMD(label, label, "training sample from a registered fragment label or a published segment label set: label --ct ZARR --mesh TIFXYZ --label TIF|ZARR --mask TIF|ZARR --norm SCAN.json --out SAMPLE.zarr [--level L] [--reach K] [--ct-of SAMPLE.zarr | --link-ct 1] [--canvas-level K] [--hold ZARR] [--zhold Z] [--split train|test] [--face ct|mesh|sheet] [--iso bulk|local] [--contact none|dip] [--face-map 1] [--why-map 1] [--face-source ct|net:STORE] [--face-source-tag TEXT]");
 
 /* ---- ultra audit: raw-CT AUC of ink vs no-ink voxels per 1-voxel depth bin from the found face ---- */
 enum { AB0 = -16, AB1 = 16, NAB = AB1 - AB0 + 1, FB0 = -6, FB1 = 12 };   /* depth bins; FB0..FB1: those of a CT-found face */
@@ -1712,7 +1985,7 @@ static int test_tiled(const job *J, const uint8_t *ct, int B)
              .n = {B, B, B}, .um0 = J->um0};
     uint8_t *img = nullptr;
     int64_t nb = 0, ni = 0;
-    bad = bad || !z || !zi || !zd || build_tiled(&T, z, zi, zd, 32, &img, &nb, &ni);
+    bad = bad || !z || !zi || !zd || build_tiled(&T, z, nullptr, zi, zd, 32, &img, &nb, &ni);
     zarr_close(zi), zarr_close(zd), zarr_close(z);
     int64_t diff = 0, nw = 0, fd = 0;
     uint8_t *bi = malloc((size_t)B * B * B), *bd = malloc((size_t)B * B * B);
