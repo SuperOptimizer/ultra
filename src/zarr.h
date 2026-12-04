@@ -6,7 +6,8 @@
    Read codecs: raw, blosc, zstd, volcomp (v3), sharding_indexed (v3). Write: local, unsharded, raw or blosc-zstd. */
 typedef struct zarr zarr;
 
-/* cache_dir: disk object cache for an https source (nullptr: none), at most cache_bytes */
+/* cache_dir: disk object cache for an https source (nullptr: none); all arrays of the process opened with the same cache_dir share one
+   budget, the cache_bytes of the latest such open */
 zarr *zarr_open(const char *url_or_path, const char *cache_dir, int64_t cache_bytes);
 void zarr_close(zarr *);
 const int64_t *zarr_shape(const zarr *);

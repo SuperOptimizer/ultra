@@ -32,7 +32,8 @@ struct zarr {
     char sep;
     uint8_t fill;
     float q;
-    int64_t shape[3], cache_cap, cache_bytes;
+    int64_t shape[3];
+    struct dcache *dc;   /* the disk cache of directory cache (shared by every array opened with it) */
     double um;
     uint64_t id;
     pthread_mutex_t mu;
@@ -118,6 +119,32 @@ static int by_time(const void *a, const void *b)
 
 static const char *noscheme(const char *u) { const char *s = strstr(u, "://"); return s ? s + 3 : u; }
 
+/* One byte budget per cache directory for the process: every array opened with the directory counts its objects against it and
+   eviction (oldest first, to 90 %) walks the whole directory; each open sets the directory's cap. Per array, a cap derived from the
+   free space at each open (data.c ct_open, half of it) granted each array half of what the ones before it left, and a few arrays
+   together filled the disk (A/B pods 2026-12-04: a 20 GB container disk full at step 1000, the checkpoint write failed) */
+typedef struct dcache { char *dir; int64_t cap, bytes; pthread_mutex_t mu; } dcache;
+static dcache DC[8];
+static int ndc;
+static pthread_mutex_t dc_mu = PTHREAD_MUTEX_INITIALIZER;
+static dcache *dc_get(const char *dir, int64_t cap)
+{
+    pthread_mutex_lock(&dc_mu);
+    dcache *d = nullptr;
+    for (int i = 0; i < ndc && !d; i++)
+        if (!strcmp(DC[i].dir, dir)) d = &DC[i];
+    if (!d && ndc < 8) {
+        d = &DC[ndc++];
+        d->dir = strdup(dir);
+        d->bytes = walk(dir);
+        walk_free();
+        pthread_mutex_init(&d->mu, nullptr);
+    }
+    if (d) d->cap = cap;
+    pthread_mutex_unlock(&dc_mu);
+    return d;
+}
+
 static int64_t obj_get(zarr *z, const char *key, uint8_t **out)
 {
     if (!z->cache) return http_get(key, out);
@@ -134,17 +161,17 @@ static int64_t obj_get(zarr *z, const char *key, uint8_t **out)
     n = http_get(key, out);
     if (n == -1) return -1;
     if (write_file(p, *out, n < 0 ? 0 : (size_t)n)) return n;
-    pthread_mutex_lock(&z->mu);
-    z->cache_bytes += n < 0 ? 0 : n;
-    if (z->cache_bytes > z->cache_cap) {
-        snprintf(p, sizeof p, "%s/%s", z->cache, noscheme(z->url));
-        z->cache_bytes = walk(p);
+    dcache *d = z->dc;
+    pthread_mutex_lock(&d->mu);
+    d->bytes += n < 0 ? 0 : n;
+    if (d->bytes > d->cap) {
+        d->bytes = walk(d->dir);
         qsort(walk_v, walk_n, sizeof *walk_v, by_time);
-        for (size_t i = 0; i < walk_n && z->cache_bytes > z->cache_cap / 10 * 9; i++)
-            if (!unlink(walk_v[i].p)) z->cache_bytes -= walk_v[i].n;
+        for (size_t i = 0; i < walk_n && d->bytes > d->cap / 10 * 9; i++)
+            if (!unlink(walk_v[i].p)) d->bytes -= walk_v[i].n;
         walk_free();
     }
-    pthread_mutex_unlock(&z->mu);
+    pthread_mutex_unlock(&d->mu);
     return n;
 }
 
@@ -511,13 +538,7 @@ zarr *zarr_open(const char *url, const char *cache_dir, int64_t cache_bytes)
     if (z->sharded) o += snprintf(z->desc + o, sizeof z->desc - o, "shards %dx%dx%d / ", z->shard[0], z->shard[1], z->shard[2]);
     o += snprintf(z->desc + o, sizeof z->desc - o, "%s", codec_name[z->codec]);
     if (z->codec == VOLCOMP) snprintf(z->desc + o, sizeof z->desc - o, " q=%g", z->q);
-    if (cache_dir && !z->local) {
-        z->cache = strdup(cache_dir);
-        z->cache_cap = cache_bytes;
-        snprintf(p, sizeof p, "%s/%s", z->cache, noscheme(z->url));
-        z->cache_bytes = walk(p);
-        walk_free();
-    }
+    if (cache_dir && !z->local && (z->dc = dc_get(cache_dir, cache_bytes))) z->cache = strdup(cache_dir);
     return z;
 fail:
     json_free(j);

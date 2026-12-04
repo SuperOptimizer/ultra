@@ -707,7 +707,7 @@ static char *str(const json *j, const char *k) { const char *v = json_str(json_g
 /* the group's ct array; where the local link is absent (a group shipped without its CT, e.g. to a pod) the array at the sample's URL:
    attribute "ct_url", else "source_url" (a labelled group's source_url names the CT level it links, a pair's the level it pairs; a
    "file://" prefix is a local path). Reads go through the zarr chunk cache; with the cfg key `zarr_cache DIR` the fetched objects are also
-   kept on disk there, up to half the free space of DIR at the open */
+   kept on disk there, up to half the free space of DIR at the first open (one budget for all arrays: zarr.h) */
 static const char *zcache_dir;   /* the cfg's zarr_cache, set by data_open */
 static zarr *ct_open(const sample *s, const char *f)
 {
@@ -718,7 +718,9 @@ static zarr *ct_open(const sample *s, const char *f)
     if (!strncmp(u, "file://", 7)) u += 7;
     const char *cd = zcache_dir;
     struct statvfs fs;
-    const int64_t cap = cd && *cd && !statvfs(cd, &fs) ? (int64_t)fs.f_bavail * (int64_t)fs.f_frsize / 2 : 0;
+    static int64_t cap0 = -1;   /* once a process: later opens would see the free space the cache itself took */
+    if (cap0 < 0 && cd && *cd) cap0 = !statvfs(cd, &fs) ? (int64_t)fs.f_bavail * (int64_t)fs.f_frsize / 2 : 0;
+    const int64_t cap = cd && *cd && cap0 > 0 ? cap0 : 0;
     zarr *z = zarr_open(u, cap > 0 ? cd : nullptr, cap);
     fprintf(stderr, "data: %s absent: ct from %s%s%s\n", f, u, cap > 0 ? ", disk cache " : "", cap > 0 ? cd : "");
     return z;

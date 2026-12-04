@@ -218,9 +218,16 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         }
         if (done % c->ckpt_every == 0 || done == c->steps) {
             const double tc = now();
-            if (save(m, d, st, c, done, out)) { fprintf(stderr, "train: cannot write the checkpoint\n"); mon_end(mo, done, 1, "cannot write the checkpoint"); mon_close(mo); return 1; }
-            mon_reserved(mo, reserved_saw());   /* run.json says what the checkpoint says */
-            mon_event(mo, done, "ckpt", "ckpt.bin written in %.1f s", now() - tc);
+            /* a failed write (disk full) does not stop the run: training goes on and the next checkpoint tries again; the last one failing
+               ends the run with rc 1 (no weights) */
+            if (save(m, d, st, c, done, out)) {
+                fprintf(stderr, "train: cannot write the checkpoint at step %d%s\n", done, done == c->steps ? "" : ": training continues");
+                mon_event(mo, done, "ckpt", "ckpt.bin NOT written");
+                if (done == c->steps) { mon_end(mo, done, 1, "cannot write the checkpoint"); mon_close(mo); return 1; }
+            } else {
+                mon_reserved(mo, reserved_saw());   /* run.json says what the checkpoint says */
+                mon_event(mo, done, "ckpt", "ckpt.bin written in %.1f s", now() - tc);
+            }
         }
     }
     mon_end(mo, c->steps, 0, "finished");
