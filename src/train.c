@@ -838,10 +838,11 @@ static int test_gtrain_slab(void)
     double l[3][8];
     int k[3];
     const int sl[3] = {0, 16, -1};
+    for (int sv = 0; sv <= 2; sv += 2) {   /* spec_var 2: stride-2 e_la, dead taps skipped (net_gpu.c s2wl) */
     for (int i = 0; i < 3; i++) {
         char t[512];
         rmrf(r1);
-        snprintf(t, sizeof t, "sample %s train\nseed 3\nsteps 4\narenas 2\nlog_every 1\neval_every 100\nckpt_every 100\nloaders 2\nintro_every 2\nslab %d\n", syn, sl[i]);
+        snprintf(t, sizeof t, "sample %s train\nseed 3\nsteps 4\narenas 2\nlog_every 1\neval_every 100\nckpt_every 100\nloaders 2\nintro_every 2\nslab %d\nspec_var %d\n", syn, sl[i], sv);
         cfg *c = cfg_parse(t);
         CHECK(c && c->slab == sl[i] && !train_run(c, n, r1, nullptr, dev));
         cfg_free(c);
@@ -849,11 +850,12 @@ static int test_gtrain_slab(void)
     }
     /* step 1: the same weights and windows, so the same loss up to float order; later steps: the runs' own drift (the device's
        rounding draws and atomics: whole against whole drifts as much), bounded loosely */
-    printf("  gtrain_slab: losses whole / slabs of 16 / auto:");
+    printf("  gtrain_slab spec_var %d: losses whole / slabs of 16 / auto:", sv);
     for (int j = 0; j < k[0]; j++) printf(" %.6f / %.6f / %.6f%s", l[0][j], l[1][j], l[2][j], j + 1 < k[0] ? ";" : "\n");
     CHECK(k[0] == 4 && k[1] == 4 && k[2] == 4);
     CHECK(fabs(l[1][0] - l[0][0]) < 1e-5 * l[0][0] && fabs(l[2][0] - l[0][0]) < 1e-5 * l[0][0]);
     for (int j = 1; j < 4; j++) CHECK(fabs(l[1][j] - l[0][j]) < 0.05 * l[0][j] && fabs(l[2][j] - l[0][j]) < 0.05 * l[0][j]);
+    }
     net *m = net_open(dev, 1);
     CHECK(m && net_gnet(m));
     gnet *g = net_gnet(m);
