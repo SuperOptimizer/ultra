@@ -57,6 +57,10 @@ void norm_map(const norm_scan *src, const norm_recipe *t, uint8_t lut[256], doub
    PHerc1203's registered 2.403 um scan 20260319130212, which has its own limit. norm_z_limit: the same under the reserved switch's REFUSE, the
    shape's own z under ALLOW (data.h). */
 int64_t norm_z_reserved(const char *url, int level, const int64_t shape[3]);
+/* 1 when url is one of the 13 evaluation volumes: it names the scroll and, if it carries a volume id, the listed one. Unlike the guard, never by
+   z size (other scrolls' scans share heights: PHerc0139's pag0 / pag50 have PHerc1545's), and PHerc1203's 2.403 um scan is not one. What `eval`
+   means in norm and eq measurements and their tables */
+int norm_is_eval(const char *url);
 int64_t norm_z_limit(const char *url, int level, const int64_t shape[3]);
 /* zarr_read of a box reaching past norm_z_reserved: under REFUSE refused (returns -2, message on stderr); under ALLOW read, and the run marked */
 int norm_read(zarr *, const char *url, int level, const int64_t lo[3], const int64_t n[3], uint8_t *dst);

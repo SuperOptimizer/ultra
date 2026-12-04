@@ -56,10 +56,14 @@ static int eval_index_by(const char *url, int level, const int64_t shape[3], int
     }
     return -1;
 }
-static int eval_index(const char *url, int level, const int64_t shape[3])
+int norm_is_eval(const char *url)
 {
-    int by;
-    return eval_index_by(url, level, shape, &by);
+    const int64_t none[3] = {-9, -9, -9};   /* no z size matches: by name only */
+    int by_name;
+    const int i = eval_index_by(url, 0, none, &by_name);
+    if (i < 0 || !by_name) return 0;
+    const char *id = vol_id(url);
+    return !id || !strncmp(id, EVAL[i].vol, 14);
 }
 
 int64_t norm_z_reserved(const char *url, int level, const int64_t shape[3])
@@ -696,7 +700,7 @@ static int measure_store(const char *url, int level, const int64_t zr[2], const 
     measure(blk, nb, (const int64_t(*)[3])org, &g, &R->m);
     R->zmin = R->zmax = org[0][0];
     for (int i = 0; i < nb; i++) R->zmin = org[i][0] < R->zmin ? org[i][0] : R->zmin, R->zmax = org[i][0] > R->zmax ? org[i][0] : R->zmax;
-    R->level = level, R->lim = lim, R->eval = eval_index(url, level, sh_l) >= 0;
+    R->level = level, R->lim = lim, R->eval = norm_is_eval(url);
     R->q = 0;
     sscanf(strstr(zarr_codec(z), "q=") ? strstr(zarr_codec(z), "q=") : "q=0", "q=%lf", &R->q);
     free(blk), free(org);
@@ -810,7 +814,7 @@ int norm_load(const char *path, norm_scan *s)
     if (!j) return -1;
     memset(s, 0, sizeof *s);
     snprintf(s->name, sizeof s->name, "%s", json_str(json_get(j, "scan"), ""));
-    s->eval = json_get(j, "eval") && json_get(j, "eval")->num != 0;
+    s->eval = json_get(j, "eval") && json_get(j, "eval")->num != 0 && norm_is_eval(s->name);   /* files written before norm_is_eval flagged by z size */
     s->um = json_num(json_get(j, "um"), 0), s->level_um = json_num(json_get(j, "level_um"), 0), s->kev = json_num(json_get(j, "keV"), 0);
     s->q = json_num(json_get(j, "q"), 0);
     s->air = json_num(json_path(j, "air.v"), NAN), s->air_sd = json_num(json_path(j, "air.sd"), NAN);
@@ -854,7 +858,7 @@ static int eval_recipe(const norm_scan *s)
 
 void norm_target(const norm_scan *e, int n, double um, norm_recipe *t, norm_jitter *j)
 {
-    double v[13], sd;
+    double *v = malloc((size_t)(n > 0 ? n : 1) * sizeof *v), sd;
     int k;
     norm_range *r[4] = {&j->air, &j->pap, &j->noise, &j->blur};
     double *o[4] = {&t->air, &t->pap, &t->noise, &t->blur};
@@ -862,7 +866,7 @@ void norm_target(const norm_scan *e, int n, double um, norm_recipe *t, norm_jitt
     for (int f = 0; f < 4; f++) {
         double lo = DBL_MAX, hi = -DBL_MAX;
         k = 0;
-        for (int i = 0; i < n && k < 13; i++) {
+        for (int i = 0; i < n; i++) {
             double x = f == 0 ? e[i].air : f == 1 ? e[i].pap : f == 2 ? e[i].noise : e[i].blur;
             if (fp_isfinite(x)) lo = fmin(lo, x), hi = fmax(hi, x);   /* a scan without this measure is not in the range */
             if (um == 0 || fabs(e[i].um - um) < 0.01 * um) v[k++] = x;
@@ -870,6 +874,7 @@ void norm_target(const norm_scan *e, int n, double um, norm_recipe *t, norm_jitt
         robust(v, k, o[f], &sd);
         *r[f] = lo <= hi ? (norm_range){lo, hi} : (norm_range){NAN, NAN};   /* no scan has it */
     }
+    free(v);
 }
 
 void norm_map(const norm_scan *s, const norm_recipe *t, uint8_t lut[256], double *xb, double *xn)
@@ -1265,6 +1270,31 @@ int test_norm_guard(void)
     return bad;
 }
 ULTRA_TEST(norm_guard);
+
+/* the evaluation flag: by scroll name and the listed volume id, never by z size; and norm_target's medians over however many scans it is given */
+int test_norm_eval(void)
+{
+    static const char *yes[] = {"/vesuvius/ufsm/v2/ct/PHerc1545/20250821151648-9.362um-1.2m-113keV-masked.zarr",
+                                "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked.zarr",
+                                "/x/PHerc1203/volumes/20250820131727-9.362um.zarr/0", "/renamed/PHerc0125/copy.zarr"};
+    static const char *no[] = {"/x/PHerc0139/volumes/20251107132835-9.362um-pag0.zarr/0", "/x/PHerc1203/20260319130212-2.403um.zarr/0",
+                               "/x/PHerc0125/volumes/20260101120000-2.400um.zarr/2", "/renamed/copy", "/x/PHerc01250/y", "/x/PHerc0343P/volumes/20250521134555-8.640um.zarr", ""};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof yes / sizeof *yes; i++) if (!norm_is_eval(yes[i])) bad = 1, fprintf(stderr, "FAIL norm_eval: %s not eval\n", yes[i]);
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) if (norm_is_eval(no[i])) bad = 1, fprintf(stderr, "FAIL norm_eval: %s eval\n", no[i]);
+    /* 20 scans at one voxel size: every one in the median and the range (the old fixed array kept the first 13: median 7, range to 13) */
+    enum { N = 20 };
+    norm_scan e[N];
+    for (int i = 0; i < N; i++) memset(&e[i], 0, sizeof e[i]), e[i].um = 9.362, e[i].air = e[i].pap = e[i].noise = e[i].blur = i + 1;
+    norm_recipe t;
+    norm_jitter j;
+    norm_target(e, N, 0, &t, &j);
+    bad |= t.air != 11 || t.noise != 11 || j.air.lo != 1 || j.air.hi != N || j.blur.hi != N;
+    printf("norm_eval: %zu urls eval and %zu not, as listed; median of %d scans %g (11), range %g..%g\n", sizeof yes / sizeof *yes, sizeof no / sizeof *no, N, t.air,
+           j.air.lo, j.air.hi);
+    return bad;
+}
+ULTRA_TEST(norm_eval);
 
 /* the guard also covers what the new measurements read: measure_store on a reserved z range is refused, and the sampled blocks / patches end below the start */
 int test_norm_guard_store(void)

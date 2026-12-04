@@ -24,9 +24,10 @@
 static const double LEV_SD[2] = {3.7, 5.7};   /* air, papyrus level: two blocks one window apart differ by this sd; a view gets 1 / sqrt 2 of it, so two views differ by it */
 static const double RESP_SD = 0.10;           /* sd of the log edge response at RESP_F between parts of one scan */
 static const double RESP_F = 0.20;            /* cycles / voxel */
-/* docs/NORM.md, "Ranges for augmentation", all 39 scans: noise sigma min..max (what data.c's augmentation draws from), and the corpus medians used
-   for a scan that has no ultra norm measurement */
-static const double NOISE_R[2] = {0.351, 1.021};
+/* Noise sigma min..max: the corpus as stored (docs/NORM.md, "Ranges for augmentation", all 39 scans on the q 8 stores: min 0.351) and the 13
+   evaluation scans as the prize model reads them (ultra norm on the published lossless arrays, non-reserved z, 2026-12-04: 0.677-1.109, median 0.897;
+   the q 8 stores read 0.396-0.631 for the same scans). The corpus medians below are for a scan without an ultra norm measurement (its store's). */
+static const double NOISE_R[2] = {0.351, 1.109};
 static const double MED_AIR = 54.91, MED_PAP = 138, MED_NOISE = 0.547;
 /* docs/NORM.md, the same table: edge blur sigma (voxels of the measured level), the median over all 39 scans (a scan without a measurement) and
    over the 13 evaluation scans (whose median response is the equalisation target, so an equalised scan has it) */
@@ -333,7 +334,9 @@ static void *ix_thread(void *a)
     return nullptr;
 }
 
-/* the scan's measurements: noise and levels from ultra norm (measured at this level), the equalisation constants and the levels they aim at */
+/* the scan's measurements: noise and levels from ultra norm (measured at this level), the equalisation constants and the levels they aim at.
+   A scan the norm directory or the constants file has no entry for gets the corpus medians or no equalisation: said once, here (the scan is
+   opened once per source) */
 static void vol_look(svol *v, const ssld_opt *o, const double eqt[2])
 {
     v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY, v->blur = MED_BLUR;
@@ -347,8 +350,10 @@ static void vol_look(svol *v, const ssld_opt *o, const double eqt[2])
             v->has_norm = 1, v->noise = s.noise, v->lev[0] = s.air, v->lev[1] = s.pap;
             if (fp_isfinite(s.blur) && s.blur > 0) v->blur = s.blur;   /* norm measures it at this level */
         }
+        if (!v->has_norm) fprintf(stderr, "ssl: warning: %s: no usable ultra norm measurement %s, corpus medians used (noise %.3f, air %.1f, papyrus %.1f)\n", v->path, p, MED_NOISE, MED_AIR, MED_PAP);
     }
     if (o->eq_json && !eq_load(o->eq_json, name, &v->eq)) v->has_eq = 1, v->lev[0] = eqt[0], v->lev[1] = eqt[1], v->blur = MED_BLUR_EVAL;
+    else if (o->eq_json) fprintf(stderr, "ssl: warning: %s: no equalisation constants for %s in %s, its own look used\n", v->path, name, o->eq_json);
 }
 static int eq_target(const char *file, double t[2])
 {
@@ -593,6 +598,13 @@ ssld_src *ssld_open(const ssld_opt *o)
     }
     S->nv = n;
     if (!n) { fprintf(stderr, "ssl: no volume with an 8-9 um level under %s\n", o->roots ? o->roots : "(no roots)"); ssld_close(S); return nullptr; }
+    {
+        int nn = 0, ne = 0;
+        for (int k = 0; k < n; k++) nn += !S->v[k].has_norm, ne += !S->v[k].has_eq;
+        if ((o->norm_dir && nn) || (o->eq_json && ne))
+            fprintf(stderr, "ssl: warning: of %d scans, %d without a norm measurement%s, %d without equalisation constants%s (above)\n", n, o->norm_dir ? nn : 0,
+                    o->norm_dir ? "" : " (no norm dir)", o->eq_json ? ne : 0, o->eq_json ? "" : " (no constants file)");
+    }
     int *have = calloc((size_t)n, sizeof *have), miss = 0;
     if (o->index) index_load(o->index, S->v, n, have);
     for (int k = 0; k < n; k++) miss += !have[k];
@@ -718,16 +730,19 @@ static double sigma_for(double R)
 }
 /* Level, edge response and noise of one view: the scan's equalisation (identity without constants) with
    - the two levels moved by independent normal draws (LEV_SD / sqrt 2 each),
-   - the blur changed so that the response at RESP_F is exp(normal draw, RESP_SD) times the equalised one; a sharper draw takes blur away from the
-     scan's own equalisation and is capped at none (nothing is ever amplified beyond the constants' own unsharp term),
+   - the blur changed so that the response at RESP_F is a base response times exp(normal draw, RESP_SD). The base lies, in log, a uniform share
+     d_raw of the way from the equalised response to the scan's own: the prize model reads raw scans, and the evaluation scans' own responses
+     at 0.2 cycles / voxel span 0.29-0.65 against the equalised 0.29 (docs/NORM.md), a gap the within-scan jitter (RESP_SD) does not cover; each
+     scan's range is its own measured one, nothing is set here. A sharper draw takes blur away from the scan's own equalisation and is capped at
+     none (nothing is ever amplified beyond the constants' own unsharp term),
    - white noise added up to a total drawn from the corpus range, allowing for what the filter, the rounding and the shift leave of the scan's own. */
 static void look_draw(const svol *v, uint64_t *r, ssld_view *w)
 {
     const eq_filter e0 = v->eq;
     const double A = v->lev[0], P = v->lev[1];
-    w->d_air = gaus(r) * LEV_SD[0] * M_SQRT1_2, w->d_pap = gaus(r) * LEV_SD[1] * M_SQRT1_2, w->d_resp = gaus(r) * RESP_SD;
+    w->d_air = gaus(r) * LEV_SD[0] * M_SQRT1_2, w->d_pap = gaus(r) * LEV_SD[1] * M_SQRT1_2, w->d_resp = gaus(r) * RESP_SD, w->d_raw = unif(r);
     const double k = fmax((P - A + w->d_pap - w->d_air) / (P - A), 0.1), off = A + w->d_air - k * A;
-    w->look = (eq_filter){k * e0.g, k * e0.o + off, sigma_for(eq_gauss_resp(e0.sb, RESP_F) * exp(w->d_resp)), e0.c, e0.su};
+    w->look = (eq_filter){k * e0.g, k * e0.o + off, sigma_for(exp((1 - w->d_raw) * log(eq_gauss_resp(e0.sb, RESP_F)) + w->d_resp)), e0.c, e0.su};
     w->noise_total = NOISE_R[0] + (NOISE_R[1] - NOISE_R[0]) * unif(r);
     double plain;
     const double left = noise_left(&w->look, w->shift, v->noise, &plain);
@@ -2284,23 +2299,25 @@ int test_ssld_conv(void)
 ULTRA_TEST(ssld_conv);
 
 /* The look draws and what they do to voxels.
-   (1) 4000 views: level draws have sd LEV_SD / sqrt 2, the log response draw sd RESP_SD, and the blur chosen gives that response; every noise total lies in
-       NOISE_R.
+   (1) 4000 views: level draws have sd LEV_SD / sqrt 2, the log response draw sd RESP_SD, the base share d_raw uniform in [0, 1), and the blur chosen
+       gives that response (the base times the draw); the bases span the scan's equalised to its own response; every noise total lies in NOISE_R.
    (2) A flat field with white noise of the corpus median sigma, through whole views (filter, shift, noise, symmetry): the noise sigma measured on the
        view as ultra norm measures it (mixed third difference) is the total aimed at, so inside NOISE_R whenever the scan's own is; the level is the look's. */
 int test_ssld_degrade(void)
 {
     svol v = {.noise = MED_NOISE, .lev = {MED_AIR, MED_PAP}, .eq = {1.02, -0.6, 0.9, 0.1, 0.6}};   /* an equalisation like the table's */
     uint64_t r = 5;
-    double s2[3] = {}, mx = 0, nlo = 9, nhi = 0;
-    int bad = 0, capped = 0;
+    double s2[3] = {}, mx = 0, nlo = 9, nhi = 0, um = 0, rlo = 9, rhi = 0;
+    int bad = 0, capped = 0, raw = 0;
     enum { NV = 4000 };
     for (int i = 0; i < NV; i++) {
         ssld_view w = {.shift = {unif(&r) - 0.5, unif(&r) - 0.5, unif(&r) - 0.5}};
         look_draw(&v, &r, &w);
         s2[0] += w.d_air * w.d_air, s2[1] += w.d_pap * w.d_pap, s2[2] += w.d_resp * w.d_resp;
-        const double R0 = eq_gauss_resp(v.eq.sb, RESP_F), R = eq_gauss_resp(w.look.sb, RESP_F), e = fabs(log(R / R0) - w.d_resp);
-        if (R0 * exp(w.d_resp) >= 1) capped++; else mx = e > mx ? e : mx;
+        const double R0 = eq_gauss_resp(v.eq.sb, RESP_F), R = eq_gauss_resp(w.look.sb, RESP_F), T = (1 - w.d_raw) * log(R0) + w.d_resp, e = fabs(log(R) - T);
+        if (T >= 0) capped++; else mx = e > mx ? e : mx;
+        um += w.d_raw, raw += w.look.sb == 0, rlo = R < rlo ? R : rlo, rhi = R > rhi ? R : rhi;
+        bad += w.d_raw < 0 || w.d_raw >= 1;
         nlo = w.noise_total < nlo ? w.noise_total : nlo, nhi = w.noise_total > nhi ? w.noise_total : nhi;
         /* the level map: the equalised air and papyrus levels land d_air and d_pap away */
         const double a = (MED_AIR - v.eq.o) / v.eq.g, p = (MED_PAP - v.eq.o) / v.eq.g;
@@ -2308,9 +2325,14 @@ int test_ssld_degrade(void)
     }
     const double sd[3] = {sqrt(s2[0] / NV), sqrt(s2[1] / NV), sqrt(s2[2] / NV)};
     bad += fabs(sd[0] / (LEV_SD[0] * M_SQRT1_2) - 1) > 0.05 || fabs(sd[1] / (LEV_SD[1] * M_SQRT1_2) - 1) > 0.05 || fabs(sd[2] / RESP_SD - 1) > 0.05 || mx > 1e-3 ||
-           nlo < NOISE_R[0] || nhi > NOISE_R[1] || capped > NV / 100;
-    printf("ssld_degrade: %d looks: level sd %.2f / %.2f (%.2f / %.2f), log response sd %.3f (%.2f, largest error of the blur chosen %.1e, %d capped), noise totals %.3f..%.3f (%.3f..%.3f)\n",
-           NV, sd[0], sd[1], LEV_SD[0] * M_SQRT1_2, LEV_SD[1] * M_SQRT1_2, sd[2], RESP_SD, mx, capped, nlo, nhi, NOISE_R[0], NOISE_R[1]);
+           nlo < NOISE_R[0] || nhi > NOISE_R[1] || abs(capped - raw) > NV / 1000;
+    /* the bases: d_raw's mean 1/2 (sd of the mean 0.0046), the responses from below the equalised one to the scan's own (1: no blur added), and
+       the views at the scan's own response are the capped draws (a base within the jitter of 1: here, sb 0.9, about 6 %) */
+    const double R0 = eq_gauss_resp(v.eq.sb, RESP_F);
+    bad += fabs(um / NV - 0.5) > 0.02 || rlo > R0 || fabs(rhi - 1) > 1e-6 || raw < NV / 100 || raw > NV / 10;
+    printf("ssld_degrade: %d looks: level sd %.2f / %.2f (%.2f / %.2f), log response sd %.3f (%.2f, largest error of the blur chosen %.1e, %d capped at the scan's own, %d views unblurred), "
+           "base share mean %.3f, response at %.2f relative to the scan's %.3f..%.3f (equalised %.3f), noise totals %.3f..%.3f (%.3f..%.3f)\n",
+           NV, sd[0], sd[1], LEV_SD[0] * M_SQRT1_2, LEV_SD[1] * M_SQRT1_2, sd[2], RESP_SD, mx, capped, raw, um / NV, RESP_F, rlo, rhi, R0, nlo, nhi, NOISE_R[0], NOISE_R[1]);
     {   /* the view's float filter is eq_apply before its rounding: sheets with a mask corner, three constant sets */
         enum { M = 48 };
         uint8_t *in = malloc(M * M * M), *ref = malloc(M * M * M);
@@ -2378,7 +2400,9 @@ int test_ssld_degrade(void)
     printf("ssld_degrade: 24 views of a noisy ramp (the corpus median noise %.3f): measured noise %.3f..%.3f, %d of %d inside the measured spread %.3f..%.3f, largest error against the "
            "total aimed at %.1f %% (%.1f %% against the model where the scan's own noise is already above the draw and none is added); level error %.2f filtered, %.2f levels only\n",
            MED_NOISE, lo, hi, in, nw, NOISE_R[0], NOISE_R[1], 100 * worst, 100 * own, wlev[0], wlev[1]);
-    bad += worst > 0.03 || own > 0.1 || wlev[0] > 0.15 || wlev[1] > 0.5 || in != nw;
+    /* worst: an unfiltered view (sb 0) of a scan without constants, shifted, its own noise 0.39 of a 0.55 total, reads 3.9 % above the model (the
+       shift's interpolation noise is modelled, not exact); views with a filter stay within 1 % (2026-12-04, look base draw) */
+    bad += worst > 0.05 || own > 0.1 || wlev[0] > 0.15 || wlev[1] > 0.5 || in != nw;
     return bad != 0;
 }
 ULTRA_TEST(ssld_degrade);

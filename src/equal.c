@@ -440,7 +440,7 @@ static int measure_cmd(const char *in, const char *name, int level, int nb, cons
     FILE *f = fopen(out, "w");
     if (!f) { perror(out); return 1; }
     json_fprintf(f, "{\n \"name\": \"%s\",\n \"store\": \"%s\",\n \"level\": %d,\n \"voxel_um\": %.4f,\n \"eval\": %d,\n \"z_limit\": %lld,\n \"blocks\": %d,\n \"threshold\": %d,\n", name, p, level,
-                 zarr_voxel_um(z) * (double)(1 << level), zlim < sh[0], (long long)zlim, got, J->T);
+                 zarr_voxel_um(z) * (double)(1 << level), norm_is_eval(p), (long long)zlim, got, J->T);
     json_fprintf(f, " \"edges\": %.0f,\n \"air_wide\": %.3f,\n \"papyrus_thick\": %.3f,\n \"air_wide_voxels\": %.0f,\n \"papyrus_thick_voxels\": %.0f,\n \"esf_air\": %.3f,\n \"esf_papyrus\": %.3f,\n", all.edges,
                  as / an, ps / pn, an, pn, ea, ep);
     json_fprintf(f, " \"mtf\": [");
@@ -476,7 +476,7 @@ static int table_load(const char *path, tscan *s)
     const json *m = json_get(j, "mtf"), *h = json_get(j, "mtf_half");
     if (!m || m->n != EQ_NF || !h) { json_free(j); return -1; }
     snprintf(s->name, sizeof s->name, "%s", json_str(json_get(j, "name"), ""));
-    s->eval = (int)json_num(json_get(j, "eval"), 0);
+    s->eval = (int)json_num(json_get(j, "eval"), 0) && norm_is_eval(json_str(json_get(j, "store"), ""));   /* files written before norm_is_eval: by the guard's limit */
     s->um = json_num(json_get(j, "voxel_um"), 0);
     s->air = json_num(json_get(j, "air_wide"), 0); s->pap = json_num(json_get(j, "papyrus_thick"), 0);
     s->edges = json_num(json_get(j, "edges"), 0);

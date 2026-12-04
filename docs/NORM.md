@@ -737,8 +737,11 @@ scans have no registered pair here.
 ## Left open
 
 - `norm_map` and the sampler's augmentation do not use the equalisation above yet: the sampler should read equalised stores and take its ranges from "What the transform does not remove".
-- Target noise and blur come from the local lossy store. Re-measure the 13 scrolls on the published lossless v2 stores before relying on the noise
-  target to better than about 0.1.
+- Target noise and blur come from the local lossy store. The 13 scrolls re-measured on the published lossless arrays (2026-12-04, `ultra norm --in`
+  the S3 URL, non-reserved z): noise 0.677-1.109 (median 0.897) against 0.396-0.631 on the q 8 stores (ratio median 1.53); blur 0-3 % lower; air
+  and papyrus within 1.5 and 2.4. The edge response at 0.2 cycles / voxel, `ultra eq --measure --blocks 160` lossless: PHerc1545 0.713 (store
+  0.651), PHerc1218 0.550 (0.480), PHerc0268 0.357 (0.287). The SSL views' noise range takes the lossless top (src/ssl_data.c `NOISE_R`); the
+  table above is still the stores'.
 - The estimators are as good as the table says: edge width within about +-15 % per orientation, noise assumed white; `norm_map`'s noise and blur
   additions are first order and should be checked end to end (map a fine scan, re-measure, compare with the target).
 - Exact re-window versus level matching for the seven scans with another window (above): the sampler needs one rule.

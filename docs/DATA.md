@@ -473,9 +473,13 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   and 8 locals (96^3) at offsets on the 8-voxel grid, each with one of the 48 cube symmetries, a shift in [-0.5, 0.5) voxels per axis (Catmull-Rom) and
   its own look. Every `long_every`-th draw is two 512^3 views of one 512^3 box.
 - **Look** (no number set here; sources in the file's first lines): the scan's equalisation constants when a constants file is given, with the two
-  levels moved by N(0, 3.7 / sqrt 2) and N(0, 5.7 / sqrt 2), the blur changed so that the response at 0.2 cycles / voxel is exp(N(0, 0.10)) times the
-  equalised one (a sharper draw removes blur and is capped at none), and white noise up to a total drawn from 0.351-1.021, allowing for what the
-  filter and the shift leave of the scan's own and for the rounding. Filter, shift and noise are in float; the view is rounded once.
+  levels moved by N(0, 3.7 / sqrt 2) and N(0, 5.7 / sqrt 2), the blur changed so that the response at 0.2 cycles / voxel is exp(N(0, 0.10)) times a
+  base, and white noise up to a total drawn from 0.351-1.109, allowing for what the filter and the shift leave of the scan's own and for the
+  rounding. The base lies, in log, a uniform share (`d_raw`) of the way from the equalised response to the scan's own as stored: the prize model
+  reads raw scans, whose responses at 0.2 span 0.29-0.65 on the stores (PHerc0268 to PHerc1545; lossless 0.36-0.71) against the equalised 0.29,
+  5-8 jitter sd above it for the 9.362 um scans. A sharper draw removes blur and is capped at none (nothing amplified). The noise range's top is
+  the 13 evaluation scans measured lossless (0.677-1.109; their q 8 stores read 0.396-0.631), its bottom the corpus as stored. Filter, shift and
+  noise are in float; the view is rounded once. A scan with no norm measurement or no constants is said once at open (`ssl: warning:`), with a count.
 - **Masks** (student globals, probability 0.5, ratio 0.1-0.5): blocks on the token grid, a uniformly drawn share of the ratio in blocks of 64-128
   voxels, the rest in blocks of 16-32 (512^3 views: 128-256 only). Masked voxels are set to the view's median non-mask grey; CT 0 stays 0.
   Placement toward the scorable tokens (docs/SSL.md, "Changes after the first measurements" 2): they form a box (the two views' overlap less the

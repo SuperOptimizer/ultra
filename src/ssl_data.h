@@ -60,6 +60,8 @@ typedef struct {
     eq_filter look;         /* the scan's equalisation composed with this view's level and edge-response draw (eq_apply) */
     double noise;           /* white sigma added after the filter and the shift */
     double d_air, d_pap, d_resp, noise_total;   /* the draws: level changes (u8), log response change at 0.2 cycles / voxel, total noise aimed at */
+    double d_raw;           /* the draw of the base response: this share of the way, in log response at 0.2 cycles / voxel, from the scan's
+                               equalised edge response (0) to its own, as stored (1) */
     /* what ref has (no look, shift or noise), for targets computed from ref (ssl_geom): its edge blur sigma in view voxels, and the air and
        papyrus grey of its scan. A pair's second global: the other scan's, its blur carried to this grid with the trilinear resampling's
        variance (1/6 of an other-scan voxel squared per axis, averaged over the sub-voxel offset) */
