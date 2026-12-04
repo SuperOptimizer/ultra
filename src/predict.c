@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <dirent.h>
 #include <ftw.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -93,7 +94,13 @@ static int wpool_open(wpool *p, zarr *zo, const char *dd)
     p->cap = p->nth + 2;
     if (!(p->q = calloc((size_t)p->cap, sizeof *p->q))) return -1;
     pthread_mutex_init(&p->mu, nullptr), pthread_cond_init(&p->cv, nullptr);
-    for (int i = 0; i < p->nth; i++) ultra_spawn(&p->th[i], wpool_run, p, "predict pool");
+    for (int i = 0; i < p->nth; i++)   /* a thread that cannot start (EAGAIN): fewer writers, not an abort of a long run */
+        if (pthread_create(&p->th[i], nullptr, wpool_run, p)) {
+            fprintf(stderr, "predict: %d of %d writer threads started\n", i, p->nth);
+            p->nth = i;
+            break;
+        }
+    if (!p->nth) { pthread_mutex_destroy(&p->mu), pthread_cond_destroy(&p->cv), free(p->q); return -1; }
     return 0;
 }
 static int wpool_put(wpool *p, const int64_t lo[3], const int64_t n[3], const int c[3], uint8_t *b)   /* takes b; -1 if a write has failed */
@@ -392,10 +399,34 @@ static int predict_crop(net *m, zarr *z, const int64_t lo[3], const int64_t n[3]
 static const char PDONE[] = "ultra_complete.json";
 static int ptest_nonet;   /* test: the net fails to open (the old output must survive) */
 static int prm(const char *p, const struct stat *, int f, struct FTW *) { return f == FTW_DP ? rmdir(p) : unlink(p); }
+/* s as the inside of a JSON string ("\\", "\\\"", control characters \\u00XX) into o; 0, or -1 if it does not fit */
+static int jesc(const char *s, char *o, size_t n)
+{
+    size_t k = 0;
+    for (const unsigned char *c = (const unsigned char *)s; *c; c++) {
+        char t[8];
+        const int l = *c == '"' || *c == '\\' ? snprintf(t, sizeof t, "\\%c", *c) : *c < 0x20 ? snprintf(t, sizeof t, "\\u%04x", *c) : snprintf(t, sizeof t, "%c", *c);
+        if (k + (size_t)l + 1 > n) return -1;
+        memcpy(o + k, t, (size_t)l), k += (size_t)l;
+    }
+    o[k] = 0;
+    return 0;
+}
+/* an empty directory at out (a run killed between creating it and its metadata, by a version before outputs were built aside and
+   renamed into place): removed, as if absent. 1 if it was */
+static int pempty(const char *out)
+{
+    DIR *d = opendir(out);
+    if (!d) return 0;
+    int n = 0;
+    for (struct dirent *e; (e = readdir(d));) n += strcmp(e->d_name, ".") && strcmp(e->d_name, "..");
+    closedir(d);
+    return !n && !rmdir(out);
+}
 static int out_ready(const char *out, int overwrite, int clear)
 {
     struct stat st;
-    if (stat(out, &st)) return 0;
+    if (stat(out, &st) || pempty(out)) return 0;
     char p[4096], buf[4096] = "";
     snprintf(p, sizeof p, "%s/0/.zattrs", out);
     FILE *f = fopen(p, "r");
@@ -497,22 +528,30 @@ static int cmd_crop(const char *ctp, const char *ck, const char *out, const long
     if (net_gnet(m)) gnet_keep(net_gnet(m), 0);
     const double t0 = pnow();
     uint8_t *o = malloc((size_t)n[0] * n[1] * n[2]);
-    char at[8192], p[4096];
+    char at[8192], p[4096], eck[2048], ect[2048];
     int bad = !o || predict_crop(m, z, lo, n, W, ipi, o);
+    if (jesc(ck, eck, sizeof eck) || jesc(ctp, ect, sizeof ect)) { fprintf(stderr, "predict: paths too long for the attributes\n"); bad = 1; }
     const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"crop\", \"ckpt\": \"%s\", \"ct\": \"%s\", %s, \"crop_zyx\": [%lld, %lld, %lld],"
                             " \"size_zyx\": [%lld, %lld, %lld], \"win_zyx\": [%d, %d, %d], \"voxel_um\": %.6g, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink), "
-                            "inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", ck, ctp, prov, b[0], b[1], b[2], b[3], b[4], b[5], w[0], w[1], w[2], um, ipi);
+                            "inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", eck, ect, prov, b[0], b[1], b[2], b[3], b[4], b[5], w[0], w[1], w[2], um, ipi);
     if (nt >= (int)sizeof at) { fprintf(stderr, "predict: paths too long for the attributes\n"); bad = 1; }
-    if (!bad && out_ready(out, overwrite, 1)) bad = 1;   /* the old output cleared only now: the net ran */
-    if (!bad && mkdir(out, 0777)) { fprintf(stderr, "predict: cannot create %s\n", out); bad = 1; }
-    if (!bad) {   /* array 0 in chunks of up to 128^3, the group's metadata, then the marker */
-        snprintf(p, sizeof p, "%s/0", out);
+    /* the group built aside (out.tmp-PID: array 0 in chunks of up to 128^3, the group's metadata, the marker), then the old output
+       cleared (only now: the net ran) and the new one renamed into place: out is the old output, absent, or the new one complete */
+    char tmp[4200];
+    snprintf(tmp, sizeof tmp, "%s.tmp-%d", out, (int)getpid());
+    nftw(tmp, prm, 16, FTW_DEPTH | FTW_PHYS);
+    if (!bad && mkdir(tmp, 0777)) { fprintf(stderr, "predict: cannot create %s\n", tmp); bad = 1; }
+    else if (!bad) {
+        snprintf(p, sizeof p, "%s/0", tmp);
         const int ch[3] = {n[0] < 128 ? (int)n[0] : 128, n[1] < 128 ? (int)n[1] : 128, n[2] < 128 ? (int)n[2] : 128};
         zarr *zo = zarr_create(p, 0, n, ch, 1, um, at);
         bad = !zo || zarr_write(zo, (const int64_t[3]){0, 0, 0}, n, o);
         if (zo) zarr_close(zo);
-        bad = bad || zarr_pyramid(out, 1) || put_file(out, PDONE, at);
-        if (bad) fprintf(stderr, "predict: cannot write %s\n", out);
+        bad = bad || zarr_pyramid(tmp, 1) || put_file(tmp, PDONE, at);
+        if (bad) fprintf(stderr, "predict: cannot write %s\n", tmp);
+        if (!bad && out_ready(out, overwrite, 1)) bad = 1;
+        if (!bad && rename(tmp, out)) { fprintf(stderr, "predict: cannot rename %s to %s\n", tmp, out); bad = 1; }
+        if (bad) nftw(tmp, prm, 16, FTW_DEPTH | FTW_PHYS);
     }
     printf("predict: %s crop %lld,%lld,%lld size %lld,%lld,%lld -> %s, %.1f s (%s)%s\n", ctp, b[0], b[1], b[2], b[3], b[4], b[5], out, pnow() - t0,
            gpu < 0 ? "cpu" : "gpu", bad ? ": FAILED" : "");
@@ -522,45 +561,84 @@ static int cmd_crop(const char *ctp, const char *ck, const char *out, const long
     return bad;
 }
 /* ---------- the volume mode's command ---------- */
-/* the output group for a run of the volume mode: created when absent; when it exists it must be ours, and of the same run (key: the
-   checkpoint, CT, box, window, stride and prior) to be resumed (its chunks kept), unless overwrite clears it; complete (its marker)
-   and not overwrite: *done = 1. check 1: only the refusals and *done, nothing cleared, opened or created (before the net opens: a
-   failed open keeps the old output). 0, or -1 (refused) */
+/* the fields of a run key ("ckpt=.. crc32=.. ct=.. box=.. win=.. stride=.. prior=..", as stored: JSON-escaped) that differ between a
+   and b, named in o */
+static void kdiff(const char *a, const char *b, char *o, size_t on)
+{
+    static const char *f[] = {"ckpt=", " crc32=", " ct=", " box=", " win=", " stride=", " prior=", nullptr};
+    o[0] = 0;
+    for (int i = 0; f[i]; i++) {
+        const char *x = strstr(a, f[i]), *y = strstr(b, f[i]);
+        const char *xe = x && f[i + 1] ? strstr(x + 1, f[i + 1]) : nullptr, *ye = y && f[i + 1] ? strstr(y + 1, f[i + 1]) : nullptr;
+        if (x && !xe && f[i + 1]) x = nullptr;
+        if (y && !ye && f[i + 1]) y = nullptr;
+        if (!xe && x) { xe = strchr(x, '"'); xe = xe ? xe : x + strlen(x); }   /* the last field: to the end of the stored string */
+        if (!ye && y) { ye = strchr(y, '"'); ye = ye ? ye : y + strlen(y); }
+        const int same = x && y && xe - x == ye - y && !memcmp(x, y, (size_t)(xe - x));
+        if (!same) {
+            const char *nm = f[i] + (f[i][0] == ' ');
+            snprintf(o + strlen(o), on - strlen(o), "%s%.*s", o[0] ? ", " : "", (int)(strlen(nm) - 1), nm);
+        }
+    }
+}
+/* the output group for a run of the volume mode (key: the run's fields, as stored, JSON-escaped). Absent (or an empty directory):
+   built aside (out.tmp-PID: array 0, the group's metadata) and renamed into place, so out is never a directory without its
+   metadata; a concurrent start that renamed first wins and this one joins it. Ours and the same run: resumed (its chunks kept),
+   with or without overwrite, so z-range processes given the same flags join one output; complete and not overwrite: *done = 1.
+   Ours and another run, or complete, with overwrite: cleared and created. Anything else is refused, naming the fields that differ.
+   check 1: only the refusals and *done (before the net opens: a failed open keeps the old output). 0, or -1 (refused) */
 static int vol_open(const char *out, const char *key, const char *at, const int64_t n[3], int s, double um, int overwrite, int check, zarr **zo, int *done)
 {
     char p[4096], buf[16384] = "";
     struct stat st;
     *zo = nullptr, *done = 0;
     snprintf(p, sizeof p, "%s/0", out);
-    if (!stat(out, &st)) {
-        char q[4200];
-        snprintf(q, sizeof q, "%s/.zattrs", p);
-        FILE *f = fopen(q, "r");
-        const size_t nb = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
-        if (f) fclose(f);
-        buf[nb] = 0;
-        if (!strstr(buf, "\"tool\": \"ultra predict\"")) { fprintf(stderr, "predict: %s exists and is not an output of ultra predict: refused\n", out); return -1; }
-        const int same = strstr(buf, key) != nullptr;
-        snprintf(q, sizeof q, "%s/%s", out, PDONE);
-        const int complete = !stat(q, &st);
-        if (!overwrite && !same) {
-            fprintf(stderr, "predict: %s holds another run (checkpoint, CT, box, window, stride or prior differ): --overwrite to replace it\n", out);
-            return -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!stat(out, &st) && !pempty(out)) {
+            char q[4200];
+            snprintf(q, sizeof q, "%s/.zattrs", p);
+            FILE *f = fopen(q, "r");
+            const size_t nb = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+            if (f) fclose(f);
+            buf[nb] = 0;
+            if (!strstr(buf, "\"tool\": \"ultra predict\"")) { fprintf(stderr, "predict: %s exists and is not an output of ultra predict: refused\n", out); return -1; }
+            const int same = strstr(buf, key) != nullptr;
+            snprintf(q, sizeof q, "%s/%s", out, PDONE);
+            const int complete = !stat(q, &st);
+            if (!overwrite && !same) {
+                char dif[256];
+                const char *r = strstr(buf, "\"run\": \"");
+                kdiff(r ? r + 8 : "", key, dif, sizeof dif);
+                fprintf(stderr, "predict: %s holds another run (%s differ%s): --overwrite to replace it\n", out, dif, strchr(dif, ',') ? "" : "s");
+                return -1;
+            }
+            if (same && complete && !overwrite) { *done = 1; return 0; }
+            if (check) return 0;
+            if (same && !complete) {   /* resume: the chunks written so far stay */
+                if (overwrite) fprintf(stderr, "predict: %s is this run, incomplete: resumed (--overwrite replaces only a complete output or another run)\n", out);
+                *zo = zarr_open(p, nullptr, 0);
+                return *zo ? 0 : -1;
+            }
+            fprintf(stderr, "predict: clearing %s (--overwrite)\n", out);
+            if (nftw(out, prm, 16, FTW_DEPTH | FTW_PHYS)) { fprintf(stderr, "predict: cannot clear %s\n", out); return -1; }
         }
-        if (!overwrite && complete) { *done = 1; return 0; }
         if (check) return 0;
-        if (!overwrite) {   /* resume: the chunks written so far stay */
-            *zo = zarr_open(p, nullptr, 0);
-            return *zo ? 0 : -1;
-        }
-        fprintf(stderr, "predict: clearing %s (--overwrite)\n", out);
-        if (nftw(out, prm, 16, FTW_DEPTH | FTW_PHYS)) { fprintf(stderr, "predict: cannot clear %s\n", out); return -1; }
+        char tmp[4200], ta[4300];
+        snprintf(tmp, sizeof tmp, "%s.tmp-%d", out, (int)getpid());
+        snprintf(ta, sizeof ta, "%s/0", tmp);
+        nftw(tmp, prm, 16, FTW_DEPTH | FTW_PHYS);
+        zarr *t = mkdir(tmp, 0777) ? nullptr : zarr_create(ta, 0, n, (const int[3]){s, s, s}, 1, um, at);
+        const int okt = t && !zarr_pyramid(tmp, 1);
+        if (t) zarr_close(t);
+        if (!okt) { fprintf(stderr, "predict: cannot create %s\n", tmp); nftw(tmp, prm, 16, FTW_DEPTH | FTW_PHYS); return -1; }
+        if (!rename(tmp, out)) { *zo = zarr_open(p, nullptr, 0); return *zo ? 0 : -1; }
+        const int e = errno;
+        nftw(tmp, prm, 16, FTW_DEPTH | FTW_PHYS);
+        if (e != EEXIST && e != ENOTEMPTY) { fprintf(stderr, "predict: cannot rename %s to %s\n", tmp, out); return -1; }
+        overwrite = 0;   /* another process created it first: join it (or be refused) */
     }
-    if (check) return 0;
-    if (mkdir(out, 0777) && errno != EEXIST) { fprintf(stderr, "predict: cannot create %s\n", out); return -1; }
-    *zo = zarr_create(p, 0, n, (const int[3]){s, s, s}, 1, um, at);
-    if (!*zo || zarr_pyramid(out, 1)) { fprintf(stderr, "predict: cannot create %s\n", p); return -1; }
-    return 0;
+    fprintf(stderr, "predict: cannot create %s\n", out);
+    return -1;
 }
 static vstat pvol_last;   /* test: the last run's counts */
 /* ultra predict --box: the volume mode (predict_vol) over chunk planes [c0, c1) of the box (c1 < 0: to the end), into the group out;
@@ -590,8 +668,9 @@ static int cmd_vol(const char *ctp, const char *ck, const char *out, const long 
     zarr *z = zarr_open(ctp, nullptr, 0);
     if (!z) return 1;
     if (!(um > 0)) um = zarr_voxel_um(z);
-    char key[6000], at[8192], a[4096];
-    snprintf(key, sizeof key, "ckpt=%s crc32=%s ct=%s box=%lld,%lld,%lld,%lld,%lld,%lld win=%d stride=%d prior=%.9g", ck, crc, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
+    char rkey[6000], key[12000], at[16384], a[4096];
+    snprintf(rkey, sizeof rkey, "ckpt=%s crc32=%s ct=%s box=%lld,%lld,%lld,%lld,%lld,%lld win=%d stride=%d prior=%.9g", ck, crc, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
+    if (jesc(rkey, key, sizeof key)) { fprintf(stderr, "predict: paths too long for the attributes\n"); zarr_close(z); return 2; }
     const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"box\", \"run\": \"%s\", %s, \"box_zyx\": [%lld, %lld, %lld], \"size_zyx\": [%lld, %lld, %lld],"
                             " \"win\": %d, \"stride\": %d, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink): windows blended by a separable ramp over their "
                             "overlap, inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", key, prov, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
@@ -917,9 +996,36 @@ static int pcrop_run(int dev)
         unlink(mk);   /* a run that stopped */
         const int r4 = cmd_predict(na, av) || stat(mk, &st);
         nftw(og, prm, 16, FTW_DEPTH | FTW_PHYS);
-        mkdir(og, 0777);   /* not ours */
+        mkdir(og, 0777);   /* not ours: a directory with a file of someone else's */
+        char fx[200];
+        snprintf(fx, sizeof fx, "%s/theirs.txt", og);
+        FILE *ff = fopen(fx, "w");
+        if (ff) fclose(ff);
         const int r5 = cmd_predict(na + 1, av);
-        rmdir(og);
+        unlink(fx), rmdir(og);
+        mkdir(og, 0777);   /* empty: a run killed before its metadata (an older version): taken as absent */
+        const int r5b = cmd_predict(na, av);
+        /* a checkpoint path with a quote and a backslash: the attributes stay JSON and carry it */
+        char qck[200];
+        snprintf(qck, sizeof qck, "%s.q\"u\\o.ckpt", d);
+        bad |= ckpt_write(k, qck) != 0;
+        av[2] = qck, av[na] = "--overwrite";
+        const int r5c = cmd_predict(na + 1, av);
+        av[2] = ckp;
+        char za[220], jb[16384];
+        snprintf(za, sizeof za, "%s/0/.zattrs", og);
+        FILE *zf = fopen(za, "r");
+        const size_t zn = zf ? fread(jb, 1, sizeof jb - 1, zf) : 0;
+        if (zf) fclose(zf);
+        json *jj = json_parse(jb, zn);
+        const json *jc = jj ? json_get(jj, "ckpt") : nullptr;
+        const int jok = jc && jc->type == J_STR && !strcmp(jc->str, qck);
+        json_free(jj);
+        unlink(qck);
+        printf("  predict --crop: empty directory taken as absent: rc %d; a quoted checkpoint path: rc %d, attributes %s\n", r5b, r5c,
+               jok ? "valid JSON with the path" : "BROKEN");
+        bad |= r5b || r5c || !jok;
+        nftw(og, prm, 16, FTW_DEPTH | FTW_PHYS);
         char *av2[] = {"predict", "--ckpt", ckp, "--ct", d, "--crop", box, "--out", og, nullptr};
         const int r6 = cmd_predict(9, av2);   /* no device named */
         free(k->header), k->header = strdup("seed 1\n");   /* no ink prior */
@@ -996,6 +1102,10 @@ static int test_predict(void)
             nchk++;
         }
     printf("  predict: blend weights sum to L + 1 at every position, %d window / stride pairs\n", nchk);
+    char dif[256];
+    kdiff("ckpt=/a b/c.ckpt crc32=0000abcd ct=/x box=1,2,3,4,5,6 win=288 stride=216 prior=0.3", "ckpt=/a b/c.ckpt crc32=0000abce ct=/x box=1,2,3,4,5,6 win=288 stride=230 prior=0.3", dif, sizeof dif);
+    printf("  predict: a refused resume names the fields that differ: \"%s\"\n", dif);
+    bad |= strcmp(dif, "crc32, stride") != 0;
     return bad;
 }
 ULTRA_TEST(predict);
@@ -1124,12 +1234,12 @@ static int pvol_run(int dev)
     const int r2b = pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", "--zr", "0,2");
     const int rm[4][3] = {{0, 0, 1}, {1, 2, 2}, {1, 1, 0}, {0, 2, 0}};
     for (int i = 0; i < 4; i++) snprintf(p, sizeof p, "%s/done/%d/%d.%d", o[1], rm[i][0], rm[i][1], rm[i][2]), unlink(p);
-    const int r3 = r2b || pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", nullptr, nullptr);
+    const int r3 = r2b || pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", "--overwrite", nullptr);   /* this run, incomplete: resumed, not cleared */
     const vstat res = pvol_last;
     bad |= pv_read(o[1], n, b2);
     const int same2 = !memcmp(b2, got, V) && pv_has(o[1], PDONE) && !pv_has(o[1], "done");
     printf("  pvol: z ranges 2..4 then 0..2: rc %d %d, marker after the first %d, after the second %d, %s, chunk markers %s; planes 0..1 with 4 "
-           "markers lost, resumed: rc %d, %d windows, %d chunks, %s\n", r1, r2, m1, m2, same1 ? "same bytes" : "BYTES DIFFER", nodone ? "removed" : "LEFT",
+           "markers lost, resumed under --overwrite: rc %d, %d windows, %d chunks, %s\n", r1, r2, m1, m2, same1 ? "same bytes" : "BYTES DIFFER", nodone ? "removed" : "LEFT",
            r3, res.nwin, res.nchunk, same2 ? "same bytes" : "BYTES DIFFER");
     bad |= r1 || r2 || m1 || !m2 || !same1 || !nodone || r3 || !same2 || res.nchunk != 4 + 2 * g.K[1] * g.K[2] || res.nwin >= full.nwin;
     /* the provenance in the attributes; --overwrite with a net that fails to open keeps the complete output */
@@ -1156,6 +1266,7 @@ static int pvol_run(int dev)
     /* a failed write: the output array's directory made read-only after plane 3 exists, so plane 0's chunk files cannot be created */
     if (!geteuid()) printf("  pvol: running as root: a read-only directory does not stop writes, the failed-write check is skipped\n");
     else {
+        mkdir(o[3], 0777);   /* empty: taken as absent */
         const int r7 = pv_cmd(dev, ckp, d, box, o[3], "--stride", "48", "--zr", "3,4");
         snprintf(p, sizeof p, "%s/0", o[3]);
         chmod(p, 0555);
