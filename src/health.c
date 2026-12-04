@@ -58,8 +58,9 @@ const hrule health_rules[] = {
                "merging) for SSL_UN_READS reads in a row. The baseline is 0 clipped rows in sslrun's healthy and collapsed runs (0 of 4,792), "
                "so any clipping is outside everything observed; koleo_clip / koleo_n (or the rows derived from count.koleo_tok) is reported"},
     {"balancer", "each ON loss's raw gradient RMS is non-zero (fail when it is 0); the balancer's scale is reported beside it. "
-                 "The gradient after the balancer is not judged: raw x scale is the last call's, and a slot is rescaled in "
-                 "several calls a step (global and local crops; MGM per arena) from one EMA, so it is not 1 by construction"},
+                 "The combined RMS after the balancer over the read window (grad.after.*, a7) warns when it leaves its band for "
+                 "SSL_UN_READS reads in a row; band = median +- 4 MAD measured on glob160b (global 1.026, MGM 0.977; MAD 0.115, 0.108; "
+                 "single reads outside occur), skipping the first read after a start and a pre-a7 resume's transient"},
     {"loader", "warn when the step waits for data more than 20% of wall time (median of the last 5 rows), fail above 60% (most of the "
                "device idle: hand-set policy); warn when more than 10% of two-view draws are refused or unreadable"},
     {"throughput", "step time: the median of the last 5 rows against the run's best 5-row median. warn above 1.5x, fail above 3x "
@@ -657,6 +658,13 @@ static void r_tokens(const mrun *r, hcheck *c)
     if (fp_isfinite(last)) ev(c, "near-duplicate KoLeo share %.3f%% at the last read (%s rows)", 100 * last, kn ? "logged" : "derived");
 }
 
+/* The band of the combined RMS after the balancer (grad.after.*, a7), measured on glob160b (main af6f9c6, resumed at 1500, steps 1700-3000,
+   14 reads, healthy: every rule ok): median and MAD (x 1.4826) per slot. The band is median +- BAL_K MAD, BAL_K = 4 (a normal read leaves
+   it with p ~ 6e-5); single reads outside it do occur (step 3000: global 1.48, MGM 3.52, both at once) so a warning needs SSL_UN_READS
+   reads in a row outside. Dense: not measured yet (iBOT off in glob160b): reported, not judged */
+typedef struct { const char *slot; double median, mad; } bal_band;
+static const bal_band bands[] = {{"global", 1.0257, 0.1147}, {"mgm", 0.9771, 0.1082}};
+static const double BAL_K = 4;
 static void r_balancer(const mrun *r, hcheck *c)
 {
     c->v = H_NA;
@@ -674,11 +682,45 @@ static void r_balancer(const mrun *r, hcheck *c)
         ev(c, "%s %.3g", a, raw);
         for (int k = 0; k < x->n; k++)
             if (x->st[k] == MS_VAL && x->v[k] == 0) { set(c, H_FAIL, x->step[k], "the loss's gradient is zero at its entry tensor: is it computed before it is read?", "%s is 0: the loss contributes nothing", a); break; }
-        /* raw x scale is not the gradient that reached the backbone: a slot is rescaled in several calls a step (global: global and local
-           crops; MGM: one call per arena, weighted by its share of the masked voxels) from one EMA of their mixed sums of squares, and
-           ssl_mon's rms is the last call's (ssl-a-2, fix1). Until ssl_head logs the step's combined RMS after the balancer, only the zero
-           check applies; raw and scale are reported */
         if (y) ev(c, " x scale %.3g", hs_last(y, nullptr));
+        /* the combined RMS after the balancer over the read window (a7: grad.after.*), judged in its measured band */
+        char ak[64];
+        snprintf(ak, sizeof ak, "grad.after.%s", sl[i]);
+        const mseries *af = on(r, ak);
+        const bal_band *bb = nullptr;
+        for (size_t q = 0; q < sizeof bands / sizeof *bands; q++) if (!strcmp(bands[q].slot, sl[i])) bb = &bands[q];
+        if (af && bb) {
+            const double lo = bb->median - BAL_K * bb->mad, hi = bb->median + BAL_K * bb->mad;
+            int run = 0, first = -1, judged = 0;
+            double lastv = NAN;
+            for (int k = 0; k < af->n; k++) {
+                if (af->st[k] != MS_VAL) continue;
+                /* not judged: the first read after a start (a fresh EMA settles in a few steps), a value of 0 (no fold yet), and a pre-a7
+                   resume's transient: while grad.scale has moved one way at every read since the start (fix2) */
+                int st0 = -1;
+                for (int q = 0; q < r->starts && q < 32; q++) if (r->start_step[q] < af->step[k]) st0 = r->start_step[q];
+                int nth = 0;
+                for (int q = 0; q <= k; q++) nth += af->step[q] > st0 && af->st[q] == MS_VAL;
+                if (nth <= 1 || af->v[k] == 0) continue;
+                if (y) {
+                    int mono = 1, dir = 0, prev = -1;
+                    for (int q = 0; q < y->n && y->step[q] <= af->step[k]; q++) {
+                        if (y->step[q] <= st0 || y->st[q] != MS_VAL) continue;
+                        if (prev >= 0) { const int d = y->v[q] > y->v[prev] ? 1 : y->v[q] < y->v[prev] ? -1 : 0; if (!dir) dir = d; else if (d && d != dir) mono = 0; }
+                        prev = q;
+                    }
+                    if (mono && dir) continue;
+                }
+                judged++, lastv = af->v[k];
+                const int out = af->v[k] < lo || af->v[k] > hi;
+                run = out ? run + 1 : 0;
+                if (run == 1) first = af->step[k];
+                if (run >= SSL_UN_READS)
+                    set(c, H_WARN, first, "the balancer's EMA for this slot (ssl_balance); a loss whose gradient size jumped",
+                        "%s after the balancer outside its measured band [%.2f, %.2f] for %d reads (now %.3f)", sl[i], lo, hi, run, af->v[k]);
+            }
+            if (judged) ev(c, " after %.3f (band [%.2f, %.2f], %d reads judged)", lastv, lo, hi, judged);
+        }
         ev(c, "; ");
     }
 }
@@ -1089,6 +1131,7 @@ typedef struct {
     int mgm0;              /* mon.loss.mgm always 0 (the mgm1 case) */
     int dino3;             /* mon.loss.dino 3x loss.dino */
     int diverge, flat, chance;   /* loss.mgm rises / never falls / stays at log 16 */
+    int bal;               /* the combined RMS after the balancer: 1 out of band from read 4 on, 2 one isolated spike */
     int tokens;            /* 1 empty tokens at read 4; 2 a steady 3 % near-duplicate KoLeo share from read 3, rows derived (no koleo_n);
                               3 the same with koleo_n logged (6 of 150 rows: 4 %) */
     int norel;             /* heads without r: 1 seven steps of read 5, 2 every step from read 3 */
@@ -1210,7 +1253,8 @@ static void synth_run(const char *dir, const synth *x)
             mon_put(m, "mon", "mon.agree", x->agree ? 0.97 : 0.2 + 0.3 * u + 0.01 * hn(&z)), mon_put(m, "mon", "mon.koleo_nn", 0.5 + 0.01 * hn(&z));
             mon_put(m, "mon", "grad.raw.global", 1e-3 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "grad.scale.global", 1e3), mon_put(m, "mon", "grad.scale.dense", 5e2), mon_put(m, "mon", "grad.scale.mgm", 2e3);
-            mon_put(m, "mon", "grad.after.global", 1 + 0.05 * hn(&z)), mon_put(m, "mon", "grad.after.dense", 1 + 0.05 * hn(&z)), mon_put(m, "mon", "grad.after.mgm", 1 + 0.05 * hn(&z));
+            /* after the balancer: 1 a run of reads at 2.0 from read 4; 2 a single spike of 3.52 (glob160b step 3000) at read 6 */
+            mon_put(m, "mon", "grad.after.global", x->bal == 1 && rd >= 4 ? 2.0 : x->bal == 2 && rd == 6 ? 3.52 : 1 + 0.05 * hn(&z)), mon_put(m, "mon", "grad.after.dense", 1 + 0.05 * hn(&z)), mon_put(m, "mon", "grad.after.mgm", 1 + 0.05 * hn(&z));
             if (!x->gap) mon_put(m, "mon", "grad.raw.dense", 2e-3 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "grad.raw.mgm", x->raw0 && s == 200 ? 0 : 5e-4 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "mon.loss.dino", (x->teach && bad) || x->teach >= 4 ? 1.002 * log(kg) : (x->dino3 ? 3 : 1) * dino), mon_put(m, "mon", "mon.loss.koleo", -1 + 0.01 * hn(&z)), mon_put(m, "mon", "mon.loss.ibot", ibot);
@@ -1357,7 +1401,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"balout", "balancer", H_WARN, 400, ok}, {"balspike", "balancer", H_OK, -1, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1368,6 +1412,8 @@ static int test_health(void)
     /* a case by name (a missing name aborts the test: a typo here must not pass silently) */
 #define CS(nm) (*csx(cs, NC, nm))
     CS("teachfall").teach = 6;
+    CS("balout").bal = 1;
+    CS("balspike").bal = 2;
     CS("ended3").end = 1;
     CS("gone").end = 2;
     CS("stale").end = 3;

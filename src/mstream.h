@@ -35,6 +35,7 @@ typedef struct {
     int nrec[8];          /* records per kind: step mon intro eval q probe src */
     int starts;           /* start records (1 + resumes) */
     int since[8];         /* records per kind since the last start */
+    int start_step[32];   /* the step of each start record (the first 32) */
     int last_step;        /* the largest step of any record */
     double last_t;        /* "t" of the last record (seconds since its start) */
     double age;           /* seconds since the stream file was last written (now - mtime) */

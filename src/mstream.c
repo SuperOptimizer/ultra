@@ -100,6 +100,7 @@ static void record(mrun *r, const json *j)
     r->last_t = json_num(json_get(j, "t"), r->last_t);
     if (step > r->last_step) r->last_step = step;
     if (!strcmp(kind, "start")) {
+        if (r->starts < 32) r->start_step[r->starts] = step;
         r->starts++;
         memset(r->since, 0, sizeof r->since);
         free(r->cfg), free(r->git), free(r->mcc), free(r->host), free(r->started);
