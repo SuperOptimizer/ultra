@@ -68,6 +68,14 @@ typedef struct gnet {
     uint16_t *logit;                /* the head's fp16 logit planes [K][V] (lg16.h) */
     struct gplan *pl;               /* the plan of the current call (kept while the call kind, window and policy repeat) */
     gp_pol pol, plpol;              /* the recompute policy of training calls (gnet_pol_default); the plan's */
+    int xk, xk2;                    /* the plan instances at xp / xp2 instead of the arena (aliased GO_INs), -1 none */
+    uint8_t *xp, *xp2;
+    /* training in z-slabs (gnet_grad_slab): sD > 0: the window is planes sz0 .. of one of sD planes (level 0; level l: >> l), whose
+       SR keys the convs, weight gradients and loss take; wz: weight gradients count only output planes zlo .. zhi - 1 of the window
+       and add into gacc / gbacc (per conv run on slabs: its weight and bias gradients summed over the slabs) */
+    int wz, zlo, zhi, sz0, sD;
+    float *gacc[REF_NCONV];
+    double *gbacc[REF_NCONV];
     int plok, keep;                 /* pl is valid; keep: levels whose features stay readable after an inference / teacher forward (0x3f) */
     size_t budget;                  /* gnet_budget (0: the device memory free) */
     int rc, rcset, rung, nrung;     /* gnet_recompute: the rung asked for (-1 auto), whether it was called; the rung in force of nrung */
@@ -112,6 +120,16 @@ double gnet_grad(gnet *, const float *P, const uint8_t *ct, const uint8_t *set, 
 /* K planes round(255 p_k) at parameters P; packed once until gnet_stale (P is the EMA: net.c calls gnet_stale when it changes).
    P nullptr: the device EMA (gnet_apply marks it stale itself) */
 void gnet_infer(gnet *, const float *P, const uint8_t *ct, const int n[3], uint8_t *prob);
+/* gnet_infer in z-slabs of S planes (S even; 0 or >= n[0]: one slab): the level-0 part of the net runs per slab with the planes
+   its convs need around it computed again (4 before e_1a, 6 before the head), the coarse part (levels 1-5) once on the window.
+   The same probabilities as gnet_infer; device memory gnet_bytes_slab. The taps are not kept */
+void gnet_infer_slab(gnet *, const float *P, const uint8_t *ct, const int n[3], uint8_t *prob, int S);
+size_t gnet_bytes_slab(const ref *, const int n[3], int S);
+/* gnet_grad (device masters only, P nullptr; the ink loss of set and wt) in z-slabs of S planes: the level-0 convs per slab with the
+   planes their gradients need around it computed again, the coarse part on the window. The same loss and gradient as gnet_grad up to
+   summation order; device memory gnet_bytes_gslab */
+double gnet_grad_slab(gnet *, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int S);
+size_t gnet_bytes_gslab(const ref *, const int n[3], int S);
 void gnet_stale(gnet *);
 /* the device optimiser of kind (opt.h) with masters p and EMA ema uploaded, replacing any earlier one; kind < 0: none (the host path) */
 void gnet_opt(gnet *, int kind, const float *p, const float *ema);

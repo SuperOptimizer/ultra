@@ -95,6 +95,7 @@ size_t gnet_bytes(const ref *r, const int n[3], int train, int taps)
     return gnet_bytes_call(r, n, train, -1, taps, train ? 0 : 0x3f);
 }
 /* the arena holds the plan of the call; the tiles of its six grids uploaded */
+static void lay(gnet *g, const int n[3], int train);
 /* host RAM this process may pin: what the machine has available, less KEEP for the rest of it (data.c's rule), plus what it pinned */
 static size_t host_avail(const gnet *g)
 {
@@ -184,6 +185,12 @@ static void setup(gnet *g, const int n[3], int train, int lev)
         GPU_CK(cudaEventDestroy(e0)), GPU_CK(cudaEventDestroy(e1));
         /* the arena's first bytes went to the host and back unchanged */
     }
+    lay(g, n, train);
+}
+/* the arena from its start: the fixed buffers of window n, then the plan's instances; the tiles of the six grids uploaded */
+static void lay(gnet *g, const int n[3], int train)
+{
+    const size_t fx = fixed(g, n, train, nullptr), need = fx + g->pl->peak;
     gpu_reset(0);
     char *base = gpu_alloc(need);
     fixed(g, n, train, base);
@@ -223,6 +230,7 @@ gnet *gnet_open(ref *r, int gpu)
     g->pol = gnet_pol_default();
     g->keep = 0x3f;
     g->rc = -1;
+    g->xk = g->xk2 = -1;
     GPU_CK(cudaSetDevice(gpu));
     GPU_CK(cudaStreamCreateWithFlags((cudaStream_t *)&g->cs, cudaStreamNonBlocking));
     for (int q = 0; q < GN_CP; q++) {
@@ -360,7 +368,7 @@ static void tally(gnet *g)
         float ms;
         GPU_CK(cudaEventElapsedTime(&ms, (cudaEvent_t)g->ev[i - 1], (cudaEvent_t)g->ev[i]));
         g->ms[g->ph[i]] += ms;
-        if (g->pi[i] >= 0) g->cns[g->pi[i]] = 1e6 * ms / vol(g->n);   /* conv pi's forward, ns per voxel of the window (the ladder's time model) */
+        if (g->pi[i] >= 0 && g->plok != 2) g->cns[g->pi[i]] = 1e6 * ms / vol(g->n);   /* conv pi's forward, ns per voxel of the window (the ladder's time model; not from slabs) */
     }
 }
 /* conv i (bwd: its backward-data) */
@@ -374,6 +382,7 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
                 .mask = mask, .y = y, .ci = bwd ? c->co : c->ci, .co = bwd ? c->ci : c->co, .K = !bwd && i == REF_HEAD ? (g->train ? g->r->K : REF_K) : 0,   /* inference: the ink rows */
                 .relu = bwd ? 0 : c->relu, .seed = seed, .tskip = g->hm[c->lev][0] ? g->tsk[c->lev] : nullptr, .tl = g->tl[c->lev], .nt = g->nt[c->lev]};
     grid(g->n, c->lev, p.n);
+    if (g->sD) p.z0 = g->sz0 >> c->lev, p.Vg = (size_t)(g->sD >> c->lev) * p.n[1] * p.n[2];   /* a slab: the window's SR keys */
     if (bwd) { p.mask1 = x1; p.mh = xh / 32; p.y1 = y1; p.yh = y1 ? xh / 32 : 0; }
     else { p.x1 = x1; p.xh = xh / 32; }
     if (sub) {
@@ -403,7 +412,7 @@ static void gmask(gnet *g)
     for (int l = 0; l < 6; l++) {
         int m[3];
         grid(g->n, l, m);
-        mask_tiles(g->tl[l], g->nt[l], g->mk[l], m, g->tsk[l], g->mcnt + 2 * l);
+        if (g->nt[l] && vol(m)) mask_tiles(g->tl[l], g->nt[l], g->mk[l], m, g->tsk[l], g->mcnt + 2 * l);   /* a slab window's deep grids may be empty */
     }
     gpu_down(g->hm, g->mcnt, sizeof g->hm);   /* 48 bytes: which levels have a mask at all */
     for (int l = 0; l < 6; l++) {
@@ -419,7 +428,7 @@ static void copies_done(gnet *g)
     g->ncp = 0;
 }
 /* the instance's bytes */
-static uint8_t *ip(const gnet *g, int k) { return k < 0 ? nullptr : g->pb + g->pl->in[k].off; }
+static uint8_t *ip(const gnet *g, int k) { return k < 0 ? nullptr : k == g->xk ? g->xp : k == g->xk2 ? g->xp2 : g->pb + g->pl->in[k].off; }
 /* operations from .. to - 1 of the plan (gplan.h) */
 static void run(gnet *g, int from, int to)
 {
@@ -470,7 +479,7 @@ static void run(gnet *g, int from, int to)
             if (lmask(g, 0)) mzero8(out, g->mk[0], vol(n), REF_K);   /* masked voxels: 0 for every class */
             tick(g, NG_LOSS);
             break;
-        case GO_BOUND: case GO_END:
+        case GO_BOUND: case GO_END: case GO_IN:
             break;
         case GO_D2H: case GO_H2D: {   /* on the copy stream, after what stream 0 has issued so far */
             if (g->ncp == GN_CP) { fprintf(stderr, "net_gpu: more than %d host copies in a call\n", GN_CP); abort(); }
@@ -485,15 +494,21 @@ static void run(gnet *g, int from, int to)
             g->cpb[q] = t->bytes;
             break;
         }
-        case GO_WG:
+        case GO_WG: {
             grid(n, c->lev, m);
-            for (int s = 0, ns = wgrad_slabs(c->ci, c->co, m); s < ns; s++) {
-                wgrad_prep(in0, c->co, in1, in2, c->kind == RK_DA ? c->co : 0, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), out, s, wmask(g, c->lev));
+            /* a slab: the window's keys, its own output planes only, summed into the conv's sums (zeroed at the step's start) */
+            const wgrad_glob gl = {g->sz0 >> c->lev, g->sD >> c->lev, g->zlo >> c->lev, g->zhi >> c->lev, 1};
+            const wgrad_glob *gp = g->wz ? &gl : nullptr;
+            float *G = g->wz ? g->gacc[i] : g->G;
+            double *gb = g->wz ? g->gbacc[i] : g->gb + wpack_boff(r, i);
+            for (int s = 0, ns = wgrad_slabs_g(c->ci, c->co, m, gp); s < ns; s++) {
+                wgrad_prep_g(in0, c->co, in1, in2, c->kind == RK_DA ? c->co : 0, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), out, s, wmask(g, c->lev), gp);
                 tick(g, NG_WPREP);
-                wgrad_mm(c->co, c->ci, m, out, g->G, g->gb + wpack_boff(r, i), s, wmask(g, c->lev));
+                wgrad_mm_g(c->co, c->ci, m, out, G, gb, s, wmask(g, c->lev), gp);
                 tick(g, NG_WMM);
             }
-            if (dv) {   /* through the standardisation into the flat device gradient */
+            if (g->wz) {   /* through the standardisation once at the step's end */
+            } else if (dv) {   /* through the standardisation into the flat device gradient */
                 const gpack_cv pc = gnet_pcv(r, i);
                 gpack_grad(&pc, g->dP, g->wst + 3 * wpack_boff(r, i), g->G, g->gb + wpack_boff(r, i), g->dg);
                 tick(g, NG_WSB);
@@ -504,6 +519,7 @@ static void run(gnet *g, int from, int to)
                 tick(g, NG_DOWN);
             }
             break;
+        }
         case GO_BWD: {
             /* res: the gradient that meets this one before its rounding (r_ka: dL/dm_k; e_la: the folded skip part; u_l: a tap
                gradient, only when one was handed in) */
@@ -824,4 +840,387 @@ void gnet_infer(gnet *g, const float *P, const uint8_t *ct, const int n[3], uint
     gpu_down(prob, g->prob, V * REF_K);
     tick(g, NG_DOWN);
     tally(g);
+}
+
+/* ---------------- inference in z-slabs (r6 phase a) ---------------- */
+/* planes z0 .. z0 + np - 1 of an MX4 tensor of nb blocks, from one of V1 voxels per block (plane hw voxels) into another of V2 */
+static void slab_copy(uint8_t *dst, size_t V2, int dz, const uint8_t *src, size_t V1, int sz, int np, size_t hw, int nb)
+{
+    for (int b = 0; b < nb; b++) {
+        GPU_CK(cudaMemcpyAsync(dst + ((size_t)b * V2 + (size_t)dz * hw) * 16, src + ((size_t)b * V1 + (size_t)sz * hw) * 16, (size_t)np * hw * 16, cudaMemcpyDeviceToDevice, 0));
+        GPU_CK(cudaMemcpyAsync(dst + (size_t)nb * V2 * 16 + (size_t)b * V2 + (size_t)dz * hw, src + (size_t)nb * V1 * 16 + (size_t)b * V1 + (size_t)sz * hw,
+                               (size_t)np * hw, cudaMemcpyDeviceToDevice, 0));
+    }
+}
+/* the calls of the three phases: E (a slab: e_0a, e_0b, fold, e_1a -> e_1a's output), C (the window: convs 3 .. 39 from e_1a's output,
+   the caller's, to d_1b's output), D (a slab: e_0a, e_0b again, u_0 from d_1b's output, the caller's, d_0a, d_0b, the head, the
+   probabilities) */
+enum { SL_A2 = 2, SL_A39 = 39 };
+static gp_call slcall(const ref *r, int ph, const int n[3])
+{
+    gp_call c = {{n[0], n[1], n[2]}, 0, -1, 0, 0, r->K};
+    const uint64_t all = (2ull << REF_HEAD) - 1;
+    if (ph == 0) c.skip = all & ~7ull, c.out = 1ull << SL_A2;
+    else if (ph == 1) c.skip = 7ull | (all & ~((2ull << SL_A39) - 1)), c.out = 1ull << SL_A39, c.alias = 1;
+    else c.skip = ((2ull << SL_A39) - 1) & ~3ull;
+    return c;
+}
+/* the halo of each phase's slab (planes on each side: E 4, D 5 rounded to even, so that every level-1 cell lies in one slab) */
+static const int SL_H[3] = {4, 0, 6};
+static size_t slneed(gnet *g, int ph, const int n[3])
+{
+    static thread_local gplan P;
+    const gp_call c = slcall(g->r, ph, n);
+    if (gplan_make(&P, g->r, &c, &(gp_pol){})) abort();
+    return fixed(g, n, 0, nullptr) + P.peak + slack(n);
+}
+static int slab_s(int S, int D) { if (S <= 0 || S > D) S = D; return S & ~1; }
+size_t gnet_bytes_slab(const ref *r, const int n[3], int S)
+{
+    gnet g = {.r = (ref *)r};
+    S = slab_s(S, n[0]);
+    size_t R = slneed(&g, 1, n);
+    for (int ph = 0; ph < 3; ph += 2) {
+        const int b[3] = {S + 2 * SL_H[ph] < n[0] ? S + 2 * SL_H[ph] : n[0], n[1], n[2]};
+        const size_t q = slneed(&g, ph, b);
+        R = q > R ? q : R;
+    }
+    const int a2 = r->cv[SL_A2].co, a39 = r->cv[SL_A39].co;
+    const size_t p2 = gplan_mxb(a2, n, 1), p39 = gplan_mxb(a39, n, 1);
+    return al(R) + (p2 > p39 ? p2 : p39);
+}
+/* one phase's plan laid out at the arena's start (the persistent tensors lie beyond it) */
+static void slphase(gnet *g, int ph, const int n[3])
+{
+    const gp_call c = slcall(g->r, ph, n);
+    if (!g->pl) g->pl = malloc(sizeof *g->pl);
+    if (!g->plok || memcmp(&c, &g->pl->c, sizeof c)) {
+        if (gplan_make(g->pl, g->r, &c, &(gp_pol){})) abort();
+        g->plok = 2;   /* a slab plan: the next ordinary call plans again */
+    }
+    lay(g, n, 0);
+}
+static int slinst(const gplan *P, int op, int k, int i)
+{
+    for (int q = 0; q < P->no; q++) {
+        const gp_op *o = &P->op[q];
+        if (o->op == op && o->out[0] >= 0 && P->in[o->out[0]].k == k && P->in[o->out[0]].i == i) return o->out[0];
+    }
+    return -1;
+}
+void gnet_infer_slab(gnet *g, const float *P, const uint8_t *ct, const int n[3], uint8_t *prob, int S)
+{
+    const ref *r = g->r;
+    const size_t V = vol(n), hw = (size_t)n[1] * n[2];
+    size_t i = 0;
+    g->fst = 0;
+    while (i < V && !ct[i]) i++;
+    if (i == V) { memset(prob, 0, V * REF_K); return; }
+    memset(g->ms, 0, sizeof g->ms);
+    memset(g->hs, 0, sizeof g->hs);
+    copies_done(g);
+    S = slab_s(S, n[0]);
+    const size_t cap = gnet_bytes_slab(r, n, S) + 4096;
+    if (cap > g->cap) {
+        if (g->cap) gpu_close();
+        g->cap = cap;
+        gpu_open(g->dev, g->cap);
+        g->wok = 0;
+    }
+    g->ne = 0;
+    tick(g, NG_UP);
+    /* the persistent whole level-1 tensor beyond the phases' region: e_1a's output, then d_1b's */
+    size_t R = slneed(g, 1, n);
+    for (int ph = 0; ph < 3; ph += 2) {
+        const int b[3] = {S + 2 * SL_H[ph] < n[0] ? S + 2 * SL_H[ph] : n[0], n[1], n[2]};
+        const size_t q = slneed(g, ph, b);
+        R = q > R ? q : R;
+    }
+    gpu_reset(0);
+    uint8_t *pers = (uint8_t *)gpu_alloc(0) + al(R);
+    const int n1[3] = {n[0] / 2, n[1] / 2, n[2] / 2};
+    const size_t V1 = vol(n1), hw1 = (size_t)n1[1] * n1[2];
+    g->xk = -1;
+    g->last = REF_HEAD;
+    int first = 1;
+    /* E: per slab [z0, z1) of the window, e_1a's output of its level-1 planes into the persistent tensor */
+    for (int z0 = 0; z0 < n[0]; z0 += S) {
+        const int z1 = z0 + S < n[0] ? z0 + S : n[0], b0 = z0 - SL_H[0] > 0 ? z0 - SL_H[0] : 0, b1 = z1 + SL_H[0] < n[0] ? z1 + SL_H[0] : n[0];
+        const int bn[3] = {b1 - b0, n[1], n[2]};
+        slphase(g, 0, bn);
+        if (first) {   /* the weights: their place is the same in every phase */
+            if (g->wok != 1 && !P) dpack(g, g->dE, 0), tick(g, NG_PACK);
+            else if (g->wok != 1) {
+                const double t = now();
+                wpack(g->r, P, g->hw, nullptr, g->hb);
+                g->hs[NH_PACK] = 1e3 * (now() - t);
+                gpu_up(g->w, g->hw, wpack_woff(g->r, REF_NCONV));
+                gpu_up(g->bias, g->hb, wpack_boff(g->r, REF_NCONV) * 4);
+            }
+            g->wok = 1;
+            first = 0;
+        }
+        gpu_up(g->ct, ct + (size_t)b0 * hw, (size_t)(b1 - b0) * hw);
+        tick(g, NG_UP);
+        gmask(g);
+        tick(g, NG_ELEM);
+        run(g, 0, g->pl->no);
+        const int a = slinst(g->pl, GO_FWD, GT_A, SL_A2);
+        slab_copy(pers, V1, z0 / 2, ip(g, a), vol((int[3]){bn[0] / 2, n1[1], n1[2]}), (z0 - b0) / 2, (z1 - z0) / 2, hw1, r->cv[SL_A2].co / 32);
+        tick(g, NG_ELEM);
+    }
+    /* C: the coarse net on the whole window, reading e_1a's output in place; d_1b's output to the persistent tensor */
+    slphase(g, 1, n);
+    gpu_up(g->ct, ct, V);
+    tick(g, NG_UP);
+    gmask(g);
+    tick(g, NG_ELEM);
+    g->xk = slinst(g->pl, GO_IN, GT_A, SL_A2), g->xp = pers;
+    run(g, 0, g->pl->no);
+    g->xk = -1;
+    const int a39 = slinst(g->pl, GO_FWD, GT_A, SL_A39);
+    GPU_CK(cudaMemcpyAsync(pers, ip(g, a39), g->pl->in[a39].bytes, cudaMemcpyDeviceToDevice, 0));
+    tick(g, NG_ELEM);
+    /* D: per slab, the level-0 decoder and the head; the probabilities of the slab's own planes to the host */
+    for (int z0 = 0; z0 < n[0]; z0 += S) {
+        const int z1 = z0 + S < n[0] ? z0 + S : n[0], b0 = z0 - SL_H[2] > 0 ? z0 - SL_H[2] : 0, b1 = z1 + SL_H[2] < n[0] ? z1 + SL_H[2] : n[0];
+        const int bn[3] = {b1 - b0, n[1], n[2]};
+        slphase(g, 2, bn);
+        gpu_up(g->ct, ct + (size_t)b0 * hw, (size_t)(b1 - b0) * hw);
+        tick(g, NG_UP);
+        gmask(g);
+        const int a = slinst(g->pl, GO_IN, GT_A, SL_A39);
+        slab_copy(ip(g, a), vol((int[3]){bn[0] / 2, n1[1], n1[2]}), 0, pers, V1, b0 / 2, bn[0] / 2, hw1, r->cv[SL_A39].co / 32);
+        tick(g, NG_ELEM);
+        run(g, 0, g->pl->no);
+        const size_t Vb = vol(bn);
+        for (int k = 0; k < REF_K; k++) gpu_down(prob + (size_t)k * V + (size_t)z0 * hw, g->prob + (size_t)k * Vb + (size_t)(z0 - b0) * hw, (size_t)(z1 - z0) * hw);
+        tick(g, NG_DOWN);
+    }
+    g->fst = 2;
+    tally(g);
+    g->plok = 0;
+}
+
+/* ---------------- training in z-slabs (r6 phase b) ---------------- */
+/* Phases of a step, with slab [z0, z1) of the window:
+     E fwd  (slab, halo 4, inference plan): e_1a's output of the slab's level-1 planes into the whole tensor P2;
+     C fwd  (window, inference plan): convs 3 .. 39 reading P2 in place; d_1b's output to P39;
+     D      (slab, halo 10): e_0a, e_0b, u_0 from P39, d_0a, d_0b, the head, the loss of the slab's planes (gz on every plane);
+            backward of the head .. u_0: dL/d(d_1b) of the slab's level-1 planes into G39, the skip gradient of d_0a into GS0;
+     C      (window): convs 3 .. 39 again and their backward from G39 (in place); dL/d(e_1a) to G2 (P39's bytes);
+     E      (slab, halo 4): e_0a, e_0b, e_1a and their backward from G2 and GS0.
+   A slab's convs, weight gradients and loss draw the window's SR keys (conv_p z0 / Vg, wgrad_glob, setloss_r), so the slabs give the
+   window's numbers; its weight gradients count only its own output planes (wgrad_glob zlo / zhi). Its gradient there is exact when every plane the chain
+   back from it reads lies inside the slab window: D's backward reads gz up to 5 planes beyond the slab, its forward the inputs up to
+   5 more (10); E's weight gradients read e_0b up to 2 planes beyond, computed from ct 2 more (4). Halos even: level-1 planes whole */
+enum { SG_ET = 4, SG_DT = 10, SG_N = 7 };
+static const int SG_CONV[SG_N] = {0, 1, 2, 40, 41, 42, 43};
+static gp_call sgcall(const ref *r, int ph, const int n[3])
+{
+    gp_call c = {{n[0], n[1], n[2]}, 1, -1, 0, 0, r->K};
+    const uint64_t all = (2ull << REF_HEAD) - 1, to39 = (2ull << SL_A39) - 1;
+    c.wzr = ph != 1;
+    if (ph == 0) c.skip = to39 & ~3ull, c.nob = 3ull, c.gout = 1ull << SL_A39, c.gsout = 1;   /* D */
+    else if (ph == 1) c.skip = 7ull | (all & ~to39), c.gin = 1ull << SL_A39, c.gout = 1ull << SL_A2, c.alias = 3;   /* C */
+    else c.skip = all & ~7ull, c.gin = 1ull << SL_A2, c.gsin = 1;   /* E */
+    return c;
+}
+static size_t sgneed(gnet *g, int ph, const int n[3])
+{
+    static thread_local gplan P;
+    const gp_call c = sgcall(g->r, ph, n);
+    if (gplan_make(&P, g->r, &c, &(gp_pol){})) abort();
+    return fixed(g, n, 1, nullptr) + P.peak + slack(n);
+}
+static void sgphase(gnet *g, int ph, const int n[3])
+{
+    const gp_call c = sgcall(g->r, ph, n);
+    if (!g->pl) g->pl = malloc(sizeof *g->pl);
+    if (!g->plok || memcmp(&c, &g->pl->c, sizeof c)) {
+        if (gplan_make(g->pl, g->r, &c, &(gp_pol){})) abort();
+        g->plok = 2;
+    }
+    lay(g, n, 1);
+}
+/* the last instance of tensor (k, i) in plan P */
+static int sgfind(const gplan *P, int k, int i)
+{
+    for (int q = P->ni - 1; q >= 0; q--) if (P->in[q].k == k && P->in[q].i == i) return q;
+    fprintf(stderr, "gnet_grad_slab: no %s %d in the plan\n", gplan_kind(k), i);
+    abort();
+}
+static void sgwin(int z0, int S, int H, int D, int *z1, int *b0, int *b1)
+{
+    *z1 = z0 + S < D ? z0 + S : D;
+    *b0 = z0 - H > 0 ? z0 - H : 0;
+    *b1 = *z1 + H < D ? *z1 + H : D;
+}
+/* the arena (the largest phase) and the persistent bytes beyond it: P2, P39 / G2, G39, GS0, the clipped gy, the slab convs' sums */
+static void sgsize(gnet *g, const int n[3], int S, size_t *R, size_t *pb)
+{
+    const ref *r = g->r;
+    const int bE[3] = {S + 2 * SG_ET < n[0] ? S + 2 * SG_ET : n[0], n[1], n[2]}, bD[3] = {S + 2 * SG_DT < n[0] ? S + 2 * SG_DT : n[0], n[1], n[2]};
+    size_t a = slneed(g, 0, bE), q;
+    if ((q = slneed(g, 1, n)) > a) a = q;
+    if ((q = sgneed(g, 0, bD)) > a) a = q;
+    if ((q = sgneed(g, 1, n)) > a) a = q;
+    if ((q = sgneed(g, 2, bE)) > a) a = q;
+    *R = al(a);
+    const size_t p39 = gplan_mxb(r->cv[SL_A39].co, n, 1), g2 = gplan_mxb(r->cv[SL_A2].co, n, 1);
+    size_t b = gplan_mxb(r->cv[SL_A2].co, n, 1) + (p39 > g2 ? p39 : g2) + p39 + gplan_mxb(r->cv[41].co, n, 0);
+    for (int k = 0; k < SG_N; k++) {
+        const refcv *c = &r->cv[SG_CONV[k]];
+        b += al(27 * (size_t)c->ci * c->co * 4) + al((size_t)c->co * 8);
+    }
+    *pb = b;
+}
+size_t gnet_bytes_gslab(const ref *r, const int n[3], int S)
+{
+    gnet g = {.r = (ref *)r};
+    size_t R, pb;
+    sgsize(&g, n, slab_s(S, n[0]), &R, &pb);
+    return R + pb + 4096;
+}
+double gnet_grad_slab(gnet *g, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int S)
+{
+    ref *r = g->r;
+    need_opt(g, "gnet_grad_slab");
+    const size_t V = vol(n), hw = (size_t)n[1] * n[2];
+    memset(g->ms, 0, sizeof g->ms);
+    memset(g->hs, 0, sizeof g->hs);
+    copies_done(g);
+    S = slab_s(S, n[0]);
+    long long sw = 0;   /* the window's loss weight (masked voxels, ct 0, carry none) */
+    for (size_t v = 0; v < V; v++) sw += ct[v] ? wt[v] : 0;
+    size_t R, pbytes;
+    sgsize(g, n, S, &R, &pbytes);
+    if (R + pbytes + 4096 > g->cap) {
+        if (g->cap) gpu_close();
+        g->cap = R + pbytes + 4096;
+        gpu_open(g->dev, g->cap);
+        g->wok = 0;
+    }
+    gpu_reset(0);
+    uint8_t *q = (uint8_t *)gpu_alloc(0) + R;
+    const int n1[3] = {n[0] / 2, n[1] / 2, n[2] / 2};
+    const size_t V1 = vol(n1), hw1 = (size_t)n1[1] * n1[2];
+    const int c2 = r->cv[SL_A2].co, c39 = r->cv[SL_A39].co, cs = r->cv[41].co;
+    uint8_t *P2 = q, *P39 = P2 + gplan_mxb(c2, n, 1);
+    const size_t p39 = gplan_mxb(c39, n, 1), g2b = gplan_mxb(c2, n, 1);
+    uint8_t *G2 = P39, *G39 = P39 + (p39 > g2b ? p39 : g2b), *GS0 = G39 + p39, *e = GS0 + gplan_mxb(cs, n, 0);
+    for (int k = 0; k < SG_N; k++) {
+        const refcv *c = &r->cv[SG_CONV[k]];
+        g->gacc[SG_CONV[k]] = (float *)e, e += al(27 * (size_t)c->ci * c->co * 4);
+        g->gbacc[SG_CONV[k]] = (double *)e, e += al((size_t)c->co * 8);
+    }
+    for (int k = 0; k < SG_N; k++) {
+        const refcv *c = &r->cv[SG_CONV[k]];
+        GPU_CK(cudaMemsetAsync(g->gacc[SG_CONV[k]], 0, 27 * (size_t)c->ci * c->co * 4, 0));
+        GPU_CK(cudaMemsetAsync(g->gbacc[SG_CONV[k]], 0, (size_t)c->co * 8, 0));
+    }
+    g->fP = nullptr, g->fstep = step, g->fst = 1, g->gzon = 0, g->fset = 1, g->last = REF_HEAD, g->flev = 0;
+    memset(g->tgon, 0, sizeof g->tgon);
+    g->xk = g->xk2 = -1;
+    g->ne = 0;
+    tick(g, NG_UP);
+    int first = 1, z1, b0, b1;
+    /* E fwd */
+    for (int z0 = 0; z0 < n[0]; z0 += S) {
+        sgwin(z0, S, SG_ET, n[0], &z1, &b0, &b1);
+        const int bn[3] = {b1 - b0, n[1], n[2]};
+        slphase(g, 0, bn);
+        if (first) {
+            if (g->wok != 3) dpack(g, g->dP, 1);
+            g->wok = 3;
+            GPU_CK(cudaMemsetAsync(g->dg + r->soff, 0, 8 * 4, 0));   /* the residual scales' gradients are summed by atomics */
+            tick(g, NG_PACK);
+            first = 0;
+        }
+        gpu_up(g->ct, ct + (size_t)b0 * hw, (size_t)(b1 - b0) * hw);
+        tick(g, NG_UP);
+        gmask(g);
+        tick(g, NG_ELEM);
+        run(g, 0, g->pl->no);
+        slab_copy(P2, V1, z0 / 2, ip(g, sgfind(g->pl, GT_A, SL_A2)), vol((int[3]){bn[0] / 2, n1[1], n1[2]}), (z0 - b0) / 2, (z1 - z0) / 2, hw1, c2 / 32);
+        tick(g, NG_ELEM);
+    }
+    /* C fwd */
+    slphase(g, 1, n);
+    gpu_up(g->ct, ct, V);
+    tick(g, NG_UP);
+    gmask(g);
+    tick(g, NG_ELEM);
+    g->xk = slinst(g->pl, GO_IN, GT_A, SL_A2), g->xp = P2;
+    run(g, 0, g->pl->no);
+    g->xk = -1;
+    GPU_CK(cudaMemcpyAsync(P39, ip(g, sgfind(g->pl, GT_A, SL_A39)), p39, cudaMemcpyDeviceToDevice, 0));
+    tick(g, NG_ELEM);
+    /* D */
+    double loss = 0;
+    for (int z0 = 0; z0 < n[0]; z0 += S) {
+        sgwin(z0, S, SG_DT, n[0], &z1, &b0, &b1);
+        const int bn[3] = {b1 - b0, n[1], n[2]};
+        const size_t Vb = vol(bn), Vb1 = vol((int[3]){bn[0] / 2, n1[1], n1[2]});
+        sgphase(g, 0, bn);
+        gpu_up(g->ct, ct + (size_t)b0 * hw, Vb);
+        gpu_up(g->set, set + (size_t)b0 * hw, Vb);
+        gpu_up(g->wt, wt + (size_t)b0 * hw, Vb);
+        tick(g, NG_UP);
+        gmask(g);
+        if (lmask(g, 0)) mzero8(g->wt, g->mk[0], Vb, 1);
+        slab_copy(ip(g, sgfind(g->pl, GT_A, SL_A39)), Vb1, 0, P39, V1, b0 / 2, bn[0] / 2, hw1, c39 / 32);
+        tick(g, NG_ELEM);
+        g->wz = 1, g->zlo = z0 - b0, g->zhi = z1 - b0, g->sz0 = b0, g->sD = n[0];
+        run(g, 0, g->pl->bound);
+        loss += setloss_r(g->logit, g->set, g->wt, Vb, mx_seed(r->run, step, REF_NCONV, 1), g->gz, sw, (size_t)(z0 - b0) * hw, (size_t)(z1 - b0) * hw,
+                          (size_t)b0 * hw);
+        tick(g, NG_LOSS);
+        run(g, g->pl->bound + 1, g->pl->no);
+        slab_copy(G39, V1, z0 / 2, ip(g, sgfind(g->pl, GT_G, SL_A39)), Vb1, (z0 - b0) / 2, (z1 - z0) / 2, hw1, c39 / 32);
+        slab_copy(GS0, V, z0, ip(g, sgfind(g->pl, GT_GS, 0)), Vb, z0 - b0, z1 - z0, hw, cs / 32);
+        tick(g, NG_ELEM);
+    }
+    g->wz = g->sD = 0;
+    /* C */
+    sgphase(g, 1, n);
+    gpu_up(g->ct, ct, V);
+    tick(g, NG_UP);
+    gmask(g);
+    tick(g, NG_ELEM);
+    g->xk = slinst(g->pl, GO_IN, GT_A, SL_A2), g->xp = P2;
+    g->xk2 = sgfind(g->pl, GT_G, SL_A39), g->xp2 = G39;
+    run(g, 0, g->pl->no);
+    g->xk = g->xk2 = -1;
+    GPU_CK(cudaMemcpyAsync(G2, ip(g, sgfind(g->pl, GT_G, SL_A2)), g2b, cudaMemcpyDeviceToDevice, 0));
+    tick(g, NG_ELEM);
+    /* E */
+    for (int z0 = 0; z0 < n[0]; z0 += S) {
+        sgwin(z0, S, SG_ET, n[0], &z1, &b0, &b1);
+        const int bn[3] = {b1 - b0, n[1], n[2]};
+        const size_t Vb = vol(bn), Vb1 = vol((int[3]){bn[0] / 2, n1[1], n1[2]});
+        sgphase(g, 2, bn);
+        gpu_up(g->ct, ct + (size_t)b0 * hw, Vb);
+        tick(g, NG_UP);
+        gmask(g);
+        slab_copy(ip(g, sgfind(g->pl, GT_G, SL_A2)), Vb1, 0, G2, V1, b0 / 2, bn[0] / 2, hw1, c2 / 32);
+        slab_copy(ip(g, sgfind(g->pl, GT_GS, 0)), Vb, 0, GS0, V, b0, bn[0], hw, cs / 32);
+        tick(g, NG_ELEM);
+        g->wz = 1, g->zlo = z0 - b0, g->zhi = z1 - b0, g->sz0 = b0, g->sD = n[0];
+        run(g, 0, g->pl->no);
+    }
+    g->wz = g->sD = 0;
+    /* the slab convs' summed gradients through the standardisation */
+    for (int k = 0; k < SG_N; k++) {
+        const int i = SG_CONV[k];
+        const gpack_cv pc = gnet_pcv(r, i);
+        gpack_grad(&pc, g->dP, g->wst + 3 * wpack_boff(r, i), g->gacc[i], g->gbacc[i], g->dg);
+    }
+    tick(g, NG_WSB);
+    copies_done(g);
+    g->fst = 0;
+    r->bad = !fp_isfinite(loss);
+    tally(g);
+    g->plok = 0;
+    return loss;
 }

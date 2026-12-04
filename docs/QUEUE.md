@@ -160,8 +160,13 @@ Measured at 320^3 on one 5060 Ti: step 2.13 s = optimiser 1.22 s + GPU 0.67 s + 
     rung 0 448^3 1.715 s 52.4 150; rung 2 480^3 2.155 s 51.3 129 (2.35 host); rung 3 480^3 2.132 s 51.9 124 (2.88);
     rung 4 (old default) 480^3 2.215 s 49.9 116; rung 6 512^3 2.757 s 48.7 99 (2.85); rung 7 512^3 2.775 s 48.4 94 (3.49);
     rung 8 544^3 3.761 s 42.8 86 (2.74); rung 10 544^3 3.800 s 42.4 81 (3.50); rung 11 576^3 4.731 s 40.4 77 (8.22).
-    Host copies hide under the backward's convs (rungs 1-3 run as fast as storing everything). Next: level-0 z-slab
-    streaming (r6), then ssl_train's per-arena sizing with `gnet_budget`.
+    Host copies hide under the backward's convs (rungs 1-3 run as fast as storing everything). 32 GB (PRO 4500): rung 0 576^3
+    1.898 s, rung 11 736^3 5.318 s; 96 GB (PRO 6000): rung 0 864^3 2.593 s, rung 8 1024^3 5.989 s (179 Mvox/s), rung 11 1088^3
+    8.188 s. Z-slabs (r6, NETSPEC 5; `ultra gslabs`, `ultra gtslabs`, 5060 Ti with conv2_k): inference 512^3 whole 0.665 s
+    7.20 GB, slabs of 64 0.862 s 2.64 GB, 768^3 slabs of 256 2.81 s 10.4 GB (whole: 24 GB); training 384^3 whole 0.997 s 6.62 GB,
+    slabs of 128 1.162 s 4.50 GB; largest cube whole 480^3 1.946 s, slabs 608^3 4.735 s (47.5 Mvox/s, 61 B/voxel; ladder rung 11:
+    576^3 at 40.4). The slabs' floor is the coarse part stored whole (levels 1-5, no ladder yet) and the persistent level-1 and
+    skip-gradient tensors: next, the ladder's policies for the coarse phase and the skip gradient on the host.
 Each item reports before/after timings from `ultra gbench` and stays within tolerance of the CPU reference.
 
 ## Swap to microc's own SASS (user, 2026-12-01: production ultra uses only our compiler stack)

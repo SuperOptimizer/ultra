@@ -50,7 +50,8 @@ enum {
     GO_GUPF,    /* GIN of d_la -> G[u_l] */
     GO_END,     /* the end of an inference / teacher forward: reads the taps kept for gnet_tap */
     GO_D2H,     /* in: a GP_HOST tensor -> its host copy (i: the tensor's key, gplan_key); aux: the first operation that overwrites its bytes */
-    GO_H2D      /* the host copy -> out (i: key); aux: the first operation that reads out */
+    GO_H2D,     /* the host copy -> out (i: key); aux: the first operation that reads out */
+    GO_IN       /* -> out: conv i's output (gp_call.skip), or a gradient G[i] / GS[l] (gin / gsin), put there by the caller */
 };
 typedef struct { int k, i; size_t bytes, off; int t0, t1; } gp_inst;
 typedef struct { int op, i, sub, aux; int in[8], out[8]; } gp_op;   /* instance ids, -1: none; sub: GO_BWD of a split d_la, 1 the up part, 2 the skip part (0: whole) */
@@ -58,8 +59,15 @@ static inline int gplan_key(int k, int i) { return k == GT_UU ? REF_HEAD + i : i
 enum { GP_MAXI = 1024, GP_MAXO = 1024 };
 /* the call: train 0 = inference (all rows' head, probabilities), 1 = training; lev: -1 whole net (training: head and loss), 0..5:
    stop at d_lev (inference: the teacher; training: a stopped forward); taps: the levels whose gradients may be handed in (training);
-   keep: the levels whose features must still be readable after the forward (gnet_tap); K: head rows of a training call */
-typedef struct { int n[3], train, lev, taps, keep, K; } gp_call;
+   keep: the levels whose features must still be readable after the forward (gnet_tap); K: head rows of a training call;
+   skip (inference): convs the forward does not compute; a computed conv that reads one gets it from the caller (GO_IN, filled
+   before the run; alias: the instance takes no arena bytes, the caller points it elsewhere); out: convs whose outputs stay
+   readable to the end; alias bit 0: the GO_IN conv outputs, bit 1: the GO_IN gradients.
+   Training in z-slabs (r6 phase b): nob: convs the backward does not run (besides the skipped ones); gin: convs whose output gradient
+   G[i] the caller hands in, gsin: levels whose skip gradient GS[l] it hands in (GO_IN); gout / gsout: the G[i] / GS[l] readable to
+   the end of the run; wzr: the weight gradients count a range of output planes (wgrad_glob), whose chunks may be larger than the
+   window's. A forward that skips the head has no loss: its backward starts at the gin gradients */
+typedef struct { int n[3], train, lev, taps, keep, K; uint64_t skip, out; int alias, wzr; uint64_t nob, gin, gout; int gsin, gsout; } gp_call;
 /* policy: mode of A[i] (i < REF_HEAD; u_l's entry is the mode of UU[l]) */
 typedef struct { uint8_t a[REF_HEAD], split[5]; } gp_pol;   /* split[l]: d_la's backward-data as two convs, skip part then up part */
 typedef struct gplan {

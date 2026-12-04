@@ -58,7 +58,8 @@ __global__ void maskdn_k(const uint8_t *__restrict__ f, int D, int H, int W, uin
 ULTRA_C void masks(const uint8_t *ct, const int n[3], uint8_t *const m[6])
 {
     mask0_k<<<nblk((size_t)n[0] * n[1] * n[2]), 256>>>(ct, (size_t)n[0] * n[1] * n[2], m[0]);
-    for (int l = 1; l < 6; l++) maskdn_k<<<nblk((size_t)(n[0] >> l) * (n[1] >> l) * (n[2] >> l)), 256>>>(m[l - 1], n[0] >> l, n[1] >> l, n[2] >> l, m[l]);
+    for (int l = 1; l < 6; l++)   /* a slab window's deep grids may be empty */
+        if ((size_t)(n[0] >> l) * (n[1] >> l) * (n[2] >> l)) maskdn_k<<<nblk((size_t)(n[0] >> l) * (n[1] >> l) * (n[2] >> l)), 256>>>(m[l - 1], n[0] >> l, n[1] >> l, n[2] >> l, m[l]);
 }
 /* fl[t] = 1: every cell of tile t is masked (the convs write zeros there and do nothing else); 2: some are; 0: none */
 __global__ void tskip_k(const tile *__restrict__ tl, size_t nt, const uint8_t *__restrict__ m, int H, int W, uint8_t *__restrict__ fl, unsigned *cnt)

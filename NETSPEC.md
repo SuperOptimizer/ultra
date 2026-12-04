@@ -135,6 +135,12 @@ Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zer
   whose host copies fit the host RAM beyond 16 GB. Without the knob: `e_0a`, `u_0` and `d_0a` again once. Every rung gives
   the same gradients up to the order of float sums (test `grecompute`). Tests on 16 GB cards run the same code at a smaller
   multiple of 32.
+  Z-slabs (r6) go past what fits whole: the level-0 convs run per slab of z planes, each with the planes its counted outputs
+  depend on computed again around it (inference `gnet_infer_slab`: 4 before `e_1a`, 6 before the head; training `gnet_grad_slab`:
+  4 for `e_0a` .. `e_1a`, 10 for `u_0` .. the head and the loss), levels 1-5 on the whole window, the level-1 tensors at the
+  border (`e_1a`'s and `d_1b`'s outputs, their gradients) and `d_0a`'s skip gradient kept whole. A slab draws the window's SR keys
+  and its weight gradients count only its own output planes, so slabs give the window's probabilities to the bit and its loss and
+  gradients up to the order of float sums (tests `ginfslab`, `gtrainslab`).
 - First run trains on the two labelled fragments only (PHerc0343P, PHerc0500P2). ESRF BM18 2025-2026 scans only.
 - Inference window 2.5 mm per side: 288 voxels at 8.64 um; 264 at 9.362 um, zero-padded to 288 and cropped back.
   Stride and blending from the seam test (start: 0.75, tent). An all-zero crop outputs zero. Output `round(255·p_ink)`.

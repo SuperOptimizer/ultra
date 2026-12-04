@@ -6,6 +6,7 @@
 #include "gopt.h"
 #include "wpack.h"
 #include "mx.h"
+#include "elem.h"
 #include "ultra.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
@@ -921,12 +922,18 @@ ULTRA_TEST(grecompute);
    whose arena + optimiser fit the device memory free now, the training step's time (mean of 3 after one), the arena, the host copies */
 static int grungs(int argc, char **argv)
 {
-    int dev = 0, win = 384;
+    int dev = 0, win = 384, lw = 0;
+    uint64_t only = ~0ull;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--gpu") && i + 1 < argc) dev = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--win") && i + 1 < argc) win = atoi(argv[++i]);
-        else { fprintf(stderr, "usage: ultra grungs [--gpu G] [--win N]\n"); return 2; }
+        else if (!strcmp(argv[i], "--ladder") && i + 1 < argc) lw = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--rungs") && i + 1 < argc) {
+            only = 0;
+            for (const char *q = argv[++i]; *q; q += *q == ',') only |= 1ull << strtol(q, (char **)&q, 10);
+        } else { fprintf(stderr, "usage: ultra grungs [--gpu G] [--win N] [--ladder N: the ladder of N^3 (default --win)] [--rungs a,b,..]\n"); return 2; }
     }
+    if (!lw) lw = win;
     ref *r = ref_open(REF_FP4, 1, 0);
     GPU_CK(cudaSetDevice(dev));
     size_t f0, tot;
@@ -934,11 +941,12 @@ static int grungs(int argc, char **argv)
     float *ema = malloc(r->np * 4);
     memcpy(ema, r->p, r->np * 4);
     const size_t ob = gnet_obytes(r, 2);
-    const gp_call c = {{win, win, win}, 1, -1, 0, 0x3f, r->K};
+    const gp_call c = {{lw, lw, lw}, 1, -1, 0, 0x3f, r->K};
     gp_pol rung[GP_RUNGS];
     const int nr = gplan_ladder(r, &c, nullptr, rung, GP_RUNGS);
     printf("GPU %d: %.2f of %.2f GB free; optimiser (kind 2) %.2f GB; %d rungs\n", dev, f0 * 1e-9, tot * 1e-9, ob * 1e-9, nr);
     for (int k = 0; k < nr; k++) {
+        if (!(only >> k & 1)) continue;
         int big = 64;
         while (gnet_bytes_pol(r, (const int[3]){big + 32, big + 32, big + 32}, 1, -1, 0, 0x3f, &rung[k]) + ob + ((size_t)400 << 20) < f0) big += 32;
         const int sz[2] = {win, big};
@@ -979,3 +987,205 @@ static int grungs(int argc, char **argv)
     return 0;
 }
 ULTRA_CMD(grungs, grungs, "GPU training memory and time per rung of the recompute ladder (gplan.h), at --win N and at the largest cube each rung fits: grungs [--gpu G] [--win N]");
+
+/* inference in z-slabs (gnet_infer_slab) gives gnet_infer's probabilities to the bit (the forward rounds to nearest, and every kept
+   plane's convs see the same inputs as in the window), with the planted mask, for slabs of 8, 32 and 48 planes and one slab; the
+   device memory model against the window's */
+static int test_ginfslab(void)
+{
+    GPU_TEST_DEV(dev);
+    const int n[3] = {160, 64, 64};
+    enum { V = 160 * 64 * 64 };
+    static uint8_t ct[V], set[V], wt[V], p0[3 * V], p1[3 * V];
+    window(n, 7, ct, set, wt);
+    net *m = net_open(dev, 11);
+    gnet *g = net_gnet(m);
+    gnet_infer(g, nullptr, ct, n, p0);
+    int bad = 0;
+    const int Ss[4] = {8, 32, 48, 0};
+    for (int k = 0; k < 4; k++) {
+        memset(p1, 7, sizeof p1);
+        gnet_infer_slab(g, nullptr, ct, n, p1, Ss[k]);
+        size_t nd = 0;
+        for (size_t v = 0; v < 3 * (size_t)V; v++) nd += p0[v] != p1[v];
+        printf("  slabs of %d planes: %zu of %d probabilities differ; device %.1f MB (window %.1f MB)\n", Ss[k], nd, 3 * V,
+               gnet_bytes_slab(g->r, n, Ss[k]) * 1e-6, gnet_bytes_call(g->r, n, 0, -1, 0, 0) * 1e-6);
+        bad |= nd != 0;
+    }
+    gnet_infer(g, nullptr, ct, n, p1);   /* an ordinary call after the slabs plans again */
+    for (size_t v = 0; v < 3 * (size_t)V; v++) bad |= p0[v] != p1[v];
+    net_close(m);
+    return bad;
+}
+ULTRA_TEST(ginfslab);
+
+/* training in z-slabs (gnet_grad_slab) against gnet_grad on the window, with the planted mask, for slabs of 16 and 48 planes and
+   one slab: the slabs draw the window's SR keys and see the window's inputs at every plane they count, so the loss agrees to its
+   summation order (1e-7 relative) and every conv's parameter gradient to the weight gradient's fp32 summation order (relative L2
+   distance 1e-4). For scale: gnet_grad's own distance at another step (other SR draws) is printed per conv */
+static double gdist(const float *a, const float *b, size_t n)
+{
+    double d = 0, s = 0;
+    for (size_t k = 0; k < n; k++) d += (double)(a[k] - b[k]) * (a[k] - b[k]), s += (double)b[k] * b[k];
+    return s > 0 ? sqrt(d / s) : sqrt(d);
+}
+static int test_gtrainslab(void)
+{
+    GPU_TEST_DEV(dev);
+    const int n[3] = {128, 64, 64};
+    enum { V = 128 * 64 * 64 };
+    static uint8_t ct[V], set[V], wt[V];
+    window(n, 7, ct, set, wt);
+    ref *r = ref_open(REF_FP4, 1, 0);
+    gnet *g = gnet_open(r, dev);
+    gnet_opt(g, 2, r->p, r->p);
+    const size_t np = r->np;
+    float *d0 = malloc(np * 4), *d1 = malloc(np * 4), *d2 = malloc(np * 4);
+    const double l0 = gnet_grad(g, nullptr, ct, set, wt, n, 3);
+    gpu_down(d0, g->dg, np * 4);
+    const double l1 = gnet_grad(g, nullptr, ct, set, wt, n, 4);
+    gpu_down(d1, g->dg, np * 4);
+    double ref[REF_NCONV];
+    for (int i = 0; i < REF_NCONV; i++) {
+        const refcv *c = &r->cv[i];
+        ref[i] = gdist(d1 + c->w, d0 + c->w, 27 * (size_t)c->ci * c->rows);
+    }
+    printf("  window: loss %.7f (step 4: %.7f)\n", l0, l1);
+    int bad = 0;
+    const int Ss[3] = {16, 48, 0};
+    for (int k = 0; k < 3; k++) {
+        const double l = gnet_grad_slab(g, ct, set, wt, n, 3, Ss[k]);
+        gpu_down(d2, g->dg, np * 4);
+        double worst = 0;
+        int wi = -1;
+        for (int i = 0; i < REF_NCONV; i++) {
+            const refcv *c = &r->cv[i];
+            const double d = gdist(d2 + c->w, d0 + c->w, 27 * (size_t)c->ci * c->rows);
+            if (d > worst || !fp_isfinite(d)) worst = fp_isfinite(d) ? d : 1e30, wi = i;
+            if (i < 3 || i >= 40) printf("    conv %d: %.3g (step-4 reference %.3g)\n", i, d, ref[i]);
+        }
+        const double rl = fabs(l - l0) / fabs(l0);
+        printf("  slabs of %d: loss %.9f (relative %.2g); worst conv %d at %.3g; %.1f MB (window %.1f MB)\n", Ss[k], l, rl, wi, worst,
+               gnet_bytes_gslab(r, n, Ss[k]) * 1e-6, gnet_bytes_call(r, n, 1, -1, 0, 0x3f) * 1e-6);
+        bad |= rl > 1e-7 || worst > 1e-4 || !fp_isfinite(l);
+    }
+    const double l2 = gnet_grad(g, nullptr, ct, set, wt, n, 3);   /* an ordinary call after the slabs plans again */
+    gpu_down(d2, g->dg, np * 4);
+    printf("  window again: loss %.7f, gradient %.3g from the first\n", l2, gdist(d2, d0, np));
+    bad |= l2 != l0;
+    free(d0); free(d1); free(d2);
+    gnet_close(g);
+    ref_close(r);
+    return bad;
+}
+ULTRA_TEST(gtrainslab);
+
+/* ---------------- gslabs: inference time and device memory, whole window against z-slabs ---------------- */
+static int gslabs(int argc, char **argv)
+{
+    int dev = 0, win = 384, ns = 0, Ss[16];
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--gpu") && i + 1 < argc) dev = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--win") && i + 1 < argc) win = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--s") && i + 1 < argc)
+            for (const char *q = argv[++i]; *q && ns < 16; q += *q == ',') Ss[ns++] = (int)strtol(q, (char **)&q, 10);
+        else { fprintf(stderr, "usage: ultra gslabs [--gpu G] [--win N] [--s a,b,..: slab planes, 0 the whole window in one slab]\n"); return 2; }
+    }
+    if (!ns) Ss[0] = 32, Ss[1] = 64, Ss[2] = 128, ns = 3;
+    ref *r = ref_open(REF_FP4, 1, 0);
+    GPU_CK(cudaSetDevice(dev));
+    size_t f0, tot;
+    GPU_CK(cudaMemGetInfo(&f0, &tot));
+    const int n[3] = {win, win, win};
+    const size_t V = vol(n);
+    uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V), *p0 = malloc(3 * V), *p1 = malloc(3 * V);
+    window(n, 9, ct, set, wt);
+    gnet *g = gnet_open(r, dev);
+    float *ema = malloc(r->np * 4);
+    memcpy(ema, r->p, r->np * 4);
+    printf("GPU %d: %.2f GB free; window %d^3\n", dev, f0 * 1e-9, win);
+    const size_t bw = gnet_bytes_call(r, n, 0, -1, 0, 0);
+    if (bw + ((size_t)400 << 20) < f0) {
+        double t = 0;
+        for (int s = 0; s <= 3; s++) { const double t0 = now(); gnet_infer(g, ema, ct, n, p0); if (s) t += (now() - t0) / 3; }
+        printf("whole window: %.3f s (%.1f Mvox/s), arena %.2f GB (%.1f B/voxel)\n", t, V / t * 1e-6, bw * 1e-9, (double)bw / V);
+    } else printf("whole window: does not fit (%.2f GB)\n", bw * 1e-9), memset(p0, 0, 3 * V);
+    for (int k = 0; k < ns; k++) {
+        const size_t b = gnet_bytes_slab(r, n, Ss[k]);
+        if (b + ((size_t)400 << 20) >= f0) { printf("slabs of %d: does not fit (%.2f GB)\n", Ss[k], b * 1e-9); continue; }
+        double t = 0, ms[NG_N] = {0};
+        for (int s = 0; s <= 3; s++) {
+            const double t0 = now();
+            gnet_infer_slab(g, ema, ct, n, p1, Ss[k]);
+            if (s) { t += (now() - t0) / 3; for (int e = 0; e < NG_N; e++) ms[e] += g->ms[e] / 3; }
+        }
+        size_t nd = 0;
+        for (size_t v = 0; v < 3 * V; v++) nd += p0[v] != p1[v];
+        printf("slabs of %d: %.3f s (%.1f Mvox/s), device %.2f GB (%.1f B/voxel); %zu probabilities differ from the window; GPU", Ss[k], t, V / t * 1e-6, b * 1e-9, (double)b / V, nd);
+        for (int e = 0; e < NG_N; e++) if (ms[e] > 0.05) printf(" %s %.0f", GN[e], ms[e]);
+        printf(" ms\n");
+        fflush(stdout);
+    }
+    gnet_close(g);
+    free(ct); free(set); free(wt); free(p0); free(p1); free(ema);
+    ref_close(r);
+    return 0;
+}
+ULTRA_CMD(gslabs, gslabs, "GPU inference in z-slabs against the whole window: time, device memory, parity: gslabs [--gpu G] [--win N] [--s a,b,..]");
+
+/* training in z-slabs (gnet_grad_slab) against gnet_grad at its default policy: step time (mean of 3 after one, with gnet_apply),
+   device memory, loss; then the largest cube each slab size fits */
+static int gtslabs(int argc, char **argv)
+{
+    int dev = 0, win = 384, ns = 0, Ss[16];
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--gpu") && i + 1 < argc) dev = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--win") && i + 1 < argc) win = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--s") && i + 1 < argc)
+            for (const char *q = argv[++i]; *q && ns < 16; q += *q == ',') Ss[ns++] = (int)strtol(q, (char **)&q, 10);
+        else { fprintf(stderr, "usage: ultra gtslabs [--gpu G] [--win N] [--s a,b,..: slab planes]\n"); return 2; }
+    }
+    if (!ns) Ss[0] = 32, Ss[1] = 64, Ss[2] = 128, ns = 3;
+    ref *r = ref_open(REF_FP4, 1, 0);
+    GPU_CK(cudaSetDevice(dev));
+    size_t f0, tot;
+    GPU_CK(cudaMemGetInfo(&f0, &tot));
+    const size_t ob = gnet_obytes(r, 2), mg = ob + ((size_t)400 << 20);
+    printf("GPU %d: %.2f GB free; optimiser %.2f GB\n", dev, f0 * 1e-9, ob * 1e-9);
+    for (int k = -1; k < ns; k++) {
+        const int S = k < 0 ? -1 : Ss[k];
+        int big = 64;
+        while ((S < 0 ? gnet_bytes(r, (const int[3]){big + 32, big + 32, big + 32}, 1, 0) : gnet_bytes_gslab(r, (const int[3]){big + 32, big + 32, big + 32}, S)) + mg < f0) big += 32;
+        const int sz[2] = {win, big};
+        for (int q = 0; q < 2; q++) {
+            const int n[3] = {sz[q], sz[q], sz[q]};
+            const size_t V = vol(n), b = S < 0 ? gnet_bytes(r, n, 1, 0) : gnet_bytes_gslab(r, n, S);
+            char what[48];
+            if (S < 0) snprintf(what, sizeof what, "window");
+            else snprintf(what, sizeof what, "slabs of %d", S);
+            if (b + mg >= f0) { printf("%s at %d^3: does not fit (%.2f GB)\n", what, sz[q], b * 1e-9); continue; }
+            uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V);
+            window(n, 9, ct, set, wt);
+            gnet *g = gnet_open(r, dev);
+            gnet_opt(g, 2, r->p, r->p);
+            double t = 0, ms[NG_N] = {0}, l = 0;
+            for (int s = 0; s <= 3; s++) {
+                const double t0 = now();
+                l = S < 0 ? gnet_grad(g, nullptr, ct, set, wt, n, (uint64_t)s) : gnet_grad_slab(g, ct, set, wt, n, (uint64_t)s, S);
+                gnet_apply(g);
+                gpu_sync();
+                if (s) { t += (now() - t0) / 3; for (int e = 0; e < NG_N; e++) ms[e] += g->ms[e] / 3; }
+            }
+            printf("%s at %d^3: %.3f s/step (%.1f Mvox/s), device %.2f GB (%.1f B/voxel), last loss %.5f; GPU", what, sz[q], t, V / t * 1e-6, b * 1e-9, (double)b / V, l);
+            for (int e = 0; e < NG_N; e++) if (ms[e] > 0.05) printf(" %s %.0f", GN[e], ms[e]);
+            printf(" ms\n");
+            fflush(stdout);
+            gnet_close(g);
+            free(ct); free(set); free(wt);
+            if (big == win) break;
+        }
+    }
+    ref_close(r);
+    return 0;
+}
+ULTRA_CMD(gtslabs, gtslabs, "GPU training in z-slabs against the whole window: step time, device memory, largest cube: gtslabs [--gpu G] [--win N] [--s a,b,..]");

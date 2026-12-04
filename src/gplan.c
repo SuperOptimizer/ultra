@@ -28,7 +28,17 @@ size_t gplan_bytes(const ref *r, const gp_call *c, int k, int i)
     case GT_GS: return gplan_mxb(cv[ida(i)].co, n, i);
     case GT_GF: return gplan_mxb(cv[2 * (i + 1)].ci, n, i + 1);
     case GT_TG: return gplan_mxb(cv[ref_tap(r, i)].co, n, i);
-    case GT_WS: { int m[3]; grid(n, cv[i].lev, m); return al(wgrad_ws(cv[i].ci, cv[i].co, m)); }
+    case GT_WS: {
+        int m[3];
+        grid(n, cv[i].lev, m);
+        size_t b = wgrad_ws(cv[i].ci, cv[i].co, m);
+        for (int L = 1; c->wzr && L <= m[0]; L++) {   /* any range of output planes the call may count */
+            const wgrad_glob gl = {0, 0, 0, L, 0};
+            const size_t q = wgrad_ws_g(cv[i].ci, cv[i].co, m, &gl);
+            b = q > b ? q : b;
+        }
+        return al(b);
+    }
     }
     return 0;
 }
@@ -83,7 +93,7 @@ static int emit(pctx *x, int op, int i, const int *in, int nin, const int *out, 
 /* the mode of a forward tensor */
 static int mode(const pctx *x, int k, int i)
 {
-    if (k == GT_A) return x->pol->a[i];
+    if (k == GT_A) return x->p->c.skip >> i & 1 ? GP_STORE : x->pol->a[i];   /* the caller's: kept */
     if (k == GT_UU) return x->pol->a[iu(i)];
     return GP_EACH;   /* x, fold: temporaries, built where they are read */
 }
@@ -92,7 +102,7 @@ static int need(pctx *x, int k, int i);
    (GP_ONCE: kept to its last reader; fr: the list to drop) */
 static int inp(pctx *x, int k, int i, int (*fr)[2], int *nf)
 {
-    if (x->cur[k][i] < 0) fr[*nf][0] = k, fr[*nf][1] = i, ++*nf;
+    if (x->cur[k][i] < 0 && !(k == GT_A && x->p->c.skip >> i & 1)) fr[*nf][0] = k, fr[*nf][1] = i, ++*nf;   /* the caller's stay */
     return need(x, k, i);
 }
 /* the producer of a forward tensor, its inputs as needed */
@@ -104,6 +114,14 @@ static int make(pctx *x, int k, int i)
         o = newi(x, k, i);
         emit(x, GO_H2D, gplan_key(k, i), nullptr, 0, &o, 1);
         x->p->hmove += x->p->in[o].bytes;
+        x->cur[k][i] = o;
+        return o;
+    }
+    if (k == GT_A && x->p->c.skip >> i & 1) {   /* the caller's */
+        o = newi(x, GT_A, i);
+        if (x->p->c.alias & 1) x->p->in[o].bytes = 0;
+        emit(x, GO_IN, i, nullptr, 0, &o, 1);
+        x->p->in[o].t0 = 0;   /* filled before the run: alive from its start */
         x->cur[k][i] = o;
         return o;
     }
@@ -135,6 +153,17 @@ static int make(pctx *x, int k, int i)
     return o;
 }
 static int need(pctx *x, int k, int i) { return x->cur[k][i] >= 0 ? x->cur[k][i] : make(x, k, i); }
+/* a gradient the caller hands in (gp_call gin / gsin): filled before the run, alive from its start */
+static int gin(pctx *x, int k, int i)
+{
+    if (x->cur[k][i] >= 0) return x->cur[k][i];
+    const int o = newi(x, k, i);
+    if (o < 0) return -1;
+    if (x->p->c.alias & 2) x->p->in[o].bytes = 0;
+    emit(x, GO_IN, i, nullptr, 0, &o, 1);
+    x->p->in[o].t0 = 0;
+    return x->cur[k][i] = o;
+}
 /* drop the temporaries (and, at a step's end, the tensors computed again for that step only) */
 static void drop(pctx *x, int each)
 {
@@ -245,10 +274,14 @@ static int make1(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol, co
     x.p = p, x.r = r, x.pol = pol, x.dl = dl;
     memset(x.cur, -1, sizeof x.cur);
     memset(x.lastit, -1, sizeof x.lastit);
-    const int full = c->lev < 0, last = full ? REF_HEAD : ref_tap(r, c->lev), lo = full ? 0 : c->lev;
+    /* full: the head (and in training the loss); last: the last conv the forward computes */
+    const int full = c->lev < 0 && !(c->skip >> REF_HEAD & 1), lo = c->lev < 0 ? 0 : c->lev;
+    int last = c->lev < 0 ? REF_HEAD : ref_tap(r, c->lev);
+    while (last > 0 && c->skip >> last & 1) last--;
     /* the forward */
     for (int i = 0; i <= last; i++) {
         const refcv *cv = &r->cv[i];
+        if (c->skip >> i & 1) continue;
         x.it = i;
         if (cv->kind == RK_U) make(&x, GT_UU, cv->l);
         else if (i == REF_HEAD) {
@@ -277,7 +310,7 @@ static int make1(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol, co
         if (d >= 0 && mode(&x, k, jj) == GP_HOST) dlo[gplan_key(k, jj)] = x.lastit[d];
     }
     /* the features kept readable after the forward (gnet_tap) */
-    int rd[8], nr = 0;
+    int rd[16], nr = 0;
     for (int l = 0; l < 6; l++) {
         const int t = ref_tap(r, l);
         const int want = c->keep >> l & 1 && (!c->train || mode(&x, GT_A, t) == GP_STORE || c->taps >> l & 1 || l == c->lev);
@@ -286,8 +319,9 @@ static int make1(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol, co
         }
         if (t <= last && want && x.cur[GT_A][t] >= 0) rd[nr++] = p->tap[l] = x.cur[GT_A][t];
     }
+    for (int j = 0; j < REF_HEAD; j++) if (c->out >> j & 1 && x.cur[GT_A][j] >= 0 && nr < 15) rd[nr++] = x.cur[GT_A][j];
     if (!c->train) {
-        if (full) {
+        if (full && x.cur[GT_LOGIT][0] >= 0) {
             const int lg = x.cur[GT_LOGIT][0], pb = newi(&x, GT_PROB, 0);
             emit(&x, GO_PROBS, 0, &lg, 1, &pb, 1);
             rd[nr++] = pb;
@@ -313,14 +347,17 @@ static int make1(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol, co
             if (c->taps >> l & 1 && ref_tap(r, l) <= last) out[no++] = x.cur[GT_TG][l] = newi(&x, GT_TG, l);
         p->bound = emit(&x, GO_BOUND, 0, rd, nr, out, no);
         drop(&x, GP_ONCE);
-        /* the backward: conv i's weight gradient and backward-data, from the gradient of its output */
+        for (int l = 0; l < 6; l++) if (c->gsin >> l & 1) gin(&x, GT_GS, l);
+        /* the backward: conv i's weight gradient and backward-data, from the gradient of its output (convs the forward skipped or
+           the call's nob are not run backward) */
         int prev = -1;
         for (int i = last; i >= 0; i--) {
             const refcv *cv = &r->cv[i];
-            int gy = i == REF_HEAD ? x.cur[GT_GZ][0] : i == last ? x.cur[GT_TG][lo] : x.cur[GT_G][i];
+            if ((c->skip | c->nob) >> i & 1) continue;
+            int gy = c->gin >> i & 1 ? gin(&x, GT_G, i) : i == REF_HEAD ? x.cur[GT_GZ][0] : i == last ? x.cur[GT_TG][lo] : x.cur[GT_G][i];
             if (gy < 0) { fprintf(stderr, "gplan: no gradient for conv %d\n", i); return -1; }
             /* the host copies the next backward conv reads, fetched now so that the copy runs under this conv */
-            if (i > 0) {
+            if (i > 0 && !((c->skip | c->nob) >> (i - 1) & 1)) {
                 int t[2][2];
                 for (int q = 0, nq = direct(r, i - 1, t); q < nq; q++)
                     if (mode(&x, t[q][0], t[q][1]) == GP_HOST && x.cur[t[q][0]][t[q][1]] < 0 && x.hset[gplan_key(t[q][0], t[q][1])])
@@ -373,6 +410,11 @@ static int make1(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol, co
             prev = gy;
             drop(&x, GP_EACH);
         }
+        /* the gradients the caller reads after the run (gout / gsout) */
+        int ko[16], nk = 0;
+        for (int j = 0; j < REF_HEAD && nk < 16; j++) if (c->gout >> j & 1 && x.cur[GT_G][j] >= 0) ko[nk++] = x.cur[GT_G][j];
+        for (int l = 0; l < 6 && nk < 16; l++) if (c->gsout >> l & 1 && x.cur[GT_GS][l] >= 0) ko[nk++] = x.cur[GT_GS][l];
+        if (nk) emit(&x, GO_END, 0, ko, nk, nullptr, 0);
     }
     if (x.err) { fprintf(stderr, "gplan: more than %d instances or %d operations\n", GP_MAXI, GP_MAXO); return -1; }
     /* the forward convs the backward runs again */
