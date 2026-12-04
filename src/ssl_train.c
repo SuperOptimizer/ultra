@@ -67,6 +67,7 @@ struct ssl_train {
     FILE *log, *man, *mon;
     struct mon *ms;         /* the run's metrics stream (mon.h), not owned */
     double sg, sd;          /* usage entropies at the previous monitor read, as shares of their maximum */
+    double ptg, ptd;        /* the targets' per-row entropies at the previous monitor read */
     int nmon;
     /* since the previous monitor read: the losses summed over steps (iBOT and MGM over the steps that had any of their tokens or voxels:
        a step whose globals are both unmasked, upstream's mask probability 0.5 per view, has neither), and those step counts */
@@ -1038,9 +1039,16 @@ int ssl_train_monitor(ssl_train *t, int step)
        the entropy low AND not rising, so these bits count only when the share of the maximum has not grown since the previous read (never
        at the first read). Bits 0 and 3 count as ssl_head sets them */
     const double sg = m.ent_g_max > 0 ? m.ent_g_t / m.ent_g_max : 0, sd = m.ent_d_max > 0 ? m.ent_d_t / m.ent_d_max : 0;   /* the targets' usage (ssl_head trips on it) */
-    int trip = raw & ~6;
+    int trip = raw & ~(2 | 4 | 16 | 32);
     if ((raw & 2) && t->nmon && !(sg > t->sg)) trip |= 2;
     if ((raw & 4) && t->nmon && !(sd > t->sd)) trip |= 4;
+    /* uninformative targets (16 global, 32 dense): a head leaving uniform has its targets' entropy falling read by read (glob160 from
+       fresh heads: 0.963, 0.959, 0.953 of log K at its first three reads, its usage and embeddings healthy); the bit counts only when the
+       targets' per-row entropy did not fall since the previous read */
+    const double tg = m.tent_g, td = m.tent_d;
+    if ((raw & 16) && t->nmon && !(tg < t->ptg)) trip |= 16;
+    if ((raw & 32) && t->nmon && !(td < t->ptd)) trip |= 32;
+    t->ptg = tg, t->ptd = td;
     t->sg = sg, t->sd = sd, t->nmon++;
     fprintf(t->mon, "%d\t%.4f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.4f\t%.4f\t%.3e\t%.3e\t%.3e\t%.5f\t%.5f\t%.5f\t%d\t%d\t%d\t%d\t%d\t%.3e\t%.4g\t%.4g\t%.4g\t%.5f\t%.4f\t%.4f\t%.4f\n", step, m.emb_std, m.ent_g, m.ent_g_t, m.ent_g_max,
             m.ent_d, m.ent_d_t, m.ent_d_max, m.agree, m.koleo_nn, m.rms[SSL_GLOBAL], m.rms[SSL_DENSE], m.rms[SSL_MGM], t->mn ? t->md / t->mn : 0, t->mni ? t->mi / t->mni : 0, t->mnm ? t->mm / t->mnm : 0, t->mn, t->mni, t->mnm, trip, raw, t->rn ? t->rsum / t->rn : 0, cm, cen_std, cen_drift, tdrift, m.rms_after[SSL_GLOBAL], m.rms_after[SSL_DENSE], m.rms_after[SSL_MGM]);
@@ -1057,6 +1065,7 @@ int ssl_train_monitor(ssl_train *t, int step)
     mon_put(mo, "mon", "mon.koleo_clip", (double)m.koleo_clip), mon_put(mo, "mon", "mon.koleo_n", (double)m.koleo_n), mon_put(mo, "mon", "mon.tok_empty", (double)m.tok_empty);
     mon_put(mo, "mon", "grad.raw.global", m.rms[SSL_GLOBAL]), mon_put(mo, "mon", "grad.raw.dense", m.rms[SSL_DENSE]), mon_put(mo, "mon", "grad.raw.mgm", m.rms[SSL_MGM]);
     mon_put(mo, "mon", "grad.scale.global", m.scale[SSL_GLOBAL]), mon_put(mo, "mon", "grad.scale.dense", m.scale[SSL_DENSE]), mon_put(mo, "mon", "grad.scale.mgm", m.scale[SSL_MGM]);
+    mon_put(mo, "mon", "grad.after.global", m.rms_after[SSL_GLOBAL]), mon_put(mo, "mon", "grad.after.dense", m.rms_after[SSL_DENSE]), mon_put(mo, "mon", "grad.after.mgm", m.rms_after[SSL_MGM]);
     mon_put(mo, "mon", "mon.loss.dino", t->mn ? t->md / t->mn : NAN), mon_put(mo, "mon", "mon.loss.koleo", m.loss[1]);
     mon_put(mo, "mon", "mon.loss.ibot", t->mni ? t->mi / t->mni : NAN), mon_put(mo, "mon", "mon.loss.mgm", t->mnm ? t->mm / t->mnm : NAN);
     mon_put(mo, "mon", "mon.r_backbone", t->rn ? t->rsum / t->rn : NAN);

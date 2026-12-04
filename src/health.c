@@ -395,8 +395,15 @@ static void r_collapse(const mrun *r, hcheck *c)
     if (n >= 2 && v[0] > 0 && v[n - 1] < 0.25 * v[0])   /* hand-set: a 4x fall of the nearest-neighbour distance means the tokens bunch up */
         set(c, H_WARN, st[n - 1], "KoLeo weight; emb_std", "KoLeo NN distance fell to %.3g from %.3g", v[n - 1], v[0]);
     const mseries *t = on(r, "mon.trip");
-    for (int k = 0; t && k < t->n; k++) if (t->st[k] == MS_VAL && t->v[k] != 0) { set(c, H_FAIL, t->step[k], "the trip bits: 1 emb_std, 2 ent_g, 4 ent_d, 8 agreement", "collapse monitor tripped (bits %d%s)", (int)t->v[k], (int)t->v[k] & 6 ? "; bits 2 / 4 are usage-entropy trips: usage_entropy says whether the samples support them" : ""); break; }
-    for (int i = 0; i < r->ne; i++) if (!strcmp(r->e[i].ev, "trip")) set(c, H_FAIL, r->e[i].step, "resume with w_sd 0 from the last good checkpoint", "trip event: %.200s", r->e[i].msg);
+    /* the collapse bits (1, 2, 4, 8); bits 16 / 32 (targets teach nothing) are targets_teach's, which weighs whether the targets fall */
+    for (int k = 0; t && k < t->n; k++) if (t->st[k] == MS_VAL && ((int)t->v[k] & 15)) { set(c, H_FAIL, t->step[k], "the trip bits: 1 emb_std, 2 ent_g, 4 ent_d, 8 agreement", "collapse monitor tripped (bits %d%s)", (int)t->v[k] & 15, (int)t->v[k] & 6 ? "; bits 2 / 4 are usage-entropy trips: usage_entropy says whether the samples support them" : ""); break; }
+    for (int i = 0; i < r->ne; i++) {
+        if (strcmp(r->e[i].ev, "trip")) continue;
+        const char *b = strstr(r->e[i].msg, "bits 0x");
+        const int bits = b ? (int)strtol(b + 5, nullptr, 16) : 15;   /* an event without bits: taken as a collapse trip */
+        if (bits & 15) set(c, H_FAIL, r->e[i].step, "resume with w_sd 0 from the last good checkpoint", "trip event: %.200s", r->e[i].msg);
+        else ev(c, "trip event bits %#x at step %d (targets_teach); ", bits, r->e[i].step);
+    }
 }
 
 /* the samples behind an entropy row: mon.n_g / n_d when logged, else exp(max), a lower bound (max = log min(K, N)) */
@@ -473,8 +480,8 @@ static void r_teach(const mrun *r, hcheck *c)
         const mseries *t = on(r, key[h][0]), *k = on(r, key[h][1]), *l = on(r, key[h][2]), *u = on(r, key[h][3]);
         if (!t || !k) continue;
         if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "the targets carry information (below the uninformative band)");
-        int run = 0, firstrun = -1;
-        double ts = NAN, ls = NAN;
+        int run = 0, firstrun = -1, falling = 0;
+        double ts = NAN, ls = NAN, rs[64], sl = NAN;
         for (int i = 0; i < t->n; i++) {
             if (t->st[i] != MS_VAL) continue;
             double K = NAN, L = NAN, U = NAN;
@@ -486,8 +493,20 @@ static void r_teach(const mrun *r, hcheck *c)
             const int un = ts > 1 - UN_T && fp_isfinite(ls) && ls > 1 - UN_L;
             run = fp_isfinite(U) ? (int)U : un ? run + 1 : 0;   /* the trainer's counter when logged */
             if (run == 1) firstrun = t->step[i];
-            if (run >= UN_READS) set(c, H_FAIL, t->step[i], "the teacher: temperature, centring (global) / Sinkhorn (dense); the targets have spread to uniform",
-                                     "%s targets teach nothing for %d reads (targets %.3f, loss %.3f of log K)", key[h][4], run, ts, ls);
+            if (run >= 1 && run <= 64) rs[run - 1] = ts;
+            /* the trainer's rule (ssl_train.c, a9): after SSL_UN_READS uninformative reads the head trips only when its targets' per-row
+               entropy did not fall since the previous read; a teacher leaving uniform falls read on read (glob160: 0.963, 0.959, 0.953 of
+               log K) and only warns, with its slope and the reads it needs to the band edge (1 - SSL_UN_T) */
+            const int m = run < 64 ? run : 64;
+            sl = m >= 2 ? slope(rs, m, m) : NAN;
+            falling = m >= 2 && rs[m - 1] < rs[m - 2];
+            if (run >= UN_READS && !falling)
+                set(c, H_FAIL, t->step[i], "the teacher: temperature, centring (global) / Sinkhorn (dense); the targets have spread to uniform",
+                    "%s targets teach nothing for %d reads and did not fall since the last read (targets %.3f, loss %.3f of log K)", key[h][4], run, ts, ls);
+            else if (run >= UN_READS)
+                set(c, H_WARN, firstrun, "a teacher leaving uniform: its targets' share must keep falling to the band edge",
+                    "%s targets uninformative for %d reads but falling %.4f a read (targets %.3f, edge %.3f in ~%.0f reads)", key[h][4], run, -sl, ts, 1 - UN_T,
+                    (ts - (1 - UN_T)) / -sl);
         }
         if (run > 0 && run < UN_READS) set(c, H_WARN, firstrun, "the teacher's temperature and centring; the trip follows at 3 reads",
                                            "%s targets uninformative for %d read%s (targets %.3f, loss %.3f of log K)", key[h][4], run, run > 1 ? "s" : "", ts, ls);
@@ -496,6 +515,9 @@ static void r_teach(const mrun *r, hcheck *c)
     const mseries *tr = on(r, "mon.trip");
     for (int i = 0; tr && i < tr->n; i++)
         if (tr->st[i] == MS_VAL && ((int)tr->v[i] & 48)) {
+            /* the trainer's acted-on bits 16 / 32: from a9 on they are set only when the targets did not fall (the rule above), so they fail
+               as they are; a stream from an earlier build that set them on a falling run (glob160) fails here too: that run did stop */
+            ev(c, "trip bits %d at step %d; ", (int)tr->v[i] & 48, tr->step[i]);
             set(c, H_FAIL, tr->step[i], "the teacher: temperature, centring / Sinkhorn", "trip bits %d: %s targets teach nothing", (int)tr->v[i] & 48,
                 ((int)tr->v[i] & 48) == 48 ? "global and dense" : (int)tr->v[i] & 16 ? "global" : "dense");
             break;
@@ -1161,7 +1183,7 @@ static void synth_run(const char *dir, const synth *x)
             /* targets' information (ssl-c's sslunin numbers): healthy targets 0.75 / loss 0.83 of log K; a collapsed teacher 0.997 / 1.0
                from its second read; 'teachwarn' collapses only at the last two reads; 'teachcalc' logs no counters (health counts) */
             const int rd = s / 100;   /* 1, 2, ... */
-            const int bad = (x->teach == 1 || x->teach == 3) ? rd >= 2 : x->teach == 2 ? s > x->steps - 200 : 0;
+            const int bad = (x->teach == 1 || x->teach == 3) ? rd >= 2 : x->teach == 2 ? s > x->steps - 200 : x->teach == 6 ? rd >= 2 && rd <= 6 : 0;
             static int un;
             if (s == 100) un = 0;
             un = bad ? un + 1 : 0;
@@ -1183,11 +1205,12 @@ static void synth_run(const char *dir, const synth *x)
             mon_put(m, "mon", "mon.cen_mean", 0.1 + 1e-4 * s), mon_put(m, "mon", "mon.cen_std", 0.02 + 1e-5 * s), mon_put(m, "mon", "mon.cen_drift", 0.005 + 1e-6 * s);   /* no draws: the stream's random sequence stays as the rules were tuned on */
             mon_put(m, "mon", "mon.norel", x->norel == 1 && rd == 5 ? 7 : x->norel == 2 && rd >= 3 ? 100 : 0);
             if (held || probe) mon_put(m, "mon", "mon.tent_g", (x->hold == 1 || x->hold == 4 ? 0.9994 - 0.0055 * (rd - 2) : 1.0) * log(kg));
-            else mon_put(m, "mon", "mon.tent_g", (bad ? 0.9975 : x->teach == 4 ? 0.876 : x->teach == 5 ? 0.90 : 0.75 + 0.01 * hn(&z)) * log(kg)), mon_put(m, "mon", "mon.tent_d", (0.7 + 0.01 * hn(&z)) * log(kd));
+            else mon_put(m, "mon", "mon.tent_g", (x->teach == 6 && bad ? 0.968 - 0.005 * (rd - 1) : bad ? 0.9975 : x->teach == 4 ? 0.876 : x->teach == 5 ? 0.90 : 0.75 + 0.01 * hn(&z)) * log(kg)), mon_put(m, "mon", "mon.tent_d", (0.7 + 0.01 * hn(&z)) * log(kd));
             if (x->teach != 3) mon_put(m, "mon", "mon.un_g", un), mon_put(m, "mon", "mon.un_d", 0);
             mon_put(m, "mon", "mon.agree", x->agree ? 0.97 : 0.2 + 0.3 * u + 0.01 * hn(&z)), mon_put(m, "mon", "mon.koleo_nn", 0.5 + 0.01 * hn(&z));
             mon_put(m, "mon", "grad.raw.global", 1e-3 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "grad.scale.global", 1e3), mon_put(m, "mon", "grad.scale.dense", 5e2), mon_put(m, "mon", "grad.scale.mgm", 2e3);
+            mon_put(m, "mon", "grad.after.global", 1 + 0.05 * hn(&z)), mon_put(m, "mon", "grad.after.dense", 1 + 0.05 * hn(&z)), mon_put(m, "mon", "grad.after.mgm", 1 + 0.05 * hn(&z));
             if (!x->gap) mon_put(m, "mon", "grad.raw.dense", 2e-3 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "grad.raw.mgm", x->raw0 && s == 200 ? 0 : 5e-4 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "mon.loss.dino", (x->teach && bad) || x->teach >= 4 ? 1.002 * log(kg) : (x->dino3 ? 3 : 1) * dino), mon_put(m, "mon", "mon.loss.koleo", -1 + 0.01 * hn(&z)), mon_put(m, "mon", "mon.loss.ibot", ibot);
@@ -1308,6 +1331,13 @@ static const hcheck *replay_hold(const char *root, const char *name, int upto, h
     return cof(c, "head_hold");
 }
 
+static synth *csx(void *v, int n, const char *name)
+{
+    struct { const char *name, *rule; int v, first; synth x; } *cs = v;
+    for (int i = 0; i < n; i++) if (!strcmp(cs[i].name, name)) return &cs[i].x;
+    fprintf(stderr, "test_health: no case %s\n", name);
+    abort();
+}
 static int test_health(void)
 {
     char root[256];
@@ -1327,7 +1357,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1335,12 +1365,73 @@ static int test_health(void)
         {"sidwarn", "shortcuts", H_WARN, -1, ok}, {"sidfail", "shortcuts", H_FAIL, -1, ok}, {"erank", "shortcuts", H_WARN, -1, ok},
     };
     enum { NC = sizeof cs / sizeof *cs };
-    cs[0].x.end = 1, cs[1].x.end = 2, cs[2].x.end = 3, cs[3].x.nan_at = 500, cs[4].x.gap = 1, cs[5].x.mgm0 = 1, cs[6].x.mgm0 = 1, cs[7].x.dino3 = 1;
-    cs[8].x.diverge = 1, cs[9].x.flat = 1, cs[10].x.chance = 1, cs[11].x.emb = 1, cs[12].x.emb = 2, cs[13].x.ent = 1, cs[14].x.ent = 2, cs[15].x.ent = 3, cs[16].x.teach = 1, cs[17].x.teach = 2, cs[18].x.teach = 3, cs[19].x.teach = 4, cs[20].x.teach = 5, cs[21].x.hold = 1, cs[21].x.steps = 3000, cs[21].x.upto = 900, cs[21].x.end = 4, cs[22].x.hold = 2, cs[23].x.hold = 1, cs[23].x.steps = 3000, cs[24].x.hold = 3, cs[25].x.hold = 4, cs[25].x.steps = 3000, cs[25].x.upto = 800, cs[25].x.end = 4;
-    cs[26].x.hold = 4, cs[26].x.steps = 3000, cs[26].x.upto = 900, cs[26].x.end = 4, cs[27].x.hold = 4, cs[27].x.steps = 3000;
-    cs[28].x.norel = 1, cs[29].x.norel = 2, cs[30].x.tokens = 1, cs[31].x.tokens = 2, cs[32].x.tokens = 3, cs[33].x.agree = 1, cs[34].x.trip = 1;
-    cs[35].x.raw0 = 1, cs[36].x.wait = 0.4, cs[37].x.wait = 0.7, cs[38].x.bad = 1, cs[39].x.slow = 2, cs[40].x.slow = 4, cs[41].x.mem = 0.4, cs[42].x.mem = 0.1;
-    cs[43].x.fp4 = 1, cs[44].x.fp4 = 2, cs[45].x.fp4 = 3, cs[46].x.fp4 = 4, cs[47].x.fp4 = 5, cs[48].x.eval = 1, cs[49].x.eval = 2, cs[50].x.sid_z = 4, cs[51].x.sid_z = 6, cs[52].x.erank = 1;
+    /* a case by name (a missing name aborts the test: a typo here must not pass silently) */
+#define CS(nm) (*csx(cs, NC, nm))
+    CS("teachfall").teach = 6;
+    CS("ended3").end = 1;
+    CS("gone").end = 2;
+    CS("stale").end = 3;
+    CS("nan").nan_at = 500;
+    CS("gap").gap = 1;
+    CS("mgm0").mgm0 = 1;
+    CS("mgm0c").mgm0 = 1;
+    CS("dino3").dino3 = 1;
+    CS("diverge").diverge = 1;
+    CS("flat").flat = 1;
+    CS("chance").chance = 1;
+    CS("emb").emb = 1;
+    CS("embhead").emb = 2;
+    CS("ent").ent = 1;
+    CS("entfew").ent = 2;
+    CS("entvar").ent = 3;
+    CS("teach").teach = 1;
+    CS("teachwarn").teach = 2;
+    CS("teachcalc").teach = 3;
+    CS("teachlearn").teach = 4;
+    CS("teach090").teach = 5;
+    CS("holdrec").hold = 1;
+    CS("holdrec").steps = 3000;
+    CS("holdrec").upto = 900;
+    CS("holdrec").end = 4;
+    CS("holdstuck").hold = 2;
+    CS("holdrel").hold = 1;
+    CS("holdrel").steps = 3000;
+    CS("holdprobe").hold = 3;
+    CS("holdprobewarn").hold = 4;
+    CS("holdprobewarn").steps = 3000;
+    CS("holdprobewarn").upto = 800;
+    CS("holdprobewarn").end = 4;
+    CS("holdprobelast").hold = 4;
+    CS("holdprobelast").steps = 3000;
+    CS("holdprobelast").upto = 900;
+    CS("holdprobelast").end = 4;
+    CS("holdproberel").hold = 4;
+    CS("holdproberel").steps = 3000;
+    CS("norel").norel = 1;
+    CS("norelall").norel = 2;
+    CS("tokempty").tokens = 1;
+    CS("koleoclip").tokens = 2;
+    CS("koleoclipn").tokens = 3;
+    CS("agree").agree = 1;
+    CS("tripev").trip = 1;
+    CS("raw0").raw0 = 1;
+    CS("wait").wait = 0.4;
+    CS("starve").wait = 0.7;
+    CS("bad").bad = 1;
+    CS("slow").slow = 2;
+    CS("stall").slow = 4;
+    CS("memlow").mem = 0.4;
+    CS("memfull").mem = 0.1;
+    CS("fp4nf").fp4 = 1;
+    CS("fp4dead").fp4 = 2;
+    CS("fp4zero").fp4 = 3;
+    CS("fp4upd").fp4 = 4;
+    CS("fp4frozen").fp4 = 5;
+    CS("evalfall").eval = 1;
+    CS("evalnone").eval = 2;
+    CS("sidwarn").sid_z = 4;
+    CS("sidfail").sid_z = 6;
+    CS("erank").erank = 1;
     int fired = 0;
     for (int i = 0; i < NC; i++) {
         synth_eval(root, cs[i].name, &cs[i].x, c);
