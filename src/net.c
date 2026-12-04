@@ -112,16 +112,19 @@ void net_load(net *n, const ckpt *c)
     if (!ref_rows_ok(K)) { fprintf(stderr, "net_load: the checkpoint's head has %d rows, not a prefix of whole row groups\n", K); exit(2); }
     const size_t ns = n->gn ? gopt_state(n->gn->go, nullptr) : opt_state(n->o, nullptr);
     void *s = malloc(ns);
+    const int has_ema = ckpt_get(c, "ema") != nullptr, has_opt = ckpt_get(c, "opt") != nullptr;   /* a weights-only checkpoint (ultra ckslim) has "p" alone: the EMA starts as it */
+    if (!has_ema) fprintf(stderr, "net_load: the checkpoint has no \"ema\" (weights only): the EMA starts as the weights\n");
     if (K == n->r->K) {
         get(c, "p", n->r->p, n->r->np * 4);
-        get(c, "ema", n->ema, n->r->np * 4);
-        get(c, "opt", s, ns);
+        if (has_ema) get(c, "ema", n->ema, n->r->np * 4);
+        else memcpy(n->ema, n->r->p, n->r->np * 4);
+        if (has_opt) get(c, "opt", s, ns);
     } else {   /* another row count: the rows both have, exactly; the rest stays this net's */
         const size_t np = ref_np(K);
         float *t = malloc(np * 4);
         get(c, "p", t, np * 4);
         ref_remap(n->r, t, K, n->r->p);
-        get(c, "ema", t, np * 4);
+        if (has_ema) get(c, "ema", t, np * 4);
         ref_remap(n->r, t, K, n->ema);
         free(t);
         fprintf(stderr, "net_load: the checkpoint's head has %d rows, this net %d: rows 0-%d and every other parameter loaded, the rest initialised; "
@@ -134,14 +137,14 @@ void net_load(net *n, const ckpt *c)
     n->r->spec = sv;
     if (n->gn) {
         gnet_up(n->gn, n->r->p, n->ema);
-        if (K == n->r->K) gopt_restore(n->gn->go, s, ns);
+        if (K == n->r->K && has_opt) gopt_restore(n->gn->go, s, ns);
         if (K == n->r->K && ckpt_get(c, "teacher")) {   /* another K: no teacher loaded, ssl_train starts it as the student */
             float *t = malloc(n->r->np * 4);
             get(c, "teacher", t, n->r->np * 4);
             gteacher_up(n->gn, t);
             free(t);
         }
-    } else if (K == n->r->K) opt_restore(n->o, s, ns);
+    } else if (K == n->r->K && has_opt) opt_restore(n->o, s, ns);
     n->r->run = (uint32_t)(n->seed ^ n->seed >> 32);
     free(s);
 }
@@ -648,3 +651,23 @@ static int test_grestd(void)
     return !(e < log(1.05)) || off || !(e1 < log(1.10)) || out || !moved;
 }
 ULTRA_TEST(grestd);
+
+/* a weights-only checkpoint ("p", "seed", "net", "K": ultra ckslim) loads: into a net of the same rows and of another row count, the EMA
+   starting as the weights, no optimiser state read */
+static int test_netslim(void)
+{
+    net *a = net_open_k(-1, 7, 19);
+    ckpt *c = ckpt_new(), *w = ckpt_new();
+    net_save(a, c);
+    static const char *keep[] = {"p", "seed", "net", "K"};
+    for (int j = 0; j < 4; j++) { const ckpt_t *t = ckpt_get(c, keep[j]); ckpt_add(w, t->name, t->dim, t->nd, t->d); }
+    net *b = net_open_k(-1, 9, 19), *k3 = net_open_k(-1, 9, 3);
+    net_load(b, w), net_load(k3, w);
+    const int same = !memcmp(a->r->p, b->r->p, a->r->np * 4) && !memcmp(b->ema, b->r->p, b->r->np * 4) && !memcmp(k3->ema, k3->r->p, k3->r->np * 4) &&
+                     !memcmp(k3->r->p, a->r->p, k3->r->cv[REF_HEAD].w * 4);
+    printf("  weights-only checkpoint: K 19 -> 19 and 19 -> 3 %s\n", same ? "load (EMA = weights)" : "DIFFER");
+    ckpt_free(c), ckpt_free(w);
+    net_close(a), net_close(b), net_close(k3);
+    return !same;
+}
+ULTRA_TEST(netslim);

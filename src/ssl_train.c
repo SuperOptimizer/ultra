@@ -2210,3 +2210,32 @@ static int cmd_ckmix(int argc, char **argv)
     return bad ? 1 : 0;
 }
 ULTRA_CMD(ckmix, cmd_ckmix, "ckmix --ckpt CKPT --fresh LO-HI --seed S --out OUT: a checkpoint with convs LO..HI re-initialised (fine-tune tests)");
+
+/* ckslim --ckpt CKPT --out OUT: the checkpoint's header and its net's weights alone ("p", "seed", "net", "K", "spec"): what `init`
+   reads (net_load then starts the EMA as the weights and loads no optimiser state). About a fifth of a self-distillation checkpoint
+   (no EMA, optimiser, teacher or heads): for uploads */
+static int cmd_ckslim(int argc, char **argv)
+{
+    const char *in = nullptr, *out = nullptr;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--ckpt")) in = argv[i + 1];
+        else if (!strcmp(argv[i], "--out")) out = argv[i + 1];
+    }
+    if (!in || !out) { fprintf(stderr, "ckslim --ckpt CKPT --out OUT\n"); return 2; }
+    ckpt *k = ckpt_read(in);
+    if (!k) { fprintf(stderr, "ckslim: cannot read %s\n", in); return 1; }
+    ckpt *o = ckpt_new();
+    free(o->header);
+    o->header = strdup(k->header);
+    static const char *keep[] = {"p", "seed", "net", "K", "spec"};
+    for (int j = 0; j < (int)(sizeof keep / sizeof *keep); j++) {
+        const ckpt_t *t = ckpt_get(k, keep[j]);
+        if (t) ckpt_add(o, t->name, t->dim, t->nd, t->d);
+        else if (j < 3) { fprintf(stderr, "ckslim: %s has no %s\n", in, keep[j]); ckpt_free(o), ckpt_free(k); return 1; }
+    }
+    const int bad = ckpt_write(o, out);
+    printf("ckslim: %s -> %s (%d of %d tensors)%s\n", in, out, o->nt, k->nt, bad ? ": WRITE FAILED" : "");
+    ckpt_free(o), ckpt_free(k);
+    return bad ? 1 : 0;
+}
+ULTRA_CMD(ckslim, cmd_ckslim, "ckslim --ckpt CKPT --out OUT: a weights-only copy of a checkpoint (what `init` reads)");
