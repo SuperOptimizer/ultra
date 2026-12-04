@@ -256,7 +256,8 @@ template <int E>
 __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
 {
     extern __shared__ __align__(128) uint8_t sm[];
-    const int nch = p.ci / 32, nbo = p.co / 32, ncbp = (nbo + 1) / 2, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    /* co a multiple of 64 (conv() routes nothing else here): every item is a whole pair of output blocks */
+    const int nch = p.ci / 32, nbo = p.co / 32, ncbp = nbo / 2, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int D = p.n[0], H = p.n[1], W = p.n[2];
     const size_t V = (size_t)D * H * W;
     const int G = gridDim.x;
@@ -268,8 +269,7 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
             const tile tl = p.tl[ti];
             const int bz = tl.b & 1023, by = tl.b >> 10 & 1023, bx = tl.b >> 20, P = bx * by * bz, bxy = bx * by;
             const float ibx = __frcp_rn((float)bx), ibxy = __frcp_rn((float)bxy);
-            const int nb = 2 * cbp + 1 < nbo ? 2 : 1;
-            for (int j = threadIdx.x; j < nb * P; j += 512) {
+            for (int j = threadIdx.x; j < 2 * P; j += 512) {
                 const int cb = 2 * cbp + (j >= P), pt = j >= P ? j - P : j;
                 const int pz = fdiv(pt, ibxy), rm = pt - pz * bxy, py = fdiv(rm, ibx);
                 const size_t v = (size_t)((tl.z + pz) * H + tl.y + py) * W + tl.x + rm - py * bx;
@@ -292,12 +292,13 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
 
     /* ---- staging of step (it, c) into stage b: issue (cp.async + scale bytes to registers), land (scales, relu) ---- */
     /* a CTA keeps one pair (G a multiple of ncbp) and steps alternate stages: with one or two chunks, a stage's weights
-       from its first use are the ones it needs again; staged by the first two steps only */
+       from its first use are the ones it needs again; staged by the first two steps only. Decided here from the grid itself, so
+       any grid launch2 picks is safe (conv_test runs grids with and without it, conv_p.grid) */
     int nst = 0;
     const bool wreuse = nch <= 2 && G % ncbp == 0;
     auto issue = [&](int it, int c, int b) {
         uint8_t *sx = sm + b * STG2;
-        const int ti = it / ncbp, cbp = it - ti * ncbp, nb = 2 * cbp + 1 < nbo ? 2 : 1;
+        const int ti = it / ncbp, cbp = it - ti * ncbp;
         const tile tl = p.tl[ti];
         const int bz = tl.b & 1023, by = tl.b >> 10 & 1023, bx = tl.b >> 20, hx = bx + 2, hy = by + 2, NH = hx * hy * (bz + 2), hxy = hx * hy;
         const float ihx = __frcp_rn((float)hx), ihxy = __frcp_rn((float)hxy);
@@ -319,7 +320,7 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
         }
         const uint8_t *ws = p.w + ((size_t)(2 * cbp) * nch + c) * CONV_WSEG;
         if (!wreuse || nst++ < 2)
-        for (int i = threadIdx.x; i < nb * (CONV_WSEG / 16); i += 512) {
+        for (int i = threadIdx.x; i < 2 * (CONV_WSEG / 16); i += 512) {
             const int h = i >= CONV_WSEG / 16, j = i - h * (CONV_WSEG / 16);
             cp_async16(sx + WOFF + h * CONV_WSEG + j * 16, ws + (size_t)h * nch * CONV_WSEG + j * 16, true);
         }
@@ -531,8 +532,8 @@ template <int E> static void launch2(const conv_p *p)
         GPU_CK(cudaFuncSetAttribute((const void *)conv2_k<E>, cudaFuncAttributeMaxDynamicSharedMemorySize, CONV2_SM));
         attr[dev] = 1;
     }
-    const int ncbp = (p->co / 32 + 1) / 2, nitems = (int)p->nt * ncbp;
-    int ng = ncbp <= nsm ? nsm / ncbp * ncbp : nsm;
+    const int ncbp = p->co / 64, nitems = (int)p->nt * ncbp;
+    int ng = p->grid > 0 ? p->grid : ncbp <= nsm ? nsm / ncbp * ncbp : nsm;
     if (ng > nitems) ng = nitems;
     conv2_k<E><<<(unsigned)ng, 512, CONV2_SM>>>(*p, nitems);
 }
@@ -558,7 +559,9 @@ ULTRA_C void conv(const conv_p *pin)
     static void (*const l2[10])(const conv_p *) = {launch2<0>, launch2<1>, launch2<2>, launch2<3>, launch2<4>, nullptr, nullptr, nullptr, launch2<8>, launch2<9>};
     /* conv2_k: whole pairs of output blocks, two or more input chunks, at least one item a SM; else conv_k (with one chunk two CTAs
        a SM overlap one's epilogue with the other's MMAs; on a few tiles its co / 32 CTAs spread wider than conv2_k's items) */
-    if (p->co % 64 == 0 && p->ci >= 64 && p->nt * (size_t)(p->co / 64) >= (size_t)sms()) {
+    const int ok2 = p->co % 64 == 0 && p->ci >= 64;
+    if (p->kern == 2 && !ok2) { fprintf(stderr, "conv: conv2_k asked for %d -> %d (it takes co a multiple of 64, ci >= 64)\n", p->ci, p->co); exit(2); }
+    if (p->kern == 2 || (!p->kern && ok2 && p->nt * (size_t)(p->co / 64) >= (size_t)sms())) {
         l2[e](p);
         return;
     }

@@ -38,6 +38,8 @@ typedef struct {
     const uint8_t *tskip;   /* the skip mask (NETSPEC 5) per tile, or nullptr. 1: every voxel of the tile is masked: zeros are written and
                                nothing is computed. Tiles with some masked voxels (2) are computed whole: the caller zeroes their
                                masked voxels afterwards (elem.h mzero_mx, mzero_f) */
+    int kern, grid;         /* tests (0: conv()'s choice): kern 1 conv_k, 2 conv2_k (co a multiple of 64, ci >= 64; else refused); grid:
+                               conv2_k's CTAs */
     const tile *tl;         /* device tiles of n */
     size_t nt;
     int n[3];

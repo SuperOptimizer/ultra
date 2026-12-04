@@ -54,11 +54,11 @@ __global__ void __launch_bounds__(256) sg_convx_k(const float *__restrict__ in, 
     out[row * n2 + x] = s;
 }
 __global__ void __launch_bounds__(256) sg_convzy_k(const float *__restrict__ in, float *__restrict__ out, int n0, int n1, int n2, int ax,
-                                                     const float *__restrict__ t, int r)
+                                                     const float *__restrict__ t, int r, int z0)
 {
     __shared__ float sm[(CYL + 2 * TR) * 32];
-    const int L = ax == 0 ? n0 : n1, x = blockIdx.x * 32 + threadIdx.x, a0 = blockIdx.y * CYL;
-    const int other = blockIdx.z % (ax == 0 ? n1 : n0), plane = blockIdx.z / (ax == 0 ? n1 : n0);
+    const int L = ax == 0 ? n0 : n1, x = blockIdx.x * 32 + threadIdx.x, a0 = blockIdx.y * CYL, bz = z0 + (int)blockIdx.z;   /* z0: the launch's first line */
+    const int other = bz % (ax == 0 ? n1 : n0), plane = bz / (ax == 0 ? n1 : n0);
     const size_t V = (size_t)n0 * n1 * n2;
     const size_t st = ax == 0 ? (size_t)n1 * n2 : (size_t)n2;
     const size_t base = plane * V + (ax == 0 ? (size_t)other * n2 : (size_t)other * n1 * n2);
@@ -80,9 +80,14 @@ static void conv_d(const float *in, float *out, int nc, const int n[3], int ax, 
 {
     const size_t V = (size_t)n[0] * n[1] * n[2];
     if (r > TR) { sg_conv_k<<<nblk((size_t)nc * V), 256>>>(in, out, nc, n[0], n[1], n[2], ax, taps, r); return; }
-    if (ax == 2) sg_convx_k<<<dim3((unsigned)((size_t)nc * n[0] * n[1]), (n[2] + CXL - 1) / CXL), CXL>>>(in, out, n[2], taps, r);
-    else sg_convzy_k<<<dim3((n[2] + 31) / 32, ((ax == 0 ? n[0] : n[1]) + CYL - 1) / CYL, (unsigned)nc * (ax == 0 ? n[1] : n[0])), dim3(32, 8)>>>(in, out, n[0], n[1], n[2], ax, taps, r);
+    if (ax == 2) { sg_convx_k<<<dim3((unsigned)((size_t)nc * n[0] * n[1]), (n[2] + CXL - 1) / CXL), CXL>>>(in, out, n[2], taps, r); return; }
+    /* one grid line per (plane, line across the axis): grid z is at most 65535, so launches of at most that many */
+    const int nz = nc * (ax == 0 ? n[1] : n[0]);
+    for (int z0 = 0; z0 < nz; z0 += 65535)
+        sg_convzy_k<<<dim3((n[2] + 31) / 32, ((ax == 0 ? n[0] : n[1]) + CYL - 1) / CYL, (unsigned)(nz - z0 < 65535 ? nz - z0 : 65535)), dim3(32, 8)>>>(
+            in, out, n[0], n[1], n[2], ax, taps, r, z0);
 }
+void sgeo_sepconv(const float *in, float *out, int nc, const int n[3], int ax, const float *taps, int r) { conv_d(in, out, nc, n, ax, taps, r); }
 /* max (mode 0) and min (mode 1) over |q| <= h along an axis; a: max plane, b: min plane */
 __global__ void sg_mm_k(const float *__restrict__ a, const float *__restrict__ b, float *__restrict__ oa, float *__restrict__ ob, int n0, int n1, int n2, int ax, int h)
 {

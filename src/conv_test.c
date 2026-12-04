@@ -79,50 +79,110 @@ static float *b_rand(int co, int rows, int exact, uint64_t s)
     return b;
 }
 
-/* one conv on the GPU, arguments as ref_conv_p (W the effective weights of the forward conv) */
-static void gconv_sb(const ref_conv_p *r, const uint8_t *dx, const uint8_t *dres, const uint8_t *dmask, void *dy, const uint16_t *dresb, uint16_t *dyb)
+/* the kernel choices a conv is run with (conv_p kern, grid; conv2_k's weight reuse holds with grid ncbp, not with ncbp + 1) and a
+   tile skip mask, or none */
+typedef struct { int kern, grid; const char *name; } kvar;
+static int kvars(int ci, int co, size_t nt, kvar *k)
+{
+    int n = 0;
+    k[n++] = (kvar){1, 0, "conv_k"};
+    if (co % 64 || ci < 64) return n;
+    const int ncbp = co / 64;
+    k[n++] = (kvar){2, 0, "conv2_k"};
+    if (nt * (size_t)ncbp > (size_t)ncbp + 1) {
+        k[n++] = (kvar){2, ncbp, "conv2_k reuse"};
+        k[n++] = (kvar){2, ncbp + 1, "conv2_k no reuse"};
+    }
+    return n;
+}
+/* one conv on the GPU, arguments as ref_conv_p (W the effective weights of the forward conv), kernel kv, tile skip flags tsk
+   (device, or nullptr); dresb, dyb: the bf16 stream (conv.h resb, yb) or nullptr */
+static void gconv_k(const ref_conv_p *r, const uint8_t *dx, const uint8_t *dres, const uint8_t *dmask, void *dy, const kvar *kv,
+                    const uint8_t *tsk, const uint16_t *dresb, uint16_t *dyb)
 {
     const size_t mark = gpu_mark(), wb = conv_wbytes(r->ci, r->co);
     uint8_t *w = malloc(wb);
     conv_wpack(r->W, r->ci, r->co, r->rows, r->bwd, w);
     conv_p p = {.x = dx, .w = up(w, wb), .bias = r->bias ? (const float *)up(r->bias, r->co * 4) : nullptr, .res = dres, .mask = dmask,
                 .y = dy, .ci = r->bwd ? r->co : r->ci, .co = r->bwd ? r->ci : r->co, .K = r->K, .relu = r->relu, .seed = r->seed,
-                .n = {r->n[0], r->n[1], r->n[2]}, .resb = dresb, .yb = dyb};
+                .n = {r->n[0], r->n[1], r->n[2]}, .kern = kv ? kv->kern : 0, .grid = kv ? kv->grid : 0, .tskip = tsk, .resb = dresb, .yb = dyb};
     p.tl = tl_up(r->n, &p.nt);
     conv(&p);
     gpu_sync();
     free(w);
     gpu_reset(mark);
 }
-static void gconv(const ref_conv_p *r, const uint8_t *dx, const uint8_t *dres, const uint8_t *dmask, void *dy) { gconv_sb(r, dx, dres, dmask, dy, nullptr, nullptr); }
-/* GPU MX4 tensor dev vs ref bytes: values that differ after decoding (NaN = NaN). exact: any differing byte fails. Otherwise fails
-   on more than 1e-3 of the values or on a difference beyond one e2m1 step at the block scale (2 / 6 of the block's amax) */
-static int cmpx(const char *what, const uint8_t *dev, const uint8_t *want, int C, size_t V, int exact)
+static void gconv(const ref_conv_p *r, const uint8_t *dx, const uint8_t *dres, const uint8_t *dmask, void *dy)
+{
+    gconv_k(r, dx, dres, dmask, dy, nullptr, nullptr, nullptr, nullptr);
+}
+/* the codes a value f may take at scale exponent e when the device's fp32 sum differs from the reference's by at most d: from the code
+   of f - d to that of f + d (rounding is monotone), RN or SR with the reference's random bits u16; as decoded values lo .. hi */
+static void code_range(float f, float d, int e, uint32_t seed, unsigned u16, float *lo, float *hi)
+{
+    const float m = exp2i(-e), a = (f - d) * m, b = (f + d) * m;
+    const float x = e2m1_dec(seed ? e2m1_sr(a, u16) : e2m1_rn(a)), y = e2m1_dec(seed ? e2m1_sr(b, u16) : e2m1_rn(b));
+    *lo = fminf(x, y);
+    *hi = fmaxf(x, y);
+}
+/* GPU MX4 tensor dev vs ref bytes. exact: any differing byte fails. Otherwise, with f the reference's fp32 values before rounding
+   ([C][V], conv_test's ref_conv with K = C) and the device's own sums within d = 1e-4 of the block's amax of them: each block's
+   scale is one that an amax within d gives, and each value one that a sum within d of f rounds to (RN, or SR with the same key and
+   bits: seed). A wrong tap, scale or halo read in one voxel fails it. Also fails on more than 1e-3 of the values differing */
+static int cmpx_f(const char *what, const uint8_t *dev, const uint8_t *want, const float *f, uint32_t seed, int C, size_t V, int exact)
 {
     uint8_t *got = down(dev, ref_mxbytes(C, V));
     float *a = malloc(V * C * 4), *r = malloc(V * C * 4);
     ref_mxdec(got, C, V, a);
     ref_mxdec(want, C, V, r);
-    size_t nd = 0, nblk = 0, nbyte = 0;
+    size_t nd = 0, nblk = 0, nbyte = 0, nout = 0, nself = 0;
     double worst = 0;
     for (size_t i = 0; i < ref_mxbytes(C, V); i++) nbyte += got[i] != want[i];
+    const uint8_t *gs = got + (size_t)C / 32 * V * 16;
     for (int b = 0; b < C / 32; b++)
         for (size_t v = 0; v < V; v++) {
             const float *x = a + v * C + 32 * b, *y = r + v * C + 32 * b;
-            float am = 0;
+            float am = 0, fa = 0;
             int bd = 0;
             for (int c = 0; c < 32; c++) am = fmaxf(am, fabsf(y[c]));
+            if (f) for (int c = 0; c < 32; c++) fa = fmaxf(fa, fabsf(f[(size_t)(32 * b + c) * V + v]));
+            const float d = 1e-4f * fa;
+            const int eg = (int)gs[(size_t)b * V + v] - 127;
+            const int scale_ok = !f || eg == mx_exp(fa, 1.f / 6.f) || eg == mx_exp(fa - d, 1.f / 6.f) || eg == mx_exp(fa + d, 1.f / 6.f);
+            uint32_t hh[4][4];
+            if (f && seed)
+                for (int w = 0; w < 4; w++) sr_hash4(seed, ((uint64_t)b * V + v) * 4 + (uint64_t)w, hh[w]);
             for (int c = 0; c < 32; c++) {
+                const unsigned u16 = f && seed ? hh[c >> 3][(c & 7) >> 1] >> (16 * (c & 1)) & 0xffffu : 0;
+                if (f && !fp_isnan(y[c])) {   /* the checker itself: the reference's own value is in its range at its own scale */
+                    float lo, hi;
+                    const int ew = (int)want[(size_t)C / 32 * V * 16 + (size_t)b * V + v] - 127;
+                    code_range(f[(size_t)(32 * b + c) * V + v], d, ew, seed, u16, &lo, &hi);
+                    const float yw = y[c] * exp2i(-ew);
+                    nself += !(lo <= yw && yw <= hi);
+                }
                 if (fp_isnan(x[c]) || fp_isnan(y[c]) ? fp_isnan(x[c]) && fp_isnan(y[c]) : x[c] == y[c]) continue;   /* NaN equals NaN and nothing else */
                 nd++; bd = 1;
                 const double e = am > 0 ? fabs(x[c] - y[c]) / am : DBL_MAX;
                 if (!fp_le(e, worst)) worst = e;
+                if (f) {
+                    float lo, hi;
+                    code_range(f[(size_t)(32 * b + c) * V + v], d, eg, seed, u16, &lo, &hi);
+                    const float xg = x[c] * exp2i(-eg);
+                    nout += !scale_ok || fp_isnan(x[c]) || !(lo <= xg && xg <= hi);
+                }
             }
             nblk += bd;
         }
-    printf("  %-34s %7zu of %9zu values differ (%zu blocks, %zu bytes), worst |diff| / amax %.3f\n", what, nd, V * C, nblk, nbyte, worst);
+    printf("  %-34s %7zu of %9zu values differ (%zu blocks, %zu bytes), worst |diff| / amax %.3f", what, nd, V * C, nblk, nbyte, worst);
+    if (f) printf(", %zu beyond the fp32 sums' rounding%s", nout, nself ? " (the checker disagrees with ref.c: wrong)" : "");
+    printf("\n");
     free(a); free(r); free(got);
-    return exact ? nbyte != 0 : nd * 1000 > V * C || worst > 2.0 / 6 + 1e-6;
+    return exact ? nbyte != 0 : nd * 1000 > V * C || worst > 2.0 / 6 + 1e-6 || nout || nself;
+}
+static int cmpx(const char *what, const uint8_t *dev, const uint8_t *want, int C, size_t V, int exact)
+{
+    return cmpx_f(what, dev, want, nullptr, 0, C, V, exact);
 }
 
 /* every voxel in exactly one tile, boxes and halos within bounds */
@@ -231,6 +291,106 @@ static const shape SH[] = {
 };
 enum { NSH = sizeof SH / sizeof *SH };
 
+/* the bf16 planes of the stream (conv.h yb) against the reference's: exact data bit for bit; else each value one that a sum within
+   d = 1e-4 of its 32-channel block's amax of the reference's fp32 sums f rounds to (RN) */
+static int cmpb(const char *what, const uint16_t *dyb, const uint16_t *wantb, const float *f, int C, size_t V, int exact)
+{
+    uint16_t *got = (uint16_t *)down(dyb, V * C * 2);
+    size_t ne = 0, nb = 0;
+    for (size_t v = 0; v < V; v++)
+        for (int b = 0; b < C / 32; b++) {
+            float fa = 0;
+            if (f) for (int c = 32 * b; c < 32 * b + 32; c++) fa = fmaxf(fa, fabsf(f[(size_t)c * V + v]));
+            for (int c = 32 * b; c < 32 * b + 32; c++) {
+                const size_t k = (size_t)c * V + v;
+                if (got[k] == wantb[k]) continue;
+                ne++;
+                if (f) {
+                    const float lo = bf16_to_f32(bf16_from_f32(f[k] - 1e-4f * fa)), hi = bf16_to_f32(bf16_from_f32(f[k] + 1e-4f * fa)), a = bf16_to_f32(got[k]);
+                    nb += !(lo <= a && a <= hi);
+                }
+            }
+        }
+    printf("  %-34s bf16 planes: %zu of %zu not identical, %zu beyond the fp32 sums' rounding\n", what, ne, V * C, nb);
+    free(got);
+    return exact ? ne != 0 : nb != 0;
+}
+/* a conv with MX4 output (C channels) under every kernel choice, then with a tile skip mask (every other tile whole, one tile
+   half masked; conv_p tskip, mzero_mx after) under each again: against want (and with random data f, the reference's fp32 values).
+   With r->yb (the bf16 stream, wantb the reference's planes; dresb its bf16 residual or nullptr) the planes too (mzero_f after tskip) */
+static int conv_vars(const char *what0, const ref_conv_p *r, const uint8_t *dx, const uint8_t *dres, const uint8_t *dmask,
+                     const uint16_t *dresb, const uint8_t *want, const uint16_t *wantb, int exact)
+{
+    const int C = r->bwd ? r->ci : r->co, Cin = r->bwd ? r->co : r->ci;
+    const size_t V = vol(r->n), bo = ref_mxbytes(C, V);
+    float *f = nullptr;
+    if (!exact) {   /* the reference's sums before rounding */
+        ref_conv_p q = *r;
+        f = malloc(V * C * 4);
+        q.y = f; q.K = C; q.yb = nullptr;
+        ref_conv(&q, 16);
+    }
+    const size_t mark = gpu_mark();
+    size_t nt;
+    const tile *dtl = tl_up(r->n, &nt);
+    kvar kv[4];
+    const int nk = kvars(Cin, C, nt, kv);
+    uint8_t *dy = gpu_alloc(bo);
+    uint16_t *dyb = wantb ? gpu_alloc(V * C * 2) : nullptr;
+    char what[96];
+    int bad = 0;
+    for (int k = 0; k < nk; k++) {
+        GPU_CK(cudaMemset(dy, 0xa5, bo));
+        if (dyb) GPU_CK(cudaMemset(dyb, 0xa5, V * C * 2));
+        gconv_k(r, dx, dres, dmask, dy, &kv[k], nullptr, dresb, dyb);
+        snprintf(what, sizeof what, "%s %s", what0, kv[k].name);
+        bad += cmpx_f(what, dy, want, f, r->seed, C, V, exact);
+        if (dyb) bad += cmpb("", dyb, wantb, f, C, V, exact);
+    }
+    /* the skip mask */
+    tile *ht = malloc(nt * sizeof *ht);
+    tiles_make(r->n, ht);
+    uint8_t *m = calloc(V, 1);
+    int half = -1;
+    for (size_t t = 0; t < nt; t++) {
+        const int bz = ht[t].b & 1023, by = ht[t].b >> 10 & 1023, bx = ht[t].b >> 20;
+        if (t % 2 && half >= 0) continue;
+        if (t % 2) half = (int)t;
+        for (int z = 0; z < bz; z++)
+            for (int y = 0; y < by; y++)
+                for (int x = 0; x < bx; x++)
+                    if (!(t % 2) || (x + y + z) % 2) m[((size_t)(ht[t].z + z) * r->n[1] + ht[t].y + y) * r->n[2] + ht[t].x + x] = 1;
+    }
+    uint8_t *wm = malloc(bo);
+    memcpy(wm, want, bo);
+    ref_mzero(wm, C, V, m);
+    uint16_t *wmb = nullptr;
+    if (wantb) {
+        wmb = malloc(V * C * 2);
+        for (size_t k = 0; k < V * (size_t)C; k++) wmb[k] = m[k % V] ? 0 : wantb[k];
+    }
+    if (f) for (int c = 0; c < C; c++) for (size_t v = 0; v < V; v++) if (m[v]) f[(size_t)c * V + v] = 0;
+    uint8_t *dm = up(m, V), *dfl = gpu_alloc(nt);
+    unsigned *dcnt = (unsigned *)gpu_alloc(8), cnt[2];
+    GPU_CK(cudaMemset(dcnt, 0, 8));
+    mask_tiles(dtl, nt, dm, r->n, dfl, dcnt);
+    gpu_down(cnt, dcnt, 8);
+    for (int k = 0; k < nk; k++) {
+        GPU_CK(cudaMemset(dy, 0xa5, bo));
+        if (dyb) GPU_CK(cudaMemset(dyb, 0xa5, V * C * 2));
+        gconv_k(r, dx, dres, dmask, dy, &kv[k], dfl, dresb, dyb);
+        mzero_mx(dy, C, 0, C, dm, dtl, nt, dfl, r->n);
+        if (dyb) mzero_f(dyb, C, dm, dtl, nt, dfl, r->n);   /* +0 in fp16 and bf16 alike */
+        snprintf(what, sizeof what, "%s %s tskip %u+%u", what0, kv[k].name, cnt[0], cnt[1]);
+        bad += cmpx_f(what, dy, wm, f, r->seed, C, V, exact);
+        if (dyb) bad += cmpb("", dyb, wmb, f, C, V, exact);
+    }
+    bad += !cnt[0];   /* the mask has whole tiles */
+    gpu_reset(mark);
+    free(ht); free(m); free(wm); free(wmb); free(f);
+    return bad;
+}
+
 /* one shape on window n: forward (RN; the head: fp32 logits) and backward-data (SR, masked by the stored input, residual where the
    net has one; not for e0a, whose input gradient the net never needs) */
 static int conv_case(const shape *c, const int n[3], int exact, uint64_t s)
@@ -270,23 +430,21 @@ static int conv_case(const shape *c, const int n[3], int exact, uint64_t s)
         bad += exact ? ne != 0 : nb != 0;
         free(want); free(got);
     } else {
-        uint8_t *want = malloc(bo), *dy = gpu_alloc(bo);
+        uint8_t *want = malloc(bo);
         p.y = want;
         ref_conv(&p, 16);
-        gconv(&p, dx, c->fres ? dres : nullptr, nullptr, dy);
         snprintf(what, sizeof what, "%-4s %4d -> %4d fwd RN%s", c->name, c->ci, c->co, c->fres ? " + res" : "");
-        bad += cmpx(what, dy, want, c->co, V, exact);
+        bad += conv_vars(what, &p, dx, c->fres ? dres : nullptr, nullptr, nullptr, want, nullptr, exact);
         free(want);
     }
     /* backward-data: gy (co channels) -> ci channels, mask = the stored input x */
     if (strcmp(c->name, "e0a")) {
-        uint8_t *want = malloc(bi), *dy = gpu_alloc(bi);
+        uint8_t *want = malloc(bi);
         ref_conv_p b = {gy, c->bres ? gres : nullptr, x, W, nullptr, want, c->ci, c->co, c->rows, 1, 0, 0, mx_seed(9, 2, (int)(s & 63), 1),
                         {n[0], n[1], n[2]}};
         ref_conv(&b, 16);
-        gconv(&b, dgy, c->bres ? dgres : nullptr, dx, dy);
         snprintf(what, sizeof what, "%-4s %4d -> %4d bwd-data SR%s", c->name, c->co, c->ci, c->bres ? " + res" : "");
-        bad += cmpx(what, dy, want, c->ci, V, exact);
+        bad += conv_vars(what, &b, dgy, c->bres ? dgres : nullptr, dx, nullptr, want, nullptr, exact);
         free(want);
     }
     gpu_reset(mark);
@@ -294,8 +452,7 @@ static int conv_case(const shape *c, const int n[3], int exact, uint64_t s)
     return bad;
 }
 /* the tower's bf16 stream (NETSPEC 3; conv.h yb / resb): e5b (resid 0: yb written) and r_kb (resid 1: the residual from bf16 planes),
-   forward RN. The MX4 output as cmpx; the bf16 planes: exact data bit for bit, else within one bf16 step of the reference on all
-   but 1e-3 of the values (a sum ordered otherwise lands on the other side of a rounding boundary) */
+   forward RN, under every kernel choice and with skipped tiles (conv_vars): the MX4 output as cmpx_f, the bf16 planes as cmpb */
 static int stream_case(int resid, const int n[3], int exact, uint64_t s)
 {
     const int C = 192;
@@ -307,25 +464,15 @@ static int stream_case(int resid, const int n[3], int exact, uint64_t s)
     uint64_t z = s + 3;
     for (size_t k = 0; k < V * C; k++)
         rb[k] = bf16_from_f32(exact ? (float)((int)(rng(&z) % 512) - 256) / 64 : (float)(exp2((double)(rng(&z) % 9) - 4) * gauss(&z)));
-    uint8_t *want = malloc(bo), *dx = up(x, ref_mxbytes(C, V)), *dy = gpu_alloc(bo);
-    uint16_t *drb = (uint16_t *)up(rb, V * C * 2), *dyb = gpu_alloc(V * C * 2);
+    uint8_t *want = malloc(bo), *dx = up(x, ref_mxbytes(C, V));
+    const uint16_t *drb = (const uint16_t *)up(rb, V * C * 2);
     ref_conv_p p = {x, nullptr, nullptr, W, bias, want, C, C, C, 0, 1, 0, 0, {n[0], n[1], n[2]}, resid ? rb : nullptr, wantb};
     ref_conv(&p, 16);
-    gconv_sb(&p, dx, nullptr, nullptr, dy, resid ? drb : nullptr, dyb);
     char what[96];
     snprintf(what, sizeof what, "%s 192 -> 192 fwd RN, bf16 stream%s (%dx%dx%d)", resid ? "r_b " : "e5b ", resid ? " + res" : "", n[0], n[1], n[2]);
-    int bad = cmpx(what, dy, want, C, V, exact);
-    uint16_t *got = (uint16_t *)down(dyb, V * C * 2);
-    size_t ne = 0, nb = 0;
-    for (size_t k = 0; k < V * C; k++) {
-        ne += got[k] != wantb[k];
-        const double a = bf16_to_f32(got[k]), b = bf16_to_f32(wantb[k]);
-        nb += !fp_le(fabs(a - b), 0x1p-7 * fabs(b) + 1e-30);   /* one bf16 step is 2^-8 .. 2^-7 of the value */
-    }
-    printf("  %-34s bf16 planes: %zu of %zu not identical, %zu beyond one bf16 step\n", "", ne, V * C, nb);
-    bad += exact ? ne != 0 : nb * 1000 > V * C;
+    const int bad = conv_vars(what, &p, dx, nullptr, nullptr, resid ? drb : nullptr, want, wantb, exact);
     gpu_reset(mark);
-    free(W); free(bias); free(x); free(rb); free(wantb); free(want); free(got);
+    free(W); free(bias); free(x); free(rb); free(wantb); free(want);
     return bad;
 }
 /* every shape; 32-channel shapes on a larger window (several tiles), the wide ones on a small non-cubic window */

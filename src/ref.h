@@ -81,10 +81,13 @@ void ref_close(ref *);
 int ref_tap(const ref *, int level);                     /* the conv whose output is the tap of level 0..5 (0: d_0, read only) */
 int ref_segs(const ref *, opt_seg *seg);                 /* the optimiser segments (45); seg may be nullptr */
 void ref_sync(ref *);                                    /* F64: pd = p */
-/* forward (and with set: the loss; with grad: the backward, gradient into g, overwritten). Windows: sides multiples of 32 */
+/* forward, the loss and (ref_grad) the backward, gradient into g, overwritten. Windows: sides multiples of 32. Without set or weight,
+   or on another window: a message, bad = 1, g zero and NaN */
 double ref_grad(ref *, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3], uint64_t step);
 double ref_eval(ref *, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3]);   /* forward + loss */
-void ref_infer(ref *, const uint8_t *ct, const int n[3], uint8_t *prob);  /* the ink group's 3 planes round(255 p_k), any K; all-zero ct: zero */
+/* the ink group's 3 planes round(255 p_k), any K; all-zero ct: zero (every voxel masked). -1, a message and zeros for a window whose
+   sides are not multiples of 32 */
+int ref_infer(ref *, const uint8_t *ct, const int n[3], uint8_t *prob);
 
 /* ---- primitives on MX4 tensors (FP4 semantics), bit for bit what the net does ---- */
 static inline size_t ref_mxbytes(int C, size_t V) { return (size_t)C / 32 * V * 17; }

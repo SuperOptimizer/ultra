@@ -401,6 +401,50 @@ int test_gsgeo(void)
 }
 ULTRA_TEST(gsgeo);
 
+/* the device's 1-d convolutions against a double loop: every axis, the shared-memory kernels (r <= 64) and the global one (r > 64), and
+   grids of more than 65535 lines across z and y (rev-kernels 9: the z / y kernel's grid z, nc times the lines, was launched whole) */
+static int sepconv_case(int dev, int nc, const int n[3], int ax, int r)
+{
+    (void)dev;
+    const size_t V = (size_t)n[0] * n[1] * n[2], N = (size_t)nc * V;
+    float *in = malloc(N * 4), *got = malloc(N * 4), t[2 * 70 + 1];
+    double ts = 0;
+    for (int q = 0; q <= 2 * r; q++) ts += fabs(t[q] = (float)gn());
+    for (size_t i = 0; i < N; i++) in[i] = (float)gn();
+    float *di = dput(in, N * 4), *dt = dput(t, (size_t)(2 * r + 1) * 4), *dout;
+    GPU_CK(cudaMalloc((void **)&dout, N * 4));
+    GPU_CK(cudaMemset(dout, 0xff, N * 4));
+    sgeo_sepconv(di, dout, nc, n, ax, dt, r);
+    gpu_down(got, dout, N * 4);
+    const size_t st = ax == 0 ? (size_t)n[1] * n[2] : ax == 1 ? (size_t)n[2] : 1;
+    double e = 0;
+    for (size_t i = 0; i < N; i++) {
+        const size_t v = i % V;
+        const int c = (int)(ax == 0 ? v / ((size_t)n[1] * n[2]) : ax == 1 ? v / n[2] % n[1] : v % n[2]), L = n[ax];
+        double w = 0;
+        for (int q = -r; q <= r; q++) if (c + q >= 0 && c + q < L) w += (double)t[q + r] * in[(size_t)((long)i + (long)q * (long)st)];
+        const double d = fabs(got[i] - w);
+        if (!fp_le(d, e)) e = d;   /* NaN (an unwritten output) counts */
+    }
+    printf("  sepconv %d x %dx%dx%d axis %d r %d (grid lines %d): max |diff| %.2e (taps' L1 %.1f)\n", nc, n[0], n[1], n[2], ax, r,
+           ax == 2 ? 0 : nc * (ax == 0 ? n[1] : n[0]), e, ts);
+    cudaFree(di), cudaFree(dt), cudaFree(dout);
+    free(in), free(got);
+    return !fp_lt(e, 1e-5 * ts * 6);
+}
+int test_gsepconv(void)
+{
+    GPU_TEST_DEV(dev);
+    GPU_CK(cudaSetDevice(dev));
+    int bad = 0;
+    const int sm[3] = {24, 40, 72}, lz[3] = {4, 40000, 32}, ly[3] = {40000, 4, 32};
+    for (int ax = 0; ax < 3; ax++) { bad += sepconv_case(dev, 3, sm, ax, 5); bad += sepconv_case(dev, 3, sm, ax, 70); }
+    bad += sepconv_case(dev, 2, lz, 0, 5);
+    bad += sepconv_case(dev, 2, ly, 1, 5);
+    return bad;
+}
+ULTRA_TEST(gsepconv);
+
 /* the spec's windows: a 224^3 global and a 256^3 arena of planar sheets (pitch 16): time per call and work bytes */
 int test_gsgeobench(void)
 {

@@ -6,6 +6,7 @@
 #include "wpack.h"
 #include "conv.h"
 #include <time.h>
+#include <pthread.h>
 #include <cuda_runtime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +55,19 @@ static uint8_t *mxrand(int C, size_t V, uint64_t s, int sp, float *t)
         }
     return q;
 }
-/* sp: block amplitude span; exact: the fp32 sums are exact at this span and window, so G must equal ref_wgrad's */
+/* an MX4 tensor's magnitudes (every nibble's sign bit cleared) */
+static uint8_t *mxabs(const uint8_t *q, int C, size_t V)
+{
+    const size_t nb = (size_t)C / 32 * V;
+    uint8_t *a = malloc(nb * 17);
+    for (size_t i = 0; i < nb * 16; i++) a[i] = q[i] & 0x77;
+    memcpy(a + nb * 16, q + nb * 16, nb);
+    return a;
+}
+/* sp: block amplitude span; exact: the fp32 sums are exact at this span and window, so G must equal ref_wgrad's. Otherwise each entry
+   within 1e-5 of its own terms' magnitude A = sum |gy_q| |u_q| (ref_wgrad of the magnitudes: SR and RN round |x| as they round x,
+   relu(x) <= |x|), the scale of any fp32 summation error of that entry; before (rev-kernels 4) the bound was 1e-5 of the largest
+   |G|, which let entries far below it be wrong by a large fraction */
 static int wg_shape(const wshape *s, const int n[3], uint64_t seed, int sp, int exact)
 {
     const int ci = s->ci, co = s->co;
@@ -64,6 +77,13 @@ static int wg_shape(const wshape *s, const int n[3], uint64_t seed, int sp, int 
     uint8_t *hg = mxrand(co, V, seed, sp, gy), *hx = mxrand(ci, V, seed + 1, sp, x);
     double wb[1280], gb[2][1280];
     ref_wgrad(hg, co, hx, ci, s->relu, n, sd, want, wb, 16);
+    float *A = malloc(nG * 4);
+    {
+        uint8_t *ag = mxabs(hg, co, V), *ax = mxabs(hx, ci, V);
+        double ab[1280];
+        ref_wgrad(ag, co, ax, ci, 0, n, sd, A, ab, 16);
+        free(ag); free(ax);
+    }
     const size_t mark = gpu_mark();
     uint8_t *dg = gpu_alloc(V * co / 32 * 17), *dx = gpu_alloc(V * ci / 32 * 17);
     void *ws = gpu_alloc(wgrad_ws(ci, co, n));
@@ -82,16 +102,20 @@ static int wg_shape(const wshape *s, const int n[3], uint64_t seed, int sp, int 
         gpu_down(gb[r], dgb, co * 8);
     }
     gpu_reset(mark);
-    double md = 0, mw = 0, bd = 0, bm = 0;
+    double md = 0, mw = 0, bd = 0, bm = 0, ea = 0;
     size_t nd = 0;
-    for (size_t i = 0; i < nG; i++) { md = fmax(md, fabs((double)G[0][i] - want[i])); mw = fmax(mw, fabs(want[i])); nd += G[0][i] != want[i]; }
+    for (size_t i = 0; i < nG; i++) {
+        const double d = fabs((double)G[0][i] - want[i]), e = A[i] > 0 ? d / A[i] : d > 0 ? DBL_MAX : 0;
+        md = fmax(md, d); mw = fmax(mw, fabs(want[i])); nd += G[0][i] != want[i];
+        if (!fp_le(e, ea)) ea = e;   /* NaN counts */
+    }
     for (int o = 0; o < co; o++) { bd = fmax(bd, fabs(gb[0][o] - wb[o])); bm = fmax(bm, fabs(wb[o])); }
     const int det = !memcmp(G[0], G[1], nG * 4) && !memcmp(gb[0], gb[1], co * 8);
     const double eg = md / mw, eb = bd / bm;
-    printf("  %-13s %4d -> %4d relu %d %2dx%2dx%2d span 2^%-2d: G max|diff|/max|G| %.2e (%zu of %zu differ), gb %.2e, rerun %s\n", s->name, ci,
-           co, s->relu, n[0], n[1], n[2], sp, eg, nd, nG, eb, det ? "identical" : "DIFFERS");
-    free(gy); free(x); free(hg); free(hx); free(want); free(G[0]); free(G[1]);
-    return !((exact ? !nd : fp_lt(eg, 1e-5)) && fp_lt(eb, 1e-12) && det && fp_lt(0, mw));
+    printf("  %-13s %4d -> %4d relu %d %2dx%2dx%2d span 2^%-2d: G max|diff|/max|G| %.2e, per entry max |diff|/A %.2e (%zu of %zu differ), gb %.2e, rerun %s\n",
+           s->name, ci, co, s->relu, n[0], n[1], n[2], sp, eg, ea, nd, nG, eb, det ? "identical" : "DIFFERS");
+    free(gy); free(x); free(hg); free(hx); free(want); free(A); free(G[0]); free(G[1]);
+    return !((exact ? !nd : fp_lt(ea, 1e-5)) && fp_lt(eb, 1e-12) && det && fp_lt(0, mw));
 }
 /* every shape at three small non-cubic windows (the small shapes also at two deep ones): exact sums (span 2^0: one operand scale per tensor), fp32 rounding (span 2^8),
    and a row shorter than 32 x with an odd row count (the deepest grids) */
@@ -289,3 +313,126 @@ static int wgradbench(int argc, char **argv)
     return 0;
 }
 ULTRA_CMD(wgradbench, wgradbench, "weight-gradient timing per conv shape: wgradbench [--n N] [--gpu G]");
+
+/* ---- ultra wgradprec: the fp32 accumulation of wgrad at large windows (rev-kernels 3) ----
+   Operands that the pre-pass passes through unchanged: e2m1 nibbles at one scale byte per plane (127 + z % 9 - 4), so the operand
+   blocks (a channel, 32 x of a row) re-round losslessly and SR of a grid value is the value. Then every product is a multiple of
+   2^-10 below 2^14 and the double sums (a few 1e7 terms) are exact: G and gb against the exact values, the error per entry against
+   its terms' magnitude A = sum |gy| |u| and against |G| itself */
+typedef struct { const float *g, *u; int co, ci, relu, n[3], z0, z1; double *G, *A, *gb; } wpjob;
+static void *wp_task(void *a_)
+{
+    wpjob *j = a_;
+    const int D = j->n[0], H = j->n[1], W = j->n[2], ci = j->ci, co = j->co;
+    double *row = malloc((size_t)ci * 8);
+    for (int z = j->z0; z < j->z1; z++)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                const size_t v = ((size_t)z * H + y) * W + x;
+                const float *gv = j->g + v * co;
+                for (int o = 0; o < co; o++) j->gb[o] += gv[o];
+                for (int t = 0; t < 27; t++) {
+                    const int zz = z + t / 9 - 1, yy = y + t / 3 % 3 - 1, xx = x + t % 3 - 1;
+                    if (zz < 0 || zz >= D || yy < 0 || yy >= H || xx < 0 || xx >= W) continue;
+                    const float *uv = j->u + (((size_t)zz * H + yy) * W + xx) * ci;
+                    for (int k = 0; k < ci; k++) row[k] = j->relu && uv[k] < 0 ? 0 : uv[k];
+                    double *Gt = j->G + (size_t)t * ci * co, *At = j->A + (size_t)t * ci * co;
+                    for (int k = 0; k < ci; k++) {
+                        const double uk = row[k], ua = fabs(uk);
+                        if (uk == 0) continue;
+                        double *Gr = Gt + (size_t)k * co, *Ar = At + (size_t)k * co;
+                        for (int o = 0; o < co; o++) { Gr[o] += uk * gv[o]; Ar[o] += ua * fabs(gv[o]); }
+                    }
+                }
+            }
+    free(row);
+    return nullptr;
+}
+static int wgradprec(int argc, char **argv)
+{
+    int dev = gpu_test_dev(), N = 512, Dn = 48, ci = 32, co = 32, relu = 1;
+    for (int i = 1; i < argc; i += 2) {
+        if (i + 1 >= argc) { fprintf(stderr, "usage: ultra wgradprec [--n N] [--d D] [--ci C] [--co C] [--gpu G]\n"); return 2; }
+        if (!strcmp(argv[i], "--n")) N = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--d")) Dn = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--ci")) ci = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--co")) co = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--gpu")) dev = atoi(argv[i + 1]);
+        else { fprintf(stderr, "usage: ultra wgradprec [--n N] [--d D] [--ci C] [--co C] [--gpu G]\n"); return 2; }
+    }
+    if (N < 1 || Dn < 1 || ci % 32 || co % 32 || ci < 32 || co < 32) { fprintf(stderr, "wgradprec: bad sizes\n"); return 2; }
+    const int n[3] = {Dn, N, N};
+    const size_t V = (size_t)Dn * N * N, nG = 27 * (size_t)ci * co;
+    /* the tensors: nibbles random, scale byte per plane */
+    uint8_t *hg = malloc(V * co / 32 * 17), *hx = malloc(V * ci / 32 * 17);
+    float *g = malloc(V * co * 4), *u = malloc(V * ci * 4);
+    uint64_t r = 2024;
+    for (int pass = 0; pass < 2; pass++) {
+        const int C = pass ? ci : co;
+        uint8_t *q = pass ? hx : hg;
+        float *f = pass ? u : g;
+        const size_t nb = (size_t)C / 32;
+        for (size_t i = 0; i < V * nb * 16; i += 8) { const uint64_t w = rng(&r); memcpy(q + i, &w, 8); }
+        for (size_t b = 0; b < nb; b++)
+            for (size_t v = 0; v < V; v++) {
+                const unsigned e = (unsigned)(127 + (int)(v / ((size_t)N * N) % 9) - 4);
+                q[V * nb * 16 + b * V + v] = (uint8_t)e;
+                float t[32];
+                mx4_dec(q + (b * V + v) * 16, e, t);
+                for (int c = 0; c < 32; c++) f[v * C + 32 * b + c] = t[c];
+            }
+    }
+    /* exact sums on the host, planes split over the threads */
+    const int nth = ultra_threads() < Dn ? ultra_threads() : Dn;
+    wpjob *jb = calloc(nth, sizeof *jb);
+    pthread_t *th = malloc(nth * sizeof *th);
+    double t0 = now_ms();
+    for (int k = 0; k < nth; k++) {
+        jb[k] = (wpjob){g, u, co, ci, relu, {n[0], n[1], n[2]}, Dn * k / nth, Dn * (k + 1) / nth, calloc(nG, 8), calloc(nG, 8), calloc(co, 8)};
+        ultra_spawn(&th[k], wp_task, &jb[k], "wgradprec");
+    }
+    double *G = calloc(nG, 8), *A = calloc(nG, 8), *gbx = calloc(co, 8);
+    for (int k = 0; k < nth; k++) {
+        pthread_join(th[k], nullptr);
+        for (size_t i = 0; i < nG; i++) G[i] += jb[k].G[i], A[i] += jb[k].A[i];
+        for (int o = 0; o < co; o++) gbx[o] += jb[k].gb[o];
+        free(jb[k].G); free(jb[k].A); free(jb[k].gb);
+    }
+    const double th_ms = now_ms() - t0;
+    /* the device */
+    GPU_CK(cudaSetDevice(dev));
+    gpu_open(dev, V * (ci + co) / 32 * 17 + wgrad_ws(ci, co, n) + nG * 4 + co * 8 + ((size_t)64 << 20));
+    uint8_t *dg = gpu_alloc(V * co / 32 * 17), *dx = gpu_alloc(V * ci / 32 * 17);
+    void *ws = gpu_alloc(wgrad_ws(ci, co, n));
+    float *dG = gpu_alloc(nG * 4), *Gg = malloc(nG * 4);
+    double *dgb = gpu_alloc(co * 8), gb[1280];
+    gpu_up(dg, hg, V * co / 32 * 17);
+    gpu_up(dx, hx, V * ci / 32 * 17);
+    const int ns = wgrad_slabs(ci, co, n);
+    for (int k = 0; k < ns; k++) {
+        wgrad_prep(dg, co, dx, nullptr, 0, ci, relu, n, 99u, ws, k, nullptr);
+        wgrad_mm(co, ci, n, ws, dG, dgb, k, nullptr);
+    }
+    gpu_sync();
+    gpu_down(Gg, dG, nG * 4);
+    gpu_down(gb, dgb, co * 8);
+    gpu_close();
+    double ea = 0, er = 0, em = 0, gm = 0, sa = 0, eb = 0, bm = 0;
+    size_t nr = 0, big = 0;
+    for (size_t i = 0; i < nG; i++) gm = fmax(gm, fabs(G[i]));
+    for (size_t i = 0; i < nG; i++) {
+        const double d = fabs(Gg[i] - G[i]);
+        em = fmax(em, d);
+        if (A[i] > 0) { const double e = d / A[i]; ea = fmax(ea, e); sa += e; nr++; }
+        if (fabs(G[i]) > 1e-3 * gm) { er = fmax(er, d / fabs(G[i])); big += d > 1e-4 * fabs(G[i]); }
+    }
+    for (int o = 0; o < co; o++) { eb = fmax(eb, fabs(gb[o] - gbx[o])); bm = fmax(bm, fabs(gbx[o])); }
+    printf("wgradprec %d -> %d relu %d window %dx%dx%d (%d wgrad slabs; exact sums on %d threads in %.0f ms)\n", ci, co, relu, n[0], n[1], n[2],
+           ns, nth, th_ms);
+    printf("  G: max |diff| / max |G| %.2e; per entry |diff| / A: max %.2e, mean %.2e; |diff| / |G| (entries above 1e-3 max |G|): max %.2e, %zu beyond 1e-4\n",
+           em / gm, ea, nr ? sa / nr : 0, er, big);
+    printf("  gb: max |diff| / max |gb| %.2e\n", bm > 0 ? eb / bm : 0);
+    free(hg); free(hx); free(g); free(u); free(jb); free(th); free(G); free(A); free(gbx); free(Gg);
+    return 0;
+}
+ULTRA_CMD(wgradprec, wgradprec, "wgrad's fp32 accumulation against exact sums at a large window: wgradprec [--n N] [--d D] [--ci C] [--co C] [--gpu G]");

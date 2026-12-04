@@ -25,6 +25,8 @@ double sgeo_var(const sgeo *, int t);
 void   sgeog_free(sgeo *);
 int    sgeog_targets(const uint8_t *ref, const int n[3], const sgeo_look *, float *tgt, float *wt, sgeo_info *);
 double sgeog_loss(sgeo *, ssl *, const float *lg, const float *tgt, const float *wt, const uint8_t *mask, size_t V, float *g, float *scale);
+/* the device's 1-d convolution (tests): out = taps t[2 r + 1] along axis ax of nc planes [nc][n0][n1][n2] of in, zero outside; device pointers */
+void   sgeo_sepconv(const float *in, float *out, int nc, const int n[3], int ax, const float *t, int r);
 #ifdef __cplusplus
 }
 #endif

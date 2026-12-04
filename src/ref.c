@@ -328,12 +328,13 @@ int ref_segs(const ref *r, opt_seg *seg)
     }
     return REF_NCONV + 1;
 }
-/* the buffers of window n: stored tensors and scratch (sc: inputs, operands, wgrad partials) */
-static void bufs(ref *r, const int n[3])
+/* the buffers of window n: stored tensors and scratch (sc: inputs, operands, wgrad partials); -1 and a message for a side that is
+   not a multiple of 32 (the buffers kept) */
+static int bufs(ref *r, const int n[3])
 {
-    if (r->n[0] == n[0] && r->n[1] == n[1] && r->n[2] == n[2]) return;
+    if (r->n[0] == n[0] && r->n[1] == n[1] && r->n[2] == n[2]) return 0;
     for (int k = 0; k < 3; k++)
-        if (n[k] < 32 || n[k] % 32) { fprintf(stderr, "ref: window sides must be multiples of 32 (%d %d %d)\n", n[0], n[1], n[2]); exit(1); }
+        if (n[k] < 32 || n[k] % 32) { fprintf(stderr, "ref: window sides must be multiples of 32 (%d %d %d)\n", n[0], n[1], n[2]); return -1; }
     bufs_free(r);
     memcpy(r->n, n, sizeof r->n);
     const size_t es = r->mode == REF_F64 ? 8 : 4;
@@ -363,25 +364,37 @@ static void bufs(ref *r, const int n[3])
     r->scn = mx;
     r->sc = zalloc((6 * mx + 4 * mg) * es);
     r->scg = mg;
+    return 0;
+}
+/* ref_grad / ref_eval need the class sets and the weights (a loss without them is no loss) and a window bufs takes: else a message,
+   bad set, the gradient zero (not the last window's) and NaN */
+static double refuse(ref *r, const char *why)
+{
+    fprintf(stderr, "ref: %s\n", why);
+    r->bad = 1;
+    memset(r->g, 0, r->np * 8);
+    return NAN;
 }
 
 double ref_grad(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3], uint64_t step)
 {
-    bufs(r, n);
+    if (!set || !weight) return refuse(r, "ref_grad without class sets or weights");
+    if (bufs(r, n)) return refuse(r, "ref_grad: window refused");
     return r->mode == REF_F64 ? run_d(r, ct, set, weight, step, 1) : run_f(r, ct, set, weight, step, 1);
 }
 double ref_eval(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_t *weight, const int n[3])
 {
-    bufs(r, n);
+    if (!set || !weight) return refuse(r, "ref_eval without class sets or weights");
+    if (bufs(r, n)) return refuse(r, "ref_eval: window refused");
     return r->mode == REF_F64 ? run_d(r, ct, set, weight, 0, 0) : run_f(r, ct, set, weight, 0, 0);
 }
-void ref_infer(ref *r, const uint8_t *ct, const int n[3], uint8_t *prob)
+int ref_infer(ref *r, const uint8_t *ct, const int n[3], uint8_t *prob)
 {
     const size_t V = (size_t)n[0] * n[1] * n[2];
+    if (bufs(r, n)) { memset(prob, 0, V * REF_K); return -1; }
     size_t i = 0;
     while (i < V && !ct[i]) i++;
-    if (i == V) { memset(prob, 0, V * REF_K); return; }
-    bufs(r, n);
+    if (i == V) { memset(prob, 0, V * REF_K); return 0; }   /* every voxel masked: probability 0 at masked voxels (NETSPEC 5) */
     if (r->mode == REF_F64) run_d(r, ct, nullptr, nullptr, 0, 0);
     else run_f(r, ct, nullptr, nullptr, 0, 0);
     for (size_t v = 0; v < V; v++) {
@@ -390,6 +403,7 @@ void ref_infer(ref *r, const uint8_t *ct, const int n[3], uint8_t *prob)
         for (int k = 0; k < REF_K; k++) Z += (z[k] = exp(z[k] - m));
         for (int k = 0; k < REF_K; k++) prob[k * V + v] = ct[v] ? (uint8_t)round(255 * z[k] / Z) : 0;   /* masked voxels: 0 */
     }
+    return 0;
 }
 
 /* ---- primitives ---- */

@@ -672,6 +672,42 @@ static int test_ref32(void)
 }
 ULTRA_TEST(ref32);
 
+/* refused calls (rev2-views 12): no class sets, no weights, a window side that is not a multiple of 32 give a message, NaN, bad set
+   and a zero gradient (before: 0 with the last window's gradient left, a null dereference, exit(1)); ref_infer returns -1 there.
+   The buffers of the last good window stay: the same window again gives the same loss */
+static int test_refnull(void)
+{
+    const int n[3] = {32, 32, 32}, odd[3] = {32, 48, 40};
+    enum { V = 32 * 32 * 32 };
+    static uint8_t ct[V], set[V], wt[V], prob[REF_K * 32 * 48 * 40], ct2[32 * 48 * 40];
+    rnd_data(ct, set, wt, V, 9);
+    memset(ct2, 100, sizeof ct2);
+    ref *r = ref_open(REF_F32, 5, 0);
+    int bad = 0;
+    const double l0 = ref_grad(r, ct, set, wt, n, 0);
+    bad += !fp_isfinite(l0) || r->bad;
+    const double ls = ref_grad(r, ct, nullptr, wt, n, 0);
+    int gz = 1;
+    for (size_t i = 0; i < r->np; i++) gz &= r->g[i] == 0;
+    printf("  no class sets: loss %g, bad %d, gradient %s\n", ls, r->bad, gz ? "zero" : "left (wrong)");
+    bad += fp_isfinite(ls) || !r->bad || !gz;
+    const double lw = ref_eval(r, ct, set, nullptr, n);
+    printf("  no weights: loss %g, bad %d\n", lw, r->bad);
+    bad += fp_isfinite(lw) || !r->bad;
+    const double lo = ref_grad(r, ct2, ct2, ct2, odd, 0);
+    printf("  window 32x48x40: loss %g, bad %d\n", lo, r->bad);
+    bad += fp_isfinite(lo) || !r->bad;
+    const int ri = ref_infer(r, ct2, odd, prob);
+    printf("  ref_infer on 32x48x40: %d\n", ri);
+    bad += ri != -1;
+    const double l1 = ref_grad(r, ct, set, wt, n, 0);
+    printf("  the first window again: loss %.9g (first %.9g), bad %d\n", l1, l0, r->bad);
+    bad += l1 != l0 || r->bad;
+    ref_close(r);
+    return bad;
+}
+ULTRA_TEST(refnull);
+
 /* fp32 and fp4. With the residual scales s held at 0: every residual block is the identity, every up conv nearest-neighbour (all 8
    sub-voxels of a channel equal), the residual convs' W, b, g get zero gradient and the scales s do not. At the initialisation itself
    (s = 1/sqrt(8), NETSPEC 2): every s is that value, no block is the identity (fp4 too: the bf16 stream keeps

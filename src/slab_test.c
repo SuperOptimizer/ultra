@@ -1,6 +1,6 @@
 /* Training slabs (vram-2's r6 b): a window done as slabs of planes with a halo against the whole window. conv (conv_p z0, Vg):
-   the slab's interior output planes byte for byte the whole window's (exact operands: the sums are exact, so only the SR keys
-   decide); wgrad (wgrad_glob): G and gb summed over the slabs against the whole window's (exact sums: equal; span 2^8: fp32 order);
+   the slab's interior output planes byte for byte ref.c's conv of the whole window (exact operands: the sums are exact, so only the
+   SR keys decide), every epilogue, tiles skipped or not; wgrad (wgrad_glob): G and gb summed over the slabs against the whole window's (exact sums: equal; span 2^8: fp32 order);
    setloss_r: g at the interior voxels byte for byte, the slab losses summing to the window's within fp32 order */
 #include "ultra.h"
 #include "conv.h"
@@ -11,6 +11,7 @@
 #include "mx.h"
 #include "gpu.h"
 #include "fp.h"
+#include "ref.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
 #include <stdio.h>
@@ -60,60 +61,101 @@ static void cut(int D, int ns, int k, int *a, int *b, int *w0, int *w1)
     *w0 = *a ? *a - 1 : 0; *w1 = *b < D ? *b + 1 : D;
 }
 
-static int conv_case(int ci, int co, const int n[3], int ns)
+/* conv as slabs against ref.c's conv of the whole window (rev-kernels 2: not against conv() itself), every epilogue: ep 0 plain (SR),
+   1 bias + residual (SR), 2 backward-data with mask and residual (SR), 3 the head (fp16 logits of REF_K rows, bias); skip: a voxel
+   mask (the half y < n1 / 2 of the planes z < 2 n0 / 3) as tskip and mzero after each slab's conv, the reference zeroed there.
+   Each slab with conv_k and, where it takes the shape, conv2_k. Exact operands (grid weights, scale bytes 127 +- 1, biases on
+   1 / 64): every sum is exact and only the SR keys decide, so the interior planes match byte for byte; the slab's own keys must
+   differ (the keys are used) */
+static int conv_case(int ci, int co, const int n[3], int ns, int ep, int skip)
 {
     const size_t P = (size_t)n[1] * n[2], V = n[0] * P;
-    uint64_t s = 7 + ci + co;
-    float *W = malloc(27 * (size_t)ci * co * 4);
+    const int bwd = ep == 2, head = ep == 3, rows = head ? REF_K : co, Cin = bwd ? co : ci, Cout = bwd ? ci : co;
+    const uint32_t seed = head ? 0 : 4242;
+    uint64_t s = 7 + ci + co + 101 * (uint64_t)ep + 13 * (uint64_t)skip;
+    float *W = malloc(27 * (size_t)rows * ci * 4), *bias = calloc(co, 4);
     static const float g[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    for (size_t i = 0; i < 27 * (size_t)ci * co; i++) { const uint64_t r = rng(&s); W[i] = (r & 8 ? -1.f : 1.f) * g[r & 7]; }
-    uint8_t *w = malloc(conv_wbytes(ci, co)), *hx = mxr(ci, V, s, 1);
-    conv_wpack(W, ci, co, co, 0, w);
-    const size_t mark = gpu_mark(), yb = V * co / 32 * 17;
-    const uint8_t *dw = dup_up(w, conv_wbytes(ci, co));
-    uint8_t *want = malloc(yb), *got = malloc(yb);
-    int sms;
-    GPU_CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    for (size_t i = 0; i < 27 * (size_t)rows * ci; i++) { const uint64_t r = rng(&s); W[i] = (r & 8 ? -1.f : 1.f) * g[r & 7]; }
+    if (ep == 1 || head) for (int k = 0; k < rows; k++) bias[k] = (float)((int)(rng(&s) % 512) - 256) / 64;
+    uint8_t *w = malloc(conv_wbytes(ci, co)), *hx = mxr(Cin, V, s, 1), *hres = ep == 1 || bwd ? mxr(Cout, V, s + 1, 1) : nullptr;
+    uint8_t *hmask = bwd ? mxr(Cout, V, s + 2, 1) : nullptr, *vm = calloc(V, 1);
+    conv_wpack(W, ci, co, rows, bwd, w);
+    if (skip)
+        for (int z = 0; z < 2 * n[0] / 3; z++)
+            for (int y = 0; y < n[1] / 2; y++) memset(vm + ((size_t)z * n[1] + y) * n[2], 1, n[2]);
+    /* the reference: MX4 of Cout channels, or the head's fp32 [K][V] as fp16 */
+    const size_t yb = head ? V * REF_K * 2 : V * Cout / 32 * 17;
+    uint8_t *want = malloc(yb);
     {
-        conv_p p = {.x = dup_up(hx, V * ci / 32 * 17), .w = dw, .y = gpu_alloc(yb), .ci = ci, .co = co, .relu = 1, .seed = 4242,
-                    .n = {n[0], n[1], n[2]}};
-        p.tl = tl_up(n, &p.nt);
-        conv(&p);
-        gpu_sync();
-        gpu_down(want, p.y, yb);
+        float *f = head ? malloc(V * REF_K * 4) : nullptr;
+        ref_conv_p r = {hx, hres, hmask, W, ep == 1 || head ? bias : nullptr, head ? (void *)f : (void *)want, ci, co, rows, bwd, !bwd,
+                        head ? REF_K : 0, seed, {n[0], n[1], n[2]}};
+        ref_conv(&r, 16);
+        if (head) {
+            for (size_t i = 0; i < V * REF_K; i++) ((uint16_t *)want)[i] = lg16_from_f32(vm[i % V] ? 0.f : f[i]);
+            free(f);
+        } else if (skip) ref_mzero(want, Cout, V, vm);
     }
+    const size_t mark = gpu_mark();
+    const uint8_t *dw = dup_up(w, conv_wbytes(ci, co));
+    const float *dbias = dup_up(bias, co * 4);
+    const int nkern = Cout % 64 == 0 && Cin >= 64 ? 2 : 1;
     size_t bad = 0, cmpd = 0, loc = 0;
-    int k2 = 0;
-    for (int k = 0; k < ns; k++) {
-        int a, b, w0, w1;
-        cut(n[0], ns, k, &a, &b, &w0, &w1);
-        const int m[3] = {w1 - w0, n[1], n[2]};
-        const size_t Vs = m[0] * P, ys = Vs * co / 32 * 17;
-        uint8_t *sx = mxsub(hx, ci, n, w0, m[0]), *sy = malloc(ys), *wy = mxsub(want, co, n, w0, m[0]);
-        for (int g2 = 0; g2 < 2; g2++) {   /* g2 = 0: global keys; 1: the window's own (must differ: the keys are used) */
-            conv_p p = {.x = dup_up(sx, Vs * ci / 32 * 17), .w = dw, .y = gpu_alloc(ys), .ci = ci, .co = co, .relu = 1, .seed = 4242,
-                        .z0 = w0, .Vg = g2 ? 0 : V, .n = {m[0], m[1], m[2]}};
-            p.tl = tl_up(m, &p.nt);
-            k2 |= co % 64 == 0 && ci >= 64 && p.nt * (size_t)(co / 64) >= (size_t)sms;
-            conv(&p);
-            gpu_sync();
-            gpu_down(sy, p.y, ys);
-            /* interior planes a .. b - 1 (local a - w0 ..): every block's 16 nibble bytes and scale */
-            const size_t nb = co / 32;
-            for (size_t bb = 0; bb < nb; bb++)
+    unsigned whole = 0;
+    for (int kern = 1; kern <= nkern; kern++)
+        for (int k = 0; k < ns; k++) {
+            int a, b, w0, w1;
+            cut(n[0], ns, k, &a, &b, &w0, &w1);
+            const int m[3] = {w1 - w0, n[1], n[2]};
+            const size_t Vs = m[0] * P, ys = head ? Vs * REF_K * 2 : Vs * Cout / 32 * 17, m2 = gpu_mark();
+            uint8_t *sx = mxsub(hx, Cin, n, w0, m[0]), *sres = hres ? mxsub(hres, Cout, n, w0, m[0]) : nullptr;
+            uint8_t *smask = hmask ? mxsub(hmask, Cout, n, w0, m[0]) : nullptr, *sy = malloc(ys);
+            size_t nt;
+            const tile *dtl = tl_up(m, &nt);
+            uint8_t *dvm = dup_up(vm + w0 * P, Vs), *dfl = nullptr;
+            if (skip) {
+                unsigned *dc = gpu_alloc(8), c2[2];
+                dfl = gpu_alloc(nt);
+                GPU_CK(cudaMemset(dc, 0, 8));
+                mask_tiles(dtl, nt, dvm, m, dfl, dc);
+                gpu_down(c2, dc, 8);
+                whole += c2[0];
+            }
+            const uint8_t *dx = dup_up(sx, Vs * Cin / 32 * 17), *dres = sres ? dup_up(sres, Vs * Cout / 32 * 17) : nullptr;
+            const uint8_t *dmk = smask ? dup_up(smask, Vs * Cout / 32 * 17) : nullptr;
+            for (int g2 = 0; g2 < (seed ? 2 : 1); g2++) {   /* g2 = 0: global keys; 1: the window's own (must differ: the keys are used) */
+                conv_p p = {.x = dx, .w = dw, .bias = ep == 1 || head ? dbias : nullptr, .res = dres, .mask = dmk, .y = gpu_alloc(ys),
+                            .ci = Cin, .co = Cout, .K = head ? REF_K : 0, .relu = !bwd, .seed = seed, .z0 = w0, .Vg = g2 ? 0 : V,
+                            .tskip = dfl, .tl = dtl, .nt = nt, .n = {m[0], m[1], m[2]}, .kern = kern};
+                GPU_CK(cudaMemset(p.y, 0xa5, ys));
+                conv(&p);
+                if (skip && head) mzero_f(p.y, REF_K, dvm, dtl, nt, dfl, m);
+                else if (skip) mzero_mx(p.y, Cout, 0, Cout, dvm, dtl, nt, dfl, m);
+                gpu_sync();
+                gpu_down(sy, p.y, ys);
+                /* interior planes a .. b - 1 (local a - w0 ..): every block's 16 nibble bytes and scale, or every logit */
                 for (size_t v = (a - w0) * P; v < (b - w0) * P; v++) {
-                    const int d = memcmp(sy + (bb * Vs + v) * 16, wy + (bb * Vs + v) * 16, 16) || sy[Vs * nb * 16 + bb * Vs + v] != wy[Vs * nb * 16 + bb * Vs + v];
+                    int d = 0;
+                    if (head)
+                        for (int r = 0; r < REF_K; r++) d |= ((uint16_t *)sy)[r * Vs + v] != ((uint16_t *)want)[r * V + v + w0 * P];
+                    else
+                        for (size_t bb = 0, nb = Cout / 32; bb < nb; bb++)
+                            d |= memcmp(sy + (bb * Vs + v) * 16, want + (bb * V + v + w0 * P) * 16, 16) ||
+                                 sy[Vs * nb * 16 + bb * Vs + v] != want[V * nb * 16 + bb * V + v + w0 * P];
                     if (g2) loc += d;
                     else bad += d, cmpd++;
                 }
+            }
+            gpu_reset(m2);
+            free(sx); free(sres); free(smask); free(sy);
         }
-        free(sx); free(sy); free(wy);
-    }
     gpu_reset(mark);
-    printf("  conv %4d -> %4d %3dx%3dx%3d %d slabs (%s): %zu of %zu blocks differ with global keys, %zu with the slab's own\n", ci, co, n[0], n[1],
-           n[2], ns, k2 ? "conv2_k" : "conv_k", bad, cmpd, loc);
-    free(W); free(w); free(hx); free(want); free(got);
-    return bad || !loc;
+    static const char *const en[4] = {"", " bias + res", " bwd-data mask + res", " head"};
+    printf("  conv %4d -> %4d%s%s %3dx%3dx%3d %d slabs (conv_k%s): %zu of %zu voxels differ from ref.c with global keys, %zu with the slab's own%s\n",
+           Cin, Cout, en[ep], skip ? " tskip" : "", n[0], n[1], n[2], ns, nkern == 2 ? ", conv2_k" : "", bad, cmpd, loc, seed ? "" : " (no SR)");
+    if (skip) printf("    %u whole tiles skipped\n", whole);
+    free(W); free(bias); free(w); free(hx); free(hres); free(hmask); free(vm); free(want);
+    return bad || (seed && !loc) || (skip && !whole);
 }
 
 static int wgrad_case(int ci, int co, int relu, const int n[3], int ns, int sp, int exact)
@@ -217,10 +259,15 @@ static int test_slab(void)
     GPU_TEST_DEV(dev);
     gpu_open(dev, (size_t)3 << 30);
     int bad = 0;
-    bad += conv_case(32, 32, (const int[3]){23, 17, 40}, 3);
-    bad += conv_case(64, 64, (const int[3]){20, 33, 45}, 2);
-    bad += conv_case(128, 128, (const int[3]){40, 64, 64}, 3);   /* enough tiles for conv2_k */
-    bad += conv_case(256, 64, (const int[3]){12, 64, 64}, 2);
+    bad += conv_case(32, 32, (const int[3]){23, 17, 40}, 3, 0, 0);
+    bad += conv_case(64, 64, (const int[3]){20, 33, 45}, 2, 0, 0);
+    bad += conv_case(128, 128, (const int[3]){40, 64, 64}, 3, 0, 0);
+    bad += conv_case(256, 64, (const int[3]){12, 64, 64}, 2, 0, 0);
+    for (int sk = 0; sk < 2; sk++) {   /* the epilogues, with and without skipped tiles */
+        bad += conv_case(64, 128, (const int[3]){20, 33, 45}, 3, 1, sk);
+        bad += conv_case(64, 128, (const int[3]){20, 33, 45}, 3, 2, sk);
+        bad += conv_case(32, 32, (const int[3]){23, 17, 40}, 3, 3, sk);
+    }
     static const int sh[][3] = {{32, 32, 1}, {32, 32, 0}, {64, 64, 1}, {256, 64, 1}, {64, 256, 1}};
     for (int i = 0; i < 5; i++) {
         bad += wgrad_case(sh[i][0], sh[i][1], sh[i][2], (const int[3]){23, 9, 40}, 3, 0, 1);
