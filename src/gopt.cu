@@ -376,7 +376,7 @@ struct gopt {
     int64_t t;
     float *m, *v, *row, *x0, *pr;   /* state, as opt.c's */
     double *gv;                     /* state: the EMA of |g|_F^2 per segment (matrices) */
-    char *ob;                       /* OM_ORC's buffer (gopt_map; not in gopt_bytes): the planes oq, two batched work matrices ow1, ow2,
+    char *ob;                       /* OM_ORC's buffer (gopt_map; in gopt_bytes with map OM_ORC): the planes oq, two batched work matrices ow1, ow2,
                                        two batched Grams oa, ob2, the DFT weights ofw, oiw, ss and cr (54 doubles) */
     float *oq, *ow1, *ow2, *oa, *ob2, *ofw, *oiw;
     double *ocr;
@@ -415,11 +415,32 @@ static size_t plan(gopt *o, char *base)
 #undef TAKE
     return at;
 }
-ULTRA_C size_t gopt_bytes(int kind, const opt_seg *seg, int nseg, size_t n)
+/* OM_ORC's buffer cut into its arrays (base nullptr: the bytes only; plan() before, for adam_seg) */
+static size_t orc_plan(gopt *o, char *base)
+{
+    size_t nq = 0, nw = 0, ng = 0;
+    for (int s = 0; s < o->nseg; s++) {
+        const opt_seg *g = &o->seg[s];
+        if (adam_seg(o, s) || !orc_ok(g->co, g->k)) continue;
+        const int ci = g->k / 27, m = g->co < ci ? g->co : ci; const size_t mn = (size_t)g->co * ci;
+        const size_t w = m < ORC_CUT ? 13 * 4 * mn : 27 * mn, a = m < ORC_CUT ? (size_t)13 * 4 * m * m : (size_t)27 * m * m;
+        if (27 * mn > nq) nq = 27 * mn;
+        if (w > nw) nw = w;
+        if (a > ng) ng = a;
+    }
+    size_t at = 0;
+#define TAKE(p, T, cnt) ((p) = (T *)(base ? base + at : nullptr), at += al((size_t)(cnt) * sizeof(T)))
+    TAKE(o->oq, float, nq); TAKE(o->ow1, float, nw); TAKE(o->ow2, float, nw); TAKE(o->oa, float, ng); TAKE(o->ob2, float, ng);
+    TAKE(o->ofw, float, 729); TAKE(o->oiw, float, 729); TAKE(o->ocr, double, 54);
+#undef TAKE
+    return at;
+}
+ULTRA_C size_t gopt_bytes(int kind, int map, const opt_seg *seg, int nseg, size_t n)
 {
     gopt o = {};
     o.kind = kind; o.nseg = nseg; o.n = n; o.seg = (opt_seg *)seg;
-    return plan(&o, nullptr);
+    const size_t b = plan(&o, nullptr);
+    return b + (kind && map == OM_ORC ? orc_plan(&o, nullptr) : 0);
 }
 ULTRA_C gopt *gopt_open(int kind, const opt_seg *seg, int nseg, size_t n)
 {
@@ -440,26 +461,8 @@ ULTRA_C void gopt_map(gopt *o, int map)
     if (map < OM_QUINTIC || map > OM_ORC) { fprintf(stderr, "gopt_map: no map %d\n", map); exit(2); }
     o->map = map;
     if (map != OM_ORC || !o->kind || o->ob) return;
-    size_t nq = 0, nw = 0, ng = 0;
-    for (int s = 0; s < o->nseg; s++) {
-        const opt_seg *g = &o->seg[s];
-        if (adam_seg(o, s) || !orc_ok(g->co, g->k)) continue;
-        const int ci = g->k / 27, m = g->co < ci ? g->co : ci; const size_t mn = (size_t)g->co * ci;
-        const size_t w = m < ORC_CUT ? 13 * 4 * mn : 27 * mn, a = m < ORC_CUT ? (size_t)13 * 4 * m * m : (size_t)27 * m * m;
-        if (27 * mn > nq) nq = 27 * mn;
-        if (w > nw) nw = w;
-        if (a > ng) ng = a;
-    }
-    size_t at = 0;
-    char *base = nullptr;
-    for (int pass = 0; pass < 2; pass++) {
-        at = 0;
-#define TAKE(p, T, cnt) ((p) = (T *)(base ? base + at : nullptr), at += al((size_t)(cnt) * sizeof(T)))
-        TAKE(o->oq, float, nq); TAKE(o->ow1, float, nw); TAKE(o->ow2, float, nw); TAKE(o->oa, float, ng); TAKE(o->ob2, float, ng);
-        TAKE(o->ofw, float, 729); TAKE(o->oiw, float, 729); TAKE(o->ocr, double, 54);
-#undef TAKE
-        if (!pass) { GPU_CK(cudaMalloc((void **)&base, at)); o->ob = base; }
-    }
+    GPU_CK(cudaMalloc((void **)&o->ob, orc_plan(o, nullptr)));
+    orc_plan(o, o->ob);
     float fw[27][27], iw[27][27];
     orc_basis(fw, iw);
     gpu_up(o->ofw, fw, sizeof fw); gpu_up(o->oiw, iw, sizeof iw);

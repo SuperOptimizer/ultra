@@ -708,7 +708,7 @@ static int gbench(int argc, char **argv)
                 gpu_sync();
                 if (s) t += (now() - t0) / 3;
             }
-            printf(" kind %d %.1f ms (state %.2f GB)%s", kind, 1e3 * t, gopt_bytes(kind, seg, nseg, r->np) * 1e-9, kind < 2 ? "," : "\n");
+            printf(" kind %d %.1f ms (state %.2f GB)%s", kind, 1e3 * t, gopt_bytes(kind, OM_QUINTIC, seg, nseg, r->np) * 1e-9, kind < 2 ? "," : "\n");
             gopt_close(o);
         }
         GPU_CK(cudaFree(d));
@@ -717,7 +717,7 @@ static int gbench(int argc, char **argv)
     memcpy(ema, r->p, r->np * 4);
     GPU_CK(cudaMemGetInfo(&f0, &tot));
     gnet *g = gnet_open(r, dev);
-    const size_t ob = host ? 0 : gnet_obytes(r, 2);
+    const size_t ob = host ? 0 : gnet_obytes(r, 2, OM_QUINTIC);
     if (!host) gnet_opt(g, 2, r->p, ema);
     int sz[4] = {128, 192, 256}, ns = 3, big = 256;
     while (gnet_bytes(r, (const int[3]){big + 32, big + 32, big + 32}, 1, 0) + ob + ((size_t)400 << 20) < f0) big += 32;
@@ -940,7 +940,7 @@ static int grungs(int argc, char **argv)
     GPU_CK(cudaMemGetInfo(&f0, &tot));
     float *ema = malloc(r->np * 4);
     memcpy(ema, r->p, r->np * 4);
-    const size_t ob = gnet_obytes(r, 2);
+    const size_t ob = gnet_obytes(r, 2, OM_QUINTIC);
     const gp_call c = {{lw, lw, lw}, 1, -1, 0, 0x3f, r->K};
     gp_pol rung[GP_RUNGS];
     const int nr = gplan_ladder(r, &c, nullptr, rung, GP_RUNGS);
@@ -1162,7 +1162,7 @@ static int gtslabs(int argc, char **argv)
     GPU_CK(cudaSetDevice(dev));
     size_t f0, tot;
     GPU_CK(cudaMemGetInfo(&f0, &tot));
-    const size_t ob = gnet_obytes(r, 2), mg = ob + ((size_t)400 << 20);
+    const size_t ob = gnet_obytes(r, 2, OM_QUINTIC), mg = ob + ((size_t)400 << 20);
     printf("GPU %d: %.2f GB free; optimiser %.2f GB\n", dev, f0 * 1e-9, ob * 1e-9);
     for (int k = -1; k < ns; k++) {
         const int S = k < 0 ? -1 : Ss[k];

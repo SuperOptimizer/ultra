@@ -692,7 +692,7 @@ static size_t seg_bytes(const ssl_cfg *c, size_t np)
     for (int h = 0; h < 2; h++) {
         const size_t n = ssl_hsize(c, h);
         const opt_seg seg = {0, 0, 0, 0, n};
-        b += gopt_bytes(c->opt, &seg, 1, n);
+        b += gopt_bytes(c->opt, OM_QUINTIC, &seg, 1, n);   /* (the heads' optimisers keep the default map) */
     }
     return b;
 }

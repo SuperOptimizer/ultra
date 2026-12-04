@@ -11,12 +11,12 @@ extern "C" {
 typedef struct gopt gopt;
 gopt  *gopt_open(int kind, const opt_seg *seg, int nseg, size_t n);
 void   gopt_lr(gopt *, double lr);
-void   gopt_map(gopt *, int map);   /* opt_map's (OM_*); OM_ORC adds a device buffer of its own (not in gopt_bytes; orc dc_gain 1 only) */
+void   gopt_map(gopt *, int map);   /* opt_map's (OM_*); OM_ORC adds a device buffer of its own (gopt_bytes counts it; orc dc_gain 1 only) */
 /* one step; g is overwritten (it becomes the update per unit step size). 0: a non-finite gradient, nothing changed. Kind 2 returns
    after its scalars came back (synchronous); kinds 0 and 1 leave the last kernels queued */
 int    gopt_step(gopt *, float *p, float *g, float *ema);
 void   gopt_close(gopt *);
-size_t gopt_bytes(int kind, const opt_seg *seg, int nseg, size_t n);   /* device bytes of gopt_open */
+size_t gopt_bytes(int kind, int map, const opt_seg *seg, int nseg, size_t n);   /* device bytes of gopt_open and gopt_map (OM_*) */
 size_t gopt_state(const gopt *, void *buf);            /* opt_state's bytes (downloads the state) */
 void   gopt_restore(gopt *, const void *buf, size_t n);
 /* kind 2 after the last step: DoG's eta / eta0, the online kappa, autocool's factor (else 1, 1, 1); returns the steps taken */

@@ -281,11 +281,11 @@ void gnet_recompute(gnet *g, int rung) { g->rc = rung < 0 ? -1 : rung; g->rcset 
 
 /* ---- the device optimiser and the device side of wpack ---- */
 static size_t dbytes(const ref *r) { return al(r->np * 4) * 3 + al(wpack_boff(r, REF_NCONV) * 24); }
-size_t gnet_obytes(const ref *r, int kind)
+size_t gnet_obytes(const ref *r, int kind, int map)
 {
     opt_seg seg[REF_NCONV + 1];
     const int ns = ref_segs(r, seg);
-    return dbytes(r) + gopt_bytes(kind, seg, ns, r->np);
+    return dbytes(r) + gopt_bytes(kind, map, seg, ns, r->np);
 }
 void gnet_up(gnet *g, const float *p, const float *ema)
 {

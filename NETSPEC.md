@@ -345,7 +345,7 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   orc, MIT): Polar Express per frequency of the kernel's 27-point DFT (complex below 64 channels, else real and imaginary parts apart,
   recombined by their alignment with the momentum), then the inverse DFT; orc's `dc_gain` is 1 (host `opt_orc_dc` only). NorMuon's row
   scaling, `σ_c`, `q` and the relative step follow every map. Not in the optimiser state: a resume may change it. The device's orc
-  buffer is allocated by `gopt_map` and is not in `gopt_bytes` (three times the largest matrix and two batched Grams: ~90 MB for NETSPEC 2).
+  buffer is allocated by `gopt_map` and counted by `gopt_bytes` / `gnet_obytes` given the map (three times the largest matrix and two batched Grams: ~90 MB for NETSPEC 2).
 - Kind 2: DoG, online kappa and autocool pool every parameter (matrices and Adam segments); probe = every 64th element of the flat
   array; kappa EMA 0.98, DoG cap 2·eta0, autocool windows 100 x 3, delta 0.2, c 0.2, decay 0.5, floor 0.01 (ufsm's defaults).
 - `opt_open`'s seed is unused (nothing in the optimiser is random). Matrices need `co <= k`, both multiples of 16.

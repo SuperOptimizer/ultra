@@ -137,7 +137,7 @@ int gnet_slab_plan(gnet *, const int n[3], int S);
 void gnet_stale(gnet *);
 /* the device optimiser of kind (opt.h) with masters p and EMA ema uploaded, replacing any earlier one; kind < 0: none (the host path) */
 void gnet_opt(gnet *, int kind, const float *p, const float *ema);
-size_t gnet_obytes(const ref *r, int kind);   /* device bytes gnet_opt adds to the arena's */
+size_t gnet_obytes(const ref *r, int kind, int map);   /* device bytes gnet_opt (and gopt_map's map, opt.h OM_*) add to the arena's */
 int gnet_apply(gnet *);                       /* the optimiser's step on the gradient of the last gnet_grad(P = nullptr); 0: skipped (non-finite) */
 void gnet_up(gnet *, const float *p, const float *ema);   /* masters and EMA from / to the host (checkpoints) */
 void gnet_down(gnet *, float *p, float *ema);

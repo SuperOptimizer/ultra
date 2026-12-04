@@ -66,7 +66,7 @@ static int cmd_vram(int argc, char **argv)
             }
         }
     }
-    printf("gnet_obytes(kind 2) %.3f GB\n", gnet_obytes(r, 2) * 1e-9);
+    printf("gnet_obytes(kind 2) %.3f GB (opt_map 2, orc: %.3f GB)\n", gnet_obytes(r, 2, OM_QUINTIC) * 1e-9, gnet_obytes(r, 2, OM_ORC) * 1e-9);
     ssl_cfg sc = ssl_defaults();
     printf("ssl heads (sslg_bytes, defaults: kg %d kd %d max_row %d dq %d): %.3f GB\n", sc.kg, sc.kd, sc.max_row, sc.dq, sslg_bytes(&sc) * 1e-9);
     sc.dq = 0;
