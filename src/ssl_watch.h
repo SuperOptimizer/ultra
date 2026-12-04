@@ -13,10 +13,17 @@
        wall time, from the measured costs): the inference EMA's frozen features on fixed Paris4 boxes, arm "all" of `ultra probe`
        (probe.h) fit on the fit boxes:
        q.ink_auc, q.ink_auc_se, q.ink_aucw, q.ink_aucw_se: the 78 keV test boxes, AUC over all pairs and within a box, box jackknife;
+       q.ink_auc_d0 / _d3 / _bb with _se: the same probe on one tensor (the "all" fit has many deep columns for few boxes and scored
+         below d0 alone on glob160b, monitor-2); q.ink_dprev, q.ink_d0_dprev with _se: the change of all / d0 against the previous
+         probe record, paired delete-one-box jackknife (same boxes and voxels; absent in the first record);
        q.x137_auc, q.x137_auc_se, q.drop, q.drop_se: the same probe without refit on the test boxes carried to the 137 keV crop scan;
          drop = ink_auc - x137_auc with the paired box jackknife;
-       q.edge_auc, q.edge_auc_se: the position-leak probe of SSL.md 2: target 1 in the outer half (by volume) of each box's scored
-         cube, within-box AUC (chance 0.5), box jackknife;
+       q.edge_auc, q.edge_auc_se, q.edge_margin: the position-leak probe of SSL.md 2: target 1 in the outer half (by volume) of each
+         box's scored cube, the bottleneck and d_3, within-box AUC, box jackknife, on its own boxes (no target) at a margin where an
+         untrained net reads little (zero padding gives position away nearer the faces), with the split on a cell boundary of the
+         judged levels: margin 88 at 256^3 puts it at 96 voxels (bottleneck cells 32, d_3 cells 8; margin 96 would put it inside a
+         bottleneck cell, 0.5 by construction; ssl-e-2's random-init control at margin 88, arm all: 0.622 +- 0.019); q.edge_ctrl, q.edge_ctrl_se: that untrained net's value on the same boxes (ultra watchctl, in the spec),
+         the control health judges q.edge_auc against;
        q.watch_s: seconds this call took;
      kind "src", every monitor row: per source volume of the interval's draws (arrays, names = scroll/scan id): dino, koleo, ibot,
        mgm (means of the per-token / per-voxel losses, ssl_tok_losses / ssl_mgm_id_sums) and their counts n_dino, n_koleo, n_ibot,
@@ -33,7 +40,9 @@ struct mon;
 /* every: steps between "q" records (0: off, nullptr returned); draws: held draws (2 global crops each); spec: the probe's file
    (nullptr: no probe), lines "key value": ct78 ARRAY, tg78 ARRAY, fit78 BOXES, test78 BOXES, tvoid78 T, and optionally ct137, tg137,
    test137 (ultra xmap of test78, same order), tvoid137; per_box (1024), margin (16), seed (1); held_cache FILE (the held set's
-   voxels, checked against the draws' plans and rewritten when stale). BOXES: an ultra probe --write-boxes / --write-fit-boxes file.
+   voxels, checked against the draws' plans and rewritten when stale); edge_fit BOXES, edge_test BOXES, edge_margin (88),
+   edge_ct (ct78), edge_tvoid (tvoid78), edge_per_box (per_box), edge_ctrl, edge_ctrl_se (ultra watchctl's lines; without
+   edge_fit / edge_test the edge probe runs on the ink boxes at margin). BOXES: an ultra probe --write-boxes / --write-fit-boxes file.
    w_sd: the run has a teacher (q.erank_* and the scroll-ID probe need it). Declares its metrics on m (mon_def), so call it before
    the run's first record; and before the trainer measures its arena budget (device buffers). nullptr on error (message) */
 sslw *sslw_open(int every, int draws, const char *spec, int w_sd, struct gnet *, struct ssl *, struct ssld_src *, struct mon *, int step0);

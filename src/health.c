@@ -72,6 +72,11 @@ const hrule health_rules[] = {
                    "zero fp4 codes rose by more than 0.3 over the run's first record to above 0.8, its update/weight ratio exceeds "
                    "0.1 a step, or gradient RMS across convs spans more than 10^6"},
     {"eval", "w_tgt: eval rows exist once a step past eval_every is reached; warn when AUC fell by more than 0.05 from its best"},
+    {"probe_trend", "ssl-d's ink probe, judged on its paired changes (q.ink_dprev / _se for the all arm, q.ink_d0_dprev / _se for d_0: "
+                    "each record against the previous one on the same boxes, delete-one-box jackknife). The changes are summed from the "
+                    "run's first record, with variance the sum of their SE^2 (successive changes share one record each, so this is an "
+                    "approximation); warn when the sum has fallen from its best by more than 3 SE of the changes since the best. Unpaired "
+                    "record-to-record moves (ink_auc against its own SE) are not judged: on fixed boxes they mix fit noise into the trend"},
     {"shortcuts", "ssl-d's probes when present. Scroll ID: a rise over the run's first record by more than 3 SE warns, 5 SE fails. Edge "
                   "probe (position leak): against the untrained net's value at the same scoring margin, logged by the watch (q.edge_ctrl, "
                   "q.edge_ctrl_se, q.edge_margin): 3 SE above warns, 5 SE fails; without a logged control it is evidence only (near the box "
@@ -884,6 +889,33 @@ static void r_eval(const mrun *r, hcheck *c)
     if (n && best - v[n - 1] > 0.05) set(c, H_WARN, st[n - 1], "overfitting or a schedule change; compare the checkpoint at the best step", "AUC fell from %.4f to %.4f", best, v[n - 1]);
 }
 
+static void r_ptrend(const mrun *r, hcheck *c)
+{
+    c->v = H_NA;
+    snprintf(c->msg, sizeof c->msg, "no paired probe changes (q.ink_dprev) in the stream");
+    static const char *const key[2][3] = {{"q.ink_dprev", "q.ink_dprev_se", "all"}, {"q.ink_d0_dprev", "q.ink_d0_dprev_se", "d0"}};
+    for (int h = 0; h < 2; h++) {
+        const mseries *d = on(r, key[h][0]), *s = on(r, key[h][1]);
+        if (!d || !s) continue;
+        if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "the ink probe has not fallen from its best by 3 paired SE");
+        double sum = 0, var = 0, best = 0, vbest = 0;
+        int bstep = -1, n = 0;
+        for (int i = 0; i < d->n; i++) {
+            if (d->st[i] != MS_VAL) continue;
+            double se = NAN;
+            for (int j = 0; j < s->n; j++) if (s->step[j] == d->step[i] && s->st[j] == MS_VAL) se = s->v[j];
+            if (!fp_isfinite(se)) continue;
+            sum += d->v[i], var += se * se, n++;
+            if (sum > best) best = sum, vbest = var, bstep = d->step[i];
+            const double drop = best - sum, sd = sqrt(var - vbest);
+            if (sd > 0 && drop > 3 * sd)
+                set(c, H_WARN, d->step[i], "the representation's ink content: the objective's balance, the data; compare checkpoints at the best and now",
+                    "ink probe (%s) fell %.4f from its best (step %d), %.1f paired SE", key[h][2], drop, bstep, drop / sd);
+        }
+        if (n) ev(c, "%s: sum of paired changes %+.4f over %d records (best %+.4f at step %d); ", key[h][2], sum, n, best, bstep);
+    }
+}
+
 static void r_shortcuts(const mrun *r, hcheck *c)
 {
     c->v = H_NA;
@@ -964,7 +996,7 @@ static void r_act(const mrun *r, hcheck *c)
 }
 
 typedef void (*rulefn)(const mrun *, hcheck *);
-static const rulefn fns[] = {r_state, r_nonfinite, r_gaps, r_dead, r_consistency, r_trend, r_collapse, r_usage, r_teach, r_hold, r_hstep, r_tokens, r_balancer, r_loader, r_throughput, r_memory, r_fp4, r_eval, r_shortcuts, r_act};
+static const rulefn fns[] = {r_state, r_nonfinite, r_gaps, r_dead, r_consistency, r_trend, r_collapse, r_usage, r_teach, r_hold, r_hstep, r_tokens, r_balancer, r_loader, r_throughput, r_memory, r_fp4, r_eval, r_ptrend, r_shortcuts, r_act};
 static_assert(sizeof fns / sizeof *fns == sizeof health_rules / sizeof *health_rules, "one function per rule");
 
 int health_eval(const mrun *r, hcheck *out)
@@ -1186,6 +1218,7 @@ typedef struct {
     int mgm0;              /* mon.loss.mgm always 0 (the mgm1 case) */
     int dino3;             /* mon.loss.dino 3x loss.dino */
     int diverge, flat, chance;   /* loss.mgm rises / never falls / stays at log 16 */
+    int ptrend;            /* the ink probe's paired changes: 1 a steady fall after read 3, 2 alternating noise */
     int edge;              /* the edge probe: 1 rising, no control; 2 a leak over the control at margin 96; 3 at the control */
     int bal;               /* the combined RMS after the balancer: 1 out of band from read 4 on, 2 one isolated spike */
     int tokens;            /* 1 empty tokens at read 4; 2 a steady 3 % near-duplicate KoLeo share from read 3, rows derived (no koleo_n);
@@ -1247,6 +1280,10 @@ static void synth_run(const char *dir, const synth *x)
     if (x->edge) mon_defn(m, "q", "q.", qe, x->edge == 1 ? 2 : 5, "1", "the edge probe (test)", nullptr);
     static const char *const ak[] = {"rms_x_max", "d0a_pos", "erank_bb_x", "erank_d3_x"};
     if (x->act) mon_defn(m, "act", "act.", ak, 4, "1", "the watch's activation statistics (test)", nullptr);
+    if (x->ptrend) {
+        mon_def_first(m, "probe", "q.ink_dprev", "1", "paired change of the ink probe against the previous record (test)", nullptr, "no previous record");
+        mon_def_first(m, "probe", "q.ink_dprev_se", "1", "its SE (test)", nullptr, "no previous record");
+    }
     mon_schema(m);
     uint64_t z = 42;
     const char *nm[4] = {"e0a", "e5a", "r1a", "head"};
@@ -1371,6 +1408,12 @@ static void synth_run(const char *dir, const synth *x)
                     mon_put(m, "q", "q.edge_ctrl", 0.622), mon_put(m, "q", "q.edge_ctrl_se", 0.019), mon_put(m, "q", "q.edge_margin", 88);
                 }
                 mon_row(m, "q", s);
+                /* the ink probe's paired changes: 1 a steady fall of 0.006 a record against an SE of 0.004 (glob160b-like, but steady);
+                   2 the same SE with changes of alternating sign: noise */
+                if (x->ptrend) {
+                    if (s > 100) mon_put(m, "probe", "q.ink_dprev", x->ptrend == 1 ? (rd <= 3 ? 0.01 : -0.006) : (rd % 2 ? 0.005 : -0.005)), mon_put(m, "probe", "q.ink_dprev_se", 0.004);
+                    mon_row(m, "probe", s);
+                }
             }
         }
     }
@@ -1465,7 +1508,7 @@ static int test_health(void)
     mkdir(root, 0777);
     hcheck c[64];
     int bad = 0;
-    const synth ok = {.w_sd = 1, .w_mgm = 1, .w_tgt = 1, .gpu = 0, .steps = 1000, .sid_z = 0.5, .act = 1};
+    const synth ok = {.w_sd = 1, .w_mgm = 1, .w_tgt = 1, .gpu = 0, .steps = 1000, .sid_z = 0.5, .act = 1, .ptrend = 2};
     /* 1. a healthy run: nothing fires, every rule that can check says ok */
     int w = synth_eval(root, "healthy", &ok, c);
     for (int i = 0; i < health_nrules; i++)
@@ -1477,7 +1520,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"skipstep", "nonfinite", H_FAIL, 600, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"balout", "balancer", H_WARN, 400, ok}, {"balspike", "balancer", H_OK, -1, ok}, {"edgenoctl", "shortcuts", H_OK, -1, ok}, {"edgeleak", "shortcuts", H_FAIL, -1, ok}, {"edgectl", "shortcuts", H_OK, -1, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"balout", "balancer", H_WARN, 400, ok}, {"balspike", "balancer", H_OK, -1, ok}, {"edgenoctl", "shortcuts", H_OK, -1, ok}, {"edgeleak", "shortcuts", H_FAIL, -1, ok}, {"edgectl", "shortcuts", H_OK, -1, ok}, {"inkfall", "probe_trend", H_WARN, -1, ok}, {"inknoise", "probe_trend", H_OK, -1, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1494,6 +1537,8 @@ static int test_health(void)
     CS("edgenoctl").edge = 1;
     CS("edgeleak").edge = 2;
     CS("edgectl").edge = 3;
+    CS("inkfall").ptrend = 1;
+    CS("inknoise").ptrend = 2;
     CS("ended3").end = 1;
     CS("gone").end = 2;
     CS("stale").end = 3;

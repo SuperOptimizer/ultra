@@ -22,6 +22,10 @@
 #include <time.h>
 
 enum { DENSE_PER_CROP = 16, MAXB = 256 };
+/* the single-tensor arms logged beside "all" (monitor-2: "all" fits many deep columns on few boxes and scores below d0 alone) */
+enum { NAV = 3 };
+static const int ARMS[NAV] = {PROBE_D0, PROBE_D3, PROBE_BOTTLENECK};
+static const char *const ARMKEY[NAV][2] = {{"q.ink_auc_d0", "q.ink_auc_d0_se"}, {"q.ink_auc_d3", "q.ink_auc_d3_se"}, {"q.ink_auc_bb", "q.ink_auc_bb_se"}};
 static const double WALL_SHARE = 0.05;   /* the lead's budget for the probe: at most 5 % of wall time */
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -33,7 +37,7 @@ static uint64_t mix(uint64_t z)
 }
 
 typedef struct {                 /* one probe box set on one scan */
-    int nb, side;
+    int nb, side, margin, pb, ntap;  /* pb: voxels drawn per box (stride of pt); ntap: the taps read (feat.h order; 2: the bottleneck and d_3, not d_0) */
     int64_t (*lo)[3];
     uint8_t **ct, **tg;          /* side^3 each, read once */
     int *np;                     /* voxels drawn per box */
@@ -61,9 +65,18 @@ struct sslw {
     /* the probe */
     int probe, per_box, margin;
     pset fit, test, x137;
+    pset efit, etest;            /* the edge probe's own boxes (spec edge_fit / edge_test) at edge margin; none: the ink boxes */
+    int emargin;                 /* the edge probe's margin (voxels) */
+    double ectrl[2];             /* the untrained net's edge AUC and SE at that margin and on those boxes (spec edge_ctrl, edge_ctrl_se) */
+    int ectrl_on;
     float *ftap[NET_FEATS];
     int last_probe, N;           /* step of the last probe; probe every N steps (0: not measured yet) */
-    double t_probe, pv[11];
+    double t_probe, pv[11];   /* the last probe's values in PKEYS order up to q.edge_auc_se, then the seconds */
+    double av[NAV][2];        /* the last probe's per-arm AUCs and SEs (ARMS) */
+    double dv[2][2];          /* the paired change of arms all, d0 against the previous probe record and its SE (NaN: none) */
+    double *loo[2], *ploo[2]; /* delete-one-box AUCs of arms all, d0 on the 78 keV test boxes: this probe's and the previous one's */
+    int have_prev;
+    double pfull[2];          /* the previous probe's full AUC of arms all, d0 */
     int pstep;                   /* the step of a probe computed but not yet written (-1: none) */
     int pdone;                   /* the step of the last probe computed (-1: none); its values stay in pv */
     int last_step, last_q;
@@ -215,8 +228,9 @@ static int pset_open(pset *p, const char *ctp, const char *tgp, const char *boxe
     p->lo = malloc(sizeof *p->lo * MAXB);
     p->nb = read_boxes(boxes, p->lo, MAXB, &p->side);
     if (p->nb <= 0 || p->side < 64 || p->side % 32 || 2 * margin >= p->side) { fprintf(stderr, "sslw: %s: no boxes or a bad side\n", boxes); return -1; }
-    zarr *zc = zarr_open(ctp, nullptr, 0), *zt = zarr_open(tgp, nullptr, 0);
-    if (!zc || !zt) { fprintf(stderr, "sslw: cannot open %s or %s\n", ctp, tgp); if (zc) zarr_close(zc); if (zt) zarr_close(zt); return -1; }
+    p->margin = margin, p->pb = per_box, p->ntap = NET_FEATS;
+    zarr *zc = zarr_open(ctp, nullptr, 0), *zt = tgp ? zarr_open(tgp, nullptr, 0) : nullptr;   /* tgp nullptr: no target (the edge sets) */
+    if (!zc || (tgp && !zt)) { fprintf(stderr, "sslw: cannot open %s or %s\n", ctp, tgp ? tgp : "-"); if (zc) zarr_close(zc); if (zt) zarr_close(zt); return -1; }
     const int w = p->side, n3[3] = {w, w, w};
     const int64_t nn[3] = {w, w, w};
     const size_t V = (size_t)w * w * w;
@@ -233,7 +247,7 @@ static int pset_open(pset *p, const char *ctp, const char *tgp, const char *boxe
         int inside = 1;
         for (int a = 0; a < 3; a++) inside &= p->lo[b][a] >= 0 && p->lo[b][a] + w <= sh[a];
         if (!inside) continue;   /* a box carried off the crop scan: no voxels (its jackknife block stays empty) */
-        if (zarr_read(zc, p->lo[b], nn, p->ct[b]) || zarr_read(zt, p->lo[b], nn, p->tg[b])) { fprintf(stderr, "sslw: read error in %s box %d\n", ctp, b); bad = 1; break; }
+        if (zarr_read(zc, p->lo[b], nn, p->ct[b]) || (zt && zarr_read(zt, p->lo[b], nn, p->tg[b]))) { fprintf(stderr, "sslw: read error in %s box %d\n", ctp, b); bad = 1; break; }
         zfill(p->ct[b], n3);
         uint64_t h = mix(mix(mix(mix(seed + 77) ^ (uint64_t)p->lo[b][0]) ^ (uint64_t)p->lo[b][1]) ^ (uint64_t)p->lo[b][2]);
         const int span = w - 2 * margin;
@@ -248,7 +262,7 @@ static int pset_open(pset *p, const char *ctp, const char *tgp, const char *boxe
         }
     }
     zarr_close(zc);
-    zarr_close(zt);
+    if (zt) zarr_close(zt);
     return bad ? -1 : 0;
 }
 static void pset_close(pset *p)
@@ -257,13 +271,13 @@ static void pset_close(pset *p)
     free(p->ct); free(p->tg); free(p->np); free(p->pt); free(p->X); free(p->t); free(p->e); free(p->blk); free(p->lo);
     memset(p, 0, sizeof *p);
 }
-/* the inference EMA's forward of a window of side w, then the three taps into w->ftap (host) */
-static void taps(sslw *w, const uint8_t *ct, int side)
+/* the inference EMA's forward of a window of side w, then the first nk taps into w->ftap (host) */
+static void taps(sslw *w, const uint8_t *ct, int side, int nk)
 {
     const int n[3] = {side, side, side};
     const size_t V = vol(n);
     gnet_infer(w->g, nullptr, ct, n, w->prob);
-    for (int k = 0; k < NET_FEATS; k++) {
+    for (int k = 0; k < nk; k++) {
         const size_t b = feat_bytes(k, n);
         gnet_tap(w->g, net_feat_lev[k], w->dtap);
         gpu_down(w->ftap[k], w->dtap, b);
@@ -271,24 +285,28 @@ static void taps(sslw *w, const uint8_t *ct, int side)
     (void)V;
 }
 /* the position target of ultra probe --target @edge: 1 in the outer half (by volume) of the scored cube [margin, w - margin)^3 */
+static int edge_thr(int w, int margin) { return margin + (int)lrint(0.5 * (w - 2 * margin) * (1 - cbrt(0.5))); }
 static float edge(int w, int margin, const int *q)
 {
-    const int thr = margin + (int)lrint(0.5 * (w - 2 * margin) * (1 - cbrt(0.5)));
+    const int thr = edge_thr(w, margin);
     int d = w;
     for (int a = 0; a < 3; a++) { const int e = q[a] < w - 1 - q[a] ? q[a] : w - 1 - q[a]; d = e < d ? e : d; }
     return d < thr ? 1.f : 0.f;
 }
-static void pset_rows(sslw *w, pset *p, int per_box)
+static void pset_rows(sslw *w, pset *p)
 {
+    const int per_box = p->pb;
     p->N = 0;
     for (int b = 0; b < p->nb; b++) {
         if (!p->np[b]) continue;
-        taps(w, p->ct[b], p->side);
+        taps(w, p->ct[b], p->side, p->ntap);
+        const float *f[NET_FEATS];
+        for (int k = 0; k < NET_FEATS; k++) f[k] = k < p->ntap ? w->ftap[k] : nullptr;
         for (int j = 0; j < p->np[b]; j++) {
             const int *q = p->pt[(size_t)b * per_box + j];
-            probe_row(p->ct[b], p->side, (const float *const *)w->ftap, q[0], q[1], q[2], p->X + p->N * PROBE_NC);
+            probe_row(p->ct[b], p->side, f, q[0], q[1], q[2], p->X + p->N * PROBE_NC);
             p->t[p->N] = p->tg[b][((size_t)q[0] * p->side + q[1]) * p->side + q[2]] / 255.f;
-            p->e[p->N] = edge(p->side, w->margin, q);
+            p->e[p->N] = edge(p->side, p->margin, q);
             p->blk[p->N++] = b;
         }
     }
@@ -565,12 +583,25 @@ static const char *const PKEYS[][3] = {   /* kind probe */
     {"q.ink_auc_se", "1", "box-jackknife SE of q.ink_auc"},
     {"q.ink_aucw", "1", "the same within a box (pairs of one box)"},
     {"q.ink_aucw_se", "1", "box-jackknife SE of q.ink_aucw"},
+    {"q.ink_auc_d0", "1", "the same probe on d_0 alone"},
+    {"q.ink_auc_d0_se", "1", "box-jackknife SE of q.ink_auc_d0"},
+    {"q.ink_auc_d3", "1", "the same probe on d_3 alone"},
+    {"q.ink_auc_d3_se", "1", "box-jackknife SE of q.ink_auc_d3"},
+    {"q.ink_auc_bb", "1", "the same probe on the bottleneck alone"},
+    {"q.ink_auc_bb_se", "1", "box-jackknife SE of q.ink_auc_bb"},
+    {"q.ink_dprev", "1", "q.ink_auc minus the previous probe record's (same boxes and voxels)"},
+    {"q.ink_dprev_se", "1", "paired box-jackknife SE of q.ink_dprev"},
+    {"q.ink_d0_dprev", "1", "q.ink_auc_d0 minus the previous probe record's"},
+    {"q.ink_d0_dprev_se", "1", "paired box-jackknife SE of q.ink_d0_dprev"},
     {"q.x137_auc", "1", "the same probe, no refit, on the test boxes carried to the 137 keV crop scan"},
     {"q.x137_auc_se", "1", "box-jackknife SE of q.x137_auc"},
     {"q.drop", "1", "q.ink_auc - q.x137_auc: the transfer drop"},
     {"q.drop_se", "1", "paired box-jackknife SE of q.drop"},
-    {"q.edge_auc", "1", "position leak (SSL.md 2): outer half of the scored cube from the features, within-box AUC, chance 0.5"},
+    {"q.edge_auc", "1", "position leak (SSL.md 2): outer half of the scored cube from the bottleneck and d_3, within-box AUC, at margin q.edge_margin"},
     {"q.edge_auc_se", "1", "box-jackknife SE of q.edge_auc"},
+    {"q.edge_margin", "voxels", "distance of the edge probe's scored cube from the window faces"},
+    {"q.edge_ctrl", "1", "the untrained net's q.edge_auc at the same margin and boxes (ultra watchctl, kept in the probe spec)"},
+    {"q.edge_ctrl_se", "1", "box-jackknife SE of q.edge_ctrl"},
     {"q.watch_s", "s", "seconds the probe record took"},
 };
 sslw *sslw_open(int every, int draws, const char *spec, int w_sd, gnet *g, ssl *s, ssld_src *S, mon *m, int step0)
@@ -587,10 +618,10 @@ sslw *sslw_open(int every, int draws, const char *spec, int w_sd, gnet *g, ssl *
     /* the probe */
     w->per_box = 1024, w->margin = 16;
     if (spec) {
-        char ct[1024], tg[1024], bx[1024];
+        char ct[1024], tg[1024], bx[1024], ct78[1024];
         w->per_box = kvi(spec, "per_box", 1024), w->margin = kvi(spec, "margin", 16);
         const uint64_t seed = (uint64_t)kvi(spec, "seed", 1);
-        if (kv(spec, "ct78", ct, sizeof ct) || kv(spec, "tg78", tg, sizeof tg) || kv(spec, "fit78", bx, sizeof bx) ||
+        if (kv(spec, "ct78", ct, sizeof ct) || (snprintf(ct78, sizeof ct78, "%s", ct), 0) || kv(spec, "tg78", tg, sizeof tg) || kv(spec, "fit78", bx, sizeof bx) ||
             pset_open(&w->fit, ct, tg, bx, kvi(spec, "tvoid78", 1), w->per_box, w->margin, seed) || kv(spec, "test78", bx, sizeof bx) ||
             pset_open(&w->test, ct, tg, bx, kvi(spec, "tvoid78", 1), w->per_box, w->margin, seed)) {
             fprintf(stderr, "sslw: the probe spec %s is incomplete or unreadable\n", spec);
@@ -605,26 +636,62 @@ sslw *sslw_open(int every, int draws, const char *spec, int w_sd, gnet *g, ssl *
         }
         if (w->x137.nb && w->x137.nb != w->test.nb) fprintf(stderr, "sslw: %d test boxes at 78 keV, %d at 137 keV: the drop is not paired\n", w->test.nb, w->x137.nb);
         w->probe = 1;
-        const int ps[3] = {w->fit.side, w->test.side, w->x137.side};
-        for (int k = 0; k < 3; k++) side = ps[k] > side ? ps[k] : side;
+        /* the edge probe: its own boxes (no target), at a margin where the untrained net reads chance; else the ink boxes */
+        w->emargin = w->margin;
+        char ef[1024], et[1024], ec[1024], v[64];
+        if (!kv(spec, "edge_fit", ef, sizeof ef) && !kv(spec, "edge_test", et, sizeof et)) {
+            if (kv(spec, "edge_ct", ec, sizeof ec)) snprintf(ec, sizeof ec, "%s", ct78);
+            w->emargin = kvi(spec, "edge_margin", 88);
+            const int epb = kvi(spec, "edge_per_box", w->per_box), etv = kvi(spec, "edge_tvoid", kvi(spec, "tvoid78", 1));
+            if (pset_open(&w->efit, ec, nullptr, ef, etv, epb, w->emargin, seed) || pset_open(&w->etest, ec, nullptr, et, etv, epb, w->emargin, seed)) {
+                fprintf(stderr, "sslw: the edge boxes of %s are unreadable\n", spec);
+                sslw_close(w);
+                return nullptr;
+            }
+            w->efit.ntap = w->etest.ntap = 2;   /* the bottleneck and d_3: d_0 of a 256^3 window would cost 2 GB of device memory */
+            /* the split threshold must fall on a cell boundary of the judged levels (the bottleneck's 32-voxel cells, and so d_3's 8):
+               a cell that straddles it carries both labels, and its tensor reads chance whatever the net learned (ssl-e-2: margin 96
+               at 256^3 gives threshold 103 and a bottleneck AUC of 0.5 by construction; margin 88 gives 96) */
+            const int thr = edge_thr(w->efit.side, w->emargin);
+            if (thr % 32) fprintf(stderr, "sslw: WARNING: edge margin %d at %d^3 puts the split at %d voxels, inside a bottleneck cell: the bottleneck's edge AUC is 0.5 by construction\n",
+                                  w->emargin, w->efit.side, thr);
+        }
+        if (!kv(spec, "edge_ctrl", v, sizeof v)) {
+            w->ectrl[0] = atof(v), w->ectrl_on = 1;
+            w->ectrl[1] = kv(spec, "edge_ctrl_se", v, sizeof v) ? NAN : atof(v);
+        }
     }
-    /* device and host buffers for the largest window: d_0 fp32 is the largest tap (32 channels a voxel) */
-    const int n3[3] = {side, side, side};
-    if (side) {
-        need(w, feat_bytes(2, n3), vol(n3));
-        w->prob = malloc(vol(n3) * REF_K);
-        for (int k = 0; k < NET_FEATS; k++) w->ftap[k] = w->probe ? malloc(feat_bytes(k, n3)) : nullptr;
-        w->htap3 = malloc(vol(n3) / 512 * 128 * 4);
+    /* device and host buffers: per set, the largest tap it reads (d_0 fp32, 32 channels a voxel, for the ink sets; d_3 for the edge
+       sets), the level-0 mask of its window and the probabilities of gnet_infer; the held crops' d_3 */
+    const int hs = side, ps = w->fit.side > w->test.side ? (w->fit.side > w->x137.side ? w->fit.side : w->x137.side) : (w->test.side > w->x137.side ? w->test.side : w->x137.side);
+    const int es = w->efit.side > w->etest.side ? w->efit.side : w->etest.side, mx = hs > ps ? (hs > es ? hs : es) : (ps > es ? ps : es);
+    const int nh3[3] = {hs, hs, hs}, np3[3] = {ps, ps, ps}, ne3[3] = {es, es, es}, nm3[3] = {mx, mx, mx};
+    if (mx) {
+        size_t tb = feat_bytes(0, nh3) > feat_bytes(1, nh3) ? feat_bytes(0, nh3) : feat_bytes(1, nh3);
+        if (feat_bytes(2, np3) > tb) tb = feat_bytes(2, np3);
+        for (int k = 0; k < 2; k++) if (feat_bytes(k, ne3) > tb) tb = feat_bytes(k, ne3);
+        need(w, tb, vol(nm3));
+        w->prob = malloc(vol(nm3) * REF_K);
+        for (int k = 0; k < NET_FEATS; k++) {
+            const size_t b = k < 2 ? (feat_bytes(k, np3) > feat_bytes(k, ne3) ? feat_bytes(k, np3) : feat_bytes(k, ne3)) : feat_bytes(k, np3);
+            w->ftap[k] = w->probe && b ? malloc(b) : nullptr;
+        }
+        w->htap3 = malloc(vol(nh3) / 512 * 128 * 4 + 4);
     }
-    w->nvol = ssld_nvol(S);
+    w->nvol = S ? ssld_nvol(S) : 0;
     for (int k = 0; k < SSLW_NK; k++) w->ss[k] = calloc((size_t)w->nvol + 1, 8), w->sn[k] = calloc((size_t)w->nvol + 1, 8);
     /* the stream's declarations */
     if (m) {
         const char *naq = !w_sd ? "no teacher with w_sd = 0" : nullptr, *nap = !w->probe ? "no probe spec (cfg watch)" : nullptr;
         for (size_t i = 0; i < sizeof QKEYS / sizeof *QKEYS; i++) mon_def(m, "q", QKEYS[i][0], QKEYS[i][1], QKEYS[i][2], naq ? naq : i >= 6 && i < 9 && w->ncls < 2 ? "the held set has one scroll" : nullptr);
         for (size_t i = 0; i < sizeof AKEYS / sizeof *AKEYS; i++) mon_def(m, "act", AKEYS[i][0], AKEYS[i][1], AKEYS[i][2], !g ? "no GPU net" : !w->nh ? "no held set" : nullptr);
-        for (size_t i = 0; i < sizeof PKEYS / sizeof *PKEYS; i++)
-            mon_def(m, "probe", PKEYS[i][0], PKEYS[i][1], PKEYS[i][2], nap ? nap : i >= 4 && i < 8 && !w->x137.nb ? "no 137 keV boxes in the probe spec" : nullptr);
+        for (size_t i = 0; i < sizeof PKEYS / sizeof *PKEYS; i++) {
+            const char *k = PKEYS[i][0];
+            const int x137 = !strncmp(k, "q.x137", 6) || !strncmp(k, "q.drop", 6), ctrl = !strncmp(k, "q.edge_ctrl", 11), prev = strstr(k, "dprev") != nullptr;
+            const char *na = nap ? nap : x137 && !w->x137.nb ? "no 137 keV boxes in the probe spec" : ctrl && !w->ectrl_on ? "no edge control in the probe spec (ultra watchctl)" : nullptr;
+            if (prev) mon_def_first(m, "probe", k, PKEYS[i][1], PKEYS[i][2], na, "the first probe record has no previous one to pair with");
+            else mon_def(m, "probe", k, PKEYS[i][1], PKEYS[i][2], na);
+        }
     }
     /* the baseline: the probe of the net as it starts (untrained, or the resumed one), written with the first records */
     if (w->probe) { prec(w, step0); w->last_probe = step0; }
@@ -640,7 +707,8 @@ void sslw_close(sslw *w)
     for (int i = 0; i < w->nh; i++) free(w->hct[i]);
     free(w->hct); free(w->hn); free(w->hvol); free(w->hcls); free(w->hgrp); free(w->zprev); free(w->hP);
     if (w->dacc) GPU_CK(cudaFree(w->dacc));
-    pset_close(&w->fit); pset_close(&w->test); pset_close(&w->x137);
+    for (int k = 0; k < 2; k++) free(w->loo[k]), free(w->ploo[k]);
+    pset_close(&w->fit); pset_close(&w->test); pset_close(&w->x137); pset_close(&w->efit); pset_close(&w->etest);
     if (w->dtap) GPU_CK(cudaFree(w->dtap));
     if (w->dmk) GPU_CK(cudaFree(w->dmk));
     free(w->htap); free(w->htap3); free(w->hmk); free(w->prob);
@@ -726,15 +794,43 @@ static void qrec(sslw *w, int step, int emit)
 static void prec(sslw *w, int step)
 {
     const double t0 = now();
-    pset_rows(w, &w->fit, w->per_box);
-    pset_rows(w, &w->test, w->per_box);
-    if (w->x137.nb) pset_rows(w, &w->x137, w->per_box);
+    pset_rows(w, &w->fit);
+    pset_rows(w, &w->test);
+    if (w->x137.nb) pset_rows(w, &w->x137);
     const int th = ultra_threads() < 8 ? ultra_threads() : 8;
     double *l78 = calloc((size_t)w->test.nb + 1, 8), *l137 = calloc((size_t)w->x137.nb + 1, 8);
     probe_test T[2] = {{w->test.X, w->test.t, w->test.blk, w->test.N, w->test.nb, {0}, l78}, {w->x137.X, w->x137.t, w->x137.blk, w->x137.N, w->x137.nb, {0}, l137}};
-    probe_quick(w->fit.X, w->fit.t, w->fit.N, PROBE_ALL, th, T, w->x137.nb ? 2 : 1);
-    probe_test E = {w->test.X, w->test.e, w->test.blk, w->test.N, w->test.nb, {0}, nullptr};
-    probe_quick(w->fit.X, w->fit.e, w->fit.N, PROBE_ALL, th, &E, 1);
+    probe_quick(w->fit.X, w->fit.t, w->fit.blk, w->fit.N, PROBE_ALL, th, T, w->x137.nb ? 2 : 1);
+    /* the single-tensor arms on the 78 keV boxes; all and d0 keep their delete-one AUCs for the paired change */
+    const int G = w->test.nb;
+    for (int k = 0; k < 2; k++) {
+        if (!w->loo[k]) w->loo[k] = calloc((size_t)G + 1, 8), w->ploo[k] = calloc((size_t)G + 1, 8);
+        double *t = w->ploo[k]; w->ploo[k] = w->loo[k], w->loo[k] = t;   /* the previous probe's become ploo */
+    }
+    memcpy(w->loo[0], l78, sizeof(double) * (size_t)G);
+    for (int a = 0; a < NAV; a++) {
+        probe_test A = {w->test.X, w->test.t, w->test.blk, w->test.N, G, {0}, a == 0 ? w->loo[1] : nullptr};
+        probe_quick(w->fit.X, w->fit.t, w->fit.blk, w->fit.N, ARMS[a], th, &A, 1);
+        w->av[a][0] = A.out[0], w->av[a][1] = A.out[1];
+    }
+    for (int k = 0; k < 2; k++) {   /* the paired delete-one-box jackknife of (this - previous) on the same boxes and voxels */
+        w->dv[k][0] = w->dv[k][1] = NAN;
+        if (!w->have_prev || G < 2) continue;
+        double full_now = k ? w->av[0][0] : T[0].out[0], mu = 0, q = 0;
+        for (int g = 0; g < G; g++) mu += (w->loo[k][g] - w->ploo[k][g]) / G;
+        for (int g = 0; g < G; g++) q += (w->loo[k][g] - w->ploo[k][g] - mu) * (w->loo[k][g] - w->ploo[k][g] - mu);
+        w->dv[k][0] = full_now - w->pfull[k], w->dv[k][1] = sqrt((G - 1.0) / G * q);
+    }
+    w->pfull[0] = T[0].out[0], w->pfull[1] = w->av[0][0];
+    w->have_prev = 1;
+    const pset *ef = &w->fit, *et = &w->test;
+    if (w->efit.nb) {
+        pset_rows(w, &w->efit);
+        pset_rows(w, &w->etest);
+        ef = &w->efit, et = &w->etest;
+    }
+    probe_test E = {et->X, et->e, et->blk, et->N, et->nb, {0}, nullptr};
+    probe_quick(ef->X, ef->e, ef->blk, ef->N, PROBE_ALL, th, &E, 1);
     double drop = NAN, dse = NAN;
     if (w->x137.nb) {
         drop = T[0].out[0] - T[1].out[0];
@@ -753,8 +849,10 @@ static void prec(sslw *w, int step)
     o[8] = E.out[2], o[9] = E.out[3], o[10] = w->t_probe;
     w->pstep = step;
     w->pdone = step;
-    fprintf(stderr, "sslw: step %d: ink AUC %.4f +- %.4f, 137 keV %.4f +- %.4f, drop %.4f +- %.4f, edge %.4f +- %.4f (%.1f s)\n", step, o[0], o[1], o[4], o[5], o[6],
-            o[7], o[8], o[9], o[10]);
+    fprintf(stderr, "sslw: step %d: d0 %.4f +- %.4f, d3 %.4f, bottleneck %.4f; change of all / d0 against the previous probe %+.4f +- %.4f / %+.4f +- %.4f\n", step, w->av[0][0],
+            w->av[0][1], w->av[1][0], w->av[2][0], w->dv[0][0], w->dv[0][1], w->dv[1][0], w->dv[1][1]);
+    fprintf(stderr, "sslw: step %d: ink AUC %.4f +- %.4f, 137 keV %.4f +- %.4f, drop %.4f +- %.4f, edge %.4f +- %.4f at margin %d (control %.4f +- %.4f) (%.1f s)\n", step,
+            o[0], o[1], o[4], o[5], o[6], o[7], o[8], o[9], w->emargin, w->ectrl_on ? w->ectrl[0] : NAN, w->ectrl_on ? w->ectrl[1] : NAN, o[10]);
 }
 int sslw_probe_last(const sslw *w, double *auc, double *auc137)
 {
@@ -770,11 +868,17 @@ static void pemit(sslw *w)
         mon *m = w->m;
         mon_put(m, "probe", "q.ink_auc", o[0]), mon_put(m, "probe", "q.ink_auc_se", o[1]);
         mon_put(m, "probe", "q.ink_aucw", o[2]), mon_put(m, "probe", "q.ink_aucw_se", o[3]);
+        for (int a = 0; a < NAV; a++) mon_put(m, "probe", ARMKEY[a][0], w->av[a][0]), mon_put(m, "probe", ARMKEY[a][1], w->av[a][1]);
+        if (fp_isfinite(w->dv[0][0])) {
+            mon_put(m, "probe", "q.ink_dprev", w->dv[0][0]), mon_put(m, "probe", "q.ink_dprev_se", w->dv[0][1]);
+            mon_put(m, "probe", "q.ink_d0_dprev", w->dv[1][0]), mon_put(m, "probe", "q.ink_d0_dprev_se", w->dv[1][1]);
+        }
         if (w->x137.nb) {
             mon_put(m, "probe", "q.x137_auc", o[4]), mon_put(m, "probe", "q.x137_auc_se", o[5]);
             mon_put(m, "probe", "q.drop", o[6]), mon_put(m, "probe", "q.drop_se", o[7]);
         }
-        mon_put(m, "probe", "q.edge_auc", o[8]), mon_put(m, "probe", "q.edge_auc_se", o[9]);
+        mon_put(m, "probe", "q.edge_auc", o[8]), mon_put(m, "probe", "q.edge_auc_se", o[9]), mon_put(m, "probe", "q.edge_margin", w->emargin);
+        if (w->ectrl_on) mon_put(m, "probe", "q.edge_ctrl", w->ectrl[0]), mon_put(m, "probe", "q.edge_ctrl_se", w->ectrl[1]);
         mon_put(m, "probe", "q.watch_s", o[10]);
         mon_row(m, "probe", w->pstep);
     }
@@ -840,6 +944,38 @@ void sslw_monitor(sslw *w, int step)
     w->last_step = step;
     w->last_wall = now();
 }
+
+/* ---------------- ultra watchctl ---------------- */
+/* the probe record of an untrained net (random init, seed S) on a spec's boxes: the edge control lines to keep in the spec */
+static int cmd_watchctl(int argc, char **argv)
+{
+    const char *spec = nullptr;
+    int gpu = -1, twice = 0;
+    uint64_t seed = 1;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--spec")) spec = argv[i + 1];
+        else if (!strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], nullptr, 10);
+        else if (!strcmp(argv[i], "--gpu")) gpu = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--twice")) twice = atoi(argv[i + 1]);
+        else spec = nullptr, i = argc;
+    }
+    if (!spec || gpu < 0) { fprintf(stderr, "usage: ultra watchctl --spec FILE --gpu G [--seed S] [--twice 1]\n"); return 2; }
+    net *n = net_open_k(gpu, seed, REF_K);
+    gnet *g = n ? net_gnet(n) : nullptr;
+    sslw *w = g ? sslw_open(1, 0, spec, 0, g, nullptr, nullptr, nullptr, 0) : nullptr;
+    if (!w || !w->probe) { fprintf(stderr, "watchctl: no probe from %s\n", spec); sslw_close(w); net_close(n); return 1; }
+    const double *o = w->pv;
+    printf("# ultra watchctl: untrained net (seed %llu) on %s: ink AUC %.4f +- %.4f, edge margin %d\n", (unsigned long long)seed, spec, o[0], o[1], w->emargin);
+    printf("edge_ctrl %.6f\nedge_ctrl_se %.6f\n", o[8], o[9]);
+    if (twice) {   /* the same net probed again: the paired change against the first must be 0 within the device's rounding */
+        prec(w, 1);
+        printf("# again: all %+.6f +- %.6f, d0 %+.6f +- %.6f against the first probe\n", w->dv[0][0], w->dv[0][1], w->dv[1][0], w->dv[1][1]);
+    }
+    sslw_close(w);
+    net_close(n);
+    return 0;
+}
+ULTRA_CMD(watchctl, cmd_watchctl, "watchctl --spec FILE --gpu G [--seed S]: the probe of an untrained net on a watch spec's boxes; prints the edge_ctrl / edge_ctrl_se lines for the spec");
 
 /* ---------------- tests ---------------- */
 /* RankMe: an isotropic Gaussian sample has a rank near its dimension, a rank-r one near r, a constant one 1 */

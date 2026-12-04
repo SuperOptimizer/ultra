@@ -49,12 +49,11 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { NC = PROBE_NC, NBIN = 4096, MAXH = 4, MAXR = 32, CEN = 16 /* half side of the occlusion curve's centre cube */, SHELL = 16 };
+enum { NC = PROBE_NC, MAXH = 4, MAXR = 32, CEN = 16 /* half side of the occlusion curve's centre cube */, SHELL = 16 };
 typedef struct { const char *name; int c0, c1; } arm_t;
 static const arm_t ARM[] = {{"prior", 0, 0}, {"ct", 0, 1}, {"ct+mean5", 0, 2}, {"bottleneck", 2, 194}, {"d3", 194, 322}, {"d0", 322, 354}, {"all", 2, 354}, {"p_ink", 0, 0}};
 enum { NARM = 7, A_NET = 3, A_PINK = 7, NA = 8 };
 static const int FCOL[NET_FEATS + 1] = {2, 194, 322, 354};
-static const double ZMAX = 12;   /* scores are binned over logits -12 .. 12 (p from 6e-6 to 1 - 6e-6) */
 
 typedef struct { double b[NARM], w[NARM][NC]; } probe;   /* score of arm a = b[a] + sum over its columns of w[a][j] x[j] */
 
@@ -69,8 +68,14 @@ static uint64_t rng(uint64_t *s) { return mix((*s += 0x9e3779b97f4a7c15ull)); }
 static double softplus(double a) { return (a > 0 ? a : 0) + log1p(exp(a > 0 ? -a : a)); }
 static double sigm(double a) { return a >= 0 ? 1 / (1 + exp(-a)) : exp(a) / (1 + exp(a)); }
 
-/* ---------------- metrics and the block jackknife ---------------- */
-typedef struct { uint32_t pos[NBIN], neg[NBIN]; double ce, n; } mblk;   /* one block's test voxels under one arm */
+/* ---------------- metrics and the block jackknife ----------------
+   Exact rank metrics on the scores themselves (no binning: weak arms span a narrow logit range, and a histogram's ties pulled them
+   toward 0.5): AUC = Mann-Whitney U / (P N) with ties counted half, the teacher binarised at 0.5; precision among the P top-scored
+   voxels, a tie group that straddles the cut taken in proportion. The delete-one-block values come from the pairs each block takes
+   part in (U without block g = U - A_g - B_g + W_g: its positives against every negative, every positive against its negatives,
+   less the pairs inside it counted twice), so the jackknife costs O(N log N), and the precision's from one pass over the sorted
+   scores per block. */
+typedef struct { double *s; float *t; size_t n, cap; double ce; } mblk;   /* one block's test voxels under one arm: scores, targets */
 typedef struct { double auc, ce, prec, aucw, n, npos; } mres;
 enum { M_AUC, M_CE, M_PREC, M_AUCW, NMET };
 static const char *const MET[NMET] = {"auc", "ce", "prec", "aucw"};
@@ -79,58 +84,101 @@ static double mget(const mres *r, int k) { return k == M_AUC ? r->auc : k == M_C
 static void m_add(mblk *b, double a, double t)
 {
     if (!fp_isfinite(a)) a = 0;
-    const double c = a < -ZMAX ? -ZMAX : a > ZMAX ? ZMAX : a;
-    int k = (int)((c + ZMAX) * (NBIN / (2 * ZMAX)));
-    if (k > NBIN - 1) k = NBIN - 1;
-    (t >= 0.5 ? b->pos : b->neg)[k]++;
-    b->ce += softplus(a) - t * a;
-    b->n++;
-}
-/* the scores of the sum of blocks `all` without block `out` (nullptr: of all) */
-static void m_score(const mblk *all, const mblk *out, mres *r)
-{
-    double P = 0, N = 0, below = 0, auc = 0;
-    const double ce = all->ce - (out ? out->ce : 0), n = all->n - (out ? out->n : 0);
-#define POS(i) ((double)all->pos[i] - (out ? (double)out->pos[i] : 0))
-#define NEG(i) ((double)all->neg[i] - (out ? (double)out->neg[i] : 0))
-    for (int i = 0; i < NBIN; i++) P += POS(i), N += NEG(i);
-    *r = (mres){.auc = NAN, .ce = n > 0 ? ce / n : NAN, .prec = NAN, .aucw = NAN, .n = n, .npos = P};
-    if (P <= 0 || N <= 0) return;
-    for (int i = 0; i < NBIN; i++) auc += POS(i) * (below + 0.5 * NEG(i)), below += NEG(i);
-    r->auc = auc / (P * N);
-    double need = P, tp = 0;   /* the P top-scored voxels; the bin that straddles the cut is taken in proportion */
-    for (int i = NBIN - 1; i >= 0 && need > 0; i--) {
-        const double c = POS(i) + NEG(i), take = c < need ? c : need;
-        if (c > 0) tp += POS(i) * take / c;
-        need -= take;
+    if (b->n == b->cap) {
+        b->cap = b->cap ? 2 * b->cap : 256;
+        b->s = realloc(b->s, sizeof *b->s * b->cap), b->t = realloc(b->t, sizeof *b->t * b->cap);
     }
-    r->prec = tp / P;
-#undef POS
-#undef NEG
+    b->s[b->n] = a, b->t[b->n] = (float)t, b->n++;
+    b->ce += softplus(a) - t * a;
+}
+static void m_free(mblk *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) free(b[i].s), free(b[i].t), b[i] = (mblk){};
+}
+static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+/* in v[0..n) (ascending): how many are below x, and how many equal it */
+static void below_eq(const double *v, size_t n, double x, size_t *lo, size_t *eq)
+{
+    size_t a = 0, b = n;
+    while (a < b) { const size_t m = (a + b) / 2; if (v[m] < x) a = m + 1; else b = m; }
+    size_t c = a, d = n;
+    while (c < d) { const size_t m = (c + d) / 2; if (v[m] <= x) c = m + 1; else d = m; }
+    *lo = a, *eq = c - a;
+}
+typedef struct { double s; int g, pos; } mrow;
+static int cmp_row(const void *a, const void *b) { const double x = ((const mrow *)a)->s, y = ((const mrow *)b)->s; return (x < y) - (x > y); }   /* descending */
+/* the precision among the top P' voxels of r[0..n) (descending), block `skip` left out (-1: none); P' its positives */
+static double prec_top(const mrow *r, size_t n, int skip, double P)
+{
+    double need = P, tp = 0;
+    for (size_t i = 0; i < n && need > 0;) {
+        size_t j = i;
+        double c = 0, cp = 0;
+        for (; j < n && r[j].s == r[i].s; j++) if (r[j].g != skip) c++, cp += r[j].pos;
+        if (c > 0) { const double take = c < need ? c : need; tp += cp * take / c; need -= take; }
+        i = j;
+    }
+    return P > 0 ? tp / P : NAN;
 }
 /* G blocks: the estimate on all of them, its delete-one-block jackknife standard error sqrt((G - 1) / G sum (th_(g) - mean)^2),
    and with loo the delete-one values [NMET][G]. A metric that is undefined on some delete-one sample has no error (NaN). */
 static void m_jack(const mblk *b, int G, mres *est, double se[NMET], double *loo)
 {
-    mblk *all = calloc(1, sizeof *all);
+    size_t n = 0, P = 0, N = 0;
+    double CE = 0;
     for (int g = 0; g < G; g++) {
-        for (int i = 0; i < NBIN; i++) all->pos[i] += b[g].pos[i], all->neg[i] += b[g].neg[i];
-        all->ce += b[g].ce, all->n += b[g].n;
+        n += b[g].n, CE += b[g].ce;
+        for (size_t i = 0; i < b[g].n; i++) P += b[g].t[i] >= 0.5f;
     }
-    m_score(all, nullptr, est);
-    double *v = malloc(sizeof(double) * (NMET + 2) * (size_t)(G > 0 ? G : 1)), *u = v + (size_t)NMET * (size_t)G, *pn = u + G, U = 0, PN = 0;
-    for (int g = 0; g < G; g++) {   /* the within-block AUC: pairs of one block only */
-        double P = 0, N = 0, below = 0;
-        u[g] = 0;
-        for (int i = 0; i < NBIN; i++) u[g] += b[g].pos[i] * (below + 0.5 * b[g].neg[i]), below += b[g].neg[i], P += b[g].pos[i], N += b[g].neg[i];
-        pn[g] = P * N, U += u[g], PN += pn[g];
-    }
-    est->aucw = PN > 0 ? U / PN : NAN;
+    N = n - P;
+    double *ps = malloc(sizeof(double) * (P + 1)), *ns = malloc(sizeof(double) * (N + 1));
+    mrow *rw = malloc(sizeof *rw * (n + 1));
+    size_t ip = 0, in = 0, ir = 0;
+    for (int g = 0; g < G; g++)
+        for (size_t i = 0; i < b[g].n; i++) {
+            const int pos = b[g].t[i] >= 0.5f;
+            if (pos) ps[ip++] = b[g].s[i];
+            else ns[in++] = b[g].s[i];
+            rw[ir++] = (mrow){b[g].s[i], g, pos};
+        }
+    qsort(ps, P, sizeof *ps, cmpd), qsort(ns, N, sizeof *ns, cmpd), qsort(rw, n, sizeof *rw, cmp_row);
+    /* U over all pairs; per block A_g, B_g, W_g (W_g: the pairs inside the block, its within-box AUC's numerator) */
+    double U = 0;
+    double *A = calloc((size_t)G + 1, 8), *B = calloc((size_t)G + 1, 8), *W = calloc((size_t)G + 1, 8), *Pg = calloc((size_t)G + 1, 8), *Ng = calloc((size_t)G + 1, 8);
+    double *bn = nullptr;
+    size_t bcap = 0;
     for (int g = 0; g < G; g++) {
-        mres r;
-        m_score(all, &b[g], &r);
-        r.aucw = PN - pn[g] > 0 ? (U - u[g]) / (PN - pn[g]) : NAN;
-        for (int k = 0; k < NMET; k++) v[(size_t)k * G + g] = mget(&r, k);
+        size_t nb = 0;
+        for (size_t i = 0; i < b[g].n; i++) if (b[g].t[i] < 0.5f) nb++;
+        if (nb + 1 > bcap) bcap = nb + 1, bn = realloc(bn, sizeof *bn * bcap);
+        nb = 0;
+        for (size_t i = 0; i < b[g].n; i++) if (b[g].t[i] < 0.5f) bn[nb++] = b[g].s[i];
+        qsort(bn, nb, sizeof *bn, cmpd);
+        for (size_t i = 0; i < b[g].n; i++) {
+            size_t lo, eq;
+            if (b[g].t[i] >= 0.5f) {
+                below_eq(ns, N, b[g].s[i], &lo, &eq), A[g] += lo + 0.5 * eq;
+                below_eq(bn, nb, b[g].s[i], &lo, &eq), W[g] += lo + 0.5 * eq;
+                Pg[g]++;
+            } else {
+                below_eq(ps, P, b[g].s[i], &lo, &eq), B[g] += (double)(P - lo - eq) + 0.5 * eq;
+                Ng[g]++;
+            }
+        }
+        U += A[g];
+    }
+    free(bn);
+    *est = (mres){.auc = P && N ? U / ((double)P * N) : NAN, .ce = n ? CE / n : NAN, .prec = prec_top(rw, n, -1, (double)P), .aucw = NAN, .n = (double)n, .npos = (double)P};
+    double Uw = 0, PNw = 0;
+    for (int g = 0; g < G; g++) Uw += W[g], PNw += Pg[g] * Ng[g];
+    est->aucw = PNw > 0 ? Uw / PNw : NAN;
+    double *v = malloc(sizeof(double) * NMET * (size_t)(G > 0 ? G : 1));
+    for (int g = 0; g < G; g++) {
+        const double p = (double)P - Pg[g], q = (double)N - Ng[g], m = (double)n - b[g].n, pn = PNw - Pg[g] * Ng[g];
+        v[(size_t)M_AUC * G + g] = p > 0 && q > 0 ? (U - A[g] - B[g] + W[g]) / (p * q) : NAN;
+        v[(size_t)M_CE * G + g] = m > 0 ? (CE - b[g].ce) / m : NAN;
+        v[(size_t)M_PREC * G + g] = prec_top(rw, n, g, p);
+        v[(size_t)M_AUCW * G + g] = pn > 0 ? (Uw - W[g]) / pn : NAN;
     }
     for (int k = 0; k < NMET; k++) {
         double m = 0, s = 0;
@@ -141,13 +189,13 @@ static void m_jack(const mblk *b, int G, mres *est, double se[NMET], double *loo
         se[k] = ok ? sqrt((G - 1.0) / G * s) : NAN;
     }
     if (loo) memcpy(loo, v, sizeof(double) * NMET * (size_t)G);
-    free(v);
-    free(all);
+    free(v); free(ps); free(ns); free(rw); free(A); free(B); free(W); free(Pg); free(Ng);
 }
 
 /* ---------------- the logistic probe ---------------- */
 typedef struct {
     const float *X, *t;
+    const uint8_t *use;          /* rows with use[i] 0 are left out (a cross-validation fold); nullptr: all */
     size_t i0, i1;
     int c0, d;
     const double *mu, *is, *w;   /* w[d] the intercept */
@@ -163,6 +211,7 @@ static void *facc_run(void *a_)
     if (a->want_h) memset(a->H, 0, sizeof(double) * (size_t)D * D);
     a->loss = 0;
     for (size_t i = a->i0; i < a->i1; i++) {
+        if (a->use && !a->use[i]) continue;
         const float *x = a->X + i * NC + a->c0;
         double s = a->w[d];
         for (int j = 0; j < d; j++) z[j] = ((double)x[j] - a->mu[j]) * a->is[j], s += a->w[j] * z[j];
@@ -181,14 +230,14 @@ static void *facc_run(void *a_)
     return nullptr;
 }
 /* loss (sum over rows), gradient and Hessian at w, over `threads` workers */
-static double accum(const float *X, const float *t, size_t N, int c0, int d, const double *mu, const double *is, const double *w, double *g, double *H, int threads)
+static double accum(const float *X, const float *t, const uint8_t *use, size_t N, int c0, int d, const double *mu, const double *is, const double *w, double *g, double *H, int threads)
 {
     const int D = d + 1;
     if ((size_t)threads > N / 1024 + 1) threads = (int)(N / 1024 + 1);
     facc *a = calloc((size_t)threads, sizeof *a);
     pthread_t *th = malloc(sizeof *th * (size_t)threads);
     for (int k = 0; k < threads; k++) {
-        a[k] = (facc){X, t, N * (size_t)k / threads, N * (size_t)(k + 1) / threads, c0, d, mu, is, w, 0, calloc((size_t)D, 8), H ? calloc((size_t)D * D, 8) : nullptr, H != nullptr};
+        a[k] = (facc){X, t, use, N * (size_t)k / threads, N * (size_t)(k + 1) / threads, c0, d, mu, is, w, 0, calloc((size_t)D, 8), H ? calloc((size_t)D * D, 8) : nullptr, H != nullptr};
         if (k) ultra_spawn(&th[k], facc_run, &a[k], "probe");
     }
     facc_run(&a[0]);
@@ -232,35 +281,40 @@ static int chol_solve(double *H, const double *g, double *x, int D)
     }
     return 0;
 }
-/* arm a fitted on rows X [N][NC] with soft targets t; returns the mean soft CE on the fit rows, the Newton steps in *its */
-static double fit_arm(const float *X, const float *t, size_t N, int a, probe *P, int threads, int *its)
+/* arm a fitted on rows X [N][NC] with soft targets t (only rows with use[i], use nullptr: all), ridge lam: a penalty lam n |w|^2 / 2
+   on the standardised weights (n: the rows used; not the intercept); returns the mean soft CE on the fit rows, the Newton steps in *its */
+static double fit_arm_l(const float *X, const float *t, const uint8_t *use, size_t N, int a, double lam, probe *P, int threads, int *its)
 {
     const int c0 = ARM[a].c0, d = ARM[a].c1 - c0, D = d + 1;
     double *mu = calloc((size_t)D, 8), *is = calloc((size_t)D, 8), *w = calloc((size_t)D, 8), *wp = calloc((size_t)D, 8), *dl = calloc((size_t)D, 8),
            *g = calloc((size_t)D, 8), *H = calloc((size_t)D * D, 8);
-    double mt = 0;
+    double mt = 0, nu = 0;
     for (size_t i = 0; i < N; i++) {
-        mt += t[i];
+        if (use && !use[i]) continue;
+        mt += t[i], nu++;
         for (int j = 0; j < d; j++) mu[j] += X[i * NC + c0 + j];
     }
-    for (int j = 0; j < d; j++) mu[j] /= (double)N;
+    if (nu < 1) nu = 1;
+    for (int j = 0; j < d; j++) mu[j] /= nu;
     for (size_t i = 0; i < N; i++)
-        for (int j = 0; j < d; j++) { const double e = X[i * NC + c0 + j] - mu[j]; is[j] += e * e; }
-    for (int j = 0; j < d; j++) is[j] = is[j] > 0 ? 1 / sqrt(is[j] / (double)N) : 0;   /* a constant column drops out */
-    mt /= (double)N;
+        if (!use || use[i])
+            for (int j = 0; j < d; j++) { const double e = X[i * NC + c0 + j] - mu[j]; is[j] += e * e; }
+    for (int j = 0; j < d; j++) is[j] = is[j] > 0 ? 1 / sqrt(is[j] / nu) : 0;   /* a constant column drops out */
+    mt /= nu;
     mt = mt < 1e-9 ? 1e-9 : mt > 1 - 1e-9 ? 1 - 1e-9 : mt;
     w[d] = log(mt / (1 - mt));
     double prev = DBL_MAX, step = 1;
     int it = 0;
     for (; it < 100; it++) {
-        const double loss = accum(X, t, N, c0, d, mu, is, w, g, H, threads);
+        double loss = accum(X, t, use, N, c0, d, mu, is, w, g, H, threads);
+        for (int j = 0; j < d; j++) loss += 0.5 * lam * nu * w[j] * w[j], g[j] += lam * nu * w[j], H[(size_t)j * D + j] += lam * nu;
         if (!fp_isfinite(loss) || loss > prev * (1 + 1e-12)) {   /* overshoot: half the last step from the last good point */
             step *= 0.5;
             if (step < 1e-6) { memcpy(w, wp, sizeof(double) * (size_t)D); break; }
             for (int j = 0; j < D; j++) w[j] = wp[j] - step * dl[j];
             continue;
         }
-        const int done = prev - loss <= 1e-9 * loss + 1e-12 * (double)N;
+        const int done = prev - loss <= 1e-9 * loss + 1e-12 * nu;
         prev = loss;
         if (done) break;
         double tr = 0;
@@ -276,20 +330,57 @@ static double fit_arm(const float *X, const float *t, size_t N, int a, probe *P,
     for (int j = 0; j < d; j++) P->w[a][c0 + j] = w[j] * is[j], P->b[a] -= w[j] * is[j] * mu[j];
     if (its) *its = it;
     free(mu); free(is); free(w); free(wp); free(dl); free(g); free(H);
-    return prev / (double)N;
+    return prev / nu;
 }
+static double score(const probe *P, int a, const float *x);
+/* the ridge of arm a chosen by K-fold cross-validation over the fit boxes (blk[i]: the box of row i; a box's rows stay in one fold, so a
+   box's own voxels never judge a fit that saw it): each grid value fitted on K - 1 folds and scored by the soft CE of the held-out
+   fold, summed over folds; the value with the least held-out CE, then the fit on every row at it. Grid: 0 (the old fit) and
+   1e-4 .. 1 per row in decades (the curvature of a standardised column is about p (1 - p) ~ 0.06 per row on Paris4 ink: 1e-1 more
+   than doubles it, 1 makes the fit little more than the prior; a choice at either end of the grid is printed by ultra probe). An arm of at most 2 columns, or fewer than 2 boxes, is fitted with 0. *lam: the value chosen. Returns fit_arm's */
+enum { CV_K = 4, CV_NL = 6 };
+static const double CV_LAM[CV_NL] = {0, 1e-4, 1e-3, 1e-2, 1e-1, 1};
+static double fit_arm_cv(const float *X, const float *t, const int *blk, size_t N, int a, probe *P, int threads, int *its, double *lam, double cvce[CV_NL])
+{
+    int nb = 0;
+    for (size_t i = 0; blk && i < N; i++) nb = blk[i] + 1 > nb ? blk[i] + 1 : nb;
+    double best = 0, bce = DBL_MAX;
+    for (int l = 0; l < CV_NL; l++) cvce[l] = NAN;
+    if (blk && nb >= 2 && ARM[a].c1 - ARM[a].c0 > 2) {
+        const int K = nb < CV_K ? nb : CV_K;
+        uint8_t *use = malloc(N);
+        probe *Q = calloc(1, sizeof *Q);
+        for (int l = 0; l < CV_NL; l++) {
+            double ce = 0, n = 0;
+            for (int k = 0; k < K; k++) {
+                for (size_t i = 0; i < N; i++) use[i] = blk[i] % K != k;
+                fit_arm_l(X, t, use, N, a, CV_LAM[l], Q, threads, nullptr);
+                for (size_t i = 0; i < N; i++)
+                    if (!use[i]) { const double sc = score(Q, a, X + i * NC); ce += softplus(sc) - t[i] * sc, n++; }
+            }
+            cvce[l] = n > 0 ? ce / n : NAN;
+            if (cvce[l] < bce) bce = cvce[l], best = CV_LAM[l];
+        }
+        free(use); free(Q);
+    }
+    *lam = best;
+    return fit_arm_l(X, t, nullptr, N, a, best, P, threads, its);
+}
+static double fit_arm(const float *X, const float *t, size_t N, int a, probe *P, int threads, int *its) { return fit_arm_l(X, t, nullptr, N, a, 0, P, threads, its); }
 static double score(const probe *P, int a, const float *x)
 {
     double s = P->b[a];
     for (int j = ARM[a].c0; j < ARM[a].c1; j++) s += P->w[a][j] * (double)x[j];
     return s;
 }
-int probe_quick(const float *Xf, const float *tf, size_t Nf, int a, int threads, probe_test *T, int nt)
+int probe_quick(const float *Xf, const float *tf, const int *bf, size_t Nf, int a, int threads, probe_test *T, int nt)
 {
     for (int k = 0; k < nt; k++) for (int m = 0; m < 6; m++) T[k].out[m] = NAN;
     if (a < 0 || a >= NARM || !Nf) return -1;
     probe *P = calloc(1, sizeof *P);
-    fit_arm(Xf, tf, Nf, a, P, threads, nullptr);
+    double lam, cv[CV_NL];
+    fit_arm_cv(Xf, tf, bf, Nf, a, P, threads, nullptr, &lam, cv);
+    for (int k = 0; k < nt; k++) T[k].lam = lam;
     for (int k = 0; k < nt; k++) {
         const int G = T[k].G;
         if (G < 1 || !T[k].N) continue;
@@ -302,6 +393,7 @@ int probe_quick(const float *Xf, const float *tf, size_t Nf, int a, int threads,
         double *o = T[k].out;
         o[0] = r.auc, o[1] = se[M_AUC], o[2] = r.aucw, o[3] = se[M_AUCW], o[4] = r.ce, o[5] = se[M_CE];
         if (T[k].loo) memcpy(T[k].loo, loo + (size_t)M_AUC * G, sizeof(double) * (size_t)G);
+        m_free(b, (size_t)G);
         free(loo); free(b);
     }
     free(P);
@@ -415,8 +507,9 @@ void probe_row(const uint8_t *ct, int w, const float *const f[NET_FEATS], int z0
             for (int x = x0 - 2; x <= x0 + 2; x++)
                 if (z >= 0 && y >= 0 && x >= 0 && z < w && y < w && x < w) s += ct[((size_t)z * w + y) * w + x], k++;
     X[1] = (float)s / (255.f * (float)k);
-    if (f) for (int i = 0; i < NET_FEATS; i++) feat_at(f[i], i, n, z0, y0, x0, X + FCOL[i]);
-    else memset(X + 2, 0, (NC - 2) * sizeof *X);
+    for (int i = 0; i < NET_FEATS; i++)   /* a tensor not given: zeros (a constant column drops out of the fit) */
+        if (f && f[i]) feat_at(f[i], i, n, z0, y0, x0, X + FCOL[i]);
+        else memset(X + FCOL[i], 0, (size_t)(FCOL[i + 1] - FCOL[i]) * sizeof *X);
 }
 static void row(const pctx *c, const uint8_t *ct, pt p, float *X)
 {
@@ -479,7 +572,7 @@ static uint64_t box_seed(const pctx *c, const int64_t lo[3]) { return mix(mix(mi
 /* ---------------- the run ---------------- */
 typedef struct {
     const char *ct, *target, *ckpt, *load, *save, *out, *boxes, *wboxes, *wfboxes, *save_ckpt;
-    int gpu, raw, win, margin, S, tenc, tvoid, nfit, ntest, nh, holes[MAXH], nocc, finetune, threads, quiet;
+    int gpu, raw, win, margin, S, tenc, tvoid, nfit, ntest, nh, holes[MAXH], nocc, finetune, threads, quiet, ridge_cv;
     double live;
     uint64_t seed, net_seed;
     int64_t zt[2], reg[6], freg[6];   /* reg, freg: z0, z1, y0, y1, x0, x1 of the test and of the fit boxes' region (z1 = 0: the array) */
@@ -566,6 +659,7 @@ static int probe_run(prun *o)
         const int64_t fhi[3] = {o->freg[1] ? o->freg[1] : sh[0], o->freg[1] ? o->freg[3] : sh[1], o->freg[1] ? o->freg[5] : sh[2]};
         pbox *cand = candidates(w, flo, fhi, o->zt, 0, o->seed, &nc);
         float *X = malloc(sizeof(float) * NC * (size_t)o->S * (size_t)(o->nfit > 0 ? o->nfit : 1)), *T = malloc(sizeof(float) * (size_t)o->S * (size_t)(o->nfit > 0 ? o->nfit : 1));
+        int *FB = malloc(sizeof(int) * (size_t)o->S * (size_t)(o->nfit > 0 ? o->nfit : 1));   /* the box of each fit row (the ridge's folds) */
         uint8_t **fct = nullptr, **ftg = nullptr;
         int ncache = 0;
         /* fine-tune first, on the first boxes (at most 64 kept in memory), so that the rows are the tuned net's */
@@ -594,6 +688,7 @@ static int probe_run(prun *o)
             for (int j = 0; j < k; j++) {
                 row(&c, ct, pts[j], X + (N + (size_t)j) * NC);
                 T[N + (size_t)j] = (float)tval(&c, tg[((size_t)pts[j].z * w + pts[j].y) * w + pts[j].x]);
+                FB[N + (size_t)j] = o->nfit_got;
                 s += T[N + (size_t)j];
             }
             st1 += s;
@@ -618,10 +713,19 @@ static int probe_run(prun *o)
         memset(&o->P, 0, sizeof o->P);
         for (int a = 0; a < na; a++) {
             int its;
-            const double t1 = now(), ce = fit_arm(X, T, N, a, &o->P, o->threads, &its);
-            if (!o->quiet) printf("probe: fitted %-10s %3d columns, %2d Newton steps, fit soft CE %.5f (%.1f s)\n", ARM[a].name, ARM[a].c1 - ARM[a].c0, its, ce, now() - t1), fflush(stdout);
+            double lam, cv[CV_NL];
+            const double t1 = now(), ce = fit_arm_cv(X, T, o->ridge_cv ? FB : nullptr, N, a, &o->P, o->threads, &its, &lam, cv);
+            if (!o->quiet) {
+                printf("probe: fitted %-10s %3d columns, %2d Newton steps, fit soft CE %.5f, ridge %g", ARM[a].name, ARM[a].c1 - ARM[a].c0, its, ce, lam);
+                if (fp_isfinite(cv[0])) {
+                    printf(" (held-out CE");
+                    for (int l = 0; l < CV_NL; l++) printf(" %g: %.5f", CV_LAM[l], cv[l]);
+                    printf(")");
+                }
+                printf(" (%.1f s)\n", now() - t1), fflush(stdout);
+            }
         }
-        free(X); free(T);
+        free(X); free(T); free(FB);
         if (o->save) {
             char note[4200];
             snprintf(note, sizeof note, "ct %s target %s net %s fit voxels %zu boxes %d", o->ct, o->target, o->raw ? "none" : o->ckpt ? o->ckpt : "random init", N, o->nfit_got);
@@ -809,6 +913,7 @@ static int probe_run(prun *o)
     }
     if (out && fclose(out)) { perror(o->out); return 1; }
 #undef MB
+    m_free(M, (size_t)nv * NA * (size_t)(Gmax > 0 ? Gmax : 1));
     free(M); free(X0); free(X1); free(ct); free(tg); free(ct2); free(pts);
     for (int k = 0; k < NET_FEATS; k++) free(c.q[k]);
     free(c.prob);
@@ -877,7 +982,7 @@ static int compare(const char *A, const char *B)
 static int cmd_probe(int argc, char **argv)
 {
     prun *o = calloc(1, sizeof *o);
-    *o = (prun){.gpu = -1, .win = 256, .margin = 32, .S = 4096, .nfit = 64, .ntest = 64, .live = 0.5, .seed = 1, .net_seed = 1, .threads = ultra_threads() < 8 ? ultra_threads() : 8};
+    *o = (prun){.gpu = -1, .win = 256, .margin = 32, .S = 4096, .nfit = 64, .ntest = 64, .live = 0.5, .seed = 1, .net_seed = 1, .threads = ultra_threads() < 8 ? ultra_threads() : 8, .ridge_cv = 1};
     const char *cmpa = nullptr, *cmpb = nullptr;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 >= argc) goto usage;
@@ -898,6 +1003,7 @@ static int cmd_probe(int argc, char **argv)
         else if (!strcmp(k, "--ntest")) o->ntest = atoi(v);
         else if (!strcmp(k, "--live")) o->live = atof(v);
         else if (!strcmp(k, "--box-seed")) o->seed = strtoull(v, nullptr, 10);
+        else if (!strcmp(k, "--ridge-cv")) o->ridge_cv = atoi(v);
         else if (!strcmp(k, "--threads")) o->threads = atoi(v);
         else if (!strcmp(k, "--load")) o->load = v;
         else if (!strcmp(k, "--save")) o->save = v;
@@ -923,7 +1029,7 @@ static int cmd_probe(int argc, char **argv)
     return r;
 usage:
     fprintf(stderr, "usage: ultra probe --ct ARRAY --target ARRAY|@edge --test-z Z0,Z1 [--ckpt CKPT | --seed S | --raw 1] [--gpu G]\n"
-                    "         [--win 256] [--margin 32] [--per-box 4096] [--nfit 64] [--ntest 64] [--live 0.5] [--tenc 0|1] [--tvoid T] [--box-seed 1] [--threads T]\n"
+                    "         [--win 256] [--margin 32] [--per-box 4096] [--nfit 64] [--ntest 64] [--live 0.5] [--tenc 0|1] [--tvoid T] [--box-seed 1] [--threads T] [--ridge-cv 1|0]\n"
                     "         [--region z0,z1,y0,y1,x0,x1 (test boxes)] [--fit-region ... (fit boxes)] [--boxes FILE (test box origins)] [--write-boxes FILE] [--write-fit-boxes FILE]\n"
                     "         [--holes 64,128] [--occl N] [--finetune STEPS [--save-ckpt CKPT]] [--save PROBE] [--load PROBE (no fit)] [--out TSV]\n"
                     "       ultra probe --compare A.tsv:arm[:variant] B.tsv:arm[:variant]\n"
@@ -996,7 +1102,7 @@ static int test_probe_jack(void)
     const double mu = 1.2, truth = 0.5 * erfc(-mu / 2);   /* Phi(mu / sqrt 2) */
     double am = 0, a2 = 0, sem = 0, pm = 0, p2 = 0, psem = 0;
     for (int r = 0; r < R; r++) {
-        memset(b, 0, sizeof *b * G);
+        m_free(b, G);
         for (int g = 0; g < G; g++) {
             const double sh = 0.7 * gauss(&s);
             for (int i = 0; i < NB; i++) { const int y = rng(&s) % 10 < 3; m_add(&b[g], mu * y + gauss(&s) + sh * 0.3, y); }
@@ -1010,20 +1116,45 @@ static int test_probe_jack(void)
     printf("  probe_jack: AUC %.4f (theory %.4f; %.4f without the block effect), spread over %d replicates %.5f, mean jackknife se %.5f; prec@frac spread %.5f, jackknife %.5f\n",
            am, truth_e, truth, R, sd, sem, psd, psem);
     bad |= !fp_le(fabs(am - truth_e), 4 * sd / sqrt(R) + 2e-3) || !fp_le(fabs(sem / sd - 1), 0.25) || !fp_le(fabs(psem / psd - 1), 0.35);
-    memset(b, 0, sizeof *b * G);   /* a perfect score, then a constant one, 20 % positives */
+    m_free(b, G);   /* a perfect score, then a constant one, 20 % positives */
     for (int g = 0; g < G; g++) for (int i = 0; i < NB; i++) m_add(&b[g], i % 5 ? -3 : 3, i % 5 == 0);
     m_jack(b, G, &est, se, nullptr);
     bad |= !fp_le(fabs(est.auc - 1), 1e-12) || !fp_le(fabs(est.prec - 1), 1e-12) || !fp_le(fabs(est.aucw - 1), 1e-12);
-    memset(b, 0, sizeof *b * G);
+    m_free(b, G);
     for (int g = 0; g < G; g++) for (int i = 0; i < NB; i++) m_add(&b[g], -1, i % 5 == 0);
     m_jack(b, G, &est, se, nullptr);
     bad |= !fp_le(fabs(est.auc - 0.5), 1e-12) || !fp_le(fabs(est.prec - 0.2), 1e-12);
     /* a score that only knows the block (its share of positives): above chance over all pairs, exactly chance within a block */
-    memset(b, 0, sizeof *b * G);
+    m_free(b, G);
     for (int g = 0; g < G; g++) for (int i = 0; i < NB; i++) m_add(&b[g], g % 2 ? 1 : -1, i % (g % 2 ? 3 : 9) == 0);
     m_jack(b, G, &est, se, nullptr);
     printf("  probe_jack: a block-level score: AUC %.4f over all pairs, %.4f within blocks\n", est.auc, est.aucw);
     bad |= !fp_lt(0.6, est.auc) || !fp_le(fabs(est.aucw - 0.5), 1e-12);
+    /* exact against brute force: scores in a range of 1e-4 (a histogram over +-12 put them in one bin: AUC 0.5), with ties; the AUC
+       and its delete-one values over all P N pairs */
+    m_free(b, G);
+    for (int g = 0; g < G; g++)
+        for (int i = 0; i < 20; i++) { const int y = rng(&s) % 4 == 0; m_add(&b[g], 1e-4 * ((double)(rng(&s) % 50) + 20 * y) / 70, y); }
+    double loo[NMET * G];
+    m_jack(b, G, &est, se, loo);
+    double worst = 0;
+    for (int h = -1; h < G; h++) {   /* h: the block left out (-1: none) */
+        double u = 0, np = 0, nn = 0;
+        for (int g = 0; g < G; g++)
+            for (size_t i = 0; i < b[g].n; i++) {
+                if (g == h || b[g].t[i] < 0.5f) continue;
+                np++;
+                for (int k = 0; k < G; k++)
+                    for (size_t j = 0; j < b[k].n; j++)
+                        if (k != h && b[k].t[j] < 0.5f) u += b[g].s[i] > b[k].s[j] ? 1 : b[g].s[i] == b[k].s[j] ? 0.5 : 0;
+            }
+        for (int g = 0; g < G; g++) if (g != h) for (size_t i = 0; i < b[g].n; i++) nn += b[g].t[i] < 0.5f;
+        const double want = u / (np * nn), got = h < 0 ? est.auc : loo[(size_t)M_AUC * G + h];
+        worst = fmax(worst, fabs(got - want));
+    }
+    printf("  probe_jack: scores within 1e-4: AUC %.4f, largest difference from brute force over the estimate and %d delete-one values %.1e\n", est.auc, G, worst);
+    bad |= !fp_le(worst, 1e-12) || !fp_lt(0.6, est.auc);
+    m_free(b, G);
     free(b);
     return bad;
 }
@@ -1153,7 +1284,7 @@ static int test_probe_quick(void)
     }
     double l0[G], l1[G];
     probe_test T[2] = {{Xt, tt, blk, NT, G, {0}, l0}, {Xn, tt, blk, NT, G, {0}, l1}};
-    const int r = probe_quick(Xf, tf, NF, PROBE_CT, 2, T, 2);
+    const int r = probe_quick(Xf, tf, nullptr, NF, PROBE_CT, 2, T, 2);
     printf("  probe_quick: AUC %.4f +- %.4f, negated %.4f +- %.4f, within-box %.4f\n", T[0].out[0], T[0].out[1], T[1].out[0], T[1].out[1], T[0].out[2]);
     int bad = r || !(T[0].out[0] > 0.75) || !fp_le(fabs(T[0].out[0] + T[1].out[0] - 1), 1e-3) || !(T[0].out[1] > 0 && T[0].out[1] < 0.05);
     for (int g = 0; g < G; g++) bad |= !fp_le(fabs(l0[g] + l1[g] - 1), 1e-3);
@@ -1161,3 +1292,29 @@ static int test_probe_quick(void)
     return bad;
 }
 ULTRA_TEST(probe_quick);
+
+/* the cross-validated ridge: 352 columns, one informative, few fit rows (16 boxes x 100): the unpenalised fit overfits, the folds over
+   boxes choose a ridge, and the held-out test set scores better with it */
+static int test_probe_ridge(void)
+{
+    enum { NB = 16, PB = 100, NF = NB * PB, NT = 4000 };
+    float *Xf = calloc((size_t)NF * NC, 4), *tf = malloc(NF * 4), *Xt = calloc((size_t)NT * NC, 4), *tt = malloc(NT * 4);
+    int *bf = malloc(NF * sizeof *bf), *bt = malloc(NT * sizeof *bt);
+    uint64_t s = 11;
+    for (int i = 0; i < NF + NT; i++) {
+        float *x = i < NF ? Xf + (size_t)i * NC : Xt + (size_t)(i - NF) * NC;
+        for (int j = 2; j < NC; j++) x[j] = (float)gauss(&s);
+        const double p = sigm(-1.5 + 1.0 * x[FCOL[2]]);   /* the first d0 column carries the target */
+        const float t = (float)((rng(&s) >> 11) / 9007199254740992.0 < p);
+        if (i < NF) tf[i] = t, bf[i] = i / PB;
+        else tt[i - NF] = t, bt[i - NF] = (i - NF) % 20;
+    }
+    probe_test A = {Xt, tt, bt, NT, 20, {0}, nullptr, 0}, B = A;
+    probe_quick(Xf, tf, nullptr, NF, PROBE_ALL, 2, &A, 1);
+    probe_quick(Xf, tf, bf, NF, PROBE_ALL, 2, &B, 1);
+    printf("  probe_ridge: 352 columns, %d fit rows: no ridge AUC %.4f soft CE %.4f; cross-validated ridge %g: AUC %.4f soft CE %.4f\n", NF, A.out[0], A.out[4], B.lam, B.out[0], B.out[4]);
+    const int bad = !(B.lam > 0) || !(B.out[4] < A.out[4]) || !(B.out[0] > A.out[0]);
+    free(Xf); free(tf); free(Xt); free(tt); free(bf); free(bt);
+    return bad;
+}
+ULTRA_TEST(probe_ridge);
