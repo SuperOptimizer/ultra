@@ -461,11 +461,11 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   A volume's refuse limit is the lower of `norm_z_reserved` and what the reserved table accepts (the 2.403 um scan of PHerc1203 is known to
   `data_guard` by its id only: `norm_z_limit` returns the 9.362 um scan's limit for it, which is too high at level 2, 3163 against 2523). Boxes are
   placed below the limit, the context read around them is cut at it, and `ssld_load` checks both ranges again and reads through `norm_read`.
-- **Held-out list** (`ssld_held`; option `held` / `--held`, default `SSLD_HELD` =
-  `PHercParis4/20260323153942,PHercParis4/20260608103018,PHerc0841`; `""` holds nothing out): the two Paris4 crop scans, 137 keV and 1.129 um (the
-  crop-scan transfer yardsticks, docs/SSL.md "Ink target order" 2; the 1.129 um scan added 2026-12-02 by the lead's ruling with the pairs), and
-  every scan of PHerc0841 (the
-  leave-one-scroll-out scroll, ibid. 3). Matched by scroll directory and volume id in the path, like the
+- **Held-out list** (`ssld_held`; option `held` / `--held`, default `SSLD_HELD` = `PHercParis4,PHerc0841`; `""` holds nothing out): every scan
+  of PHercParis4 and every scan of PHerc0841. Paris4's 78 keV 2.4 um scan holds the watch's ink-probe boxes, so it is held whatever a cfg's
+  `exclude` says (review rev-ssl, 2026-12-04; before, only `ssl_exclude PHercParis4` kept it out); its 137 keV and 1.129 um crop scans are the
+  crop-scan transfer yardsticks (docs/SSL.md "Ink target order" 2; the 1.129 um scan added 2026-12-02 by the lead's ruling with the pairs).
+  PHerc0841 is the leave-one-scroll-out scroll (ibid. 3). Matched by scroll directory and volume id in the path, like the
   reserved table: the corpus scan leaves them out, their z limit is 0, and `ssld_load` refuses a box in them whatever its z. Other loaders can call
   `ssld_held` on a path.
 - **Source box and views.** A cell by its fill, the box (384^3) uniformly among the positions that hold it, moved inside the volume. 2 globals (224^3)
@@ -508,7 +508,7 @@ labels (`ultra resample` box-averages a fine CT store to the recipe's voxel size
   every draw; `xforms` / `--xforms DIR`, default /vesuvius/nas/volcomp; `pair_mask` / `--pair-mask 1` masks pair globals like standard ones, default
   none). A pair is a ufsm registration record `DIR/<scroll>/transforms/<moving id>_to_<fixed id>` (transform.json: affine moving -> fixed; field.json
   + field.f32: displacement on the fixed grid; read by `xreg_load`, as `ultra xmap` does) whose two scans are both in the corpus at their 8-9 um
-  level, so a held-out, excluded or level-less scan never pairs (by default the two Paris4 crops and PHerc0841; `--held` can bring a crop in, for a
+  level, so a held-out, excluded or level-less scan never pairs (by default every Paris4 scan and PHerc0841; `--held` can bring a crop in, for a
   run that gives up its yardstick). On the desk corpus 15 records qualify: PHerc0009B, 0139 x4, 0343P, 0500P2 x2, 0814 x2, 0846A, 1203, 1451, 1667,
   MANBp (`ultra ssl --pair-every 1 --list` prints them with both scan ids, levels, weights and draw shares). Drawn like
   volumes: a scroll in proportion to its largest pair weight, a pair in proportion to its own; weight = the smaller scan's non-mask voxels. Per draw

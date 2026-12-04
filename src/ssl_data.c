@@ -2103,9 +2103,12 @@ int test_ssld_held(void)
         "PHercParis4/volumes/20260323153942-2.400um-masked.zarr/2", "/vesuvius/nas/volcomp/PHerc0841/volumes/20250821151531-9.366um-masked.zarr",
         "/x/PHerc0841/20260319124803-2.403um-masked.zarr", "https://example.org/data/PHerc0841/volumes/any.zarr", "PHerc0841/a.zarr",
         "/vesuvius/nas/volcomp/PHercParis4/volumes/20260608103018-1.129um-masked.zarr",
+        /* the 78 keV scan with the ink-probe boxes, under each name it is stored by */
+        "/vesuvius/nas/volcomp/PHercParis4/volumes/20260411134726-2.400um-masked.zarr",
+        "/vesuvius/ufsm/v2/ct/PHercParis4/20260411134726-2.400um-0.2m-78keV-masked.zarr", "/data/ultra-corpus/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr/2",
     };
     static const char *no[] = {
-        "/vesuvius/nas/volcomp/PHercParis4/volumes/20260411134726-2.400um-masked.zarr", "/x/PHercParis3/volumes/20260608103018-1.129um-masked.zarr",
+        "/x/PHercParis3/volumes/20260608103018-1.129um-masked.zarr", "/x/PHercParis40/volumes/20260411134726-2.400um-masked.zarr",
         "/x/PHerc08410/volumes/20250821151531-9.366um-masked.zarr", "/x/PHerc0814/volumes/20250804134230-9.362um-masked.zarr", "/x/XPHerc0841/a.zarr",
         "/x/PHercParis3/volumes/20260323153942-2.400um-masked.zarr",
     };

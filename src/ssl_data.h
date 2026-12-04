@@ -109,10 +109,11 @@ typedef struct {
 } ssld_sample;
 
 extern const int ssld_perm[6][3];
-/* The default held-out list: the two Paris4 crop scans, 137 keV and 1.129 um (the crop-scan transfer yardsticks; the lead's ruling of 2026-12-02,
-   with the cross-scan pairs: both stay out unless a run's --held brings one in), and every scan of PHerc0841 (the leave-one-scroll-out yardstick);
-   docs/SSL.md "Ink target order" 2-3, "Changes after the first measurements" 2. */
-#define SSLD_HELD "PHercParis4/20260323153942,PHercParis4/20260608103018,PHerc0841"
+/* The default held-out list: every scan of PHercParis4 and every scan of PHerc0841. Paris4: its 78 keV 2.4 um scan holds the watch's ink-probe
+   boxes (the probe's test region; held since review rev-ssl, 2026-12-04, so no cfg can train on it whatever its `exclude`), and its 137 keV and
+   1.129 um crop scans are the crop-scan transfer yardsticks (the lead's ruling of 2026-12-02, with the cross-scan pairs). PHerc0841: the
+   leave-one-scroll-out yardstick. A run's --held replaces the list; docs/SSL.md "Ink target order" 2-3, "Changes after the first measurements" 2. */
+#define SSLD_HELD "PHercParis4,PHerc0841"
 /* nonzero (and why) when path names a scan on the held-out list (nullptr: SSLD_HELD) or a scan of a scroll on it: never read for training, whatever
    its z. An entry matches a path component equal to its scroll and, with an id, a path containing the id */
 int ssld_held(const char *list, const char *path, char *why, size_t n);
