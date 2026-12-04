@@ -16,6 +16,7 @@
 #include "fill.h"
 #include "ckpt.h"
 #include "zarr.h"
+#include <zlib.h>
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -348,16 +349,17 @@ static int predict_vol(net *m, zarr *z, const int64_t lo[3], const vgrid *g, int
 
 /* ---------- the prize mode: one crop ---------- */
 /* p_ink of one crop as one window: only the crop's CT is read (nothing beyond it), zfill runs on the crop alone, and zeros (the
-   skip value) fill the window beyond it. The window: each side of the crop rounded up to a multiple of 32, or W^3 when W > 0 (a
-   fixed size: --win or the checkpoint's infer_win). The zeros beyond the crop are masked cells whose activations are zero, as the
+   skip value) fill the window beyond it. The window: each side of the crop rounded up to a multiple of 32, at least W (--win or the
+   checkpoint's infer_win: a minimum, never a limit, so every crop up to 2.5 mm is one window whatever the box mode's window). The zeros beyond the crop are masked cells whose activations are zero, as the
    convs' own padding, so the result does not depend on how far the window extends (test predict_crop). pinfer runs it (z-slabs
    when it does not fit: the free memory picks the slab size, never the window). out: the crop's u8 round(255 p_ink), prior-corrected with ipi (0 < ipi < 1). 0, or -1 */
 static int predict_crop(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, double ipi, uint8_t *out)
 {
     int w[3];
     for (int a = 0; a < 3; a++) {
-        w[a] = W > 0 ? W : (int)((n[a] + 31) / 32 * 32);
-        if (n[a] < 1 || n[a] > w[a]) { fprintf(stderr, "predict: crop side %lld does not fit the window side %d\n", (long long)n[a], w[a]); return -1; }
+        w[a] = (int)((n[a] + 31) / 32 * 32);
+        w[a] = w[a] < W ? W : w[a];
+        if (n[a] < 1) { fprintf(stderr, "predict: crop side %lld\n", (long long)n[a]); return -1; }
     }
     const size_t V = (size_t)n[0] * n[1] * n[2], Vw = (size_t)w[0] * w[1] * w[2];
     uint8_t *c = malloc(V), *ct = calloc(Vw, 1), *prob = malloc(3 * Vw);
@@ -384,10 +386,13 @@ static int predict_crop(net *m, zarr *z, const int64_t lo[3], const int64_t n[3]
     return bad ? -1 : 0;
 }
 /* the output directory: absent; or ours (its array 0 written by ultra predict) and either incomplete (stale chunks of a run that
-   stopped: cleared) or, with overwrite, complete (cleared). Anything else is refused. 0: absent now, -1: refused */
+   stopped: cleared) or, with overwrite, complete (cleared). Anything else is refused. clear 0: only the checks (before the net and
+   the crop are computed: a refusal costs nothing); clear 1: then the clearing (after them: a failed open or run keeps the old
+   output). 0: absent (or would be), -1: refused */
 static const char PDONE[] = "ultra_complete.json";
+static int ptest_nonet;   /* test: the net fails to open (the old output must survive) */
 static int prm(const char *p, const struct stat *, int f, struct FTW *) { return f == FTW_DP ? rmdir(p) : unlink(p); }
-static int out_ready(const char *out, int overwrite)
+static int out_ready(const char *out, int overwrite, int clear)
 {
     struct stat st;
     if (stat(out, &st)) return 0;
@@ -404,6 +409,7 @@ static int out_ready(const char *out, int overwrite)
     snprintf(p, sizeof p, "%s/%s", out, PDONE);
     const int done = !stat(p, &st);
     if (done && !overwrite) { fprintf(stderr, "predict: %s is complete already (--overwrite to compute it again)\n", out); return -1; }
+    if (!clear) return 0;
     fprintf(stderr, "predict: clearing %s (%s)\n", out, done ? "--overwrite" : "incomplete: a run that stopped");
     if (nftw(out, prm, 16, FTW_DEPTH | FTW_PHYS)) { fprintf(stderr, "predict: cannot clear %s\n", out); return -1; }
     return 0;
@@ -419,8 +425,34 @@ static int put_file(const char *dir, const char *name, const char *text)   /* th
     if (fclose(f) || bad || rename(t, p)) return -1;
     return 0;
 }
+/* the checkpoint's provenance for the output's attributes: "saw_reserved" (its header line; null when it has none, as checkpoints
+   before the reserved guard), "ckpt_step", "ckpt_seed" (null when absent) and "ckpt_crc32", zlib's CRC-32 of the whole file (the
+   resume key carries it too, so a checkpoint rewritten in place is a different run). *saw: 1, 0, or -1 (no line). 0, or -1 */
+static int ckpt_prov(const char *path, char *o, size_t on, int *saw, char crc[9])
+{
+    ckpt *k = ckpt_read(path);
+    if (!k) { fprintf(stderr, "predict: cannot read %s\n", path); return -1; }
+    const char *sr = ckpt_key(k, "saw_reserved"), *st = ckpt_key(k, "step"), *sd = ckpt_key(k, "seed");
+    *saw = sr ? atoi(sr) != 0 : -1;
+    char a[32] = "null", b[32] = "null";
+    if (st) snprintf(a, sizeof a, "%lld", atoll(st));
+    if (sd) snprintf(b, sizeof b, "%llu", strtoull(sd, nullptr, 10));
+    ckpt_free(k);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    uLong c = crc32(0, Z_NULL, 0);
+    static thread_local unsigned char buf[1 << 20];
+    for (size_t r; (r = fread(buf, 1, sizeof buf, f)) > 0;) c = crc32(c, buf, (uInt)r);
+    const int er = ferror(f);
+    fclose(f);
+    if (er) return -1;
+    snprintf(crc, 9, "%08lx", (unsigned long)c);
+    snprintf(o, on, "\"saw_reserved\": %s, \"ckpt_step\": %s, \"ckpt_seed\": %s, \"ckpt_crc32\": \"%s\"", *saw < 0 ? "null" : *saw ? "true" : "false", a, b, crc);
+    return 0;
+}
+
 /* ultra predict --crop: the prize mode (above); the output an OME-Zarr v2 group, array 0 the crop's shape, its marker written last */
-static int cmd_crop(const char *ctp, const char *ck, const char *out, const long long b[6], int gpu, int W, double um, int overwrite)
+static int cmd_crop(const char *ctp, const char *ck, const char *out, const long long b[6], int gpu, int W, double um, int overwrite, int allow_res)
 {
     const int64_t lo[3] = {b[0], b[1], b[2]}, n[3] = {b[3], b[4], b[5]};
     zarr *z = zarr_open(ctp, nullptr, 0);
@@ -437,26 +469,41 @@ static int cmd_crop(const char *ctp, const char *ck, const char *out, const long
     const double ipi = ckpt_ink_prior(ck);
     ckpt *k = ckpt_read(ck);
     const char *iw = k ? ckpt_key(k, "infer_win") : nullptr;
+    const char *wsrc = W ? "--win" : "the checkpoint's infer_win";
     if (!W && iw) W = atoi(iw);
     ckpt_free(k);
+    char prov[512], crc[9];
+    int saw;
+    if (ckpt_prov(ck, prov, sizeof prov, &saw, crc)) { zarr_close(z); return 1; }
+    if (saw == 1 && !allow_res) {
+        fprintf(stderr, "predict: %s saw the reserved regions (saw_reserved 1): not eligible for the prize; --allow-reserved to run it anyway\n", ck);
+        zarr_close(z);
+        return 2;
+    }
+    if (saw < 0) fprintf(stderr, "predict: %s has no saw_reserved line (a checkpoint from before the guard): recorded as null\n", ck);
     if (!(ipi > 0 && ipi < 1)) {
         fprintf(stderr, "predict: %s has no ink prior (ink_prior or class_weight line): the prize output needs it\n", ck);
         zarr_close(z);
         return 2;
     }
     if (W && (W % 32 || W < 32)) { fprintf(stderr, "predict: window %d: a multiple of 32\n", W); zarr_close(z); return 2; }
-    if (out_ready(out, overwrite)) { zarr_close(z); return 1; }
-    net *m = feat_net(ck, 1, gpu, nullptr);
+    if (out_ready(out, overwrite, 0)) { zarr_close(z); return 1; }
+    int w[3];
+    for (int a = 0; a < 3; a++) w[a] = (int)((n[a] + 31) / 32 * 32), w[a] = w[a] < W ? W : w[a];
+    if (W) fprintf(stderr, "predict: window %dx%dx%d: the crop rounded up to 32, at least %d (%s)\n", w[0], w[1], w[2], W, wsrc);
+    else fprintf(stderr, "predict: window %dx%dx%d: the crop rounded up to 32 (no minimum: no --win, no infer_win)\n", w[0], w[1], w[2]);
+    net *m = ptest_nonet ? nullptr : feat_net(ck, 1, gpu, nullptr);
     if (!m) { zarr_close(z); return 1; }
     if (net_gnet(m)) gnet_keep(net_gnet(m), 0);
     const double t0 = pnow();
     uint8_t *o = malloc((size_t)n[0] * n[1] * n[2]);
     char at[8192], p[4096];
     int bad = !o || predict_crop(m, z, lo, n, W, ipi, o);
-    const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"crop\", \"ckpt\": \"%s\", \"ct\": \"%s\", \"crop_zyx\": [%lld, %lld, %lld],"
-                            " \"size_zyx\": [%lld, %lld, %lld], \"win\": %d, \"voxel_um\": %.6g, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink), "
-                            "inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", ck, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, um, ipi);
+    const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"crop\", \"ckpt\": \"%s\", \"ct\": \"%s\", %s, \"crop_zyx\": [%lld, %lld, %lld],"
+                            " \"size_zyx\": [%lld, %lld, %lld], \"win_zyx\": [%d, %d, %d], \"voxel_um\": %.6g, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink), "
+                            "inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", ck, ctp, prov, b[0], b[1], b[2], b[3], b[4], b[5], w[0], w[1], w[2], um, ipi);
     if (nt >= (int)sizeof at) { fprintf(stderr, "predict: paths too long for the attributes\n"); bad = 1; }
+    if (!bad && out_ready(out, overwrite, 1)) bad = 1;   /* the old output cleared only now: the net ran */
     if (!bad && mkdir(out, 0777)) { fprintf(stderr, "predict: cannot create %s\n", out); bad = 1; }
     if (!bad) {   /* array 0 in chunks of up to 128^3, the group's metadata, then the marker */
         snprintf(p, sizeof p, "%s/0", out);
@@ -477,8 +524,9 @@ static int cmd_crop(const char *ctp, const char *ck, const char *out, const long
 /* ---------- the volume mode's command ---------- */
 /* the output group for a run of the volume mode: created when absent; when it exists it must be ours, and of the same run (key: the
    checkpoint, CT, box, window, stride and prior) to be resumed (its chunks kept), unless overwrite clears it; complete (its marker)
-   and not overwrite: *done = 1. 0, or -1 (refused) */
-static int vol_open(const char *out, const char *key, const char *at, const int64_t n[3], int s, double um, int overwrite, zarr **zo, int *done)
+   and not overwrite: *done = 1. check 1: only the refusals and *done, nothing cleared, opened or created (before the net opens: a
+   failed open keeps the old output). 0, or -1 (refused) */
+static int vol_open(const char *out, const char *key, const char *at, const int64_t n[3], int s, double um, int overwrite, int check, zarr **zo, int *done)
 {
     char p[4096], buf[16384] = "";
     struct stat st;
@@ -500,6 +548,7 @@ static int vol_open(const char *out, const char *key, const char *at, const int6
             return -1;
         }
         if (!overwrite && complete) { *done = 1; return 0; }
+        if (check) return 0;
         if (!overwrite) {   /* resume: the chunks written so far stay */
             *zo = zarr_open(p, nullptr, 0);
             return *zo ? 0 : -1;
@@ -507,6 +556,7 @@ static int vol_open(const char *out, const char *key, const char *at, const int6
         fprintf(stderr, "predict: clearing %s (--overwrite)\n", out);
         if (nftw(out, prm, 16, FTW_DEPTH | FTW_PHYS)) { fprintf(stderr, "predict: cannot clear %s\n", out); return -1; }
     }
+    if (check) return 0;
     if (mkdir(out, 0777) && errno != EEXIST) { fprintf(stderr, "predict: cannot create %s\n", out); return -1; }
     *zo = zarr_create(p, 0, n, (const int[3]){s, s, s}, 1, um, at);
     if (!*zo || zarr_pyramid(out, 1)) { fprintf(stderr, "predict: cannot create %s\n", p); return -1; }
@@ -514,7 +564,8 @@ static int vol_open(const char *out, const char *key, const char *at, const int6
 }
 static vstat pvol_last;   /* test: the last run's counts */
 /* ultra predict --box: the volume mode (predict_vol) over chunk planes [c0, c1) of the box (c1 < 0: to the end), into the group out;
-   its marker once every chunk of the box exists (a run that does a z range writes it when the last range finishes) */
+   its marker once every chunk of the box exists (a run that does a z range writes it when the last range finishes), and then the
+   chunk markers (done/) removed */
 static int cmd_vol(const char *ctp, const char *ck, const char *out, const long long b[6], int gpu, int W, int s, int c0, int c1, double um, int overwrite)
 {
     const int64_t lo[3] = {b[0], b[1], b[2]}, n[3] = {b[3], b[4], b[5]};
@@ -523,9 +574,14 @@ static int cmd_vol(const char *ctp, const char *ck, const char *out, const long 
     if (!(ipi > 0 && ipi < 1)) { fprintf(stderr, "predict: %s has no ink prior (ink_prior or class_weight line): the output needs it\n", ck); return 2; }
     ckpt *k = ckpt_read(ck);
     const char *iw = k ? ckpt_key(k, "infer_win") : nullptr, *is = k ? ckpt_key(k, "infer_stride") : nullptr;
+    const char *wsrc = W ? "--win" : iw ? "the checkpoint's infer_win" : "the default 288", *ssrc = s ? "--stride" : is ? "the checkpoint's infer_stride" : "the default 3/4 W";
     if (!W) W = iw ? atoi(iw) : 288;
     if (!s) s = is ? atoi(is) : W * 3 / 4;
     ckpt_free(k);
+    char prov[512], crc[9];
+    int saw;
+    if (ckpt_prov(ck, prov, sizeof prov, &saw, crc)) return 1;
+    fprintf(stderr, "predict: window %d (%s), stride %d (%s)\n", W, wsrc, s, ssrc);
     vgrid g;
     if (W < 32 || W % 32) { fprintf(stderr, "predict: window %d: a multiple of 32\n", W); return 2; }
     if (vgrid_make(&g, W, s, n)) return 2;
@@ -535,18 +591,19 @@ static int cmd_vol(const char *ctp, const char *ck, const char *out, const long 
     if (!z) return 1;
     if (!(um > 0)) um = zarr_voxel_um(z);
     char key[6000], at[8192], a[4096];
-    snprintf(key, sizeof key, "ckpt=%s ct=%s box=%lld,%lld,%lld,%lld,%lld,%lld win=%d stride=%d prior=%.9g", ck, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
-    const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"box\", \"run\": \"%s\", \"box_zyx\": [%lld, %lld, %lld], \"size_zyx\": [%lld, %lld, %lld],"
+    snprintf(key, sizeof key, "ckpt=%s crc32=%s ct=%s box=%lld,%lld,%lld,%lld,%lld,%lld win=%d stride=%d prior=%.9g", ck, crc, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
+    const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"box\", \"run\": \"%s\", %s, \"box_zyx\": [%lld, %lld, %lld], \"size_zyx\": [%lld, %lld, %lld],"
                             " \"win\": %d, \"stride\": %d, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink): windows blended by a separable ramp over their "
-                            "overlap, inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", key, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
+                            "overlap, inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", key, prov, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
     if (nt >= (int)sizeof at) { fprintf(stderr, "predict: paths too long for the attributes\n"); zarr_close(z); return 2; }
     zarr *zo;
     int done;
-    if (vol_open(out, key, at, n, s, um, overwrite, &zo, &done)) { zarr_close(z); return 1; }
+    if (vol_open(out, key, at, n, s, um, overwrite, 1, &zo, &done)) { zarr_close(z); return 1; }
     if (done) { printf("predict: %s is complete already: nothing to do (--overwrite to compute it again)\n", out); pvol_last = (vstat){0}; zarr_close(z); return 0; }
-    net *m = feat_net(ck, 1, gpu, nullptr);
-    if (!m) { zarr_close(zo), zarr_close(z); return 1; }
+    net *m = ptest_nonet ? nullptr : feat_net(ck, 1, gpu, nullptr);
+    if (!m) { zarr_close(z); return 1; }
     if (net_gnet(m)) gnet_keep(net_gnet(m), 0);
+    if (vol_open(out, key, at, n, s, um, overwrite, 0, &zo, &done)) { net_close(m), zarr_close(z); return 1; }   /* the net opened: now clear / create */
     snprintf(a, sizeof a, "%s/done", out);   /* the chunk markers */
     if (mkdir(a, 0777) && errno != EEXIST) { fprintf(stderr, "predict: cannot create %s\n", a); net_close(m), zarr_close(zo), zarr_close(z); return 1; }
     const double t0 = pnow();
@@ -559,6 +616,7 @@ static int cmd_vol(const char *ctp, const char *ck, const char *out, const long 
         for (int cy = 0; cy < g.K[1] && all; cy++)
             for (int cx = 0; cx < g.K[2] && all; cx++) all = vdone(a, cz, cy, cx);
     if (all && put_file(out, PDONE, at)) { fprintf(stderr, "predict: cannot write the marker of %s\n", out); bad = 1; }
+    if (all && !bad && nftw(a, prm, 16, FTW_DEPTH | FTW_PHYS)) fprintf(stderr, "predict: cannot remove the chunk markers %s (the output is complete)\n", a);
     printf("predict: %s box %lld,%lld,%lld size %lld,%lld,%lld planes %d..%d of %d -> %s: %d windows of %d^3 at stride %d, %d chunks, %.1f s "
            "(%d all-zero windows skipped; net %.1f, blend %.1f, waited for reads %.1f, for writes %.1f) (%s)%s\n", ctp, b[0], b[1], b[2], b[3], b[4], b[5], c0, c1, g.K[0], out, st.nwin, W, s,
            st.nchunk, pnow() - t0, st.nzero, st.tn, st.ta, st.tr, st.tw, gpu < 0 ? "cpu" : "gpu", bad ? ": FAILED" : all ? ": complete" : "");
@@ -705,12 +763,13 @@ ULTRA_CMD(seamtest, cmd_seam, "seamtest: --ckpt CKPT --ct ARRAY --box z0,y0,x0,n
 static int cmd_predict(int argc, char **argv)
 {
     const char *ctp = nullptr, *ck = nullptr, *out = nullptr, *boxs = nullptr, *crops = nullptr, *zrs = nullptr;
-    int gpu = -1, W = 0, s = 0, cpu = 0, overwrite = 0;
+    int gpu = -1, W = 0, s = 0, cpu = 0, overwrite = 0, allow_res = 0;
     double um = 0;
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
         if (!strcmp(k, "--cpu")) { cpu = 1; continue; }
         if (!strcmp(k, "--overwrite")) { overwrite = 1; continue; }
+        if (!strcmp(k, "--allow-reserved")) { allow_res = 1; continue; }
         if (!v) goto usage;
         i++;
         if (!strcmp(k, "--ct")) ctp = v;
@@ -731,23 +790,33 @@ static int cmd_predict(int argc, char **argv)
     if (!ctp || !ck || !out || !bs || (crops && boxs) || sscanf(bs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) goto usage;
     if (crops) {
         if (s || zrs) goto usage;
-        return cmd_crop(ctp, ck, out, b, gpu, W, um, overwrite);
+        return cmd_crop(ctp, ck, out, b, gpu, W, um, overwrite, allow_res);
     }
     int c0 = 0, c1 = -1;
     if (zrs && sscanf(zrs, "%d,%d", &c0, &c1) != 2) goto usage;
     return cmd_vol(ctp, ck, out, b, gpu, W, s, c0, c1, um, overwrite);
 usage:
     fprintf(stderr, "usage: ultra predict --ckpt CKPT --ct ARRAY (--gpu G | --cpu) --out GROUP [--win W] [--um UM] [--overwrite]\n"
-                    "         --crop z0,y0,x0,nz,ny,nx   the prize mode: one crop of at most 2.5 mm a side as one window\n"
+                    "         --crop z0,y0,x0,nz,ny,nx [--allow-reserved]   the prize mode: one crop of at most 2.5 mm a side as one window\n"
                     "         --box z0,y0,x0,nz,ny,nx [--stride S] [--zr c0,c1]   any region: blended windows, chunk planes c0 .. c1 - 1 of s planes\n");
     return 2;
 }
-ULTRA_CMD(predict, cmd_predict, "predict: --ckpt CKPT --ct ARRAY (--gpu G | --cpu) --out GROUP (--crop z0,y0,x0,nz,ny,nx | --box z0,y0,x0,nz,ny,nx [--stride S] [--zr c0,c1]) [--win W] [--um UM] [--overwrite]: p_ink of a checkpoint over a prize crop (one window) or a region (blended windows, resumable, z ranges), an OME-Zarr group with its completion marker");
+ULTRA_CMD(predict, cmd_predict, "predict: --ckpt CKPT --ct ARRAY (--gpu G | --cpu) --out GROUP (--crop z0,y0,x0,nz,ny,nx [--allow-reserved] | --box z0,y0,x0,nz,ny,nx [--stride S] [--zr c0,c1]) [--win W] [--um UM] [--overwrite]: p_ink of a checkpoint over a prize crop (one window) or a region (blended windows, resumable, z ranges), an OME-Zarr group with its completion marker");
 
 /* the prize mode reads only its crop: a crop inside a larger array gives the same bytes as that crop alone (an array of its own,
    the larger array's CT outside the crop made different, so any read beyond the crop would show); the result does not depend on how
    far the window extends (the crop padded to the next multiple of 32 against --win 128); the CPU reference net, random weights.
    Then the command itself (below) */
+static int pattr_has(const char *out, const char *needle)   /* out/0/.zattrs holds needle */
+{
+    char p[256], buf[16384];
+    snprintf(p, sizeof p, "%s/0/.zattrs", out);
+    FILE *f = fopen(p, "r");
+    const size_t nb = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f) fclose(f);
+    buf[nb] = 0;
+    return strstr(buf, needle) != nullptr;
+}
 static int pcrop_run(int dev)
 {
     int bad = 0;
@@ -806,7 +875,7 @@ static int pcrop_run(int dev)
         snprintf(box, sizeof box, "%lld,%lld,%lld,%lld,%lld,%lld", (long long)lo[0], (long long)lo[1], (long long)lo[2], (long long)n[0], (long long)n[1], (long long)n[2]);
         char dv[16];
         snprintf(dv, sizeof dv, "%d", dev);
-        char *av[] = {"predict", "--ckpt", ckp, "--ct", d, "--crop", box, "--out", og, "--cpu", nullptr, nullptr, nullptr};
+        char *av[] = {"predict", "--ckpt", ckp, "--ct", d, "--crop", box, "--out", og, "--cpu", nullptr, nullptr, nullptr, nullptr};
         int na = 10;
         if (dev >= 0) av[9] = "--gpu", av[10] = dv, na = 11;
         const int r1 = cmd_predict(na, av);
@@ -821,6 +890,30 @@ static int pcrop_run(int dev)
         const int r2 = cmd_predict(na, av);   /* complete: refused */
         av[na] = "--overwrite";
         const int r3 = cmd_predict(na + 1, av);
+        const int prov = pattr_has(og, "\"saw_reserved\": null") && pattr_has(og, "\"ckpt_crc32\": \"") && pattr_has(og, "\"ckpt_step\": null");
+        ptest_nonet = 1;   /* --overwrite, and the net fails to open: the complete output stays */
+        const int r3b = cmd_predict(na + 1, av);
+        ptest_nonet = 0;
+        const int kept = !stat(mk, &st);
+        free(k->header), k->header = strdup("ink_prior 0.3\ninfer_win 64\n");   /* a minimum below the crop: the crop's own window */
+        bad |= ckpt_write(k, ckp) != 0;
+        const int r3c = cmd_predict(na + 1, av);
+        zo = zarr_open(a0, nullptr, 0);
+        const int same2 = zo && !zarr_read(zo, (int64_t[3]){0, 0, 0}, n, rb) && !memcmp(rb, o[0], Vc) && pattr_has(og, "\"win_zyx\": [96, 64, 96]");
+        if (zo) zarr_close(zo);
+        free(k->header), k->header = strdup("saw_reserved 1\nstep 7\nseed 5\nink_prior 0.3\n");   /* saw the reserved regions */
+        bad |= ckpt_write(k, ckp) != 0;
+        const int r3d = cmd_predict(na + 1, av);
+        av[na + 1] = "--allow-reserved";
+        const int r3e = cmd_predict(na + 2, av);
+        av[na + 1] = nullptr;
+        const int prov2 = pattr_has(og, "\"saw_reserved\": true") && pattr_has(og, "\"ckpt_step\": 7") && pattr_has(og, "\"ckpt_seed\": 5");
+        printf("  predict --crop: provenance in the attributes %s; net fails under --overwrite: rc %d, old output %s; infer_win 64 below the crop: rc %d, %s; "
+               "saw_reserved 1: rc %d (refused), --allow-reserved rc %d, recorded %s\n", prov ? "yes" : "NO", r3b, kept ? "kept" : "LOST", r3c,
+               same2 ? "the crop's window, same bytes" : "DIFFERS", r3d, r3e, prov2 ? "yes" : "NO");
+        bad |= !prov || !r3b || !kept || r3c || !same2 || r3d != 2 || r3e || !prov2;
+        free(k->header), k->header = strdup("ink_prior 0.3\n");
+        bad |= ckpt_write(k, ckp) != 0;
         unlink(mk);   /* a run that stopped */
         const int r4 = cmd_predict(na, av) || stat(mk, &st);
         nftw(og, prm, 16, FTW_DEPTH | FTW_PHYS);
@@ -829,13 +922,38 @@ static int pcrop_run(int dev)
         rmdir(og);
         char *av2[] = {"predict", "--ckpt", ckp, "--ct", d, "--crop", box, "--out", og, nullptr};
         const int r6 = cmd_predict(9, av2);   /* no device named */
-        k->header[0] = 'x';   /* no ink prior */
+        free(k->header), k->header = strdup("seed 1\n");   /* no ink prior */
         bad |= ckpt_write(k, ckp) != 0;
         const int r7 = cmd_predict(na, av);
         printf("  predict --crop: rc %d, output %s the in-memory crop, group + marker %s; rerun %d (refused), --overwrite %d, stopped run %d, "
                "foreign dir %d, no device %d, no prior %d\n", r1, same ? "equals" : "DIFFERS FROM", meta ? "present" : "MISSING", r2, r3, r4, r5, r6, r7);
         bad |= r1 || !same || !meta || !r2 || r3 || r4 || !r5 || !r6 || !r7;
         nftw(og, prm, 16, FTW_DEPTH | FTW_PHYS);
+        if (dev >= 0) {   /* the largest prize crop at 8.64 um, 289 a side, with the box mode's infer_win 288: one window of 320^3 */
+            char big[112];
+            snprintf(big, sizeof big, "%s.big", d);
+            const int64_t B[3] = {300, 300, 300};
+            uint8_t *bc = malloc((size_t)300 * 300 * 300);
+            for (size_t v = 0; v < (size_t)300 * 300 * 300; v++) bc[v] = (uint8_t)(90 + (v * 2654435761u >> 26) % 60);
+            zarr *zb = zarr_create(big, 0, B, (const int[3]){128, 128, 128}, 0, 8.64, nullptr);
+            bad |= !zb || zarr_write(zb, (int64_t[3]){0, 0, 0}, B, bc);
+            if (zb) zarr_close(zb);
+            free(k->header), k->header = strdup("ink_prior 0.3\ninfer_win 288\ninfer_stride 230\n");
+            bad |= ckpt_write(k, ckp) != 0;
+            char *av3[] = {"predict", "--ckpt", ckp, "--ct", big, "--crop", "5,6,7,289,289,289", "--out", og, "--gpu", dv, nullptr};
+            const int r8 = cmd_predict(11, av3);
+            zarr *zo3 = zarr_open(a0, nullptr, 0);
+            size_t nz3 = 0;
+            if (zo3 && !zarr_read(zo3, (int64_t[3]){0, 0, 0}, (int64_t[3]){289, 289, 289}, bc))
+                for (size_t v = 0; v < (size_t)289 * 289 * 289; v++) nz3 += bc[v] != 0;
+            if (zo3) zarr_close(zo3);
+            const int w3 = pattr_has(og, "\"win_zyx\": [320, 320, 320]");
+            printf("  predict --crop 289^3 with infer_win 288: rc %d, window 320^3 %s, %zu non-zero voxels\n", r8, w3 ? "yes" : "NO", nz3);
+            bad |= r8 || !w3 || !nz3;
+            free(bc);
+            nftw(og, prm, 16, FTW_DEPTH | FTW_PHYS);
+            nftw(big, prm, 16, FTW_DEPTH | FTW_PHYS);
+        }
         unlink(ckp);
         ckpt_free(k);
         free(rb);
@@ -999,18 +1117,29 @@ static int pvol_run(int dev)
     const int m2 = pv_has(o[1], PDONE);
     bad |= pv_read(o[1], n, b2);
     const int same1 = !memcmp(b2, got, V);
-    /* resume: some markers (and the final one) removed */
+    const int nodone = !pv_has(o[1], "done") && !pv_has(o[0], "done");   /* complete: the chunk markers removed */
+    /* resume: planes 0..1 done, then 4 of their markers removed (a run killed before writing them) */
     char p[256];
-    const int rm[4][3] = {{0, 0, 1}, {1, 2, 2}, {3, 1, 0}, {2, 0, 0}};
+    nftw(o[1], prm, 16, FTW_DEPTH | FTW_PHYS);
+    const int r2b = pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", "--zr", "0,2");
+    const int rm[4][3] = {{0, 0, 1}, {1, 2, 2}, {1, 1, 0}, {0, 2, 0}};
     for (int i = 0; i < 4; i++) snprintf(p, sizeof p, "%s/done/%d/%d.%d", o[1], rm[i][0], rm[i][1], rm[i][2]), unlink(p);
-    snprintf(p, sizeof p, "%s/%s", o[1], PDONE), unlink(p);
-    const int r3 = pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", nullptr, nullptr);
+    const int r3 = r2b || pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", nullptr, nullptr);
     const vstat res = pvol_last;
     bad |= pv_read(o[1], n, b2);
-    const int same2 = !memcmp(b2, got, V) && pv_has(o[1], PDONE);
-    printf("  pvol: z ranges 2..4 then 0..2: rc %d %d, marker after the first %d, after the second %d, %s; resumed with 4 chunks missing: "
-           "rc %d, %d windows, %d chunks, %s\n", r1, r2, m1, m2, same1 ? "same bytes" : "BYTES DIFFER", r3, res.nwin, res.nchunk, same2 ? "same bytes" : "BYTES DIFFER");
-    bad |= r1 || r2 || m1 || !m2 || !same1 || r3 || !same2 || res.nchunk != 4 || res.nwin >= full.nwin;
+    const int same2 = !memcmp(b2, got, V) && pv_has(o[1], PDONE) && !pv_has(o[1], "done");
+    printf("  pvol: z ranges 2..4 then 0..2: rc %d %d, marker after the first %d, after the second %d, %s, chunk markers %s; planes 0..1 with 4 "
+           "markers lost, resumed: rc %d, %d windows, %d chunks, %s\n", r1, r2, m1, m2, same1 ? "same bytes" : "BYTES DIFFER", nodone ? "removed" : "LEFT",
+           r3, res.nwin, res.nchunk, same2 ? "same bytes" : "BYTES DIFFER");
+    bad |= r1 || r2 || m1 || !m2 || !same1 || !nodone || r3 || !same2 || res.nchunk != 4 + 2 * g.K[1] * g.K[2] || res.nwin >= full.nwin;
+    /* the provenance in the attributes; --overwrite with a net that fails to open keeps the complete output */
+    const int prov = pattr_has(o[0], "\"saw_reserved\": null") && pattr_has(o[0], "\"ckpt_crc32\": \"") && pattr_has(o[0], " crc32=");
+    ptest_nonet = 1;
+    const int r3b = pv_cmd(dev, ckp, d, box, o[0], "--stride", "56", "--overwrite", nullptr);
+    ptest_nonet = 0;
+    const int kept = pv_has(o[0], PDONE) && !pv_read(o[0], n, b2) && !memcmp(b2, got, V);
+    printf("  pvol: provenance in the attributes %s; --overwrite with a net that fails: rc %d, old output %s\n", prov ? "yes" : "NO", r3b, kept ? "kept" : "LOST");
+    bad |= !prov || !r3b || !kept;
     /* complete: nothing to do; other settings refused */
     const int r4 = pv_cmd(dev, ckp, d, box, o[0], "--stride", "48", nullptr, nullptr);
     const int w4 = pvol_last.nwin;
@@ -1025,14 +1154,17 @@ static int pvol_run(int dev)
            dev >= 0 ? " in z-slabs of 32" : "", r6, same3 ? "same bytes" : "BYTES DIFFER");
     bad |= r4 || w4 || !r5 || r6 || !same3;
     /* a failed write: the output array's directory made read-only after plane 3 exists, so plane 0's chunk files cannot be created */
-    const int r7 = pv_cmd(dev, ckp, d, box, o[3], "--stride", "48", "--zr", "3,4");
-    snprintf(p, sizeof p, "%s/0", o[3]);
-    chmod(p, 0555);
-    const int r8 = pv_cmd(dev, ckp, d, box, o[3], "--stride", "48", nullptr, nullptr);
-    const vstat fl = pvol_last;
-    chmod(p, 0777);
-    printf("  pvol: chunk writes failing: rc %d after %d windows of the %d the rest needs, marker %d\n", r8, fl.nwin, full.nwin - 16, pv_has(o[3], PDONE));
-    bad |= r7 || !r8 || fl.nwin >= full.nwin - 16 || pv_has(o[3], PDONE);
+    if (!geteuid()) printf("  pvol: running as root: a read-only directory does not stop writes, the failed-write check is skipped\n");
+    else {
+        const int r7 = pv_cmd(dev, ckp, d, box, o[3], "--stride", "48", "--zr", "3,4");
+        snprintf(p, sizeof p, "%s/0", o[3]);
+        chmod(p, 0555);
+        const int r8 = pv_cmd(dev, ckp, d, box, o[3], "--stride", "48", nullptr, nullptr);
+        const vstat fl = pvol_last;
+        chmod(p, 0777);
+        printf("  pvol: chunk writes failing: rc %d after %d windows of the %d the rest needs, marker %d\n", r8, fl.nwin, full.nwin - 16, pv_has(o[3], PDONE));
+        bad |= r7 || !r8 || fl.nwin >= full.nwin - 16 || pv_has(o[3], PDONE);
+    }
     /* seamtest --write: the measured window and stride become the checkpoint's own (earlier lines replaced, the rest kept) */
     {
         ckpt *k0 = ckpt_read(ckp);
@@ -1050,8 +1182,10 @@ static int pvol_run(int dev)
         ckpt *k1 = ckpt_read(ckp);
         const char *iw = k1 ? ckpt_key(k1, "infer_win") : nullptr, *is = k1 ? ckpt_key(k1, "infer_stride") : nullptr, *cf = k1 ? ckpt_cfg(k1) : nullptr;
         const int sw = is ? atoi(is) : -1;
-        const int ok = !rs && iw && atoi(iw) == 64 && sw >= 32 && sw <= 64 && k1 && ckpt_key(k1, "ink_prior") && cf && !strcmp(cf, "infer_stride 9\n") &&
-                       !strstr(k1->header, "infer_stride 7") && k0 && k1->nt == k0->nt && k1->nt > 0 && !memcmp(k1->t[0].d, k0->t[0].d, k0->t[0].n * 4);
+        int ok = !rs && iw && atoi(iw) == 64 && sw >= 32 && sw <= 64 && k1 && ckpt_key(k1, "ink_prior") && cf && !strcmp(cf, "infer_stride 9\n") &&
+                       !strstr(k1->header, "infer_stride 7") && k0 && k1->nt == k0->nt && k1->nt > 0 && 1;
+        for (int i = 0; ok && i < k0->nt; i++)   /* every tensor (p, ema, opt, ...) */
+            ok = !strcmp(k1->t[i].name, k0->t[i].name) && k1->t[i].n == k0->t[i].n && !memcmp(k1->t[i].d, k0->t[i].d, k0->t[i].n * 4);
         printf("  pvol: seamtest --write: rc %d, checkpoint infer_win %d infer_stride %d, prior, cfg text and weights kept: %s\n", rs, iw ? atoi(iw) : -1, sw, ok ? "yes" : "NO");
         bad |= !ok;
         ckpt_free(k0), ckpt_free(k1);
