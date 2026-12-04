@@ -666,9 +666,12 @@ ramp, which is the two u8 roundings). One task per 128³ output chunk on every c
 **Coverage, completion and provenance (pair / carry / xfer, 2026-12-04).** `carry` also writes a coverage array (`--cov`, default
 `OUT-cov.zarr`): 255 where all 8 trilinear taps lie inside the source, 0 elsewhere (within one source voxel of the edge, outside it, and every
 chunk never computed: masked, outside, or a run cut short). `pair` links it as the group's `cov` (`"coverage": "cov"`); a carried soft array
-without one is refused unless `--no-cov 1` (recorded). The loader does not read `cov` yet (open: data.c's kind_row, tab_tile and evaluation
-must give cov 0 no target). `pair` and `xfer` write the group attributes last, after an earlier run's are removed, ending with `"complete":
-true`, so a cut-short run leaves a group the loader refuses; `carry` sets `"complete": true` on its array after a whole-array call. All three
+without one is refused unless `--no-cov 1` (recorded). The loader reads `cov` when the group has it: material (and band) voxels
+with cov 0 are no target (T_IGN, soft 0; void stays void) in every window, in the block masses (tab_tile: a table voxel counts as covered
+when every fine voxel under it is; uncovered material is neither papyrus nor void) and in the evaluation tiles (only covered material
+makes a tile); test `paircov`. `pair` and `xfer` write the group attributes last, after an earlier run's are removed, ending with `"complete":
+true`, so a cut-short run leaves a group the loader refuses (the loader refuses `"complete": false` and warns when a pair or xfer group has
+no `complete`); `carry` sets `"complete": true` on its array after a whole-array call. All three
 take a required `--saw-reserved 0|1`, OR-ed with any `saw_reserved` their inputs record, and write `"teacher": {"saw_reserved": N, ...}`,
 which the loader's reserved guard reads. `xfer` takes a sample at any level (its `level` attribute; test `xfer`, a level-1 sample).
 

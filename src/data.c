@@ -52,6 +52,8 @@ typedef struct {
     uint32_t crc;
     int64_t S[3];
     zarr *z[4];                    /* ct, ink, dep, soft (nullptr: the sample has no soft targets): windows are read on demand */
+    zarr *zv;                      /* "cov" (ultra carry's coverage, linked by ultra pair; u8 on the sample's grid): 0 = the teacher has no target there,
+                                      so material there is no target (T_IGN, soft 0); nullptr: no coverage array, everything covered */
     zarr *zt[2];                   /* a volume pair's table arrays: its ct and soft, or coarser levels of them (ct_tab, soft_tab), 2^kt times coarser */
     int vol, kt[2];                /* vol: a volume pair (docs/DATA.md 9): ct and soft only, the soft byte b is p = b / 255 on every material voxel */
     int64_t zr[2];                 /* the cfg's z range of a volume pair (zr[1] <= zr[0]: none) */
@@ -326,9 +328,9 @@ int data_loaders(const data *d) { return d->loaders; }
 /* a box of the sample read through zarr (zero outside the sample) with its target kinds. The squared distance to the nearest material voxel
    (CT >= T_void), truncated at (R_void + 1)^2, by an exact separable min-plus over |k| <= R on the box padded by R on every side: the same
    kinds as the transform over the whole sample (only distances <= R_void^2 decide a kind, and those come from within the padding) */
-typedef struct { int64_t lo[3], m[3]; uint8_t *ct, *kind, *ink, *dep, *soft; int64_t xcl; } box;   /* soft: nullptr when the sample has none; xcl: band voxels
+typedef struct { int64_t lo[3], m[3]; uint8_t *ct, *kind, *ink, *dep, *soft, *cov; int64_t xcl; } box;   /* cov: the coverage (nullptr: none) */   /* soft: nullptr when the sample has none; xcl: band voxels
                                                                                                    the test exclusion took out */
-static void box_free(box *b) { free(b->ct), free(b->kind), free(b->ink), free(b->dep), free(b->soft); }
+static void box_free(box *b) { free(b->ct), free(b->kind), free(b->ink), free(b->dep), free(b->soft), free(b->cov); }
 
 typedef struct { const sample *s; const uint8_t *ct; uint8_t *d; int64_t P[3]; int ax; } edt_ctx;
 /* along x: the same min-plus as edt_yz over a row of 0 (material) / 255 bytes, so that it is byte lanes too (the scan for the last
@@ -389,6 +391,19 @@ static void kind_tables(kind_ctx *k)   /* kt[ct | far << 8]: the kind of a CT va
         k->st[ct] = (uint8_t)(1 + (ct * SOFT_U + 127) / 255);
     }
 }
+/* the teacher's coverage (ultra carry's "cov", 0 = no target): an uncovered voxel that would be a target (ink, papyrus, material) has none
+   (T_IGN, soft 0); void stays void (it is the CT's, not the teacher's). n voxels from ob */
+static void kind_cov(const box *b, int64_t ob, int64_t n)
+{
+    if (!b->cov) return;
+    const uint8_t *restrict cv = b->cov + ob;
+    uint8_t *restrict kd = b->kind + ob, *restrict sf = b->soft ? b->soft + ob : nullptr;
+    for (int64_t x = 0; x < n; x++)
+        if (!cv[x] && kd[x] != T_VOID) {
+            kd[x] = T_IGN;
+            if (sf) sf[x] = 0;
+        }
+}
 static void kind_row(void *c_, int64_t zy)   /* row (z, y) of the box: kinds from the padded CT and distances */
 {
     const kind_ctx *c = c_;
@@ -405,6 +420,7 @@ static void kind_row(void *c_, int64_t zy)   /* row (z, y) of the box: kinds fro
         memcpy(b->ct + ob, cp, (size_t)n);
         for (int64_t x = 0; x < n; x++) kd[x] = kt[cp[x] | (dd[x] > R2) << 8];
         if (sf) for (int64_t x = 0; x < n; x++) sf[x] = st[sf[x]] & mt[cp[x]];
+        kind_cov(b, ob, n);
         return;
     }
     for (int64_t x = 0; x < m[2]; x++) {
@@ -420,16 +436,17 @@ static void kind_row(void *c_, int64_t zy)   /* row (z, y) of the box: kinds fro
         if (s->vol) b->soft[ob + x] = b->kind[ob + x] == T_MAT ? (uint8_t)(1 + (b->soft[ob + x] * SOFT_U + 127) / 255) : 0;   /* a volume pair: p = b / 255 on material */
         else if (b->soft && !(ct && dep && q >= b2 && q <= b3)) b->soft[ob + x] = 0;
     }
+    kind_cov(b, ob, m[2]);
 }
 static void box_read(const sample *s, const int64_t lo[3], const int64_t m[3], box *b)
 {
     const int64_t R = s->rvoid, plo[3] = {lo[0] - R, lo[1] - R, lo[2] - R}, P[3] = {m[0] + 2 * R, m[1] + 2 * R, m[2] + 2 * R};
     const size_t V = (size_t)m[0] * m[1] * m[2];
     *b = (box){.lo = {lo[0], lo[1], lo[2]}, .m = {m[0], m[1], m[2]}, .ct = malloc(V), .kind = malloc(V), .ink = s->z[1] ? malloc(V) : nullptr,
-               .dep = s->z[2] ? malloc(V) : nullptr, .soft = s->z[3] ? malloc(V) : nullptr};
+               .dep = s->z[2] ? malloc(V) : nullptr, .soft = s->z[3] ? malloc(V) : nullptr, .cov = s->zv ? malloc(V) : nullptr};
     uint8_t *cp = malloc((size_t)P[0] * P[1] * P[2]), *d = malloc((size_t)P[0] * P[1] * P[2]);
     if (zarr_read(s->z[0], (int64_t[3]){plo[0] + s->co[0], plo[1] + s->co[1], plo[2] + s->co[2]}, P, cp) || (s->z[1] && zarr_read(s->z[1], lo, m, b->ink)) || (s->z[2] && zarr_read(s->z[2], lo, m, b->dep)) ||
-        (s->z[3] && zarr_read(s->z[3], lo, m, b->soft))) {
+        (s->z[3] && zarr_read(s->z[3], lo, m, b->soft)) || (s->zv && zarr_read(s->zv, lo, m, b->cov))) {
         fprintf(stderr, "data: %s: read failed\n", s->id);
         exit(1);
     }
@@ -558,7 +575,22 @@ static int stream(sample *s)
    papyrus = material - ink, void = live - material. What the table does not resolve: the ring within R_void of material, which a window
    ignores, is counted as void here, and a coarse CT voxel is one value for 8^kt. These masses set the class weights and the draw of
    windows; the targets of a window are computed from the full-resolution arrays, exactly ---- */
-enum { TAB = 256 };   /* fine voxels per axis of one task: 8 blocks; (TAB >> kt)^3 table voxels are read at a time */
+enum { TAB = 256 };
+/* the min over each 2^k cube of a T^3 u8 block: (T >> k)^3 values */
+static uint8_t *cov_min(const uint8_t *f, int64_t T, int k)
+{
+    const int64_t m = T >> k, e = (int64_t)1 << k;
+    uint8_t *o = malloc((size_t)(m * m * m));
+    memset(o, 255, (size_t)(m * m * m));
+    for (int64_t z = 0; z < T; z++)
+        for (int64_t y = 0; y < T; y++)
+            for (int64_t x = 0; x < T; x++) {
+                uint8_t *q = o + ((z / e) * m + y / e) * m + x / e;
+                const uint8_t v = f[(z * T + y) * T + x];
+                *q = v < *q ? v : *q;
+            }
+    return o;
+}   /* fine voxels per axis of one task: 8 blocks; (TAB >> kt)^3 table voxels are read at a time */
 typedef struct { sample *s; const tgrid *g; _Atomic uint8_t *flag; int64_t tn[3]; } tab_ctx;
 static void tab_tile(void *c_, int64_t i)
 {
@@ -566,7 +598,7 @@ static void tab_tile(void *c_, int64_t i)
     sample *s = c->s;
     const int64_t *S = s->S, t0[3] = {i / (c->tn[1] * c->tn[2]) * TAB, i / c->tn[2] % c->tn[1] * TAB, i % c->tn[2] * TAB}, *g0 = c->g->tlo, *g1 = c->g->thi;
     const int nb = TAB / BS;
-    double (*acc)[3] = calloc((size_t)nb * nb * nb, sizeof *acc);   /* per block of the task, in fine voxels: live, material, ink mass */
+    double (*acc)[4] = calloc((size_t)nb * nb * nb, sizeof *acc);   /* per block of the task, in fine voxels: live, material, ink mass, uncovered material */
     uint8_t *v[2] = {nullptr, nullptr};
     int64_t m[2];
     for (int a = 0; a < 2; a++) {
@@ -577,6 +609,15 @@ static void tab_tile(void *c_, int64_t i)
         if (zarr_read(s->zt[a], lo, n, v[a])) { fprintf(stderr, "data: %s: read failed\n", s->id); exit(1); }
     }
     const int same = s->kt[0] == s->kt[1];
+    /* the coverage at each table's grid: a table voxel is covered when every fine voxel under it is (cov read at the fine grid, the min over
+       each 2^kt cube; nullptr: no coverage array) */
+    uint8_t *cv[2] = {nullptr, nullptr};
+    if (s->zv) {
+        uint8_t *fine = malloc((size_t)TAB * TAB * TAB);
+        if (zarr_read(s->zv, t0, (int64_t[3]){TAB, TAB, TAB}, fine)) { fprintf(stderr, "data: %s: read failed\n", s->id); exit(1); }
+        for (int a = 0; a < 2; a++) cv[a] = cov_min(fine, TAB, s->kt[a]);
+        free(fine);
+    }
     for (int a = 0; a < 2 && !s->test; a++) {   /* the whole volume: a training range is taken out of the blocks when the sample is opened (vol_zone) */
         const int k = s->kt[a];
         const double w = (double)((int64_t)1 << 3 * k);
@@ -586,8 +627,9 @@ static void tab_tile(void *c_, int64_t i)
                 for (int64_t x = 0; x < m[a]; x++) {
                     const size_t q = (size_t)((z * m[a] + y) * m[a] + x);
                     double *o = acc[(((z << k) / BS) * nb + (y << k) / BS) * nb + (x << k) / BS];
-                    if (!a) o[0] += v[0][q] ? w : 0, o[1] += v[0][q] >= s->tvoid ? w : 0;
-                    else if (!same || v[0][q] >= s->tvoid) o[2] += w * v[1][q] * (1 / 255.0);
+                    const int cov = !cv[a] || cv[a][q];
+                    if (!a) o[0] += v[0][q] ? w : 0, o[cov ? 1 : 3] += v[0][q] >= s->tvoid ? w : 0;
+                    else if (cov && (!same || v[0][q] >= s->tvoid)) o[2] += w * v[1][q] * (1 / 255.0);
                 }
         }
     }
@@ -595,7 +637,7 @@ static void tab_tile(void *c_, int64_t i)
         for (int64_t y = 0; y < m[0]; y++)
             for (int64_t x = 0; x < m[0]; x++) {
                 const int64_t f[3] = {t0[0] + (z << s->kt[0]), t0[1] + (y << s->kt[0]), t0[2] + (x << s->kt[0])};
-                if (v[0][(z * m[0] + y) * m[0] + x] < s->tvoid || f[0] < g0[0] || f[0] >= g1[0] || f[1] < g0[1] || f[1] >= g1[1] || f[2] < g0[2] || f[2] >= g1[2]) continue;
+                if (v[0][(z * m[0] + y) * m[0] + x] < s->tvoid || (cv[0] && !cv[0][(z * m[0] + y) * m[0] + x]) || f[0] < g0[0] || f[0] >= g1[0] || f[1] < g0[1] || f[1] >= g1[1] || f[2] < g0[2] || f[2] >= g1[2]) continue;
                 atomic_store_explicit(&c->flag[(((f[0] - g0[0]) / s->ec[0]) * c->g->nt[1] + (f[1] - g0[1]) / s->ec[1]) * c->g->nt[2] + (f[2] - g0[2]) / s->ec[2]], 1,
                                       memory_order_relaxed);
             }
@@ -604,11 +646,12 @@ static void tab_tile(void *c_, int64_t i)
             for (int bx = 0; bx < nb; bx++) {
                 const int64_t B[3] = {t0[0] / BS + bz, t0[1] / BS + by, t0[2] / BS + bx};
                 if (B[0] >= s->bn[0] || B[1] >= s->bn[1] || B[2] >= s->bn[2]) continue;
-                const double *a = acc[(bz * nb + by) * nb + bx], full = (double)BS * BS * BS, live = fmin(a[0], full), mat = fmin(a[1], live), ink = fmin(a[2], mat);
+                const double *a = acc[(bz * nb + by) * nb + bx], full = (double)BS * BS * BS, live = fmin(a[0], full), mat = fmin(a[1], live), ink = fmin(a[2], mat),
+                             unc = fmin(a[3], live - mat);   /* uncovered material: no target, neither papyrus nor void */
                 int32_t *o = s->bc[(B[0] * s->bn[1] + B[1]) * s->bn[2] + B[2]];
-                o[T_INK] = (int32_t)lrint(ink * SOFT_U), o[T_PAP] = (int32_t)lrint(mat * SOFT_U) - o[T_INK], o[T_VOID] = (int32_t)lrint((live - mat) * SOFT_U);
+                o[T_INK] = (int32_t)lrint(ink * SOFT_U), o[T_PAP] = (int32_t)lrint(mat * SOFT_U) - o[T_INK], o[T_VOID] = (int32_t)lrint((live - mat - unc) * SOFT_U);
             }
-    free(acc), free(v[0]), free(v[1]);
+    free(acc), free(v[0]), free(v[1]), free(cv[0]), free(cv[1]);
 }
 /* a volume pair's zones from the cfg's z range, and (training) the range taken out of the cached whole-volume block masses: each block
    keeps the share of its z extent that lies outside the range. The table of a training pair therefore does not depend on the range, and
@@ -673,6 +716,13 @@ static uint64_t cache_key(const sample *s, const char *path)
         dsig = 0;
         if (realpath(p, rp)) droot = strlen(rp), nftw(rp, dsig_cb, 16, FTW_PHYS);
         k = rng(&k) ^ dsig;
+    }
+    if (s->zv) {   /* the coverage (only when there is one: other samples keep their caches) */
+        char rp[PATH_MAX];
+        snprintf(p, sizeof p, "%s/cov", path);
+        dsig = 0;
+        if (realpath(p, rp)) droot = strlen(rp), nftw(rp, dsig_cb, 16, FTW_PHYS);
+        k = rng(&k) ^ dsig ^ 0x636f76;
     }
     const int64_t v[] = {s->crc, s->test, s->ec[0], s->ec[1], s->ec[2], s->tvoid, s->rvoid, s->band[0], s->band[1], s->deep[0], s->deep[1], BS, SPLIT_MODE, s->z[3] != nullptr, SOFT_U,
                          s->vol, s->kt[0], s->kt[1], s->test ? s->zr[0] : 0, s->test ? s->zr[1] : 0,   /* a training pair's table is the whole volume's */
@@ -926,6 +976,13 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
         if (!(s->z[3] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
         for (int d = 0; d < 3; d++) if (zarr_shape(s->z[3])[d] != s->S[d]) { fprintf(stderr, "data: %s: array shapes differ\n", path); return -1; }
     }
+    /* the teacher's coverage (ultra carry via ultra pair: the link "cov"; 0 = no target): optional, on the sample's grid */
+    char cvp[1100];
+    if (arr_at(path, "cov", nullptr, cvp, sizeof cvp)) {
+        if (!(s->zv = zarr_open(cvp, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, cvp); return -1; }
+        for (int d = 0; d < 3; d++) if (zarr_shape(s->zv)[d] != s->S[d]) { fprintf(stderr, "data: %s: cov is not on the sample's grid\n", path); return -1; }
+        zarr_partial(s->zv, 1);
+    }
     /* windows rarely share chunks: a box's edge chunks decode only the volcomp substreams it needs (zarr_partial) */
     for (int k = 0; k < 4; k++) if (s->z[k]) zarr_partial(s->z[k], 1);
     if (guard_reads(s, path, lk, hasbox, test)) return -1;
@@ -1008,6 +1065,7 @@ static void sfree(sample *s)
 {
     for (int k = 0; k < 4; k++) if (s->z[k]) zarr_close(s->z[k]);
     for (int k = 0; k < 2; k++) if (s->zt[k]) zarr_close(s->zt[k]);
+    if (s->zv) zarr_close(s->zv);
     free(s->object), free(s->source), free(s->cturl), free(s->softurl[0]), free(s->softurl[1]), free(s->softat), free(s->path), free(s->teacher), free(s->bc), free(s->to);
     hx_grid_free(&s->xg);
 }
@@ -3095,6 +3153,73 @@ static int test_pair(void)
     return 0;
 }
 ULTRA_TEST(pair);
+
+/* a volume pair with the teacher's coverage (ultra carry's cov, linked by ultra pair): cov 0 on x < XC. There, material is no target (T_IGN, soft
+   0) and void stays void: the windows' kinds, the block masses (from the arrays and from the 2x coarser tables) and the evaluation tiles (none
+   wholly in the uncovered half) follow; the masses equal a brute force over the planted sample */
+static int test_paircov(void)
+{
+    enum { XC = SX / 2 };
+    double cnt[T_N] = {};
+    for (int z = 0; z < SZ; z++)
+        for (int y = 0; y < SY; y++)
+            for (int x = 0; x < SX; x++) {
+                const int k = vkind(z, y, x), b = vsoft(z, y, x);
+                if (k == T_MAT && x >= XC) cnt[T_INK] += b / 255.0, cnt[T_PAP] += 1 - b / 255.0;
+                else if (k != T_MAT && sct(z, y, x)) cnt[T_VOID]++;
+            }
+    const size_t V = (size_t)SZ * SY * SX;
+    uint8_t *cv = malloc(V);
+    for (size_t v = 0; v < V; v++) cv[v] = v % SX < XC ? 0 : 255;
+    for (int tab = 0; tab < 2; tab++) {
+        pair_rm();
+        CHECK(!data_synth_pair(SYN, "PHercParis4/volumes/20260411134726-2.400um", 0, tab));
+        char p[1100], t[2400];
+        snprintf(p, sizeof p, "%s/cov", SYN);
+        zarr *z = zarr_create(p, 0, (int64_t[3]){SZ, SY, SX}, (int[3]){32, 32, 64}, 1, 0, nullptr);
+        CHECK(z && !zarr_write(z, (int64_t[3]){0, 0, 0}, (int64_t[3]){SZ, SY, SX}, cv));
+        zarr_close(z);
+        snprintf(t, sizeof t, "sample %s train\nseed 5\n", SYN);
+        cfg *c = cfg_parse(t);
+        data *d = data_open(c, (int[3]){32, 32, 64});
+        CHECK(d && d->s[0].vol && d->s[0].zv);
+        double worst = 0;
+        for (int k = T_VOID; k <= T_INK; k++) worst = fmax(worst, fabs(d->cnt[k] - cnt[k]) / cnt[k]);
+        printf("  paircov: tables %s: void %.0f papyrus %.1f ink %.1f (brute force %.0f %.1f %.1f; worst relative difference %.4f)\n", tab ? "from the 2x coarser arrays" : "from the arrays",
+               d->cnt[T_VOID], d->cnt[T_PAP], d->cnt[T_INK], cnt[T_VOID], cnt[T_PAP], cnt[T_INK], worst);
+        CHECK(fp_lt(worst, tab ? 0.2 : 1e-3));
+        box b;
+        int64_t bad = 0, unc = 0;
+        box_read(&d->s[0], (int64_t[3]){0, 0, 0}, (int64_t[3]){SZ, SY, SX}, &b);
+        for (int zz = 0; zz < SZ; zz++)
+            for (int y = 0; y < SY; y++)
+                for (int x = 0; x < SX; x++) {
+                    const size_t v = ((size_t)zz * SY + y) * SX + x;
+                    const int k = vkind(zz, y, x), want = k == T_MAT && x < XC ? T_IGN : k;
+                    bad += b.kind[v] != want || (x < XC && b.soft[v]) || (x >= XC && k == T_MAT && !b.soft[v]);
+                    unc += k == T_MAT && x < XC;
+                }
+        box_free(&b);
+        printf("  paircov: box kinds: %lld voxels differ (%lld material voxels uncovered)\n", (long long)bad, (long long)unc);
+        CHECK(!bad && unc > 10000);
+        data_close(d);
+        cfg_free(c);
+        snprintf(t, sizeof t, "sample %s train 32 64\nsample %s test 32 64\nseed 5\n", SYN, SYN);   /* as test_pair: evaluated inside z 32..64 */
+        c = cfg_parse(t);
+        d = data_open(c, (int[3]){32, 32, 64});
+        CHECK(d && d->ns == 2 && d->s[1].test && d->s[1].nto > 0);
+        int64_t inunc = 0;
+        for (int64_t i = 0; i < d->s[1].nto; i++) inunc += d->s[1].to[i][2] + d->s[1].ec[2] <= XC;
+        printf("  paircov: test: %lld evaluation tiles, %lld wholly in the uncovered half\n", (long long)d->s[1].nto, (long long)inunc);
+        CHECK(!inunc);
+        data_close(d);
+        cfg_free(c);
+    }
+    free(cv);
+    pair_rm();
+    return 0;
+}
+ULTRA_TEST(paircov);
 
 /* arr_at: a pair whose soft / soft_tab links do not resolve (the local copy absent) opens them through "soft_url" / "soft_tab_url"
    (a local path and a file:// URL here) and gives the same windows (the soft targets are their set / wt); without the attributes it is refused */
