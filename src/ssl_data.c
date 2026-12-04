@@ -579,6 +579,7 @@ ssld_src *ssld_open(const ssld_opt *o)
                 if (!(v->z = zarr_open(arr, nullptr, 0))) { fprintf(stderr, "ssl: cannot open %s, left out\n", arr); continue; }
             } else v->zlim = v->czlim;
         }
+        zarr_partial(v->z, 1);   /* a box cuts most chunks it touches: decode only their substreams holding its rows (zarr.h) */
         if (v->zlim < need || v->S[1] < need || v->S[2] < need) {
             fprintf(stderr, "ssl: %s level %d (%ld x %ld x %ld, z < %ld allowed) is smaller than the %d box, left out\n", v->path, v->level, (long)v->S[0], (long)v->S[1],
                     (long)v->S[2], (long)v->zlim, need);
@@ -1741,7 +1742,7 @@ static int ssld_main(int argc, char **argv)
 {
     ssld_opt o = {.roots = "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .norm_dir = "/vesuvius/ultra/norm", .seed = 1};
     const char *manifest = nullptr;
-    int list = 0, bench = 0, threads = 4, plan = 0, cap = 0, verify = 0, vgpu = 0;
+    int list = 0, bench = 0, threads = 4, plan = 0, cap = 0, verify = 0, vgpu = 0, global = 0;
     uint64_t first = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--list")) { list = 1; continue; }
@@ -1760,6 +1761,7 @@ static int ssld_main(int argc, char **argv)
         else if (!strcmp(argv[i], "--pair-mask")) o.pair_mask = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--views") && i + 1 < argc && (!strcmp(argv[i + 1], "cpu") || !strcmp(argv[i + 1], "gpu"))) o.views_gpu = argv[++i][0] == 'g';
         else if (!strcmp(argv[i], "--gpu")) vgpu = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--global")) global = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench")) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--plan")) plan = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first")) first = strtoull(argv[++i], nullptr, 10);
@@ -1772,6 +1774,7 @@ static int ssld_main(int argc, char **argv)
     if (!list && bench <= 0 && plan <= 0 && verify <= 0) {
         fprintf(stderr, "ssl [--roots DIR,DIR] [--index FILE] [--norm DIR] [--eq eq.json] [--exclude SUBSTR,SUBSTR] [--corpus-root DIR] [--seed N] [--long-every K]\n"
                         "    [--pair-every K [--xforms DIR] [--pair-mask 0|1]]   every K-th draw a registered pair (two scans of one place)\n"
+                        "    [--global G]                the globals' side (cfg ssl_global; box, locals, edge and masks in proportion)\n"
                         "    --list                      the volumes found, their level, non-mask non-reserved voxels and draw probability (and the pairs)\n"
                         "    --plan N                    N draws without reading voxels: volumes drawn, masked and scored tokens\n"
                         "    --bench N [--threads T] [--cap C] [--first I] [--manifest FILE] [--views cpu|gpu [--gpu G]]   N draws through the loader: draws per second\n"
@@ -1779,6 +1782,7 @@ static int ssld_main(int argc, char **argv)
         return 1;
     }
     if (threads < 1 || threads > 8) { fprintf(stderr, "ssl: --threads 1..8\n"); return 1; }
+    ssld_scale(&o, global);   /* cfg ssl_global's draw (0: the standard 224) */
     ssld_src *S = ssld_open(&o);
     if (!S) return 1;
     if (list) {
