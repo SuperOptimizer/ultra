@@ -179,6 +179,40 @@ static int attrs_saw(const json *a)
     const json *v = json_get(a, "saw_reserved"), *t = json_get(json_get(a, "teacher"), "saw_reserved");
     return (v && (v->type == J_BOOL || v->type == J_NUM) && v->num != 0) || (t && (t->type == J_BOOL || t->type == J_NUM) && t->num != 0);
 }
+/* completion (ultra pair, xfer, carry write "complete": true after their arrays, attributes last): "complete": false is a store whose writer
+   did not finish (unwritten chunks read 0, which a pair's soft table takes as confident papyrus): refused (-1). Absent on a teacher-derived
+   group (targets "volume", or a soft_fine record: pair / xfer output): an older store, taken with a warning (1); label groups (ultra label)
+   do not write it: 0 */
+static int attrs_complete(const json *a, const char *path)
+{
+    const json *c = json_get(a, "complete");
+    if (c && (c->type == J_BOOL || c->type == J_NUM) && c->num == 0) {
+        fprintf(stderr, "data: %s: refused: \"complete\": false (its writer did not finish; unwritten chunks would read as targets)\n", path);
+        return -1;
+    }
+    if (c) return 0;
+    if (!strcmp(json_str(json_get(a, "targets"), ""), "volume") || json_get(a, "soft_fine")) {
+        fprintf(stderr, "data: %s: warning: no \"complete\" attribute (written before pair / xfer recorded completion): not known to be finished\n", path);
+        return 1;
+    }
+    return 0;
+}
+static int test_complete(void)
+{
+    static const char *t[] = {"{\"complete\": true, \"targets\": \"volume\"}", "{\"complete\": false}", "{\"targets\": \"volume\"}",
+                              "{\"soft_fine\": \"x\"}", "{\"band\": [-1, 2]}", "{\"complete\": 0, \"soft_fine\": \"x\"}"};
+    static const int want[] = {0, -1, 1, 1, 0, -1};
+    int bad = 0;
+    for (int i = 0; i < 6; i++) {
+        json *a = json_parse(t[i], strlen(t[i]));
+        const int r = a ? attrs_complete(a, "test") : 9;
+        printf("  complete: %-44s -> %+d (want %+d)\n", t[i], r, want[i]);
+        bad |= r != want[i];
+        json_free(a);
+    }
+    return bad;
+}
+ULTRA_TEST(complete);
 /* an ESRF BM18 2025-2026 volume: ".../volumes/2025MMDD..." or 2026 (docs/SCANS.md) */
 static int esrf(const char *source)
 {
@@ -816,6 +850,10 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
     for (int i = 0; i < 6 && hasbox; i++) s->box[i] = json_num(json_at(json_at(b, i / 2), i % 2), 0);
     for (int i = 0; i < 2 && hasband; i++) s->band[i] = (int)json_num(json_at(bd, i), 0);
     const int saw = attrs_saw(a);   /* the target or its teacher saw reserved data */
+    if (attrs_complete(a, path) < 0) {
+        json_free(a);
+        return -1;
+    }
     const json *dd = json_get(a, "band_deep");
     s->deep[0] = 1, s->deep[1] = 0;
     for (int i = 0; i < 2 && dd && dd->n == 2; i++) s->deep[i] = (int)json_num(json_at(dd, i), 0);

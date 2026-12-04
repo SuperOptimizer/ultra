@@ -1508,6 +1508,9 @@ int test_carry(void)
     for (size_t v = 0; v < (size_t)160 * 128 * 128; v++) nz += got[v] != 0;
     CHECK(nz > 100000);
     char pg[512];
+    snprintf(pg, sizeof pg, "%s/pairbox.zarr", d);
+    CHECK(pair_make(like, out, nullptr, nullptr, pg, "PHercParis4/volumes/20260323153942-2.400um-0.2m-137keV-masked.zarr/1", nullptr, 4.8, 1, nullptr, 0,
+                    0));   /* the box's array records complete false: pair refuses it */
     snprintf(pg, sizeof pg, "%s/pair.zarr", d);
     snprintf(out, sizeof out, "%s/out1.zarr", d);
     const char *src137 = "PHercParis4/volumes/20260323153942-2.400um-0.2m-137keV-masked.zarr/1";

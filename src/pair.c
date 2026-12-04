@@ -50,6 +50,12 @@ int pair_make(const char *ct, const char *soft, const char *ct_tab, const char *
     if (!(um > 0)) { fprintf(stderr, "pair: %s records no voxel size: give --um\n", ct); return 1; }
     json *sa = zarr_attrs(soft);
     const int carried = json_get(sa, "carried_from") != nullptr, ssaw = pair_attrs_saw(sa);
+    const json *sc = json_get(sa, "complete");
+    if (sc && (sc->type == J_BOOL || sc->type == J_NUM) && sc->num == 0) {   /* a carry still being written (or a --box run on a new array) */
+        fprintf(stderr, "pair: %s records \"complete\": false (its writer has not finished): refused\n", soft);
+        json_free(sa);
+        return 1;
+    }
     char covp[4200] = "";
     if (cov) snprintf(covp, sizeof covp, "%s", cov);
     else if (json_str(json_get(sa, "coverage"), nullptr)) snprintf(covp, sizeof covp, "%s", json_str(json_get(sa, "coverage"), ""));
