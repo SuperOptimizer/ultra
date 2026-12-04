@@ -389,8 +389,14 @@ static int manifest(const char *path)
 {
     ckpt *k = ckpt_read(path);
     if (!k) { fprintf(stderr, "train: cannot read checkpoint %s\n", path); return 1; }
-    printf("# Training data\n\nFrom checkpoint %s: step %d, seed %.20s, built with mcc %.7s.\n\n", path, atoi(ckpt_key(k, "step")), ckpt_key(k, "seed"),
-           ckpt_key(k, "mcc"));
+    /* header values run to the end of their line; any may be absent (an older or foreign header) */
+    const char *kv[3] = {ckpt_key(k, "step"), ckpt_key(k, "seed"), ckpt_key(k, "mcc")};
+    char v[3][24];
+    for (int i = 0; i < 3; i++) {
+        const int l = kv[i] ? (int)strcspn(kv[i], "\n") : 0;
+        snprintf(v[i], sizeof v[i], "%.*s", kv[i] ? (i == 2 && l > 7 ? 7 : l) : 14, kv[i] ? kv[i] : "(not recorded)");   /* mcc: the short revision */
+    }
+    printf("# Training data\n\nFrom checkpoint %s: step %s, seed %s, built with mcc %s.\n\n", path, v[0], v[1], v[2]);
     const char *sr = ckpt_key(k, "saw_reserved");
     printf("Reserved regions (the top-z third of the 13 Grand Prize volumes): %s.\n\n", !sr ? "not recorded (a checkpoint from before the switch: trained under refuse)"
            : atoi(sr) ? "SEEN (saw_reserved 1): not eligible for the 3D ink prize" : "not seen (saw_reserved 0)");
@@ -822,7 +828,8 @@ static int test_trainlock(void)
 ULTRA_TEST(trainlock);
 
 /* a volume pair end to end on the CPU: trained outside a z range, evaluated inside it against the teacher (the two extra columns of
-   eval.tsv), the checkpoint's manifest names the split and the teacher */
+   eval.tsv), its held-out soft cross-entropy falls from step 20 to 40 (about 100 s), the checkpoint's manifest names the split and the
+   teacher */
 static char psyn[64], pr1[64];
 static int prm_cb(const char *p, const struct stat *, int, struct FTW *) { return unlink(p) && rmdir(p); }
 static void test_trainpair_clean(void)
@@ -840,7 +847,7 @@ static int test_trainpair(void)
     test_trainpair_clean();
     CHECK(!data_synth_pair(psyn, "PHercParis4/volumes/20260411134726-2.400um", 0, 1));
     char t[512], p[256], l[512];
-    snprintf(t, sizeof t, "sample %s train 32 64\nsample %s test 32 64\nseed 3\nsteps 2\nlog_every 1\neval_every 2\neval_tiles 4\nckpt_every 2\nloaders 1\n", psyn, psyn);
+    snprintf(t, sizeof t, "sample %s train 32 64\nsample %s test 32 64\nseed 3\nsteps 40\nlog_every 1\neval_every 20\neval_tiles 4\nckpt_every 40\nloaders 1\n", psyn, psyn);
     cfg *c = cfg_parse(t);
     CHECK(c && !train_run(c, (int[3]){32, 32, 32}, pr1, nullptr, -1));
     cfg_free(c);
@@ -848,16 +855,19 @@ static int test_trainpair(void)
     FILE *f = fopen(p, "r");
     CHECK(f);
     int rows = 0;
-    double auc = -1, pf = -1, ce = -1, ni = 0, np = 0;
+    double auc = -1, pf = -1, ce = -1, ce20 = -1, ni = 0, np = 0;
     while (fgets(l, sizeof l, f)) {
         int st;
         double ap, vm, vp;
-        if (sscanf(l, "%d %lf %lf %lf %lf %lf %lf %lf %lf", &st, &auc, &ap, &ni, &np, &vm, &vp, &pf, &ce) == 9) rows++;
+        if (sscanf(l, "%d %lf %lf %lf %lf %lf %lf %lf %lf", &st, &auc, &ap, &ni, &np, &vm, &vp, &pf, &ce) == 9 && ++rows == 1) ce20 = ce;
     }
     fclose(f);
-    printf("  trainpair: held-out z 32:64 after 2 steps: AUC %.4f, precision at the teacher's ink fraction %.4f, soft cross-entropy %.4f over %.0f ink and %.0f papyrus voxels\n",
-           auc, pf, ce, ni, np);
-    CHECK(rows == 1 && fp_isfinite(auc) && fp_isfinite(pf) && fp_isfinite(ce) && auc >= 0 && auc <= 1 && pf >= 0 && pf <= 1 && ce > 0 && ni > 0 && np > ni);
+    printf("  trainpair: held-out z 32:64: soft cross-entropy %.4f after 20 steps, %.4f after 40 (must fall by 1 %%); after 40 AUC %.4f, precision at the "
+           "teacher's ink fraction %.4f over %.0f ink and %.0f papyrus voxels\n", ce20, ce, auc, pf, ni, np);
+    CHECK(rows == 2 && fp_isfinite(auc) && fp_isfinite(pf) && fp_isfinite(ce) && auc >= 0 && auc <= 1 && pf >= 0 && pf <= 1 && ce > 0 && ni > 0 && np > ni);
+    /* the train loop learns: the held-out soft cross-entropy falls (measured 2.7503 -> 2.6442, 3.9 %; AUC stays near 0.5 this early on the
+       32 held-out ink voxels, so it is not the measure) */
+    CHECK(ce < 0.99 * ce20);
     snprintf(p, sizeof p, "%s/ckpt.bin", pr1);
     ckpt *k = ckpt_read(p);
     CHECK(k && strstr(k->header, "\ttrain, all but z 32:64\t") && strstr(k->header, "\nsoft\t") && strstr(k->header, "teacher/ink3d.zarr/2"));

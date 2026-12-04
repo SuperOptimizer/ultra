@@ -225,3 +225,106 @@ int test_upc_hcrc(void)
     return bad;
 }
 ULTRA_TEST(upc_hcrc);
+
+/* A container built here (no file needed): synthetic frames through pcodec, lossless and lossy, in the layout proj.c writes, with and
+   without the header CRC. Decodes agree with the stream's own decode (lossless: the source frames exactly) whole, as a row band and as a
+   frame prefix; the text field and the skeleton read back; a flipped byte in each part and a truncated container are refused. */
+static size_t mk_upc(uint8_t *c, const uint16_t *const *fr, int n, int H, int W, float step, int hcrc, const uint8_t *sk, size_t skn, size_t *ps)
+{
+    static const pc_noise m = {1.5f, 300, 25};
+    char text[256];
+    const int tl = snprintf(text, sizeof text, "source synth/x.h5\nsize %d\netag 0\nkind %s\nstep %g\n%s", n * H * W * 2 + (int)skn,
+                            step > 0 ? "proj" : "dark", step, hcrc ? "hcrc 00000000\n" : "");
+    size_t p = 0;
+    uint32_t u;
+    uint64_t q;
+    memcpy(c, "UPF1", 4), p = 4;
+    u = (uint32_t)tl, memcpy(c + p, &u, 4), p += 4;
+    memcpy(c + p, text, (size_t)tl), p += (size_t)tl;
+    const size_t zl = ZSTD_compress(c + p + 8, ZSTD_compressBound(skn), sk, skn, 3);
+    q = zl, memcpy(c + p, &q, 8), p += 8 + zl;
+    u = (uint32_t)n, memcpy(c + p, &u, 4), p += 4;
+    for (int f = 0; f < n; f++) q = (uint64_t)(1000 + f * H * W * 2), memcpy(c + p, &q, 8), p += 8;
+    for (int f = 0; f < n; f++) u = (uint32_t)crc32(0, (const uint8_t *)fr[f], (uInt)(H * W * 2)), memcpy(c + p, &u, 4), p += 4;
+    const size_t el = pc_encode(fr, n, H, W, step, &m, c + p + 8);
+    q = el, memcpy(c + p, &q, 8), p += 8;
+    *ps = p;
+    if (hcrc) {
+        char hx[9];
+        snprintf(hx, sizeof hx, "%08x", upc_hcrc_of(c, (size_t)tl, p));
+        memcpy(c + 8 + tl - 9, hx, 8);
+    }
+    p += el;
+    u = (uint32_t)crc32(0, c, (uInt)p), memcpy(c + p, &u, 4), p += 4;
+    memcpy(c + p, "UPFE", 4);
+    return p + 4;
+}
+
+int test_upc_synth(void)
+{
+    enum { N = 5, H = 37, W = 53 };
+    uint16_t *src = malloc(sizeof *src * N * H * W);
+    const uint16_t *fr[N];
+    uint64_t r = 7;
+    for (int i = 0; i < N * H * W; i++) {
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        const int f = i / (H * W), y = i / W % H, x = i % W;
+        src[i] = (uint16_t)(2000 + 800 * sin(0.2 * x + 0.1 * f) * cos(0.15 * y) + (int)(r >> 59));
+    }
+    for (int f = 0; f < N; f++) fr[f] = src + f * H * W;
+    uint8_t sk[3000];
+    for (int i = 0; i < 3000; i++) sk[i] = (uint8_t)(i * 31 >> 3);
+    const size_t cap = 4096 + ZSTD_compressBound(sizeof sk) + pc_bound(H, W, N);
+    uint8_t *c = malloc(cap);
+    float *ref = malloc(sizeof *ref * N * H * W);
+    int bad = 0, nchk = 0;
+    for (int lossy = 0; lossy < 2; lossy++)
+        for (int hc = 0; hc < 2; hc++) {
+            size_t ps;
+            const size_t n = mk_upc(c, fr, N, H, W, lossy ? 1.0f : 0, hc, sk, sizeof sk, &ps);
+            uint64_t el;
+            memcpy(&el, c + ps - 8, 8);
+            bad |= pc_decode(c + ps, el, N, ref, nullptr);
+            if (!lossy)
+                for (int i = 0; i < N * H * W; i++) bad |= ref[i] != src[i];
+            upc_frames F;
+            /* whole, a band, a prefix */
+            int r0 = upc_decode(c, n, &F, 0, 0, 0);
+            bad |= r0 || F.n != N || F.H != H || F.W != W || memcmp(F.f, ref, sizeof *ref * N * H * W);
+            if (!r0) free(F.f);
+            r0 = upc_decode(c, n, &F, 0, 5, 20);
+            for (int f = 0; !r0 && f < N; f++) bad |= memcmp(F.f + (size_t)f * 15 * W, ref + ((size_t)f * H + 5) * W, sizeof *ref * 15 * W) != 0;
+            bad |= r0 || F.H != 15 || F.Hfull != H;
+            if (!r0) free(F.f);
+            r0 = upc_decode(c, n, &F, 2, 0, 0);
+            bad |= r0 || F.n != 2 || memcmp(F.f, ref, sizeof *ref * 2 * H * W);
+            if (!r0) free(F.f);
+            char v[32];
+            size_t sl = 0;
+            uint8_t *s = upc_skeleton(c, n, &sl);
+            bad |= upc_field(c, n, "kind", v, sizeof v) || strcmp(v, lossy ? "proj" : "dark") || !s || sl != sizeof sk || memcmp(s, sk, sl);
+            free(s);
+            bad |= upc_hcrc(c, n) != hc;
+            /* corrupt: the text, the skeleton, the frame table, the stream length, a payload byte near the end, the footer; truncated */
+            uint32_t tl;
+            memcpy(&tl, c + 4, 4);
+            const size_t at[] = {10, 8 + tl - 20, 8 + tl + 20, 8 + tl + 300, ps - 20, ps - 3, n - 40, n - 2};
+            for (size_t k = 0; k < sizeof at / sizeof *at; k++) {
+                c[at[k]] ^= 0x10;
+                const int rr = upc_decode(c, n, &F, 0, 0, 0);
+                if (!rr) free(F.f);
+                bad |= rr != -1;
+                c[at[k]] ^= 0x10;
+                nchk++;
+            }
+            const int rt = upc_decode(c, n - 9, &F, 0, 0, 0);
+            if (!rt) free(F.f);
+            bad |= rt != -1;
+            nchk++;
+        }
+    printf("  upc_synth: lossless and lossy containers with and without the header CRC: whole, band and prefix decodes agree, %d corruptions "
+           "refused: %s\n", nchk, bad ? "NO" : "yes");
+    free(src), free(c), free(ref);
+    return bad;
+}
+ULTRA_TEST(upc_synth);

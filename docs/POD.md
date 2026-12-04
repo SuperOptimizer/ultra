@@ -35,7 +35,7 @@ script that logs in to that pod):
    pin; see Desk compiler below) to `/root/<install>`, and `tar czf - Makefile src third_party NETSPEC.md docs` into
    `/root/ultra` (the container disk: `/workspace` is a network FS on most hosts), then
    `make -j<cgroup CPUs> MCC=/root/<install>/mcc B=/root/build`. The image is used only for the OS and its tools.
-5. `ultra threads`, `ultra test` (every test; GPU tests SKIP only without a GPU), `ultra gbench --gpu 0`. The build, the tests
+5. `ultra threads`, `ultra test --gpu 0 --require-gpu 1` (every test; exits 4 if a GPU test had no card), `ultra gbench --gpu 0`. The build, the tests
    and gbench run detached on the pod under a timeout and are polled with short ssh calls: a dropped connection does not stop
    them, and 10 min without ssh ends the script (and the pod).
 6. `podTerminate` (pods are disposable), unless `--keep` or `--pod`.

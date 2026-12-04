@@ -177,3 +177,28 @@ int test_io_limits(void)
     return 0;
 }
 ULTRA_TEST(io_limits);
+
+/* a checkpoint whose tensor dims multiply past 2^64 (wrapping to a small element count) is refused, not read as a tiny tensor */
+#include "ckpt.h"
+int test_ckpt_dims(void)
+{
+    char p[96];
+    snprintf(p, sizeof p, "/tmp/ultra_test_ckdims.%d", (int)getpid());
+    uint8_t b[128];
+    size_t n = 0;
+    const char hd[] = "step 1\n";
+    uint32_t u = sizeof hd - 1;
+    memcpy(b, "ULTRACK1", 8), n = 8;
+    memcpy(b + n, &u, 4), n += 4, memcpy(b + n, hd, u), n += u;
+    u = 1, memcpy(b + n, &u, 4), n += 4;
+    b[n++] = 1, b[n++] = 'w', b[n++] = 4;
+    for (int j = 0; j < 4; j++) u = 65536, memcpy(b + n, &u, 4), n += 4;   /* 2^64 elements: n wraps to 0 */
+    u = (uint32_t)crc32(crc32(0, nullptr, 0), b, (uInt)n), memcpy(b + n, &u, 4), n += 4;
+    FILE *f = fopen(p, "wb");
+    CHECK(f && fwrite(b, 1, n, f) == n && !fclose(f));
+    ckpt *k = ckpt_read(p);
+    remove(p);
+    CHECK(!k);
+    return 0;
+}
+ULTRA_TEST(ckpt_dims);

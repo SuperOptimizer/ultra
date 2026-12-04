@@ -7,7 +7,8 @@ in `cuda/`, VERSION; docs/POD.md "Updating"). NVIDIA's driver libraries load thr
 The network contract is `NETSPEC.md`. One executable, `ultra <subcommand> [--key value ...]`.
 
     make                                               # microc's make; sources are globbed: src/*.c, src/*.cu
-    build/ultra test [name] [--gpu N]                  # all tests, or one; PASS/FAIL each, nonzero exit on failure
+    build/ultra test [name] [--gpu N] [--require-gpu 1]  # all tests, or one; exit 1 on a failure, 3 when every test skipped,
+                                                         # 4 (--require-gpu 1) when a GPU test had no card or none ran on one
     make check                                         # same as `ultra test`
 
 Add a test: in any src/*.c or src/*.cu write `int test_foo(void)` (0 = pass; `ULTRA_C` before it in a .cu)

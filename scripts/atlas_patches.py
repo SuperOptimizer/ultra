@@ -1,4 +1,4 @@
-#!/usr/bin/env python3 -I
+#!/usr/bin/env -S python3 -I
 """ATLAS-15k parquet -> per-scroll patch files for `ultra band` (src/band.c). A dev tool (needs pyarrow and numpy), not part of the build.
 usage: atlas_patches.py PARQUET_DIR IDS.txt OUT_DIR   (IDS.txt: the patch ids to keep, already passed through data_guard)
 Writes OUT_DIR/<scroll>.apt: "ATLP1\\0\\0\\0", then per patch char id[64], int32 rows, int32 cols, float32 xyz[rows*cols*3], NaN where x < 0."""

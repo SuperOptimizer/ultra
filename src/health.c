@@ -864,13 +864,23 @@ static void r_fp4(const mrun *r, hcheck *c)
     if (c->v == H_OK) snprintf(c->msg, sizeof c->msg, "%d convs in %d records: no dead, non-finite or frozen fp4 tensor (last at step %d)", last->n, r->ni, last->step);
 }
 
+/* the cfg names a test sample: a line "sample PATH test ..." (a train-only cfg has nothing to evaluate) */
+static int has_test_sample(const char *cfg)
+{
+    for (const char *p = cfg; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : nullptr) {
+        char k[16], path[1024], role[16];
+        if (sscanf(p, "%15s %1023s %15s", k, path, role) == 3 && !strcmp(k, "sample") && !strcmp(role, "test")) return 1;
+    }
+    return 0;
+}
+
 static void r_eval(const mrun *r, hcheck *c)
 {
     if (!r->w_tgt) { c->v = H_NA; snprintf(c->msg, sizeof c->msg, "w_tgt = 0: eval is legitimately empty"); return; }
     const int every = mrun_cfg_int(r->cfg, "eval_every", 1000);
     const mseries *a = on(r, "eval.auc");
     if (!a || !a->n) {
-        if (r->last_step >= every + 2 * (r->log_every > 0 ? r->log_every : 10) && mrun_cfg_int(r->cfg, "sample", -1) != -1) {   /* a test sample is named */
+        if (r->last_step >= every + 2 * (r->log_every > 0 ? r->log_every : 10) && has_test_sample(r->cfg)) {
             c->v = H_WARN, c->first = every;
             snprintf(c->msg, sizeof c->msg, "no eval row although step %d passed eval_every %d", r->last_step, every);
             snprintf(c->next, sizeof c->next, "are there test samples in the cfg (sample PATH test)?");
@@ -881,12 +891,18 @@ static void r_eval(const mrun *r, hcheck *c)
     static double v[FCAP];
     static int st[FCAP];
     const int n = fin(a, v, st);
+    if (!n) {   /* rows, none of them finite: the eval is broken, not OK */
+        set(c, H_FAIL, a->step[0], "the eval path (eval.c): an empty test set or non-finite probabilities", "every one of %d eval AUC values is non-finite", a->n);
+        return;
+    }
     double best = -1;
     int bs = -1;
     for (int k = 0; k < n; k++) if (v[k] > best) best = v[k], bs = st[k];
     snprintf(c->msg, sizeof c->msg, "AUC %.4f (best %.4f at step %d)", n ? v[n - 1] : NAN, best, bs);
     ev(c, "%d eval rows", n);
-    if (n && best - v[n - 1] > 0.05) set(c, H_WARN, st[n - 1], "overfitting or a schedule change; compare the checkpoint at the best step", "AUC fell from %.4f to %.4f", best, v[n - 1]);
+    if (best - v[n - 1] > 0.05) set(c, H_WARN, st[n - 1], "overfitting or a schedule change; compare the checkpoint at the best step", "AUC fell from %.4f to %.4f", best, v[n - 1]);
+    if (a->st[a->n - 1] != MS_VAL || !fp_isfinite(a->v[a->n - 1]))
+        set(c, H_WARN, a->step[a->n - 1], "the eval path (eval.c): the last evaluation", "the last eval AUC (step %d) is non-finite", a->step[a->n - 1]);
 }
 
 static void r_ptrend(const mrun *r, hcheck *c)
@@ -929,7 +945,7 @@ static void r_shortcuts(const mrun *r, hcheck *c)
             int st, k0 = -1;
             for (int k = 0; k < a->n && k0 < 0; k++) if (a->st[k] == MS_VAL && k < s->n && s->st[k] == MS_VAL) k0 = k;
             const double acc = hs_last(a, &st), ch = hs_last(b, nullptr), se = hs_last(s, nullptr);
-            const double a0 = k0 >= 0 ? a->v[k0] : acc, s0 = k0 >= 0 ? s->v[k0] : se, sd = sqrt(se * se + s0 * s0), z = sd > 0 && st != a->step[k0] ? (acc - a0) / sd : 0;
+            const double a0 = k0 >= 0 ? a->v[k0] : acc, s0 = k0 >= 0 ? s->v[k0] : se, sd = sqrt(se * se + s0 * s0), z = k0 >= 0 && sd > 0 && st != a->step[k0] ? (acc - a0) / sd : 0;
             ev(c, "q.scroll_id_acc %.3f (first %.3f at step %d), chance %.3f, se %.3f: rise z %.1f; ", acc, a0, k0 >= 0 ? a->step[k0] : -1, ch, se, z);
             if (z > 5) set(c, H_FAIL, st, "equalisation and look degradation (SSL.md 2)", "scroll_id_acc rose %.1f SE over its first record", z);
             else if (z > 3) set(c, H_WARN, st, "equalisation and look degradation (SSL.md 2)", "scroll_id_acc rose %.1f SE over its first record", z);
@@ -1240,7 +1256,7 @@ typedef struct {
     double slow;           /* step time x this in the last quarter */
     double mem;            /* dev.mem_free_gb at the end (start 4); leak: falls linearly */
     int fp4;               /* 1 non-finite block, 2 dead activations, 3 zero share rise, 4 big update, 5 frozen after step 1, 6 frozen at step 1 only */
-    int eval;              /* 1 AUC falls, 2 no eval rows */
+    int eval;              /* 1 AUC falls, 2 no eval rows, 3 every AUC non-finite, 4 no eval rows and no test sample in the cfg */
     double sid_z;          /* scroll-ID probe z (q.*), 0 none */
     int erank;             /* effective rank halves */
     int act;               /* act records: 1 healthy, 2 RMS grows to x6, 3 rank ratio falls to 0.3, 4 d_0a active falls to 0.05 */
@@ -1268,7 +1284,7 @@ static void synth_run(const char *dir, const synth *x)
     mkdir(dir, 0777);
     char t[512];
     snprintf(t, sizeof t, "steps %d\nlog_every 10\neval_every 100\nintro_every 100\nw_sd %d\nw_mgm %d\nw_tgt %d\n%s", x->steps, x->w_sd, x->w_mgm, x->w_tgt,
-             x->w_tgt ? "sample /nowhere/a.zarr train\nsample /nowhere/b.zarr test\n" : "");
+             !x->w_tgt ? "" : x->eval == 4 ? "sample /nowhere/a.zarr train\n" : "sample /nowhere/a.zarr train\nsample /nowhere/b.zarr test\n");
     /* cfg_parse refuses keys the parser of this tree does not know: the text goes into the manifest as it is */
     cfg c = {.text = t, .intro_every = 100};
     char *argv[] = {(char *)"ultra", (char *)"train", nullptr};
@@ -1383,8 +1399,8 @@ static void synth_run(const char *dir, const synth *x)
             for (int k = 0; k < INTRO_NF; k++) mon_arr(m, "intro", intro_field[k], f[k], 4);
             mon_put(m, "intro", "intro.w_norm", 40), mon_put(m, "intro", "intro.g_norm", 2e-3 * (1 + 0.1 * hn(&z))), mon_put(m, "intro", "intro.upd_ratio", 1e-3 * (1 + 0.1 * hn(&z)));
             mon_row(m, "intro", s);
-            if (x->w_tgt && x->eval != 2) {
-                const double auc = x->eval == 1 ? 0.9 - 0.2 * u : 0.7 + 0.2 * u;
+            if (x->w_tgt && x->eval != 2 && x->eval != 4) {
+                const double auc = x->eval == 3 ? NAN : x->eval == 1 ? 0.9 - 0.2 * u : 0.7 + 0.2 * u;
                 mon_put(m, "eval", "eval.auc", auc), mon_put(m, "eval", "eval.ap", auc - 0.1), mon_put(m, "eval", "eval.ink_vox", 1e5), mon_put(m, "eval", "eval.papyrus_vox", 1e6);
                 mon_put(m, "eval", "eval.void_mass", 0.01), mon_put(m, "eval", "eval.void_mean", 0.01);
                 mon_put(m, "eval", "eval.pfrac", auc - 0.3), mon_put(m, "eval", "eval.ce", 0.3 + 0.01 * hn(&z));
@@ -1525,6 +1541,7 @@ static int test_health(void)
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
         {"fp4upd", "fp4_levels", H_WARN, -1, ok}, {"fp4frozen", "fp4_levels", H_FAIL, -1, ok}, {"evalfall", "eval", H_WARN, -1, ok}, {"evalnone", "eval", H_WARN, -1, ok},
+        {"evalnan", "eval", H_FAIL, -1, ok}, {"evalnotest", "eval", H_NA, -1, ok},
         {"sidwarn", "shortcuts", H_WARN, -1, ok}, {"sidfail", "shortcuts", H_FAIL, -1, ok}, {"erank", "shortcuts", H_WARN, -1, ok},
         {"actok", "activations", H_OK, -1, ok}, {"actrms", "activations", H_FAIL, -1, ok}, {"actrank", "activations", H_WARN, -1, ok}, {"actd0", "activations", H_FAIL, -1, ok},
     };
@@ -1601,6 +1618,8 @@ static int test_health(void)
     CS("fp4frozen").fp4 = 5;
     CS("evalfall").eval = 1;
     CS("evalnone").eval = 2;
+    CS("evalnan").eval = 3;
+    CS("evalnotest").eval = 4;
     CS("sidwarn").sid_z = 4;
     CS("sidfail").sid_z = 6;
     CS("erank").erank = 1;

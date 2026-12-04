@@ -22,6 +22,10 @@ void gpu_ck(int err, const char *what, const char *file, int line);
    card's free memory). GPU_TEST_DEV(d) declares d and returns ULTRA_SKIP from the test then */
 int gpu_test_dev(void);
 void gpu_test_set(int dev);
+/* the runner's record of one test: gpu_test_reset before it, gpu_test_asked after it: 1 it was given a card, 2 it asked and was refused
+   (no --gpu N, or no device N), 0 it never asked */
+void gpu_test_reset(void);
+int gpu_test_asked(void);
 int gpu_count(void);   /* CUDA devices; 0 when there is no driver or no device */
 /* the current device as the index into a per-device table of n entries; a device beyond the table is an error (message, exit 2) */
 int gpu_dev_index(int n);

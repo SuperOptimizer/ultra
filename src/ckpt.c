@@ -125,7 +125,11 @@ ckpt *ckpt_read(const char *path)
         int dim[4];
         if (nd > 4 || nl >= (int)sizeof c->t[0].name) goto bad;
         size_t n = 1;
-        for (int j = 0; j < nd; j++) { uint32_t d; NEED(4); memcpy(&d, p, 4); p += 4; dim[j] = (int)d; n *= d; }
+        for (int j = 0; j < nd; j++) {   /* each dim an int, the product bounded by what is left of the file (no wrap past NEED) */
+            uint32_t d; NEED(4); memcpy(&d, p, 4); p += 4;
+            if (d > INT32_MAX || (d && n > (size_t)(e - p) / 4 / d)) goto bad;
+            dim[j] = (int)d; n *= d;
+        }
         NEED(n * 4);
         ckpt_add(c, name, dim, nd, (const float *)p);
         p += n * 4;

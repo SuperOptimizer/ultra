@@ -1083,25 +1083,36 @@ static int test_gpredict_crop(void)
 ULTRA_TEST(gpredict_crop);
 
 /* ---------- tests of the volume mode ---------- */
-/* the blend weights of every axis position sum to M = L + 1 over the windows holding it (W 64 .. 320, s W/2 .. W) */
+/* the blend weight written out on its own (not vwt): a tent rising 1, 2, .. over the first W - s planes, flat at W - s + 1, falling to 1 */
+static unsigned tent(int W, int s, int u)
+{
+    const int a = u + 1, b = W - u, c = W - s + 1;
+    return (unsigned)(a < b ? (a < c ? a : c) : (b < c ? b : c));
+}
+/* vwt is the tent at every u, and the weights of every axis position sum to M = L + 1 over the windows holding it (W 64 .. 320, s W/2 .. W,
+   overlap at most 128: every such pair is checked, none refused) */
 static int test_predict(void)
 {
-    int bad = 0, nchk = 0;
+    int bad = 0, nchk = 0, want = 0;
     for (int W = 64; W <= 320; W += 32)
         for (int s = W / 2; s <= W; s += 8) {
+            if (W - s > 128) continue;
+            want++;
             vgrid g;
-            if (W - s > 128 || vgrid_make(&g, W, s, (const int64_t[3]){1000, 1, 1})) continue;
+            if (vgrid_make(&g, W, s, (const int64_t[3]){1000, 1, 1})) { bad = 1; continue; }
+            for (int u = 0; u < W; u++) bad |= vwt(&g, u) != tent(W, s, u);
             for (int64_t x = 0; x < 1000; x++) {
                 unsigned t = 0;
-                for (int k = 0; k <= g.K[0]; k++) {
+                for (int k = 0; k <= (1000 + s - 1) / s; k++) {
                     const int64_t u = x - (int64_t)(k - 1) * s;
-                    if (u >= 0 && u < W) t += vwt(&g, (int)u);
+                    if (u >= 0 && u < W) t += tent(W, s, (int)u);
                 }
-                bad |= t != (unsigned)g.L + 1;
+                bad |= t != (unsigned)(W - s) + 1;
             }
             nchk++;
         }
-    printf("  predict: blend weights sum to L + 1 at every position, %d window / stride pairs\n", nchk);
+    printf("  predict: blend weights are the tent and sum to L + 1 at every position, %d of %d window / stride pairs\n", nchk, want);
+    bad |= nchk != want || want < 50;
     char dif[256];
     kdiff("ckpt=/a b/c.ckpt crc32=0000abcd ct=/x box=1,2,3,4,5,6 win=288 stride=216 prior=0.3", "ckpt=/a b/c.ckpt crc32=0000abce ct=/x box=1,2,3,4,5,6 win=288 stride=230 prior=0.3", dif, sizeof dif);
     printf("  predict: a refused resume names the fields that differ: \"%s\"\n", dif);
@@ -1154,7 +1165,6 @@ static int pvol_run(int dev)
     const size_t VS = (size_t)S[0] * S[1] * S[2], V = (size_t)n[0] * n[1] * n[2], Vw = (size_t)W * W * W;
     uint8_t *ct = malloc(VS), *ref = malloc(V), *got = malloc(V), *wct = malloc(Vw), *prob = malloc(3 * Vw);
     double *acc = calloc(3 * V, sizeof *acc);
-    uint16_t *T = malloc(65536 * sizeof *T);
     for (int64_t z = 0; z < S[0]; z++)
         for (int64_t y = 0; y < S[1]; y++)
             for (int64_t x = 0; x < S[2]; x++) {
@@ -1168,12 +1178,13 @@ static int pvol_run(int dev)
     z = zarr_open(d, nullptr, 0);
     net *m = net_open(dev, 1);
     if (m && net_gnet(m)) gnet_keep(net_gnet(m), 0);
-    vgrid g;
-    bad |= !z || !m || vgrid_make(&g, W, s, n);
+    bad |= !z || !m;
+    /* the reference's own grid and weights (not vgrid / vwt): windows at (k - 1) s for k = 0 .. ceil(n / s), weights tent() */
+    const int K[3] = {(int)((n[0] + s - 1) / s), (int)((n[1] + s - 1) / s), (int)((n[2] + s - 1) / s)}, L = W - s;
     int nref = 0;
-    for (int kz = 0; kz <= g.K[0] && !bad; kz++)
-        for (int ky = 0; ky <= g.K[1]; ky++)
-            for (int kx = 0; kx <= g.K[2]; kx++) {
+    for (int kz = 0; kz <= K[0] && !bad; kz++)
+        for (int ky = 0; ky <= K[1]; ky++)
+            for (int kx = 0; kx <= K[2]; kx++) {
                 const int64_t wo[3] = {(int64_t)(kz - 1) * s, (int64_t)(ky - 1) * s, (int64_t)(kx - 1) * s};
                 bad |= zarr_read(z, (const int64_t[3]){lo[0] + wo[0], lo[1] + wo[1], lo[2] + wo[2]}, (const int64_t[3]){W, W, W}, wct);
                 zfill(wct, (const int[3]){W, W, W});
@@ -1186,17 +1197,19 @@ static int pvol_run(int dev)
                         for (int u2 = 0; u2 < W; u2++) {
                             const int64_t b0 = wo[0] + u0, b1 = wo[1] + u1, b2 = wo[2] + u2;
                             if (b0 < 0 || b1 < 0 || b2 < 0 || b0 >= n[0] || b1 >= n[1] || b2 >= n[2]) continue;
-                            const double w = (double)vwt(&g, u0) * vwt(&g, u1) * vwt(&g, u2);
+                            const double w = (double)tent(W, s, u0) * tent(W, s, u1) * tent(W, s, u2);
                             const size_t v = ((size_t)b0 * n[1] + b1) * n[2] + b2, q = ((size_t)u0 * W + u1) * W + u2;
                             acc[3 * v] += w * prob[2 * Vw + q], acc[3 * v + 1] += w * prob[Vw + q], acc[3 * v + 2] += w;
                         }
             }
-    ink_prior_table(0.3, T);
-    const double M3 = pow(g.L + 1, 3);
+    const double M3 = pow(L + 1, 3), r03 = 0.3 / 0.7;
     size_t wsbad = 0, nz = 0;
     for (size_t v = 0; v < V; v++) {
         wsbad += acc[3 * v + 2] != M3;
-        ref[v] = (uint8_t)T[(int)floor(acc[3 * v] / acc[3 * v + 2] + 0.5) << 8 | (int)floor(acc[3 * v + 1] / acc[3 * v + 2] + 0.5)];
+        /* the ink prior 0.3 written out (not ink_prior_table): ink' = (i + p) r i / (r i + p), zeros taken as 0.5, rounded, as a u8 */
+        const int i = (int)floor(acc[3 * v] / acc[3 * v + 2] + 0.5), q = (int)floor(acc[3 * v + 1] / acc[3 * v + 2] + 0.5);
+        const double ri = r03 * (i ? i : 0.5), pp = q ? q : 0.5;
+        ref[v] = (uint8_t)((int)lrint((double)(i + q) * ri / (ri + pp)) & 255);
         nz += ref[v] != 0;
     }
     printf("  pvol: reference: %d windows run, weights sum to (L + 1)^3 at %zu of %zu voxels, %zu voxels non-zero\n", nref, V - wsbad, V, nz);
@@ -1218,7 +1231,7 @@ static int pvol_run(int dev)
     const int meta = pv_has(o[0], PDONE) && pv_has(o[0], ".zgroup") && pv_has(o[0], ".zattrs");
     printf("  pvol: whole box rc %d, %d windows (%d all zero skipped), %d chunks; vs the reference %zu voxels differ (%zu by more than 1); "
            "group + marker %s\n", r, full.nwin, full.nzero, full.nchunk, dif, d1, meta ? "present" : "MISSING");
-    bad |= d1 != 0 || !meta || full.nwin != nref || full.nchunk != g.K[0] * g.K[1] * g.K[2];
+    bad |= d1 != 0 || !meta || full.nwin != nref || full.nchunk != K[0] * K[1] * K[2];
     uint8_t *b2 = malloc(V);
     /* z ranges in reverse order: the marker after the second only; the same bytes */
     const int r1 = pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", "--zr", "2,4");
@@ -1241,7 +1254,7 @@ static int pvol_run(int dev)
     printf("  pvol: z ranges 2..4 then 0..2: rc %d %d, marker after the first %d, after the second %d, %s, chunk markers %s; planes 0..1 with 4 "
            "markers lost, resumed under --overwrite: rc %d, %d windows, %d chunks, %s\n", r1, r2, m1, m2, same1 ? "same bytes" : "BYTES DIFFER", nodone ? "removed" : "LEFT",
            r3, res.nwin, res.nchunk, same2 ? "same bytes" : "BYTES DIFFER");
-    bad |= r1 || r2 || m1 || !m2 || !same1 || !nodone || r3 || !same2 || res.nchunk != 4 + 2 * g.K[1] * g.K[2] || res.nwin >= full.nwin;
+    bad |= r1 || r2 || m1 || !m2 || !same1 || !nodone || r3 || !same2 || res.nchunk != 4 + 2 * K[1] * K[2] || res.nwin >= full.nwin;
     /* the provenance in the attributes; --overwrite with a net that fails to open keeps the complete output */
     const int prov = pattr_has(o[0], "\"saw_reserved\": null") && pattr_has(o[0], "\"ckpt_crc32\": \"") && pattr_has(o[0], " crc32=");
     ptest_nonet = 1;
@@ -1304,7 +1317,7 @@ static int pvol_run(int dev)
     for (int i = 0; i < 4; i++) nftw(o[i], prm, 16, FTW_DEPTH | FTW_PHYS);
     unlink(ckp);
     if (z) zarr_close(z);
-    free(ct), free(ref), free(got), free(b2), free(wct), free(prob), free(acc), free(T);
+    free(ct), free(ref), free(got), free(b2), free(wct), free(prob), free(acc);
     nftw(d, prm, 16, FTW_DEPTH | FTW_PHYS);
     return bad;
 }

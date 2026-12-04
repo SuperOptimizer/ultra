@@ -14,6 +14,7 @@
 #include <math.h>
 #include "fp.h"
 #include <pthread.h>
+#include <stdarg.h>
 #include <sys/resource.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -1457,32 +1458,53 @@ double data_ink_prior(const data *d)
 const double *data_kind_count(const data *d) { return d->cnt; }
 int data_neval(const data *d) { return d->ne; }
 
+/* text appended to a growing buffer (the manifest: a sample's lines had a fixed 4096 bytes each, and the length of a truncated line was
+   added as if written) */
+typedef struct { char *b; size_t n, cap; } sbuf;
+static void sb_printf(sbuf *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void sb_printf(sbuf *s, const char *fmt, ...)
+{
+    va_list a, a2;
+    va_start(a, fmt);
+    va_copy(a2, a);
+    const int k = vsnprintf(nullptr, 0, fmt, a);
+    va_end(a);
+    if (k > 0 && s->n + (size_t)k + 1 > s->cap) {
+        size_t c = s->cap ? s->cap : 4096;
+        while (c < s->n + (size_t)k + 1) c *= 2;
+        char *nb = realloc(s->b, c);
+        if (!nb) { fprintf(stderr, "data: out of memory\n"); exit(1); }
+        s->b = nb, s->cap = c;
+    }
+    if (k > 0) vsnprintf(s->b + s->n, s->cap - s->n, fmt, a2), s->n += (size_t)k;
+    va_end(a2);
+}
+
 char *data_manifest(const data *d)
 {
-    char *out = malloc(4096 * (4 * d->ns + 2));   /* each snprintf below writes at most 4096 bytes, at most 4 a sample */
-    size_t len = 0;
+    sbuf o = {};
     for (int i = 0; i < d->ns; i++) {
         const sample *s = &d->s[i];
         char split[160];
         if (s->vol && s->zr[1] > s->zr[0]) snprintf(split, sizeof split, "%s z %ld:%ld", s->test ? "test, only" : "train, all but", (long)s->zr[0], (long)s->zr[1]);
         else if (s->test) snprintf(split, sizeof split, "test (whole sample)");
         else snprintf(split, sizeof split, "train (whole labelled extent)");
-        len += snprintf(out + len, 4096, "sample\t%s\t%08x\t%s\t%s\t%.2000s\t%g\t%.0f:%.0f %.0f:%.0f %.0f:%.0f\t%g\n"
+        sb_printf(&o, "sample\t%s\t%08x\t%s\t%s\t%.2000s\t%g\t%.0f:%.0f %.0f:%.0f %.0f:%.0f\t%g\n"
                         "target\t%s\tt_void %d\tr_void %d\tband %d %d\tair %g\tpapyrus %g\tnoise %g\tblur %g\n",
                         s->id, s->crc, split, s->object ? s->object : "?", s->source, s->voxel_um, s->box[0], s->box[1], s->box[2], s->box[3], s->box[4],
                         s->box[5], s->mm2, s->id, s->tvoid, s->rvoid, s->band[0], s->band[1], s->air, s->pap, s->noise, s->blur);
-        if (s->z[3]) len += snprintf(out + len, 4096, "soft\t%s\t%.3000s\n", s->id, s->teacher ? s->teacher : "?");   /* the teacher's volume, as ultra xfer recorded it */
-        if (s->z[3]) len += snprintf(out + len, 4096, "soft_read\t%s\t%.3000s\n", s->id, s->softat ? s->softat : "?");   /* the store this run read it from */
+        if (s->z[3]) sb_printf(&o, "soft\t%s\t%.3000s\n", s->id, s->teacher ? s->teacher : "?");   /* the teacher's volume, as ultra xfer recorded it */
+        if (s->z[3]) sb_printf(&o, "soft_read\t%s\t%.3000s\n", s->id, s->softat ? s->softat : "?");   /* the store this run read it from */
         if (s->xg.g)   /* the test exclusion: what of its labels this run did not train on */
-            len += snprintf(out + len, 4096, "exclude\t%s\t%lld cells of %d^3 voxels within test_margin_um %d of the test samples' labels on its scan\n", s->id,
-                            (long long)s->xg.ncell, HX_CELL, d->c->test_margin_um);
+            sb_printf(&o, "exclude\t%s\t%lld cells of %d^3 voxels within test_margin_um %d of the test samples' labels on its scan\n", s->id,
+                      (long long)s->xg.ncell, HX_CELL, d->c->test_margin_um);
     }
-    len += snprintf(out + len, 4096, "class_weight %.6g %.6g %.6g %.6g\nink_prior %.9g\nwindow %d %d %d\naugment", d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK],
+    sb_printf(&o, "class_weight %.6g %.6g %.6g %.6g\nink_prior %.9g\nwindow %d %d %d\naugment", d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK],
                     d->cw[T_MAT], data_ink_prior(d), d->n[0], d->n[1], d->n[2]);
     for (int k = 0; k < 6; k++)
-        len += snprintf(out + len, 4096, " %s %g %g", (const char *[]){"radial_air", "radial_papyrus", "z_air", "z_papyrus", "noise", "blur"}[k], AUG[k][0], AUG[k][1]);
-    snprintf(out + len, 4096, "\n");
-    return out;
+        sb_printf(&o, " %s %g %g", (const char *[]){"radial_air", "radial_papyrus", "z_air", "z_papyrus", "noise", "blur"}[k], AUG[k][0], AUG[k][1]);
+    sb_printf(&o, "\n");
+    return o.b;
 }
 
 /* ---- windows ---- */
@@ -1568,7 +1590,7 @@ static void cut(const sample *s, const int64_t o[3], const int n[3], const int l
 /* training window i: sample and block by weight mass, the window placed uniformly around the block, one of the 48 cube symmetries; za: the
    output axis that reads the sample's z */
 /* training window i's place: sample, origin in sample voxels (extent d->n permuted by perm), symmetry, and the stream after them */
-typedef struct { int si, perm, flip, m[3]; int64_t o[3]; uint64_t r; } place;
+typedef struct { int si, perm, flip, m[3]; int64_t o[3], blk; uint64_t r; } place;   /* blk: the block drawn (index into d->cum) */
 static void pick(const data *d, uint64_t i, place *p)
 {
     uint64_t r = d->c->seed * 0x9e3779b97f4a7c15ull ^ i * 0xd6e8feb86659fd93ull;
@@ -1580,7 +1602,7 @@ static void pick(const data *d, uint64_t i, place *p)
     while (d->s[si].b0 > lo) si--;
     const sample *s = &d->s[si];
     const int64_t b = lo - s->b0, bp[3] = {b / (s->bn[1] * s->bn[2]) * BS, b / s->bn[2] % s->bn[1] * BS, b % s->bn[2] * BS};
-    p->si = si, p->perm = (int)(rng(&r) % 6), p->flip = (int)(rng(&r) % 8);
+    p->si = si, p->blk = lo, p->perm = (int)(rng(&r) % 6), p->flip = (int)(rng(&r) % 8);
     for (int a = 0; a < 3; a++) p->m[perms[p->perm][a]] = d->n[a];
     for (int a = 0; a < 3; a++) p->o[a] = bp[a] + BS - p->m[a] + (int64_t)(rng(&r) % (uint64_t)(p->m[a] - BS + 1));
     p->r = r;
@@ -3410,13 +3432,36 @@ static int test_sampler(void)
     }
     CHECK(nz > 0);
     for (int i = 1; i < N; i++) CHECK(ref[i] != ref[0]);
-    for (int i = 0; i < 600; i++) {   /* every permutation is drawn */
-        uint64_t r = d->c->seed * 0x9e3779b97f4a7c15ull ^ (uint64_t)i * 0xd6e8feb86659fd93ull;
-        r = rng(&r) ^ (uint64_t)i;
-        unif(&r);
-        perm[rng(&r) % 6]++;
+    {   /* pick itself: blocks drawn in proportion to their weight mass (d->cum), each in its own sample, the window around its block and
+           inside the sample's extent, every permutation and flip drawn */
+        enum { ND = 20000 };
+        int flip[8] = {}, badb = 0, zero = 0;
+        int64_t *cnt = calloc((size_t)d->nb, sizeof *cnt);
+        for (int i = 0; i < ND; i++) {
+            place p;
+            pick(d, (uint64_t)i, &p);
+            const sample *s = &d->s[p.si];
+            const int64_t b = p.blk - s->b0, bp[3] = {b / (s->bn[1] * s->bn[2]) * BS, b / s->bn[2] % s->bn[1] * BS, b % s->bn[2] * BS};
+            int ok = p.blk >= s->b0 && (p.si == d->ns - 1 || p.blk < d->s[p.si + 1].b0);
+            for (int a = 0; a < 3; a++) ok &= p.o[a] <= bp[a] && p.o[a] + p.m[a] >= bp[a] + BS;
+            badb += !ok;
+            cnt[p.blk]++, perm[p.perm]++, flip[p.flip]++;
+        }
+        double worst = 0;
+        for (int64_t k = 0; k < d->nb; k++) {
+            const double w = d->cum[k] - (k ? d->cum[k - 1] : 0), q = w / d->cum[d->nb - 1], e = ND * q;
+            if (w <= 0) { zero += cnt[k] != 0; continue; }
+            const double z = fabs((double)cnt[k] - e) / sqrt(e * (1 - q) + 1);
+            worst = z > worst ? z : worst;
+        }
+        printf("  sampler: %d samples, %lld blocks; %d draws: worst |count - expected| %.2f sd, %d draws on weightless blocks, %d outside their "
+               "block or sample\n", d->ns, (long long)d->nb, ND, worst, zero, badb);
+        free(cnt);
+        CHECK(!badb && !zero && worst < 5.5);
+        if (d->ns < 2) printf("  sampler: one sample (the sample choice is checked by sampler2)\n");
+        for (int p = 0; p < 6; p++) CHECK(perm[p] > ND / 6 * 8 / 10);
+        for (int f = 0; f < 8; f++) CHECK(flip[f] > ND / 8 * 8 / 10);
     }
-    for (int p = 0; p < 6; p++) CHECK(perm[p] > 60);
     const int cfgs[3][2] = {{1, 1}, {4, 3}, {7, 9}};
     for (int k = 0; k < 3; k++) {
         loader *l = loader_open(d, 100, cfgs[k][0], cfgs[k][1]);
@@ -3434,6 +3479,34 @@ static int test_sampler(void)
     return 0;
 }
 ULTRA_TEST(sampler);
+
+/* two samples (a synthetic volume pair whole, and again trained outside z 16:48): pick's sample choice follows the blocks' weight mass */
+static int test_sampler2(void)
+{
+    pair_rm();
+    CHECK(!data_synth_pair(SYN, "PHercParis4/volumes/20260411134726-2.400um", 0, 1));
+    char extra[300];
+    snprintf(extra, sizeof extra, "sample %s train 16 48\n", SYN);
+    cfg *c = tcfg(SYN, extra);
+    data *d = c ? data_open(c, (int[3]){32, 32, 32}) : nullptr;
+    CHECK(d && d->ns == 2);
+    enum { ND = 20000 };
+    int n1 = 0, bad = 0;
+    for (int i = 0; i < ND; i++) {
+        place p;
+        pick(d, (uint64_t)i, &p);
+        n1 += p.si == 1;
+        bad += p.blk < d->s[p.si].b0 || (p.si == 0 && p.blk >= d->s[1].b0);
+    }
+    const double q = (d->cum[d->nb - 1] - d->cum[d->s[1].b0 - 1]) / d->cum[d->nb - 1], z = fabs(n1 - ND * q) / sqrt(ND * q * (1 - q));
+    printf("  sampler2: second sample's weight share %.4f, drawn %.4f (%.2f sd), %d draws outside their sample's blocks\n", q, (double)n1 / ND, z, bad);
+    CHECK(q > 0.05 && q < 0.95 && z < 5 && !bad);
+    data_close(d);
+    cfg_free(c);
+    pair_rm();
+    return 0;
+}
+ULTRA_TEST(sampler2);
 
 static int test_symmetry(void)
 {

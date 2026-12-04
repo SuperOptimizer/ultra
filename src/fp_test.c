@@ -87,9 +87,9 @@ int test_fp(void)
     const int strict = ks == 1 + 0x1p-41 && round52(h) == 2 && round52(t) == 4 && nan_by_compare(nan8) && !nan_by_compare(h) && mul_then_add(pa, pb, pc) == 0;
 #undef T
     if (bad) { fprintf(stderr, "FAIL fp\n"); return 1; }
-    if (!strict) {   /* an mcc from before strict regions reads the attribute and ignores it: the helpers are checked, this is not */
-        printf("  fp: this compiler does not honour __attribute__((optimize(\"no-fast-math\"))): the strict-region checks are skipped (microc needs refreshing)\n");
-        return ULTRA_SKIP;
+    if (!strict) {   /* a compiler that ignores the attribute (an mcc from before strict regions) breaks every FP_STRICT region: a failure, not a skip */
+        fprintf(stderr, "FAIL fp: this compiler does not honour __attribute__((optimize(\"no-fast-math\"))): FP_STRICT regions compile as fast math (refresh microc)\n");
+        return 1;
     }
     return 0;
 }

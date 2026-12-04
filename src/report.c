@@ -177,7 +177,7 @@ static int html(const mrun *r, const hcheck *c, int worst, const char *path)
                    "its gradient (rms of decoded values, share of zero and top e2m1 codes in non-empty blocks, share of empty blocks); w: weight norm, "
                    "g: gradient norm, upd: |&Delta;W|/|W| of the step. Outlined: what the fp4 rule warns on.</div><table><tr><th>conv</th>",
                 in->step, z->step, r->ni);
-        for (int k = 0; k < in->nf; k++) fprintf(f, "<th>%s</th>", in->field[k]);
+        for (int k = 0; k < in->nf; k++) fprintf(f, "<th>"), esc(f, in->field[k]), fprintf(f, "</th>");
         fprintf(f, "<th>act_zero at first</th></tr>");
         int az = -1, az0 = -1, ur = -1;
         for (int k = 0; k < in->nf; k++) az = strcmp(in->field[k], "act_zero") ? az : k, ur = strcmp(in->field[k], "upd_ratio") ? ur : k;

@@ -17,7 +17,10 @@ void sviews_close(sviews *);
    (a region and two globals each), made now (a trainer's budget is measured after): 0, or -1 without the memory */
 int sviews_reserve(sviews *, int n, int box, int places);
 /* a trainer's step begins: within it each sample's region is uploaded once and each global made once (tch, ref and fill), then placed into
-   every arena that asks for it (the teacher's, the student's, the MGM target). Outside a step (tests, benches) nothing is kept */
+   every arena that asks for it (the teacher's, the student's, the MGM target). The cache, keyed on (sample address, draw, seed, view), is
+   emptied here and stays on until the next call: a caller that has called it must call it again before each new set of samples (ssl_train
+   does, at every step; its samples within a step are distinct and alive, and draw indices are unique in a loader's stream). A handle that
+   never calls it (tests, benches) keeps only the last sample's regions, keyed the same way */
 void sviews_step(sviews *);
 /* view j of sample s into device arenas of sides an at crop origin o (z, y, x): ct (the student's input: masked tokens set to the view's
    median grey, CT 0 stays 0), tch (globals: unmasked), ref (globals: no look, shift or noise); any may be nullptr. The sample's raw regions

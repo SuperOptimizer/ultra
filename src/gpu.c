@@ -24,10 +24,14 @@ int gpu_dev_index(int n)
     exit(2);
 }
 static int test_dev = -1;   /* ultra test --gpu N */
+static int test_asked;      /* since gpu_test_reset: 1 a card was given, 2 one was refused */
 void gpu_test_set(int dev) { test_dev = dev; }
+void gpu_test_reset(void) { test_asked = 0; }
+int gpu_test_asked(void) { return test_asked; }
 int gpu_test_dev(void)
 {
     const int n = gpu_count();
+    test_asked |= 2;
     if (n < 1) {
         printf("  skip: no CUDA device\n");
         return -1;
@@ -40,6 +44,7 @@ int gpu_test_dev(void)
         printf("  skip: a GPU test runs only on the card named by --gpu N\n");
         return -1;
     }
+    test_asked = (test_asked & ~2) | 1;
     return test_dev;
 }
 
