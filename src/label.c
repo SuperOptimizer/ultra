@@ -2104,7 +2104,8 @@ static int labcheck(int argc, char **argv)
     }
     norm_scan ns;
     if (target_of(normp, src, &ns)) { json_free(at); return 1; }
-    job J = {.level = level, .sheet = 1, .blo = -8, .bhi = 68, .air = ns.air, .pap = ns.pap, .bulkiso = !strcmp(isrc, "bulk"), .sideonly = 1};
+    job J = {.level = level, .sheet = 1, .blo = -8, .bhi = 68, .air = ns.air, .pap = ns.pap, .bulkiso = !strcmp(isrc, "bulk"), .sideonly = 1,
+             .isoset = !strcmp(isrc, "given") ? aiso : 0};   /* --iso VALUE builds: the given iso again */
     char p[4200];
     snprintf(p, sizeof p, "%s/meta.json", mesh);
     FILE *f = fopen(p, "rb");
