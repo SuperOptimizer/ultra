@@ -31,11 +31,11 @@ CUFLAGS := $(LIBC) -O3 $(FPFLAGS) -D_GNU_SOURCE -MMD -Isrc -isystem $(CUDA)/incl
 LIBS   := -L$(CUDA)/lib64 -lcudart -lcurl -lzstd -lblosc -lz -lm -lpthread
 OBJ    := $(patsubst src/%.c,$(B)/%.o,$(wildcard src/*.c)) $(patsubst src/%.cu,$(B)/%.cu.o,$(wildcard src/*.cu))
 
-$(B)/ultra: $(OBJ)
+$(B)/ultra: $(OBJ) $(B)/flags
 	$(MCC) $(LIBC) -o $@ $(OBJ) $(LIBS)
-$(B)/%.o: src/%.c | $(B)
+$(B)/%.o: src/%.c $(B)/flags | $(B)
 	$(MCC) $(CFLAGS) -c $< -o $@
-$(B)/%.cu.o: src/%.cu | $(B)
+$(B)/%.cu.o: src/%.cu $(B)/flags | $(B)
 	$(MCC) $(CUFLAGS) -c $< -o $@
 $(B):
 	mkdir -p $(B)
@@ -44,6 +44,11 @@ ULTRA_GIT := $(shell git describe --always --dirty --abbrev=12 2>/dev/null || ec
 $(shell mkdir -p $(B); echo '$(ULTRA_GIT)' | cmp -s - $(B)/gitrev || echo '$(ULTRA_GIT)' > $(B)/gitrev)
 $(B)/mon.o: CFLAGS += -DULTRA_GIT='"$(ULTRA_GIT)"'
 $(B)/mon.o: $(B)/gitrev
+# the compiler (its path, size and time) and the flags: everything is rebuilt when they change (`make FPFLAGS=-march=...`
+# into a build dir of a -march=native build kept that build's objects: AVX-512 code in an x86-64-v3 binary, SIGILL on Zen 2)
+q := '
+ULTRA_FLAGS := $(subst $(q),$(q)\$(q)$(q),$(MCC) $(shell stat -L -c '%s %Y' $(MCC) 2>/dev/null) | $(CFLAGS) | $(CUFLAGS) | $(LIBS))
+$(shell echo '$(ULTRA_FLAGS)' | cmp -s - $(B)/flags || echo '$(ULTRA_FLAGS)' > $(B)/flags)
 
 check: $(B)/ultra
 	$(B)/ultra test $(if $(GPU),--gpu $(GPU))
