@@ -41,7 +41,7 @@ template <bool SK>
 __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, int co, const uint8_t *__restrict__ x, const uint8_t *__restrict__ x1, int xh,
                                               int ci, int D, int H, int W, int relu,
                                               uint32_t seed, int Dk, int zo, int zx, int Dx, int zg, int Dg, uint8_t *__restrict__ gq, uint8_t *__restrict__ xq,
-                                              double *__restrict__ gbp, const uint8_t *__restrict__ sf)
+                                              double *__restrict__ gbp, const uint8_t *__restrict__ sf, int s2wl)
 {
     /* the workspace holds planes zx .. zx + Dx - 1 (row Rl of it = row R of the window); gy only of planes zg .. zg + Dg - 1 */
     extern __shared__ float fs[];
@@ -82,6 +82,8 @@ __global__ void __launch_bounds__(128) prep_k(const uint8_t *__restrict__ gy, in
     __syncthreads();
     const bool isg = warp == 0;
     if (isg ? !ngy : !nxx) return;
+    /* stride-2 e_la: view kx = 2 is never multiplied, kx = 0 only for phases with the x sub-voxel bit (wg_k kxm): not written */
+    if (!isg && s2wl && (warp == 3 || (warp == 1 && !((j / s2wl) & 1)))) return;
     const int xs = isg ? 0 : warp - 2, C = isg ? co : ci, c = j * 32 + lane;
     const int so = isg ? -x0 * 33 : (SEG - x0 + 1) * 33;
     uint8_t *o = isg ? gq : xq + (size_t)(warp - 1) * NB * ci * 17;
@@ -189,6 +191,7 @@ __global__ void __launch_bounds__(576, 1) wg_k(const uint8_t *__restrict__ gq, i
     /* stride-2 e_la: the warp's live kx of its (dz, dy) for the input block's phase s (gpack.cu GPK_S2: per axis index 2 dead, index 0
        live only with the sub-voxel bit) */
     unsigned kxm = 7u;
+    const unsigned kxv = s2wl ? 2u | ((unsigned)(cbi / s2wl) & 1u) : 7u;   /* the x views any warp multiplies */
     if (s2wl) {
         const int s = cbi / s2wl, d0 = dz + 1, d1 = dy + 1;
         const bool ok = d0 != 2 && (d0 || (s >> 2 & 1)) && d1 != 2 && (d1 || (s >> 1 & 1));
@@ -214,6 +217,7 @@ __global__ void __launch_bounds__(576, 1) wg_k(const uint8_t *__restrict__ gq, i
                 if (i < XROW / 16) {
                     if (!lx) continue;
                     const int bk = i / 68, w = i - bk * 68, pl = bk / 3, k = bk - pl * 3, zw = z0 - 1 + pl + zo;
+                    if (!(kxv >> k & 1)) continue;   /* a view no warp multiplies (stride-2 e_la) */
                     const bool ok = r >= 0 && r < H && zw >= 0 && zw < Dx;
                     const size_t b2 = ok ? ((size_t)zw * H + r) * np + p : 0;
                     const uint8_t *src = w < 64 ? xd + k * vst + b2 * C * 32 + w * 16 : xsc + k * vst + b2 * C * 2 + (w - 64) * 16;
@@ -401,8 +405,8 @@ ULTRA_C void wgrad_prep_g(const uint8_t *gy, int co, const uint8_t *x, const uin
     const dim3 gr((unsigned)(Dx * n[1] * ((n[2] + SEG - 1) / SEG)), (unsigned)(co > ci ? co / 32 : ci / 32));
     const size_t sm = ((2 * SEG + 2) * 33 + 32) * 4;
     if (wm) prep_k<true><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, Dk, zo, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp,
-                                         (const uint8_t *)wm);
-    else prep_k<false><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, Dk, zo, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp, nullptr);
+                                         (const uint8_t *)wm, gl ? gl->s2wl : 0);
+    else prep_k<false><<<gr, 128, sm>>>(gy, co, x, x1, xh ? xh / 32 : ci / 32, ci, n[0], n[1], n[2], relu, seed, Dk, zo, zx, Dx, zg, Dg, w.gq, w.xq, w.gbp, nullptr, gl ? gl->s2wl : 0);
 }
 ULTRA_C void wgrad_prep(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
                         void *ws, int s, const void *wm)

@@ -83,7 +83,8 @@ typedef struct { const uint8_t *gy, *x; int ci, co, relu, n[3]; void *ws; float 
 static void run_prep(void *a)
 {
     const wjob *j = a;
-    for (int s = 0; s < j->ns; s++) wgrad_prep(j->gy, j->co, j->x, nullptr, 0, j->ci, j->relu, j->n, 12345u, j->ws, s, nullptr);
+    const wgrad_glob gl = {.s2wl = j->s2wl};
+    for (int s = 0; s < j->ns; s++) wgrad_prep_g(j->gy, j->co, j->x, nullptr, 0, j->ci, j->relu, j->n, 12345u, j->ws, s, nullptr, &gl);
 }
 static void run_mm(void *a)
 {
@@ -96,8 +97,8 @@ static void run_wg(void *a)
 {
     const wjob *j = a;
     for (int s = 0; s < j->ns; s++) {
-        wgrad_prep(j->gy, j->co, j->x, nullptr, 0, j->ci, j->relu, j->n, 12345u, j->ws, s, nullptr);
         const wgrad_glob gl = {.s2wl = j->s2wl};
+        wgrad_prep_g(j->gy, j->co, j->x, nullptr, 0, j->ci, j->relu, j->n, 12345u, j->ws, s, nullptr, &gl);
         wgrad_mm_g(j->co, j->ci, j->n, j->ws, j->G, j->gb, s, nullptr, &gl);
     }
 }

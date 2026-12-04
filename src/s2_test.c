@@ -102,8 +102,9 @@ static int wgrad_case(int ci, int co, const int n[3])
     for (int k = 0; k < 2; k++) {
         const wgrad_glob gl = {.s2wl = k ? wl / 32 : 0};
         GPU_CK(cudaMemset(dG, 0x7f, nG * 4));
+        GPU_CK(cudaMemset(ws, 0xff, wgrad_ws(ci, co, n)));   /* NaN-like bytes where a skipped x view is not written: must stay unread */
         for (int j = 0, nk = wgrad_slabs(ci, co, n); j < nk; j++) {
-            wgrad_prep(dg, co, dx, nullptr, 0, ci, 1, n, 4321, ws, j, nullptr);
+            wgrad_prep_g(dg, co, dx, nullptr, 0, ci, 1, n, 4321, ws, j, nullptr, &gl);   /* s2: dead x views not written */
             wgrad_mm_g(co, ci, n, ws, dG, dgb, j, nullptr, &gl);
         }
         gpu_sync();
