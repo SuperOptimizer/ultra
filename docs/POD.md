@@ -11,12 +11,13 @@ injects JIT-compiles it). The image carries the toolchain only; ultra's source i
 | built by | microc `mkhostfs.sh` (`make hostfs SSH=1` with the sources of libc/ext/fetch.sh under build/ext), then `podman build` of build/hostfs |
 | RunPod template | `mcc-hostfs` (id `odulhaltp0`): the `current` image, 22/tcp, 20 GB container disk |
 | one command | `scripts/pod_setup.sh` (below): create a pod, ssh, upload, build, test, gbench, terminate |
-| mcc in the image | `/usr/mcc`, revision in `/usr/VERSION`; mcudahw headers / runtime in `/usr/cuda` |
+| mcc in the image | `/usr/mcc`, revision in `/usr/VERSION`; mcudahw headers / runtime in `/usr/cuda`. Not used to build ultra: it is only as new as the image (2026-12-03: its 1cb0253 failed `dls_resample` and crashed `resample_cmd`); pod_setup uploads the desk's install |
 
 ## One command
 
 ```
 scripts/pod_setup.sh                                  # RTX PRO 4500, secure cloud, image :current; terminates the pod at the end
+scripts/pod_setup.sh --deadline 60 --no-bench         # the pod removes itself 60 min after login whatever happens (default 150)
 scripts/pod_setup.sh --gpu "NVIDIA RTX PRO 4000 Blackwell" --keep --volume 10
 scripts/pod_setup.sh --pod POD_ID --no-bench          # an existing pod: upload, build, test again
 ```
@@ -27,11 +28,17 @@ script that logs in to that pod):
    refuses a price above `--max-price` (default $1.00/h). The API key is read from `~/runpod2` and handed to curl on its
    standard input, never on a command line.
 2. waits for the public ssh port (`runtime.ports`, privatePort 22) and a login; records `gpuinfo`, the cgroup CPU count, disk.
-3. `tar czf - Makefile src third_party NETSPEC.md docs | ssh ... tar xzf -` into `/root/ultra` (the container disk:
-   `/workspace` is a network FS on most hosts), then `make -j<cgroup CPUs> MCC=/usr/mcc B=/root/build` (no compiler pin: ultra builds with the latest microc).
-   The Makefile finds mcudahw at `/usr/cuda` (beside `/usr/mcc`) and links statically, as on the desk.
-4. `ultra threads`, `ultra test` (every test; GPU tests SKIP only without a GPU), `ultra gbench --gpu 0`.
-5. `podTerminate` (pods are disposable), unless `--keep` or `--pod`.
+3. starts the pod's own deadline: a detached `sleep; runpodctl remove pod $RUNPOD_POD_ID` on the pod (RunPod puts a pod-scoped
+   `RUNPOD_API_KEY` and `runpodctl` in every pod; nothing of ours goes there), `--deadline` minutes after login (default 150;
+   0 only with `--keep`). A lost desk or ssh connection can no longer leave a pod running.
+4. uploads the desk's current mcc install (`--mcc DIR`, default the directory `~/.local/mcc` points at: the latest microc, no
+   pin; see Desk compiler below) to `/root/<install>`, and `tar czf - Makefile src third_party NETSPEC.md docs` into
+   `/root/ultra` (the container disk: `/workspace` is a network FS on most hosts), then
+   `make -j<cgroup CPUs> MCC=/root/<install>/mcc B=/root/build`. The image is used only for the OS and its tools.
+5. `ultra threads`, `ultra test` (every test; GPU tests SKIP only without a GPU), `ultra gbench --gpu 0`. The build, the tests
+   and gbench run detached on the pod under a timeout and are polled with short ssh calls: a dropped connection does not stop
+   them, and 10 min without ssh ends the script (and the pod).
+6. `podTerminate` (pods are disposable), unless `--keep` or `--pod`.
 
 Options: `--gpu`, `--cloud SECURE|COMMUNITY`, `--image`, `--name` (default `u-pod-MMDD-HHMM`; nothing naming the project or
 the user), `--volume GB` (a `/workspace` volume), `--pod ID`, `--keep`, `--no-test`, `--no-bench`, `--max-price`, `--cuda`.
