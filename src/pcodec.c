@@ -262,57 +262,207 @@ int pc_info(const uint8_t *s, size_t len, int *H, int *W, int *n, float *step)
 }
 
 typedef struct { const uint8_t *p, *e; uint64_t acc; int na; } bitr;
-static uint32_t bits(bitr *b, int k)
+/* k <= 25 */
+static inline uint32_t bits(bitr *b, int k)
 {
-    while (b->na < k) b->acc |= (uint64_t)(b->p < b->e ? *b->p++ : 0) << b->na, b->na += 8;
+    if (b->na < k) {
+        if (b->e - b->p >= 8) {   /* refill whole bytes from one 8-byte load */
+            uint64_t v;
+            memcpy(&v, b->p, 8);
+            const int take = (63 - b->na) >> 3;
+            b->acc |= v << b->na, b->p += take, b->na += take * 8;
+        } else
+            while (b->na < k) b->acc |= (uint64_t)(b->p < b->e ? *b->p++ : 0) << b->na, b->na += 8;
+    }
     const uint32_t v = (uint32_t)(b->acc & ((1ull << k) - 1));
     b->acc >>= k, b->na -= k;
     return v;
 }
-/* ylim < H: stop after row ylim - 1 (the rest of the stream is not read and its end checks are skipped; the container's CRC covers it) */
-static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *p1, const uint16_t *p2, int H, int W, const int32_t *w, int qmax, int32_t *rr,
-                     int ylim)
+enum { TBAD = 63 };   /* the token of an empty context's slots: no valid stream reaches it */
+typedef struct { uint32_t x; const uint8_t *p, *pe; bitr b; int bad; } rstate;
+/* the zigzag residual of a token >= 32 (its extra bits) */
+static uint32_t extra(rstate *S, uint32_t t)
 {
-    uint16_t f[NCTX][NTOK], cum[NCTX][NTOK];
+    S->bad |= t >= NTOK;
+    const int nn = ((int)t - 32) / 2 + 5;
+    return 1u << nn | (t & 1) << (nn - 1) | bits(&S->b, nn - 1);
+}
+/* one symbol in context k: the rANS step (sym: slot -> token per context; fc: freq | cum << 16 per context and token) */
+#define DSYM(k, x, p, z, RENORM)                                                                                                       \
+    do {                                                                                                                               \
+        const uint32_t sl_ = x & (TOT - 1), t_ = sym[(k) * TOT + sl_], e_ = fc[(k) * 64 + t_];                                         \
+        x = (e_ & 0xffff) * (x >> SB) + sl_ - (e_ >> 16);                                                                              \
+        RENORM();                                                                                                                      \
+        z = t_ < 32 ? t_ : extra(&S, t_);                                                                                              \
+    } while (0)
+/* at most two bytes: x >= 2^11 after a step; the caller guarantees two readable bytes per symbol */
+#define RENORM_FAST()                                                                                                                  \
+    do {                                                                                                                               \
+        const uint32_t nb_ = (x < RL) + (x < (RL >> 8)), two_ = (uint32_t)p[0] << 8 | p[1];                                            \
+        x = x << (8 * nb_) | two_ >> (16 - 8 * nb_);                                                                                   \
+        p += nb_;                                                                                                                      \
+    } while (0)
+#define RENORM_SAFE() while (x < RL && p < S.pe) x = x << 8 | *p++
+/* context of pixel q (q[0]: the row-above part) after a pixel of magnitude prev; then decode it into q[1] (|r|) and q[2] (r) */
+#define ENT(q, RENORM)                                                                                                                 \
+    do {                                                                                                                               \
+        const uint32_t a_ = (uint32_t)(prev + (q)[0]), ka_ = a_ ? 32 - (uint32_t)__builtin_clz(a_) : 0, k_ = ka_ < NCTX ? ka_ : NCTX - 1; \
+        uint32_t z_;                                                                                                                   \
+        DSYM(k_, x, p, z_, RENORM);                                                                                                    \
+        prev = (int)((z_ + 1) >> 1), (q)[1] = prev, (q)[2] = (int)(z_ >> 1) ^ -(int)(z_ & 1);                                          \
+    } while (0)
+
+/* the row-only part of row y's prediction for columns [2, W - 2) (rounding included), int32 (exact when `small`) or int64 */
+static void prep_row(const uint16_t *cr, const uint16_t *a1, const uint16_t *a2, int W, const int32_t *w, int small, int32_t *s32, int64_t *sp)
+{
+    const uint16_t *u = cr - W, *u2 = u - W;
+    if (small) {
+        const int32_t c0 = w[NT - 1] + (1 << (WS - 1)), w1 = w[1], w2 = w[2], w3 = w[3], w5 = w[5];
+        for (int x = 2; x < W - 2; x++) s32[x] = c0 + w1 * u[x] + w2 * u[x - 1] + w3 * u[x + 1] + w5 * u2[x];
+        if (a1) {
+            const int32_t w6 = w[6], w7 = w[7], w8 = w[8], w9 = w[9], w10 = w[10];
+            const uint16_t *a1u = a1 - W, *a1d = a1 + W;
+            for (int x = 2; x < W - 2; x++) s32[x] += w6 * a1[x] + w7 * a1[x - 1] + w8 * a1[x + 1];
+            for (int x = 2; x < W - 2; x++) s32[x] += w9 * a1u[x] + w10 * a1d[x];
+        }
+        if (a2) {
+            const int32_t w11 = w[11];
+            for (int x = 2; x < W - 2; x++) s32[x] += w11 * a2[x];
+        }
+    } else {
+        const int64_t c0 = w[NT - 1] + (1 << (WS - 1)), w1 = w[1], w2 = w[2], w3 = w[3], w5 = w[5];
+        for (int x = 2; x < W - 2; x++) sp[x] = c0 + w1 * u[x] + w2 * u[x - 1] + w3 * u[x + 1] + w5 * u2[x];
+        if (a1) {
+            const int64_t w6 = w[6], w7 = w[7], w8 = w[8], w9 = w[9], w10 = w[10];
+            for (int x = 2; x < W - 2; x++) sp[x] += w6 * a1[x] + w7 * a1[x - 1] + w8 * a1[x + 1] + w9 * a1[x - W] + w10 * a1[x + W];
+        }
+        if (a2) {
+            const int64_t w11 = w[11];
+            for (int x = 2; x < W - 2; x++) sp[x] += w11 * a2[x];
+        }
+    }
+}
+/* columns [x0, x1) of row y by the generic predictor; residuals rs (stride 3). Nonzero: a value out of range */
+static int recon_generic(uint16_t *cr, const uint16_t *a1, const uint16_t *a2, int H, int W, int y, const int32_t *w, int qmax, const int32_t *rs, int x0, int x1)
+{
+    int bad = 0;
+    for (int x = x0; x < x1; x++) {
+        const int v = predict(cr, a1, a2, H, W, y, x, w, qmax) + rs[3 * x];
+        bad |= v < 0 || v > qmax, cr[x] = (uint16_t)v;
+    }
+    return bad;
+}
+/* a whole row */
+static int recon_row(uint16_t *cr, const uint16_t *a1, const uint16_t *a2, int H, int W, int y, const int32_t *w, int qmax, const int32_t *rs, int small,
+                     int32_t *s32, int64_t *sp)
+{
+    if (y < 2 || W <= 4 || (a1 && y >= H - 1)) return recon_generic(cr, a1, a2, H, W, y, w, qmax, rs, 0, W);
+    int bad = recon_generic(cr, a1, a2, H, W, y, w, qmax, rs, 0, 2);
+    prep_row(cr, a1, a2, W, w, small, s32, sp);
+    if (small) {
+        const int32_t w0 = w[0], w4 = w[4];
+        int32_t c1 = cr[1], c2 = cr[0];
+        for (int x = 2; x < W - 2; x++) {
+            const int32_t t = (s32[x] + w0 * c1 + w4 * c2) >> WS, pr = t < 0 ? 0 : t > qmax ? qmax : t, v = pr + rs[3 * x];
+            bad |= (uint32_t)v > (uint32_t)qmax, cr[x] = (uint16_t)v, c2 = c1, c1 = v;
+        }
+    } else {
+        const int64_t w0 = w[0], w4 = w[4];
+        int64_t c1 = cr[1], c2 = cr[0];
+        for (int x = 2; x < W - 2; x++) {
+            const int64_t t = (sp[x] + w0 * c1 + w4 * c2) >> WS;
+            const int pr = t < 0 ? 0 : t > qmax ? qmax : (int)t, v = pr + rs[3 * x];
+            bad |= v < 0 || v > qmax, cr[x] = (uint16_t)v, c2 = c1, c1 = v;
+        }
+    }
+    return bad | recon_generic(cr, a1, a2, H, W, y, w, qmax, rs, W - 2, W);
+}
+/* Frame decode. The entropy stage (rANS, contexts, extra bits) never depends on pixel values, only on residuals, so it runs one row ahead
+   of the reconstruction: row y's symbols and row y - 1's prediction share one loop, and their two serial chains overlap.
+   ylim < H: stop after row ylim - 1 (the rest of the stream is not read and its end checks are skipped; the container's CRC covers it).
+   o (non-null): rows [r0, r1) as float into o (row stride W): the cell value (lossy, cell non-null) or the integer.
+   rr: (8 W + 32) ints of scratch. */
+static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *p1, const uint16_t *p2, int H, int W, const int32_t *w, int qmax, int32_t *rr,
+                     int ylim, float *o, int r0, int r1, const float *cell)
+{
+    uint16_t f[NCTX][NTOK];
     if (len < sizeof f + 8) return -1;
     memcpy(f, s, sizeof f);
-    static thread_local uint8_t sym[NCTX][TOT];
+    static thread_local uint8_t sym[NCTX * TOT];
+    uint32_t fc[NCTX * 64];
     for (int k = 0; k < NCTX; k++) {
         int sum = 0;
         for (int t = 0; t < NTOK; t++) {
-            cum[k][t] = (uint16_t)sum;
-            for (int j = 0; j < f[k][t] && sum + j < TOT; j++) sym[k][sum + j] = (uint8_t)t;
-            sum += f[k][t];
+            const int fq = f[k][t];
+            fc[k * 64 + t] = (uint32_t)fq | (uint32_t)sum << 16;
+            if (sum < TOT) memset(sym + k * TOT + sum, t, (size_t)(fq < TOT - sum ? fq : TOT - sum));
+            sum += fq;
         }
+        for (int t = NTOK; t < 64; t++) fc[k * 64 + t] = 1;
         if (sum && sum != TOT) return -1;
+        if (!sum) memset(sym + k * TOT, TBAD, TOT);
     }
     const uint32_t rl = get32(s + sizeof f);
     if (rl < 4 || rl > len - sizeof f - 4) return -1;
-    const uint8_t *p = s + sizeof f + 4, *pe = p + rl;
-    bitr b = {pe, s + len, 0, 0};
-    uint32_t x = get32(p);
-    p += 4;
-    memset(rr, 0, (size_t)W * 8);
-    for (int y = 0; y < ylim; y++) {
-        int32_t *rc = rr + (size_t)(y & 1) * W, *ru = rr + (size_t)(~y & 1) * W;
-        uint16_t *cr = c + (size_t)y * W;
-        const uint16_t *a1 = p1 ? p1 + (size_t)y * W : nullptr, *a2 = p2 ? p2 + (size_t)y * W : nullptr;
-        for (int xx = 0; xx < W; xx++) {
-            const int k = ctx_of(rc, ru, xx, W), sl = (int)(x & (TOT - 1)), t = sym[k][sl];
-            if (!f[k][t]) return -1;
-            x = f[k][t] * (x >> SB) + (uint32_t)sl - cum[k][t];
-            while (x < RL && p < pe) x = x << 8 | *p++;
-            uint32_t z = (uint32_t)t;
-            if (t >= 32) {
-                const int nn = (t - 32) / 2 + 5;
-                z = 1u << nn | (uint32_t)(t & 1) << (nn - 1) | bits(&b, nn - 1);
-            }
-            const int r = z & 1 ? -(int)((z + 1) >> 1) : (int)(z >> 1), v = predict(cr, a1, a2, H, W, y, xx, w, qmax) + r;
-            if (v < 0 || v > qmax) return -1;
-            cr[xx] = (uint16_t)v, rc[xx] = r;
+    rstate S = {get32(s + sizeof f + 4), s + sizeof f + 8, s + sizeof f + 4 + rl, {s + sizeof f + 4 + rl, s + len, 0, 0}, 0};
+    /* two rows of (row-above part of the context, |residual|, residual) per pixel with a zero pixel on each side; the prediction's row part */
+    int32_t *qa = rr + 3, *qb = rr + 3 * W + 9, *s32 = rr + 6 * W + 10;
+    int64_t *sp = (int64_t *)(rr + 6 * W + 12) - 2;
+    memset(rr, 0, (size_t)(6 * W + 12) * 4);
+    int64_t wsum = 0;   /* int32 is exact when the largest possible partial sum fits */
+    for (int i = 0; i < NT - 1; i++) wsum += llabs(w[i]);
+    const int small = (int64_t)qmax * wsum + llabs(w[NT - 1]) + (1 << WS) < (1ll << 31);
+    const int32_t w0 = w[0], w4 = w[4];
+    for (int y = 0; y <= ylim; y++) {
+        int32_t *rq = y & 1 ? qb : qa, *rp = y & 1 ? qa : qb;   /* row y's and row y - 1's */
+        const int ry = y - 1;   /* the row reconstructed in this pass */
+        uint16_t *cp = c + (size_t)ry * W;
+        const uint16_t *b1 = p1 ? p1 + (size_t)ry * W : nullptr, *b2 = p2 ? p2 + (size_t)ry * W : nullptr;
+        int bad = 0, done = ry < 0;
+        if (y < ylim) {
+            for (int x = 0; x < W; x++) rq[3 * x] = rp[3 * x + 1] + ((rp[3 * x - 2] + rp[3 * x + 4]) >> 1);
+            uint32_t x = S.x;
+            const uint8_t *p = S.p;
+            int prev = 0;
+            if (S.pe - p >= 2 * (ptrdiff_t)W + 2) {
+                int32_t *q = rq;
+                if (!done && small && ry >= 2 && W > 4 && !(p1 && ry >= H - 1)) {   /* the fused loop */
+                    bad |= recon_generic(cp, b1, b2, H, W, ry, w, qmax, rp + 2, 0, 2);
+                    prep_row(cp, b1, b2, W, w, 1, s32, sp);
+                    ENT(q, RENORM_FAST);
+                    q += 3;
+                    ENT(q, RENORM_FAST);
+                    q += 3;
+                    int32_t c1 = cp[1], c2 = cp[0];
+                    const int32_t *rs = rp + 2 + 6;
+                    for (int xx = 2; xx < W - 2; xx++, q += 3, rs += 3) {
+                        ENT(q, RENORM_FAST);
+                        const int32_t t = (s32[xx] + w0 * c1 + w4 * c2) >> WS, pr = t < 0 ? 0 : t > qmax ? qmax : t, v = pr + *rs;
+                        bad |= (uint32_t)v > (uint32_t)qmax, cp[xx] = (uint16_t)v, c2 = c1, c1 = v;
+                    }
+                    ENT(q, RENORM_FAST);
+                    q += 3;
+                    ENT(q, RENORM_FAST);
+                    bad |= recon_generic(cp, b1, b2, H, W, ry, w, qmax, rp + 2, W - 2, W);
+                    done = 1;
+                } else
+                    for (const int32_t *qe = q + 3 * W; q < qe; q += 3) ENT(q, RENORM_FAST);
+            } else
+                for (int32_t *q = rq, *qe = rq + 3 * W; q < qe; q += 3) ENT(q, RENORM_SAFE);
+            S.x = x, S.p = p;
+            if (S.bad) return -1;
+        }
+        if (!done) bad |= recon_row(cp, b1, b2, H, W, ry, w, qmax, rp + 2, small, s32, sp);
+        if (bad) return -1;
+        if (o && ry >= r0 && ry < r1) {
+            float *orow = o + (size_t)(ry - r0) * W;
+            if (cell)
+                for (int x = 0; x < W; x++) orow[x] = cell[cp[x]];
+            else
+                for (int x = 0; x < W; x++) orow[x] = cp[x];
         }
     }
-    return ylim < H || (x == RL && p == pe) ? 0 : -1;
+    return ylim < H || (S.x == RL && S.p == S.pe) ? 0 : -1;
 }
 
 /* frames 0 .. upto-1 into f32 / u16 (full frames), or with r1 > r0 only rows [r0, r1) of each frame into f32 (frame stride (r1 - r0) W) */
@@ -337,7 +487,7 @@ static int decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *
     const size_t plen = len - (size_t)(pay - s);
     const int qmax = lossy ? (int)nc - 1 : 65535;
     uint16_t *ring = malloc(N * 2 * 3);
-    int32_t *rr = malloc((size_t)W * 8);
+    int32_t *rr = malloc((size_t)(8 * W + 32) * 4);
     int rc = 0;
     for (int f = 0; f < upto && !rc; f++) {
         uint64_t a, b;
@@ -356,12 +506,9 @@ static int decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *
         uint16_t *c = ring + (size_t)(f % 3) * N, *p1 = f ? ring + (size_t)((f + 2) % 3) * N : nullptr, *p2 = f > 1 ? ring + (size_t)((f + 1) % 3) * N : nullptr;
         /* a band: frame f's row y predicts from row y + 1 of frame f - 1, so frame f needs rows below r1 + (upto - 1 - f) only */
         const int ylim = band && r1 + (upto - f) < H ? r1 + (upto - f) : H;
-        rc = dec_frame(pay + a, b - a, c, p1, p2, H, W, w[f < 2 ? f : 2], qmax, rr, ylim);
-        for (size_t i = i0; !rc && i < i1; i++) {
-            const float v = lossy ? cell[c[i]] : c[i];
-            if (f32) f32[f * NO + i - i0] = v;
-            if (u16) u16[f * NO + i - i0] = lossy ? (uint16_t)lrintf(fminf(fmaxf(v, 0), 65535)) : c[i];
-        }
+        rc = dec_frame(pay + a, b - a, c, p1, p2, H, W, w[f < 2 ? f : 2], qmax, rr, ylim, f32 ? f32 + f * NO : nullptr, band ? r0 : 0, band ? r1 : H,
+                       lossy ? cell : nullptr);
+        for (size_t i = i0; !rc && u16 && i < i1; i++) u16[f * NO + i - i0] = lossy ? (uint16_t)lrintf(fminf(fmaxf(cell[c[i]], 0), 65535)) : c[i];
     }
     free(ring), free(rr), free(cell);
     return rc;

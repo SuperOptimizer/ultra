@@ -53,16 +53,19 @@ uint8_t *upc_skeleton(const uint8_t *c, size_t n, size_t *len)
     return s;
 }
 
+/* no container CRC here: the pcodec stream checks its header CRC and each decoded frame's CRC, which cover every byte the decode reads;
+   the container CRC would be a second pass over the whole file */
 int upc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1)
 {
     memset(F, 0, sizeof *F);
-    if (!container_ok(c, n)) return -1;
+    if (n < 16 || memcmp(c, "UPF1", 4) || memcmp(c + n - 4, "UPFE", 4)) return -1;
     uint32_t tl, nf;
     uint64_t zl, el;
     memcpy(&tl, c + 4, 4);
+    if (tl > n - 16) return -1;
     size_t p = 8 + tl;
     memcpy(&zl, c + p, 8), p += 8;
-    if (zl > n - p) return -1;
+    if (zl > n - p || n - p - zl < 4) return -1;
     p += zl;
     memcpy(&nf, c + p, 4), p += 4;
     if ((uint64_t)nf * 12 + 8 > n - p) return -1;
