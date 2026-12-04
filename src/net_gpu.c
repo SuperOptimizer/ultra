@@ -1082,7 +1082,37 @@ size_t gnet_bytes_gslab(const ref *r, const int n[3], int S)
     sgsize(&g, n, slab_s(S, n[0]), &R, &pb);
     return R + pb + 4096;
 }
+static double grad_slab(gnet *g, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int S);
+/* the per-conv tap hook (intro's statistics, tests) is not called: the slab phases' tensors are not the window's */
 double gnet_grad_slab(gnet *g, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int S)
+{
+    void (*tp)(void *, int, int, const uint8_t *) = g->tap;
+    g->tap = nullptr;
+    const double l = grad_slab(g, ct, set, wt, n, step, S);
+    g->tap = tp;
+    return l;
+}
+/* the bytes a training call may take: gnet_budget, else the device memory free now plus the arena held (choose's budget) */
+static double tbudget(gnet *g)
+{
+    if (g->budget) return (double)g->budget;
+    size_t fr, tot;
+    GPU_CK(cudaMemGetInfo(&fr, &tot));
+    double b = (double)fr + (double)g->cap - 2.0 * (1 << 20);
+    if (g->go && !g->dA) b -= (double)al(g->r->np * 4);
+    if (g->go && !g->dT) b -= (double)al(g->r->np * 4);
+    return b;
+}
+int gnet_slab_plan(gnet *g, const int n[3], int S)
+{
+    if (S > 0) return slab_s(S, n[0]);
+    const double b = tbudget(g);
+    if ((double)gnet_bytes_least(g->r, n, 1, -1, 0, 0) <= b) return 0;
+    S = n[0] & ~1;
+    while (S > 8 && (double)gnet_bytes_gslab(g->r, n, S) > b) S = S > 64 ? S - 32 : S - 8;
+    return (double)gnet_bytes_gslab(g->r, n, S) <= b ? S : -1;
+}
+static double grad_slab(gnet *g, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int S)
 {
     ref *r = g->r;
     need_opt(g, "gnet_grad_slab");

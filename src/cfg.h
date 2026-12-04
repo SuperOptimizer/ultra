@@ -37,6 +37,7 @@ typedef struct cfg {
        64); the probe records from the spec file `watch` (nullptr: no probe) */
     int watch_every, watch_draws;
     int recompute;            /* GPU training memory vs time (net_gpu.h gnet_recompute): rung of the ladder, -1 (default) the fastest that fits (with w_sd / w_mgm: the default policy until ssl_train sets gnet_budget) */
+    int slab;                 /* GPU training in z-slabs (gnet_grad_slab): 0 (default) never, S > 0 slabs of S planes, -1 when the window does not fit whole in its least recompute rung (gnet_slab_plan). The per-conv intro statistics are not taken on slab windows */
     char *watch;
     int eval_raw;       /* 1: each eval also scores the raw weights (eval_raw.tsv): the inference EMA keeps a residue of the initial weights */
     char *init;         /* `init CKPT`: start from that checkpoint's net weights only (step 0, a fresh optimiser; heads, teacher and loader state

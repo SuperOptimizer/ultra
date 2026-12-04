@@ -126,6 +126,8 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     ssl_stats ss = {};
     double t0 = now(), w0 = 0, lsum = 0, vox = 0;
     int nl = 0, bad = 0, ns = 0;
+    int sn[3] = {0, 0, 0}, sS = 0;   /* cfg slab: the last window shape and its slab size (0: whole) */
+    if (c->slab && !net_gnet(m)) fprintf(stderr, "train: cfg slab ignored on the CPU reference net\n");
     for (int s = step; s < c->steps; s++) {
         const int in = io && mon_intro_due(mo, s + 1);
         if (in) intro_begin(io);
@@ -135,7 +137,20 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             loader_next(l, &w);
             if (s == step && !k) fprintf(stderr, "train: data open %.1f s, first window %.1f s after the start, %d loader threads\n", topen, now() - t00, data_loaders(d));
             /* the rounding draws of an arena: its own stream of the step (arena 0: the step's, as with one window) */
-            const double loss = net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40);
+            if (c->slab && net_gnet(m) && memcmp(sn, w.n, sizeof sn)) {   /* cfg slab: the slab size of this window shape, once */
+                memcpy(sn, w.n, sizeof sn);
+                sS = gnet_slab_plan(net_gnet(m), w.n, c->slab);
+                if (sS < 0) {
+                    fprintf(stderr, "train: a %dx%dx%d window does not fit the GPU, whole or in z-slabs\n", w.n[0], w.n[1], w.n[2]);
+                    mon_end(mo, s, 1, "the window does not fit, whole or in z-slabs");
+                    mon_close(mo);
+                    return 1;
+                }
+                if (sS) fprintf(stderr, "train: %dx%dx%d windows in z-slabs of %d planes (cfg slab %d)\n", w.n[0], w.n[1], w.n[2], sS, c->slab);
+                else fprintf(stderr, "train: %dx%dx%d windows whole (cfg slab %d: they fit)\n", w.n[0], w.n[1], w.n[2], c->slab);
+            }
+            const double loss = sS ? gnet_grad_slab(net_gnet(m), w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40, sS)
+                                   : net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40);
             if (fp_isfinite(loss)) lsum += loss, nl++;
             else if (bad++ < 4) mon_event(mo, s + 1, "nonfinite", "labelled window %d of step %d (window %llu): loss %g", k, s, (unsigned long long)((uint64_t)s * na + k), loss);
             vox += (double)w.n[0] * w.n[1] * w.n[2];
@@ -677,3 +692,67 @@ static int test_trainpair(void)
     return 0;
 }
 ULTRA_TEST(trainpair);
+
+/* cfg slab: training in z-slabs gives the losses of whole windows (up to the order of float sums: the weights drift apart only by
+   that); auto keeps whole windows that fit; gnet_slab_plan: 0 within a budget the least rung fits, slabs between, -1 below */
+static double tloss(const char *run, double *l, int nmax)
+{
+    char p[256], s[256];
+    snprintf(p, sizeof p, "%s/log.tsv", run);
+    FILE *f = fopen(p, "r");
+    int k = 0;
+    while (f && fgets(s, sizeof s, f) && k < nmax) {
+        int st;
+        if (sscanf(s, "%d %lf", &st, &l[k]) == 2) k++;
+    }
+    if (f) fclose(f);
+    return k;
+}
+static int test_gtrain_slab(void)
+{
+    GPU_TEST_DEV(dev);
+    atexit(test_train_clean);
+    snprintf(syn, sizeof syn, "/tmp/ultra_test_tslab.%d.zarr", (int)getpid());
+    snprintf(r1, sizeof r1, "/tmp/ultra_test_tslab_run.%d", (int)getpid());
+    snprintf(r2, sizeof r2, "/tmp/ultra_test_tslab_run2.%d", (int)getpid());
+    rmrf(syn), rmrf(r1), rmrf(r2);
+    CHECK(!data_synth(syn, "PHerc0343P/volumes/20250521134555-8.640um", 0));
+    const int n[3] = {64, 64, 64};
+    double l[3][8];
+    int k[3];
+    const int sl[3] = {0, 16, -1};
+    for (int i = 0; i < 3; i++) {
+        char t[512];
+        rmrf(r1);
+        snprintf(t, sizeof t, "sample %s train\nseed 3\nsteps 4\narenas 2\nlog_every 1\neval_every 100\nckpt_every 100\nloaders 2\nintro_every 2\nslab %d\n", syn, sl[i]);
+        cfg *c = cfg_parse(t);
+        CHECK(c && c->slab == sl[i] && !train_run(c, n, r1, nullptr, dev));
+        cfg_free(c);
+        k[i] = (int)tloss(r1, l[i], 8);
+    }
+    /* step 1: the same weights and windows, so the same loss up to float order; later steps: the runs' own drift (the device's
+       rounding draws and atomics: whole against whole drifts as much), bounded loosely */
+    printf("  gtrain_slab: losses whole / slabs of 16 / auto:");
+    for (int j = 0; j < k[0]; j++) printf(" %.6f / %.6f / %.6f%s", l[0][j], l[1][j], l[2][j], j + 1 < k[0] ? ";" : "\n");
+    CHECK(k[0] == 4 && k[1] == 4 && k[2] == 4);
+    CHECK(fabs(l[1][0] - l[0][0]) < 1e-5 * l[0][0] && fabs(l[2][0] - l[0][0]) < 1e-5 * l[0][0]);
+    for (int j = 1; j < 4; j++) CHECK(fabs(l[1][j] - l[0][j]) < 0.05 * l[0][j] && fabs(l[2][j] - l[0][j]) < 0.05 * l[0][j]);
+    net *m = net_open(dev, 1);
+    CHECK(m && net_gnet(m));
+    gnet *g = net_gnet(m);
+    const int w[3] = {256, 256, 256};
+    const size_t least = gnet_bytes_least(g->r, w, 1, -1, 0, 0), s64 = gnet_bytes_gslab(g->r, w, 64), s8 = gnet_bytes_gslab(g->r, w, 8);
+    gnet_budget(g, least);
+    const int a = gnet_slab_plan(g, w, -1);
+    gnet_budget(g, s64);
+    const int b = gnet_slab_plan(g, w, -1);
+    gnet_budget(g, s8 / 2);
+    const int d = gnet_slab_plan(g, w, -1), e = gnet_slab_plan(g, w, 33);
+    printf("  gnet_slab_plan 256^3: budget least rung (%.2f GB) -> %d, slab-64 arena (%.2f GB) -> %d, half the slab-8 arena -> %d; forced 33 -> %d\n",
+           least * 1e-9, a, s64 * 1e-9, b, d, e);
+    net_close(m);
+    CHECK(a == 0 && b >= 64 && b < 256 && d == -1 && e == 32);
+    rmrf(syn), rmrf(r1), rmrf(r2);
+    return 0;
+}
+ULTRA_TEST(gtrain_slab);

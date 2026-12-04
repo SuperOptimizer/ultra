@@ -141,6 +141,10 @@ Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zer
   border (`e_1a`'s and `d_1b`'s outputs, their gradients) and `d_0a`'s skip gradient kept whole. A slab draws the window's SR keys
   and its weight gradients count only its own output planes, so slabs give the window's probabilities to the bit and its loss and
   gradients up to the order of float sums (tests `ginfslab`, `gtrainslab`).
+  Training uses slabs by cfg `slab`: 0 (default) never, S > 0 slabs of S planes, -1 only when the window does not fit whole in
+  its least recompute rung (`gnet_slab_plan`; test `gtrain_slab`). On the 5060 Ti: 512^3 whole 2.5 s/step against slabs of 128
+  2.8 s (whole is faster while it fits); 576^3 and 608^3 run in slabs (~4.1 and ~4.6 s/step); 640^3 fits neither way (the coarse
+  part on the window). The per-conv intro statistics are not taken on slab windows.
 - First run trains on the two labelled fragments only (PHerc0343P, PHerc0500P2). ESRF BM18 2025-2026 scans only.
 - Inference window 2.5 mm per side: 288 voxels at 8.64 um; 264 at 9.362 um, zero-padded to 288 and cropped back.
   The prize crop is one window (`predict --crop`). A region (`predict --box`) is tiled by windows W^3 at stride s, blended

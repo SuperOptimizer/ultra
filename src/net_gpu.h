@@ -130,6 +130,10 @@ size_t gnet_bytes_slab(const ref *, const int n[3], int S);
    summation order; device memory gnet_bytes_gslab */
 double gnet_grad_slab(gnet *, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step, int S);
 size_t gnet_bytes_gslab(const ref *, const int n[3], int S);
+/* the slab size for training window n (cfg slab): S > 0: S (even, at most n[0]); S < 0 (auto): 0 when the whole window's call fits in
+   its least recompute rung (gnet_bytes_least) within the budget the ladder's auto pick uses (gnet_budget, else the device memory free
+   plus the arena held), else the largest even slab (down by 32, below 64 by 8) whose arena fits; -1 when none does */
+int gnet_slab_plan(gnet *, const int n[3], int S);
 void gnet_stale(gnet *);
 /* the device optimiser of kind (opt.h) with masters p and EMA ema uploaded, replacing any earlier one; kind < 0: none (the host path) */
 void gnet_opt(gnet *, int kind, const float *p, const float *ema);
