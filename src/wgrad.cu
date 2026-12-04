@@ -309,8 +309,7 @@ __global__ void gbs_k(const double *__restrict__ gbq, int Co, int nj, int add, d
 static int nchunk(int ci, int co)
 {
     static int nsm[64];
-    int dev;
-    GPU_CK(cudaGetDevice(&dev));
+    const int dev = gpu_dev_index(64);   /* a per-device table of 64 */
     if (!nsm[dev]) GPU_CK(cudaDeviceGetAttribute(&nsm[dev], cudaDevAttrMultiProcessorCount, dev));
     const int p = ci / 32 * (co / 32), k = (nsm[dev] < NCH ? nsm[dev] : NCH) / p;
     return k < 1 ? 1 : k;
@@ -397,8 +396,7 @@ ULTRA_C void wgrad_mm_g(int co, int ci, const int n[3], void *ws, float *G, doub
     const int add = s > 0 || (gl && gl->acc);
     const int H = n[1], rows = Dg * H * ((n[2] + SEG - 1) / SEG), nj = (rows + GBR - 1) / GBR, nch = nchunk(ci, co);
     static int attr[64];
-    int dev;
-    GPU_CK(cudaGetDevice(&dev));
+    const int dev = gpu_dev_index(64);   /* a per-device table of 64 */
     if (!attr[dev]) {
         GPU_CK(cudaFuncSetAttribute((const void *)wg_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, WG_SM));
         GPU_CK(cudaFuncSetAttribute((const void *)wg_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, WG_SM));

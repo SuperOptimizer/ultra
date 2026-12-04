@@ -529,7 +529,7 @@ static void par_run(int n, void (*fn)(int, void *), void *u)
     pjob j[NT];
     for (int t = 0; t < NT; t++) {
         j[t] = (pjob){fn, u, n, t};
-        pthread_create(&th[t], nullptr, par_main, &j[t]);
+        ultra_spawn(&th[t], par_main, &j[t], "norm");
     }
     for (int t = 0; t < NT; t++) pthread_join(th[t], nullptr);
 }

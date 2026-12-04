@@ -1197,7 +1197,7 @@ static int carry_run(const char *src, int Ls, const char *reg, const char *like,
     }
     pthread_t th[64];
     const int nt = ultra_threads() > 64 ? 64 : ultra_threads();
-    for (int i = 1; i < nt; i++) pthread_create(&th[i], nullptr, carry_worker, &c);
+    for (int i = 1; i < nt; i++) ultra_spawn(&th[i], carry_worker, &c, "carry");
     carry_worker(&c);
     for (int i = 1; i < nt; i++) pthread_join(th[i], nullptr);
     zarr_close(c.src), zarr_close(c.out);

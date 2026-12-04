@@ -15,6 +15,14 @@ void gpu_ck(int err, const char *what, const char *file, int line)
 }
 
 int gpu_count(void) { int n = 0; return cudaGetDeviceCount(&n) == cudaSuccess ? n : 0; }
+int gpu_dev_index(int n)
+{
+    int dev = -1;
+    GPU_CK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < n) return dev;
+    fprintf(stderr, "gpu: device %d beyond a per-device table of %d\n", dev, n);
+    exit(2);
+}
 static int test_dev = -1;   /* ultra test --gpu N */
 void gpu_test_set(int dev) { test_dev = dev; }
 int gpu_test_dev(void)

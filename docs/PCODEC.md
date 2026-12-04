@@ -12,7 +12,7 @@ ultra proj --prefix PHerc0306B/projections/20250510062844/ --out DIR/PHerc0306B 
 ultra unproj --in X.upc [--out X.h5] [--f32 X.f32] [--lossy 1] [--check 1]   (--check: verify only) rebuild a source file (lossless: byte-exact, ETag checked) or write
                                                                        the float frames; a lossy file is refused without --lossy 1
 ultra pctomo [--angles 2000]                                           the reconstruction test below
-ultra test pcodec | pcodec_bias | pcodec_noise | proj_md5 | proj_sample   (proj_sample: ULTRA_PROJ_SAMPLES=<dir of the sample .h5>)
+ultra test pcodec | pcodec_bias | pcodec_noise | proj_md5 | proj_sample   (proj_sample: the sample .h5 files in /data/proj-samples)
 ```
 
 ## Physics and design
@@ -197,7 +197,7 @@ thread of encode + verify, 8 threads handle ~400 MB/s, above what the link measu
 - `pcodec_bias`: fixed levels 200-30000 ADU at 1/2, 1 and 2 sigma.
 - `pcodec_noise`: the noise model on synthetic darks and flats with beam drift.
 - `proj_md5`: RFC 1321 vectors, multipart ETag.
-- `proj_sample` (skipped unless ULTRA_PROJ_SAMPLES names the directory with the sample files): the reader's frame offsets against libhdf5's; a sample file's ETag; container
+- `proj_sample` (skipped unless the sample files are in /data/proj-samples): the reader's frame offsets against libhdf5's; a sample file's ETag; container
   round trip lossless byte-exact and lossy within the cell (u16 rounding allowed); a corrupt container refused by `unproj`'s
   whole-container CRC.
 - `upc_hcrc` (skipped without the PHerc0306B container in /data/recon-upc-cache): an old-form container decodes, the same rewritten with

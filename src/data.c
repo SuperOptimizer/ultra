@@ -211,7 +211,7 @@ static void par(int64_t n, void (*fn)(void *, int64_t), void *ctx)
     job j = {fn, ctx, n, 0};
     pthread_t t[64];
     const int k = n < nthreads() ? (int)n : nthreads();
-    for (int i = 1; i < k; i++) pthread_create(&t[i], nullptr, pworker, &j);
+    for (int i = 1; i < k; i++) ultra_spawn(&t[i], pworker, &j, "data par");
     pworker(&j);
     for (int i = 1; i < k; i++) pthread_join(t[i], nullptr);
 }
@@ -270,15 +270,14 @@ static int mem_refuse2(int64_t need, int64_t avail, int64_t room)
     return 1;
 }
 static int mem_refuse(int64_t need, int64_t avail) { return mem_refuse2(need, avail, -1); }
-/* loader threads: the cfg's `loaders`, or with 0 (the default) a third of the cores this process may use (ultra_threads), lowered until the
-   data side fits host RAM. Measured on 24 cores, 256^3 windows of a volume pair (lw.cfg, winbench, a loaded machine): 1 / 2 / 4 / 8 / 12
-   loaders 1.08 / 0.66 / 0.47 / 0.39 / 0.32 s per window, a second series flat from 8 to 16; each loader's own steps already run on every
-   core (par), so past a third of them more loaders only queue. */
+/* loader threads: the cfg's `loaders`, or with 0 (the default) ultra_loaders' a third of the cores this process may use, at most 16, lowered
+   until the data side fits host RAM. Measured on 24 cores, 256^3 windows of a volume pair (lw.cfg, winbench, a loaded machine): 1 / 2 / 4 /
+   8 / 12 loaders 1.08 / 0.66 / 0.47 / 0.39 / 0.32 s per window, a second series flat from 8 to 16; each loader's own steps already run on
+   every core (par), so past a third of them more loaders only queue. */
 static int loaders_for(const cfg *c, const int n[3])
 {
-    if (c->loaders > 0) return c->loaders;
-    int k = ultra_threads() / 3;
-    k = k < 1 ? 1 : k;
+    int k = ultra_loaders(c->loaders, "data");
+    if (c->loaders > 0) return k;
     const int64_t avail = mem_available("/proc/meminfo"), room = cgroup_headroom("/proc/self/cgroup", "/sys/fs/cgroup");
     while (k > 1 && !(avail >= 0 && avail - mem_need(n, k) >= KEEP && (room < 0 || mem_need(n, k) <= room))) k--;
     return k;
@@ -1315,7 +1314,7 @@ loader *loader_open(const data *d, uint64_t first, int threads, int cap)
     l->slot = calloc(cap, sizeof *l->slot);
     l->ready = calloc(cap, 1);
     l->th = calloc(threads, sizeof *l->th);
-    for (int i = 0; i < threads; i++) pthread_create(&l->th[i], nullptr, lworker, l);
+    for (int i = 0; i < threads; i++) ultra_spawn(&l->th[i], lworker, l, "data loader");
     return l;
 }
 void loader_next(loader *l, win *w)

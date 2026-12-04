@@ -405,7 +405,7 @@ static int measure_cmd(const char *in, const char *name, int level, int nb, cons
     }
     R.n = made;
     pthread_t rt[NT];
-    for (int t = 0; t < NT; t++) pthread_create(&rt[t], nullptr, read_thr, &R);
+    for (int t = 0; t < NT; t++) ultra_spawn(&rt[t], read_thr, &R, "equal read");
     for (int t = 0; t < NT; t++) pthread_join(rt[t], nullptr);
     if (R.err) return 1;
     uint8_t *blk = R.blk;
@@ -423,7 +423,7 @@ static int measure_cmd(const char *in, const char *name, int level, int nb, cons
     mjob *J = calloc(1, sizeof *J);
     J->blk = blk; J->nb = got; J->T = otsu(hist);
     pthread_t th[NT];
-    for (int t = 0; t < NT; t++) pthread_create(&th[t], nullptr, measure_thr, J);
+    for (int t = 0; t < NT; t++) ultra_spawn(&th[t], measure_thr, J, "equal measure");
     for (int t = 0; t < NT; t++) pthread_join(th[t], nullptr);
     eq_esf h[2] = {{{0}}, {{0}}}, all = {{0}};
     double as = 0, an = 0, ps = 0, pn = 0;
@@ -614,7 +614,7 @@ static int apply_cmd(const char *in, const char *eqf, const char *scan, const ch
     if (thr < 1) thr = 1;
     if (thr > 64) thr = 64;
     pthread_t th[64];
-    for (int t = 0; t < thr; t++) pthread_create(&th[t], nullptr, apply_thr, J);
+    for (int t = 0; t < thr; t++) ultra_spawn(&th[t], apply_thr, J, "equal apply");
     for (int t = 0; t < thr; t++) pthread_join(th[t], nullptr);
     const int err = J->err;
     zarr_close(J->in); zarr_close(J->out);

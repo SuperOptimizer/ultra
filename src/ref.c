@@ -51,7 +51,7 @@ static void par(int threads, int n, void (*fn)(void *, int), void *ctx)
     pthread_mutex_lock(&P.mu);
     for (; P.nth < k; P.nth++) {
         pthread_t t;
-        pthread_create(&t, nullptr, pw, (void *)(intptr_t)P.nth);
+        ultra_spawn(&t, pw, (void *)(intptr_t)P.nth, "ref pool");
         pthread_detach(t);
     }
     P.fn = fn; P.ctx = ctx; P.n = n; P.k = k; P.left = k;

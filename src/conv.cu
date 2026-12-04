@@ -469,8 +469,7 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
 template <bool MC, int E> static void launch(const conv_p *p)
 {
     static int attr[64];
-    int dev;
-    GPU_CK(cudaGetDevice(&dev));
+    const int dev = gpu_dev_index(64);   /* a per-device table of 64 */
     if (MC && !attr[dev]) {
         GPU_CK(cudaFuncSetAttribute((const void *)conv_k<MC, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * BUF + 128));
         attr[dev] = 1;
@@ -480,16 +479,14 @@ template <bool MC, int E> static void launch(const conv_p *p)
 static int sms(void)
 {
     static int nsm[64];
-    int dev;
-    GPU_CK(cudaGetDevice(&dev));
+    const int dev = gpu_dev_index(64);   /* a per-device table of 64 */
     if (!nsm[dev]) GPU_CK(cudaDeviceGetAttribute(&nsm[dev], cudaDevAttrMultiProcessorCount, dev));
     return nsm[dev];
 }
 template <int E> static void launch2(const conv_p *p)
 {
     static int attr[64];
-    int dev;
-    GPU_CK(cudaGetDevice(&dev));
+    const int dev = gpu_dev_index(64);   /* a per-device table of 64 */
     const int nsm = sms();
     if (!attr[dev]) {
         GPU_CK(cudaFuncSetAttribute((const void *)conv2_k<E>, cudaFuncAttributeMaxDynamicSharedMemorySize, CONV2_SM));

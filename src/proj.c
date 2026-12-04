@@ -469,7 +469,7 @@ static void run_jobs(ingest *G, int streams)
 {
     G->next = 0, nstreams = streams;
     pthread_t th[64];
-    for (int t = 0; t < streams; t++) pthread_create(&th[t], nullptr, worker, G);
+    for (int t = 0; t < streams; t++) ultra_spawn(&th[t], worker, G, "proj");
     for (int t = 0; t < streams; t++) pthread_join(th[t], nullptr);
 }
 /* scan number of ".../scanNNNN/det3_..." (-1: not a detector file), and its acquisition directory (the key up to "/scanNNNN/") */
@@ -782,7 +782,7 @@ static int cmd_pcodec(int argc, char **argv)
         encjob J[T];
         pthread_t th[T];
         const double t0 = now();
-        for (int t = 0; t < T; t++) J[t] = (encjob){fpp, np, H, W, 1, &m, malloc(pc_bound(H, W, np)), 0}, pthread_create(&th[t], nullptr, enc_thread, &J[t]);
+        for (int t = 0; t < T; t++) J[t] = (encjob){fpp, np, H, W, 1, &m, malloc(pc_bound(H, W, np)), 0}, ultra_spawn(&th[t], enc_thread, &J[t], "pcodec");
         for (int t = 0; t < T; t++) pthread_join(th[t], nullptr);
         const double el = now() - t0;
         printf("8 groups on 8 threads at step 1: %.1f s, %.0f MB/s total, %.1f MB/s per thread\n", el, T * N * np * 2 / 1e6 / el, N * np * 2 / 1e6 / el);
@@ -851,17 +851,16 @@ ULTRA_TEST(proj_hcrc);
 
 /* the sample acquisition files on the desk, if present: the HDF5 reader against libhdf5's chunk offsets (recorded), and container round
    trips (lossless byte-exact with the ETag, lossy within the cell).
-   The directory holding the downloaded sample is given by the environment variable ULTRA_PROJ_SAMPLES (skipped when unset). */
+   The downloaded sample lies in PROJ_SAMPLES (a fixed path on the desk's data disk; ultra reads no environment); skipped when absent. */
+#define PROJ_SAMPLES "/data/proj-samples"
 static const char *SAMPLE = "PHerc0306B_projections_20250510062844_HA_SCROLLS_TA_HEL_4.320um_1.0m_116keV_binmean_2_PHerc0306B_HA_0001";
 static int test_proj_sample(void)
 {
     char p[1024];
-    const char *dir = getenv("ULTRA_PROJ_SAMPLES");
-    if (!dir) return printf("proj_sample: ULTRA_PROJ_SAMPLES unset\n"), ULTRA_SKIP;
-    snprintf(p, sizeof p, "%s/%s_scan0002_det3_0001.h5", dir, SAMPLE);
+    snprintf(p, sizeof p, PROJ_SAMPLES "/%s_scan0002_det3_0001.h5", SAMPLE);
     size_t n;
     uint8_t *b = read_file(p, &n);
-    if (!b) return printf("proj_sample: no sample files on this machine\n"), ULTRA_SKIP;
+    if (!b) return printf("  skip: %s absent\n", p), ULTRA_SKIP;
     static h5ds D;
     CHECK(!h5_dataset(b, n, DET, &D) && D.dim[0] == 100 && D.dim[1] == 1200 && D.dim[2] == 2528 && D.esize == 2);
     CHECK(D.frame[0] == 40152 && D.frame[64] == 388340952 && D.frame[65] == 394414424 && D.frame[99] == 600699224);   /* H5Dget_chunk_info */
@@ -1007,7 +1006,7 @@ static int cmd_pctomo(int argc, char **argv)
                     sino[(size_t)r * na * TW + a * TW + c] = (float)-log(fmax(dec[a * N + r * TW + c] - Dm[c], 0.5) / (Fm[c] - Dm[c]));
         fbp_job J[TR];
         pthread_t th[TR];
-        for (int r = 0; r < TR; r++) rec[k][r] = malloc(sizeof(float) * TW * TW), J[r] = (fbp_job){sino + (size_t)r * na * TW, na, rec[k][r]}, pthread_create(&th[r], nullptr, fbp, &J[r]);
+        for (int r = 0; r < TR; r++) rec[k][r] = malloc(sizeof(float) * TW * TW), J[r] = (fbp_job){sino + (size_t)r * na * TW, na, rec[k][r]}, ultra_spawn(&th[r], fbp, &J[r], "pctomo");
         for (int r = 0; r < TR; r++) pthread_join(th[r], nullptr);
         if (k == 0) {
             printf("%5s | %9s %9s | %10s %10s %9s | %9s %9s %9s\n", "step", "noise rms", "diff rms", "diff mean", "+- se", "papyr bias", "ring rms", "noise ring", "ring/noise");
@@ -1615,7 +1614,7 @@ static int cmd_zrecomp(int argc, char **argv)
         J->skipped = J->ns - nb, J->ns = nb;
         printf("level %d: %ld shards done already (%.2f GB), %d to do\n", J->level, (long)J->skipped, J->had / 1e9, J->ns), fflush(stdout);
         pthread_t th[64];
-        for (int t = 0; t < streams; t++) pthread_create(&th[t], nullptr, zworker, J);
+        for (int t = 0; t < streams; t++) ultra_spawn(&th[t], zworker, J, "zrecomp");
         for (int t = 0; t < streams; t++) pthread_join(th[t], nullptr);
         for (int o = 0; o < nq; o++) {
             char w[64];

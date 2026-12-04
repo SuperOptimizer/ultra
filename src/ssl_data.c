@@ -1708,7 +1708,7 @@ ssld_loader *ssld_loader_open(const ssld_src *S, uint64_t first, int threads, in
     pthread_cond_init(&l->cv, nullptr);
     l->slot = calloc((size_t)l->cap, sizeof *l->slot), l->rc = calloc((size_t)l->cap, sizeof *l->rc), l->ready = calloc((size_t)l->cap, 1);
     l->th = calloc((size_t)threads, sizeof *l->th);
-    for (int i = 0; i < threads; i++) pthread_create(&l->th[i], nullptr, lworker, l);
+    for (int i = 0; i < threads; i++) ultra_spawn(&l->th[i], lworker, l, "ssl loader");
     return l;
 }
 int ssld_loader_next(ssld_loader *l, ssld_sample *s)

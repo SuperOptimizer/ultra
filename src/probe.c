@@ -189,7 +189,7 @@ static double accum(const float *X, const float *t, size_t N, int c0, int d, con
     pthread_t *th = malloc(sizeof *th * (size_t)threads);
     for (int k = 0; k < threads; k++) {
         a[k] = (facc){X, t, N * (size_t)k / threads, N * (size_t)(k + 1) / threads, c0, d, mu, is, w, 0, calloc((size_t)D, 8), H ? calloc((size_t)D * D, 8) : nullptr, H != nullptr};
-        if (k) pthread_create(&th[k], nullptr, facc_run, &a[k]);
+        if (k) ultra_spawn(&th[k], facc_run, &a[k], "probe");
     }
     facc_run(&a[0]);
     double loss = 0;

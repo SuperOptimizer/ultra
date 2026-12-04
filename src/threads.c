@@ -84,3 +84,24 @@ void ultra_spawn(pthread_t *t, void *(*fn)(void *), void *arg, const char *what)
     fprintf(stderr, "%s: cannot create a thread: %s\n", what, strerror(e));
     abort();
 }
+
+/* the default's cap: data.c's loaders measured on 24 cores, 256^3 windows: 1 / 2 / 4 / 8 / 12 loaders 1.08 / 0.66 / 0.47 / 0.39 / 0.32 s
+   per window, a second series flat from 8 to 16 (each loader's own steps already run on every core), so more than 16 only queue */
+int ultra_loaders(int cfg_loaders, const char *who)
+{
+    const int nt = ultra_threads();
+    if (cfg_loaders > 0) {
+        if (cfg_loaders > nt) fprintf(stderr, "%s: loaders %d, above the %d cores this process may use\n", who, cfg_loaders, nt);
+        return cfg_loaders;
+    }
+    const int k = nt / 3;
+    return k < 1 ? 1 : k > ULTRA_LOADERS_MAX ? ULTRA_LOADERS_MAX : k;
+}
+
+static int test_loaders(void)
+{
+    const int nt = ultra_threads(), d = ultra_loaders(0, "test"), want = nt / 3 < 1 ? 1 : nt / 3 > ULTRA_LOADERS_MAX ? ULTRA_LOADERS_MAX : nt / 3;
+    printf("  loaders: %d cores, default %d\n", nt, d);
+    return d != want || ultra_loaders(5, "test") != 5 || ultra_loaders(nt + 1, "test (a warning is expected)") != nt + 1;
+}
+ULTRA_TEST(loaders);

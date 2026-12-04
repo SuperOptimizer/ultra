@@ -54,6 +54,10 @@ ULTRA_C int ultra_threads(void);   /* worker threads: affinity mask and cgroup C
 /* pthread_create, or a message naming what (the caller) and abort: a worker that was never started would leave its share of the work
    undone and the join on its id undefined (threads.c) */
 ULTRA_C void ultra_spawn(pthread_t *t, void *(*fn)(void *), void *arg, const char *what);
+/* loader threads from a cfg's `loaders`: > 0 as given (with a warning naming who when above ultra_threads); 0, the default, a third of
+   ultra_threads, 1 to ULTRA_LOADERS_MAX (threads.c) */
+enum { ULTRA_LOADERS_MAX = 16 };
+ULTRA_C int ultra_loaders(int cfg_loaders, const char *who);
 typedef struct { const char *name; int (*fn)(void); } ultra_test;
 typedef struct { const char *name; int (*fn)(int, char **); const char *help; } ultra_cmd;
 #define ULTRA_TEST(n) \

@@ -23,6 +23,8 @@ void gpu_ck(int err, const char *what, const char *file, int line);
 int gpu_test_dev(void);
 void gpu_test_set(int dev);
 int gpu_count(void);   /* CUDA devices; 0 when there is no driver or no device */
+/* the current device as the index into a per-device table of n entries; a device beyond the table is an error (message, exit 2) */
+int gpu_dev_index(int n);
 #define GPU_TEST_DEV(d) const int d = gpu_test_dev(); if (d < 0) return ULTRA_SKIP
 #ifdef __cplusplus
 }

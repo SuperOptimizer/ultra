@@ -87,7 +87,7 @@ static void wpool_open(wpool *p, zarr *zo)
     p->cap = p->nth + 2;
     p->q = calloc((size_t)p->cap, sizeof *p->q);
     pthread_mutex_init(&p->mu, nullptr), pthread_cond_init(&p->cv, nullptr);
-    for (int i = 0; i < p->nth; i++) pthread_create(&p->th[i], nullptr, wpool_run, p);
+    for (int i = 0; i < p->nth; i++) ultra_spawn(&p->th[i], wpool_run, p, "predict pool");
 }
 static void wpool_put(wpool *p, const int64_t lo[3], const int64_t n[3], uint8_t *b)
 {
