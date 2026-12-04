@@ -2192,6 +2192,7 @@ static int cmd_ckmix(int argc, char **argv)
     size_t moved = 0;
     for (int j = 0; j < 2; j++) {
         const ckpt_t *t = ckpt_get(k, j ? "ema" : "p");
+        if (j && !t) break;   /* a weights-only checkpoint (ckslim): "p" alone */
         if (!t || t->n != r->np) { fprintf(stderr, "ckmix: %s: %s missing or not %zu values\n", in, j ? "ema" : "p", r->np); ref_close(r); ckpt_free(k); return 1; }
         for (int i = lo; i <= hi; i++) {
             const refcv *c = &r->cv[i];
