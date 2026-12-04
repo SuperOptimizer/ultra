@@ -17,6 +17,9 @@ const char *zarr_codec(const zarr *);      /* e.g. "v3 sharding 1024^3 / volcomp
 int zarr_read(zarr *, const int64_t lo[3], const int64_t n[3], uint8_t *dst);
 /* RAM cache of decoded chunks, shared by all arrays (default 2 GiB) */
 void zarr_cache_cap(int64_t bytes);
+/* on: a read that covers only part of a volcomp chunk decodes just the substreams (16 z x 32 y x 128 x slabs) holding its rows
+   and leaves the RAM cache alone; for readers whose boxes rarely share chunks (the training loader). Off by default */
+void zarr_partial(zarr *, int on);
 
 /* new local array; blosc: 0 raw, 1 blosc-zstd; attrs: a JSON object text or nullptr */
 zarr *zarr_create(const char *path, int v3, const int64_t shape[3], const int chunk[3], int blosc, double voxel_um, const char *attrs);

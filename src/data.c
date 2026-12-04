@@ -831,6 +831,8 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
         if (!(s->z[3] = zarr_open(f, nullptr, 0))) { fprintf(stderr, "data: %s: cannot open array %s\n", path, f); return -1; }
         for (int d = 0; d < 3; d++) if (zarr_shape(s->z[3])[d] != s->S[d]) { fprintf(stderr, "data: %s: array shapes differ\n", path); return -1; }
     }
+    /* windows rarely share chunks: a box's edge chunks decode only the volcomp substreams it needs (zarr_partial) */
+    for (int k = 0; k < 4; k++) if (s->z[k]) zarr_partial(s->z[k], 1);
     /* the inference crop (NETSPEC 5: 2.5 mm, the largest multiple of 8 voxels within it: 288 at 8.64 um, 264 at 9.362 um) on a window padded to
        a multiple of 32; tests with a smaller training window use that */
     const int crop = 8 * (int)floor(2500 / (8 * s->voxel_um)), side = (crop + 31) / 32 * 32;

@@ -28,6 +28,7 @@ static const char *codec_name[] = {"raw", "blosc", "zstd", "volcomp"};
 struct zarr {
     char *url, *cache;
     int local, v3, sharded, codec, chunk[3], shard[3], r2;   /* r2: a 2-D array (y, x), read as one plane z = 0 */
+    int partial;                                              /* zarr_partial */
     char sep;
     uint8_t fill;
     float q;
@@ -166,6 +167,7 @@ static struct {
 } C = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, .cap = (int64_t)2 << 30};
 
 void zarr_cache_cap(int64_t bytes) { C.cap = bytes; }
+void zarr_partial(zarr *z, int on) { z->partial = on; }
 
 static unsigned hash(uint64_t id, int kind, const int64_t c[3])
 {
@@ -565,6 +567,25 @@ static int store(zarr *z, const int64_t c[3], const uint8_t *t, size_t cv)
     return r;
 }
 
+/* rows z0..z1, y0..y1 (chunk coordinates) of a volcomp chunk into d: only the substreams that hold them are decoded (a lossy or
+   coded chunk is 32 independent substreams of 16 blocks: 16 z x 32 y x 128 x each); other modes decode whole. 0 / -1 */
+static_assert(VF_NSUB == 32 && VF_BLOCKS_PER_SUB == 16 && VF_BLOCKS_AXIS == 8, "volcomp substream geometry");
+static int vc_rows(const uint8_t *e, size_t n, uint8_t *d, int64_t z0, int64_t z1, int64_t y0, int64_t y1)
+{
+    uint32_t mode;
+    if (vll_chunk_mode(e, n, &mode) != VOLCOMP_OK) return -1;
+    if (mode != VLL_MODE_LOSSY && mode != VLL_MODE_CODED) return volcomp_decode(e, n, d, VOLCOMP_CHUNK_VOXELS) == VOLCOMP_OK ? 0 : -1;
+    vf_parsed p;
+    vll_parsed lp;
+    if (mode == VLL_MODE_LOSSY ? vf_parse(e, n, &p) != VOLCOMP_OK : vll_parse(e, n, &lp) != VOLCOMP_OK) return -1;
+    for (uint32_t s = 0; s < VF_NSUB; s++) {
+        const int64_t sz = 16 * (s >> 2), sy = 32 * (s & 3);
+        if (sz >= z1 || sz + 16 <= z0 || sy >= y1 || sy + 32 <= y0) continue;
+        if ((mode == VLL_MODE_LOSSY ? vf_decode_sub(&p, s, d, -1, nullptr) : vll_decode_sub(&lp, s, d, -1, nullptr)) != VOLCOMP_OK) return -1;
+    }
+    return 0;
+}
+
 static int chunk_io(box *b, int64_t i)
 {
     zarr *z = b->z;
@@ -581,6 +602,25 @@ static int chunk_io(box *b, int64_t i)
     const size_t cv = (size_t)z->chunk[0] * z->chunk[1] * z->chunk[2], w = (size_t)(e[2] - a[2]);
     uint8_t *t = nullptr;
     ent *en = nullptr;
+    if (!b->wr && !full && z->partial && z->codec == VOLCOMP && cv == VOLCOMP_CHUNK_VOXELS) {   /* zarr_partial: past the cache */
+        uint8_t *enc = nullptr;
+        const int64_t n = enc_get(z, c, &enc);
+        if (n == -1) return -1;
+        if (n >= 0) {
+            t = malloc(cv);
+            const int r = vc_rows(enc, (size_t)n, t, a[0] - o[0], e[0] - o[0], a[1] - o[1], e[1] - o[1]);
+            free(enc);
+            if (r) { free(t); return bad("cannot decode a chunk", z->url); }
+        }
+        for (int64_t zz = a[0]; zz < e[0]; zz++)
+            for (int64_t yy = a[1]; yy < e[1]; yy++) {
+                uint8_t *bp = b->buf + ((zz - b->lo[0]) * b->n[1] + yy - b->lo[1]) * b->n[2] + a[2] - b->lo[2];
+                if (t) memcpy(bp, t + (size_t)(((zz - o[0]) * z->chunk[1] + yy - o[1]) * z->chunk[2] + a[2] - o[2]), w);
+                else memset(bp, z->fill, w);
+            }
+        free(t);
+        return 0;
+    }
     if (!b->wr || !full) {
         if (!(en = cget(z, 0, c))) return -1;
         t = en->buf;
@@ -1078,11 +1118,12 @@ static const struct { int level; int64_t lo[3], n[3]; uint64_t sum; } vc_ref[] =
     {3, {0, 0, 0}, {675, 633, 633}, 178281483952ull},
 };
 
-static int vc_check(const char *root, int i, const char *cache, int64_t cap)
+static int vc_check2(const char *root, int i, const char *cache, int64_t cap, int partial)
 {
     char p[512];
     snprintf(p, sizeof p, "%s/" VC343 "/%d", root, vc_ref[i].level);
     zarr *z = zarr_open(p, cache, cap);
+    if (z) zarr_partial(z, partial);
     const int64_t *n = vc_ref[i].n;
     uint8_t *b = malloc((size_t)(n[0] * n[1] * n[2]));
     int r = !z || zarr_read(z, vc_ref[i].lo, n, b) || wsum(b, (size_t)(n[0] * n[1] * n[2])) != vc_ref[i].sum;
@@ -1090,6 +1131,7 @@ static int vc_check(const char *root, int i, const char *cache, int64_t cap)
     zarr_close(z);
     return r;
 }
+static int vc_check(const char *root, int i, const char *cache, int64_t cap) { return vc_check2(root, i, cache, cap, 0); }
 
 int test_zarr_volcomp(void)
 {
@@ -1098,9 +1140,45 @@ int test_zarr_volcomp(void)
         return ULTRA_SKIP;
     }
     for (int i = 0; i < 4; i++) CHECK(!vc_check("/vesuvius/nas/volcomp", i, nullptr, 0));
+    zarr_cache_cap(0);   /* nothing decoded whole above may serve the partial reads */
+    for (int i = 0; i < 4; i++) CHECK(!vc_check2("/vesuvius/nas/volcomp", i, nullptr, 0, 1));
+    zarr_cache_cap((int64_t)2 << 30);
     return 0;
 }
 ULTRA_TEST(zarr_volcomp);
+
+/* vc_rows against a whole decode: a smooth chunk with noise encoded lossy (q 4) and lossless (the coded mode), and a constant one; rows
+   of 40 random z / y ranges (cut anywhere, not on substream edges) agree byte for byte */
+int test_zarr_partial(void)
+{
+    const size_t V = VOLCOMP_CHUNK_VOXELS;
+    uint8_t *src = malloc(V), *enc = malloc(VOLCOMP_ENCODE_BOUND), *whole = malloc(V), *part = malloc(V);
+    uint64_t r = 5;
+    int bad = 0;
+    for (int m = 0; m < 3; m++) {
+        for (size_t i = 0; i < V; i++) {
+            r = r * 6364136223846793005ull + 1442695040888963407ull;
+            const int z = (int)(i >> 14), y = (int)(i >> 7 & 127), x = (int)(i & 127);
+            src[i] = m == 2 ? 77 : (uint8_t)(100 + 40 * sinf(z * 0.11f + y * 0.07f) * cosf(x * 0.05f) + (r >> 61));
+        }
+        size_t n = 0;
+        if (volcomp_encode(src, m == 1 ? VOLCOMP_Q_LOSSLESS : 4.0f, enc, VOLCOMP_ENCODE_BOUND, &n) != VOLCOMP_OK ||
+            volcomp_decode(enc, n, whole, V) != VOLCOMP_OK) { bad++; continue; }
+        for (int k = 0; k < 40; k++) {
+            r = r * 6364136223846793005ull + 1442695040888963407ull;
+            const int64_t z0 = (int64_t)(r >> 57), z1 = z0 + 1 + (int64_t)(r >> 40 & 127) % (128 - z0),
+                          y0 = (int64_t)(r >> 33 & 127), y1 = y0 + 1 + (int64_t)(r >> 20 & 127) % (128 - y0);
+            memset(part, 0xa5, V);
+            if (vc_rows(enc, n, part, z0, z1, y0, y1)) { bad++; continue; }
+            for (int64_t z = z0; z < z1; z++)
+                for (int64_t y = y0; y < y1; y++) bad += memcmp(part + (z * 128 + y) * 128, whole + (z * 128 + y) * 128, 128) != 0;
+        }
+    }
+    printf("  zarr_partial: %d rows differ from the whole decode (lossy, coded, constant chunks)\n", bad);
+    free(src), free(enc), free(whole), free(part);
+    return bad;
+}
+ULTRA_TEST(zarr_partial);
 
 int test_zarr_https(void)
 {
