@@ -615,18 +615,14 @@ static int test_grestd(void)
         ct[w] = ctb[w], n[w][0] = n[w][1] = n[w][2] = S;
     }
     for (size_t v = 0; v < V; v++) set[v] = (uint8_t)(1 + v % 7), wt[v] = (uint8_t)(v % 5 * 60);
-    net *c = net_open(-1, 7), *g = net_open(dev, 7), *b = net_open(dev, 9);
     double tc[REF_HEAD], tg[REF_HEAD], m1[REF_HEAD], fac[REF_HEAD], e = 0, e1 = 0;
+    net *c = net_open(-1, 7);
     net_actrms(c, ct, (const int (*)[3])n, NW, tc);
+    net_close(c);
+    /* one GPU net at a time (gnet_open: one per thread) */
+    net *g = net_open(dev, 7);
     net_actrms(g, ct, (const int (*)[3])n, NW, tg);
     for (int i = 0; i < REF_HEAD; i++) e = fmax(e, fabs(log(tg[i] / tc[i])));
-    gnet_down(b->gn, b->r->p, b->ema);
-    for (int i = 0; i < REF_HEAD; i++) scale_conv(b, i, 1.5);
-    scale_conv(b, 1, 4), scale_conv(b, 30, 5);
-    gnet_up(b->gn, b->r->p, b->ema);
-    const int off = net_restd(b, ct, (const int (*)[3])n, NW, tg, fac);
-    net_actrms(b, ct, (const int (*)[3])n, NW, m1);
-    for (int i = 0; i < REF_HEAD; i++) e1 = fmax(e1, fabs(log(m1[i] / tg[i])));
     /* head-only step on the device */
     const size_t np = g->r->np;
     float *p0 = malloc(np * 4), *e0 = malloc(np * 4), *p1 = malloc(np * 4), *e1v = malloc(np * 4);
@@ -639,15 +635,27 @@ static int test_grestd(void)
     gnet_down(g->gn, p1, e1v);
     size_t q[3][2], moved = 0, out = 0;
     head_ranges(g->r, q);
+    const size_t wlive = q[0][0] + (size_t)g->r->K * 27 * g->r->cv[REF_HEAD].ci;
     for (size_t i = 0; i < np; i++) {
+        if (i >= wlive && i < q[0][1]) continue;
         const int hd = (i >= q[0][0] && i < q[0][1]) || (i >= q[1][0] && i < q[1][1]) || (i >= q[2][0] && i < q[2][1]);
         const int ch = memcmp(p0 + i, p1 + i, 4) || memcmp(e0 + i, e1v + i, 4);
         if (hd) moved += ch; else out += ch;
     }
+    free(p0), free(e0), free(p1), free(e1v);
+    net_close(g);
+    /* restd on a scaled GPU net of another seed, to the GPU reference */
+    net *b = net_open(dev, 9);
+    gnet_down(b->gn, b->r->p, b->ema);
+    for (int i = 0; i < REF_HEAD; i++) scale_conv(b, i, 1.5);
+    scale_conv(b, 1, 4), scale_conv(b, 30, 5);
+    gnet_up(b->gn, b->r->p, b->ema);
+    const int off = net_restd(b, ct, (const int (*)[3])n, NW, tg, fac);
+    net_actrms(b, ct, (const int (*)[3])n, NW, m1);
+    for (int i = 0; i < REF_HEAD; i++) e1 = fmax(e1, fabs(log(m1[i] / tg[i])));
+    net_close(b);
     printf("  GPU: act RMS against the CPU net max |log| %.4f; restd %d convs off, max |log| after %.3f; head-only step: %zu head values moved, %zu others\n",
            e, off, e1, moved, out);
-    free(p0), free(e0), free(p1), free(e1v);
-    net_close(c), net_close(g), net_close(b);
     return !(e < log(1.05)) || off || !(e1 < log(1.10)) || out || !moved;
 }
 ULTRA_TEST(grestd);
