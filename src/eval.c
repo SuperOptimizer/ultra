@@ -10,6 +10,7 @@
 #include <math.h>
 #include "fp.h"
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 
 enum { K = 3, DLO = -6, DHI = 12, NB = DHI - DLO + 1 };   /* classes (NETSPEC 4); depth bins in whole voxels from the face, as ultra audit */
@@ -37,15 +38,26 @@ static void score(const stats *s, evalres *r)
     r->pfrac = got / P;
 }
 
+void ink_prior_table(double pi, uint16_t *T)
+{
+    const double r = pi / (1 - pi);
+    for (int i = 0; i < 256; i++)
+        for (int p = 0; p < 256; p++) {
+            const double a = i ? i : 0.5, b = p ? p : 0.5, m = (double)i + p, o = r * a / b, ni = m * o / (1 + o);
+            T[i << 8 | p] = (uint16_t)(((int)lrint(ni) & 255) | ((int)lrint(m - ni) & 255) << 8);   /* as the u8 casts */
+        }
+}
 void ink_prior_fix(uint8_t *prob, size_t V, double pi)
 {
     if (!(pi > 0 && pi < 1)) return;
-    const double r = pi / (1 - pi);
     uint8_t *qp = prob + V, *qi = prob + 2 * V;
+    uint16_t *T = malloc(65536 * sizeof *T);
+    ink_prior_table(pi, T);
     for (size_t v = 0; v < V; v++) {
-        const double a = (qi[v] ? qi[v] : 0.5), b = (qp[v] ? qp[v] : 0.5), m = (double)qi[v] + qp[v], o = r * a / b, ni = m * o / (1 + o);
-        qi[v] = (uint8_t)lrint(ni), qp[v] = (uint8_t)lrint(m - ni);
+        const uint16_t e = T[qi[v] << 8 | qp[v]];
+        qi[v] = (uint8_t)e, qp[v] = (uint8_t)(e >> 8);
     }
+    free(T);
 }
 double ckpt_ink_prior(const char *path)
 {
@@ -209,6 +221,30 @@ static int test_prior(void)
     ink_prior_fix(prob, NB, pi);
     for (int x = 0; x < NB; x++) e1 = fmax(e1, fabs(prob[2 * NB + x] / 255.0 - p[x]));
     printf("  prior: stream pi %.4f; max |p_ink - p| over 16 bins: %.3f before the correction, %.4f after (u8 step 0.0039)\n", pi, e0, e1);
-    return e0 < 0.2 || e1 > 0.006;
+    /* the table form against the per-voxel formula on every byte pair, two priors; and its time on a 256^3 window */
+    enum { NP = 65536 };
+    uint8_t *pp = malloc(3 * NP);
+    int wrong = 0;
+    for (int t = 0; t < 2; t++) {
+        const double q = t ? 0.03 : 0.4, rr = q / (1 - q);
+        for (int v = 0; v < NP; v++) pp[v] = 0, pp[2 * NP + v] = (uint8_t)(v >> 8), pp[NP + v] = (uint8_t)v;
+        ink_prior_fix(pp, NP, q);
+        for (int v = 0; v < NP; v++) {
+            const int i = v >> 8, pq = v & 255;
+            const double a = i ? i : 0.5, b = pq ? pq : 0.5, m = (double)i + pq, o = rr * a / b, ni = m * o / (1 + o);
+            wrong += pp[2 * NP + v] != (uint8_t)lrint(ni) || pp[NP + v] != (uint8_t)lrint(m - ni);
+        }
+    }
+    free(pp);
+    const size_t V = (size_t)256 * 256 * 256;
+    uint8_t *w = malloc(3 * V);
+    for (size_t v = 0; v < 3 * V; v++) w[v] = (uint8_t)(v * 2654435761u >> 24);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ink_prior_fix(w, V, 0.1);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    free(w);
+    printf("  prior table: %d of %d byte pairs differ from the formula; 256^3 window in %.1f ms\n", wrong, 2 * NP, (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6);
+    return e0 < 0.2 || e1 > 0.006 || wrong;
 }
 ULTRA_TEST(prior);

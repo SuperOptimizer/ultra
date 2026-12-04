@@ -56,6 +56,9 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
     const size_t V = (size_t)W * W * W;
     uint8_t *ct[2] = {malloc(V), malloc(V)}, *prob = malloc(V * 3);
     double tr = 0, ti = 0, tc = 0, tw = 0;   /* seconds reading (on the reader), in the net, keeping, waiting for a read */
+    /* the prior correction (data.h) on the kept voxels only, as they are copied: one table lookup per voxel */
+    uint16_t *T = ipi > 0 && ipi < 1 ? malloc(65536 * sizeof *T) : nullptr;
+    if (T) ink_prior_table(ipi, T);
     wread rd[2] = {};
     pthread_t th;
     int bad = 0;
@@ -72,12 +75,15 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
             double c = pnow();
             net_infer(m, ct[u & 1], wn, prob);
             ti += pnow() - c, c = pnow();
-            ink_prior_fix(prob, V, ipi);   /* p_ink on the training zone's ink prior (data.h) */
-            const uint8_t *pi = prob + 2 * V;
+            const uint8_t *pi = prob + 2 * V, *pp = prob + V;
+            const int64_t L = k1[2][k] - k0[2][k];
             for (int64_t zz = k0[0][i]; zz < k1[0][i]; zz++)
                 for (int64_t yy = k0[1][j]; yy < k1[1][j]; yy++) {
                     const size_t src = ((size_t)(zz - w[0][i]) * W + (size_t)(yy - w[1][j])) * W + (size_t)(k0[2][k] - w[2][k]);
-                    memcpy(out + ((size_t)zz * n[1] + yy) * n[2] + k0[2][k], pi + src, (size_t)(k1[2][k] - k0[2][k]));
+                    uint8_t *o = out + ((size_t)zz * n[1] + yy) * n[2] + k0[2][k];
+                    if (!T) memcpy(o, pi + src, (size_t)L);
+                    else
+                        for (int64_t x = 0; x < L; x++) o[x] = (uint8_t)T[pi[src + x] << 8 | pp[src + x]];   /* p_ink on the training zone's ink prior */
                 }
             tc += pnow() - c;
         }
@@ -89,7 +95,7 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
         if (t < NT) tr += rd[t & 1].t, bad = rd[t & 1].rc != 0;
     }
     fprintf(stderr, "predict: %d windows of %d^3: read %.2f s (on the reader thread, the net waited %.2f s of it), net %.2f s, keep %.2f s\n", NT, W, tr, tw, ti, tc);
-    free(ct[0]), free(ct[1]), free(prob);
+    free(ct[0]), free(ct[1]), free(prob), free(T);
     return bad ? -1 : 0;
 }
 

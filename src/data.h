@@ -99,4 +99,6 @@ evalres eval_run(net *, const data *, int verbose);
    (pi = w_papyrus / (w_papyrus + w_ink)) for one written before it; NAN if neither */
 double data_ink_prior(const data *);
 void ink_prior_fix(uint8_t *prob, size_t V, double pi);
+/* the correction depends only on the byte pair: T[q_ink << 8 | q_papyrus] = new q_ink | new q_papyrus << 8, pi in (0, 1) */
+void ink_prior_table(double pi, uint16_t *T);
 double ckpt_ink_prior(const char *ckpt_path);
