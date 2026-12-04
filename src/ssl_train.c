@@ -183,7 +183,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         t->w = sslw_open(c->watch_every, c->watch_draws, c->watch, c->w_sd, g, t->s, t->S, mon, resume && ckpt_key(resume, "step") ? atoi(ckpt_key(resume, "step")) : 0);
         if (!t->w) { ssl_train_close(t); return nullptr; }
     }
-    const int th = c->loaders < 1 ? 1 : c->loaders > 8 ? 8 : c->loaders;
+    const int th = c->loaders < 1 ? 2 : c->loaders > 8 ? 8 : c->loaders;   /* 0 (the cfg default): 2, this loader's own default */
     t->L = ssld_loader_open(t->S, t->next, th, th + 2);
     /* the arena budget: what the device has free once everything else exists (heads, teacher, optimiser, the watch, first-use
        buffers, below), plus the arena the net already holds; gnet_bytes is linear in the voxels */

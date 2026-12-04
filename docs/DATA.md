@@ -254,7 +254,7 @@ by depth below the face for ink and no-ink labels (−6 .. +12, the audit's bins
 p_ink mass (over all non-mask voxels of the block) that lies in void. The stride-0.75 tent blending of inference is not applied here.
 
 **Run settings (cfg).** `sample PATH [train|test]`, `seed`, `steps`, `log_every`, `eval_every`, `ckpt_every`, `loaders` (loader
-threads), `opt` (0 AdamW, 1 NorMuon, 2 adaptive Muon; passed to the net by `net_opt`, also by `ultra eval` from the checkpoint).
+threads; 0, the default, takes a third of the cores the process may use, fewer when host RAM is short), `opt` (0 AdamW, 1 NorMuon, 2 adaptive Muon; passed to the net by `net_opt`, also by `ultra eval` from the checkpoint).
 Nothing else: the network, precision, optimiser constants and the measured values above are not configurable. `ultra train --manifest
 CKPT` prints TRAINING_DATA.md (samples, targets, scan levels, class weights, augmentation ranges) from a checkpoint's header. `ultra
 windows --cfg FILE` prints the class weights, the number of evaluation tiles, timings and the make-up of training windows.

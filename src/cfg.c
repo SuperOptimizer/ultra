@@ -81,7 +81,7 @@ static int line(cfg *c, char **t, int nt)
 cfg *cfg_parse(const char *text)
 {
     cfg *c = calloc(1, sizeof *c);
-    *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1, .rows = 3, .intro_every = 500, .reserved = 1,
+    *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 0, .opt = 2, .arenas = 1, .rows = 3, .intro_every = 500, .reserved = 1,
             .w_tgt = 1, .places = 1, .mon_every = 100, .trip_stop = 1, .ssl_dq_from = -1, .sd_terms = 3, .tgt_kinds = 1u << WK_INK, .watch_every = 500, .watch_draws = 64, .recompute = -1};
     char *buf = strdup(text), *save = nullptr;
     int ln = 0;
@@ -136,7 +136,7 @@ int test_cfg(void)
               !c->samples[1].test || c->rows != 19;
     cfg_free(c);
     c = cfg_parse("sample /x\n");
-    bad |= !c || c->opt != 2 || c->seed != 1 || c->loaders != 2 || c->samples[0].test || c->rows != 3 || c->eval_tiles != 0 || c->samples[0].z1 != 0 ||
+    bad |= !c || c->opt != 2 || c->seed != 1 || c->loaders != 0 || c->samples[0].test || c->rows != 3 || c->eval_tiles != 0 || c->samples[0].z1 != 0 ||
            c->reserved != 1;
     cfg_free(c);
     c = cfg_parse("sample /v train 100 228\nsample /v test 100 228\neval_tiles 64\n");

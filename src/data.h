@@ -42,6 +42,7 @@ typedef struct data data;
 /* window n; nullptr (message on stderr) on any error, a sample refused by the guard, or when the process would leave less than 16 GB of
    MemAvailable to the machine */
 data *data_open(const cfg *, const int n[3]);
+int data_loaders(const data *);   /* loader threads: the cfg's `loaders`, or derived from the cores and host RAM when it is 0 */
 void data_close(data *);
 /* the evaluation guard: nonzero (and why) if source names one of the 13 evaluation scrolls and box reaches its reserved z range, or has no box.
    Under the reserved switch's ALLOW it refuses nothing and marks the run instead (data_saw_mark). */

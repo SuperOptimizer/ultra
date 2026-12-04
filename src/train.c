@@ -105,7 +105,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     }
     const int na = d ? c->arenas : 0;   /* labelled windows per step: window s na + k is arena k of step s */
     const int acc = na > 1 || st;      /* gradients summed over the step's arenas */
-    loader *l = d ? loader_open(d, (uint64_t)step * na, c->loaders, c->loaders + 1) : nullptr;   /* one window ahead per loader: host RAM (data_open's estimate) */
+    loader *l = d ? loader_open(d, (uint64_t)step * na, data_loaders(d), data_loaders(d) + 1) : nullptr;   /* one window ahead per loader: host RAM (data_open's estimate) */
     ssl_stats ss = {};
     double t0 = now(), w0 = 0, lsum = 0, vox = 0;
     int nl = 0, bad = 0, ns = 0;
@@ -116,7 +116,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         for (int k = 0; k < na; k++) {
             win w = {};
             loader_next(l, &w);
-            if (s == step && !k) fprintf(stderr, "train: data open %.1f s, first window %.1f s after the start\n", topen, now() - t00);
+            if (s == step && !k) fprintf(stderr, "train: data open %.1f s, first window %.1f s after the start, %d loader threads\n", topen, now() - t00, data_loaders(d));
             /* the rounding draws of an arena: its own stream of the step (arena 0: the step's, as with one window) */
             const double loss = net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40);
             if (fp_isfinite(loss)) lsum += loss, nl++;

@@ -71,7 +71,7 @@ typedef struct {
 } sample;
 struct data {
     const cfg *c;
-    int n[3], ns, ne;
+    int n[3], ns, ne, loaders;
     sample *s;
     struct { int s; int64_t o[3]; } *ev;
     double cnt[T_N], cw[T_N], *cum;   /* cum: inclusive prefix of block weight mass over all samples' blocks */
@@ -270,6 +270,20 @@ static int mem_refuse2(int64_t need, int64_t avail, int64_t room)
     return 1;
 }
 static int mem_refuse(int64_t need, int64_t avail) { return mem_refuse2(need, avail, -1); }
+/* loader threads: the cfg's `loaders`, or with 0 (the default) a third of the cores this process may use (ultra_threads), lowered until the
+   data side fits host RAM. Measured on 24 cores, 256^3 windows of a volume pair (lw.cfg, winbench, a loaded machine): 1 / 2 / 4 / 8 / 12
+   loaders 1.08 / 0.66 / 0.47 / 0.39 / 0.32 s per window, a second series flat from 8 to 16; each loader's own steps already run on every
+   core (par), so past a third of them more loaders only queue. */
+static int loaders_for(const cfg *c, const int n[3])
+{
+    if (c->loaders > 0) return c->loaders;
+    int k = ultra_threads() / 3;
+    k = k < 1 ? 1 : k;
+    const int64_t avail = mem_available("/proc/meminfo"), room = cgroup_headroom("/proc/self/cgroup", "/sys/fs/cgroup");
+    while (k > 1 && !(avail >= 0 && avail - mem_need(n, k) >= KEEP && (room < 0 || mem_need(n, k) <= room))) k--;
+    return k;
+}
+int data_loaders(const data *d) { return d->loaders; }
 
 /* ---- targets ---- */
 /* a box of the sample read through zarr (zero outside the sample) with its target kinds. The squared distance to the nearest material voxel
@@ -880,11 +894,12 @@ void data_close(data *d)
 data *data_open(const cfg *c, const int n[3])
 {
     for (int a = 0; a < 3; a++) if (n[a] < 32 || n[a] % 32) { fprintf(stderr, "data: window sides must be multiples of 32\n"); return nullptr; }
-    if (mem_refuse2(mem_need(n, c->loaders), mem_available("/proc/meminfo"), cgroup_headroom("/proc/self/cgroup", "/sys/fs/cgroup"))) return nullptr;
+    const int nl = loaders_for(c, n);
+    if (mem_refuse2(mem_need(n, nl), mem_available("/proc/meminfo"), cgroup_headroom("/proc/self/cgroup", "/sys/fs/cgroup"))) return nullptr;
     zarr_cache_cap(ZCACHE);
     zcache_dir = c->zarr_cache && *c->zarr_cache ? c->zarr_cache : nullptr;
     data *d = calloc(1, sizeof *d);
-    d->c = c;
+    d->c = c, d->loaders = nl;
     memcpy(d->n, n, sizeof d->n);
     d->s = calloc(c->nsamples ? c->nsamples : 1, sizeof *d->s);
     for (int i = 0; i < c->nsamples; i++) {
