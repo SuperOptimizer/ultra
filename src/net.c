@@ -339,3 +339,22 @@ static int test_netrows(void)
     return bad;
 }
 ULTRA_TEST(netrows);
+
+/* the raw masters in the inference EMA's place (raw 1) and back (raw 0): an eval of the weights themselves, without the EMA's residue
+   of the initial weights (it starts as a copy of them, without bias correction). GPU nets only; the host copies hold the swap */
+void net_eval_raw(net *n, int raw)
+{
+    if (!n->gn) return;
+    if (raw) {
+        gnet_down(n->gn, n->r->p, n->ema);
+        gnet_up(n->gn, n->r->p, n->r->p);
+    } else gnet_up(n->gn, n->r->p, n->ema);
+    gnet_stale(n->gn);
+}
+
+/* the run's seed (its rounding streams) after a net_load that brought another run's: cfg init keeps the new run's own seed */
+void net_set_seed(net *n, uint64_t seed)
+{
+    n->seed = seed;
+    n->r->run = (uint32_t)(seed ^ seed >> 32);
+}

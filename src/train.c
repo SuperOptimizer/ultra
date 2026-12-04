@@ -82,6 +82,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         ckpt *ik = ckpt_read(c->init);
         if (!ik) { net_close(m); data_close(d); FAIL_START("cannot read the init checkpoint"); return 1; }
         net_load(m, ik);
+        net_set_seed(m, c->seed);   /* net_load set the checkpoint's seed: this run keeps its own rounding streams */
         net_opt(m, c->opt);
         fprintf(stderr, "train: init from %s (its step %s): the net's weights only, step 0, a fresh optimiser\n", c->init, ckpt_key(ik, "step") ? ckpt_key(ik, "step") : "?");
         ckpt_free(ik);
@@ -108,6 +109,12 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     snprintf(p, sizeof p, "%s/eval.tsv", out);
     FILE *ev = fopen(p, step ? "a" : "w");
     if (!log || !ev) { fprintf(stderr, "train: cannot write in %s\n", out); return 1; }
+    FILE *evr = nullptr;   /* cfg eval_raw: the evals of the raw weights */
+    if (c->eval_raw) {
+        snprintf(p, sizeof p, "%s/eval_raw.tsv", out);
+        evr = fopen(p, step ? "a" : "w");
+        if (evr && !step) fprintf(evr, "# the raw weights (not the inference EMA)\n# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\n");
+    }
     if (!step) {
         fprintf(log, "# step\tloss\ts/step\tMvox/s\tloader_wait_%%\tnon-finite\n");
         if (!d) fprintf(log, "# no labelled windows (w_tgt 0): loss is nan; Mvox/s counts the self-distillation arenas, their losses are in ssl.tsv\n");
@@ -240,6 +247,15 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             mon_put(mo, "eval", "eval.papyrus_vox", r.nneg), mon_put(mo, "eval", "eval.void_mass", r.void_mass), mon_put(mo, "eval", "eval.void_mean", r.void_mean);
             mon_put(mo, "eval", "eval.pfrac", r.pfrac), mon_put(mo, "eval", "eval.ce", r.ce);
             mon_row(mo, "eval", done);
+            if (c->eval_raw && net_gnet(m)) {   /* the same eval of the raw weights: eval_raw.tsv (the EMA keeps a residue of the initial weights) */
+                net_eval_raw(m, 1);
+                const evalres q = eval_run(m, d, 0);
+                net_eval_raw(m, 0);
+                if (evr) {
+                    fprintf(evr, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\n", done, q.auc, q.ap, q.npos, q.nneg, q.void_mass, q.void_mean, q.pfrac, q.ce);
+                    fflush(evr);
+                }
+            }
             t0 = now(), w0 = l ? loader_wait(l) : 0;
         }
         if (done % c->ckpt_every == 0 || done == c->steps) {
@@ -264,6 +280,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     ssl_train_close(st);
     fclose(log);
     fclose(ev);
+    if (evr) fclose(evr);
     net_close(m);
     if (d) data_close(d);
     return 0;

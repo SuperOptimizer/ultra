@@ -22,6 +22,8 @@ void   net_set_spec(net *, int);
    softmaxes): ref_remap of "p" and "ema", the other rows keep this net's initialisation; its optimiser state (laid out for its own
    parameter count) is then not loaded and the optimiser starts afresh, which net_load says on stderr */
 void   net_load(net *, const ckpt *);
+void   net_eval_raw(net *, int raw);
+void   net_set_seed(net *, uint64_t seed);   /* the run's seed after net_load brought a checkpoint's (cfg init) */   /* 1: inference uses the raw masters (not the EMA) until called with 0 (GPU nets) */
 /* what the net computes, stored in a checkpoint (tensor "net") and required by net_load: 2 = masked regions are skipped (NETSPEC 5) */
 enum { NET_VERSION = 2 };
 void   net_save(const net *, ckpt *);

@@ -38,6 +38,7 @@ typedef struct cfg {
     int watch_every, watch_draws;
     int recompute;            /* GPU training memory vs time (net_gpu.h gnet_recompute): rung of the ladder, -1 (default) the fastest that fits (with w_sd / w_mgm: the default policy until ssl_train sets gnet_budget) */
     char *watch;
+    int eval_raw;       /* 1: each eval also scores the raw weights (eval_raw.tsv): the inference EMA keeps a residue of the initial weights */
     char *init;         /* `init CKPT`: start from that checkpoint's net weights only (step 0, a fresh optimiser; heads, teacher and loader state
                            ignored; a head of another row count keeps the rows both have): fine-tuning from a self-distillation run */
     char *zarr_cache;   /* `zarr_cache DIR`: a disk cache for zarr arrays read over https (a group whose ct link is absent, data.c ct_open), capped at
