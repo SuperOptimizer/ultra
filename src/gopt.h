@@ -11,6 +11,7 @@ extern "C" {
 typedef struct gopt gopt;
 gopt  *gopt_open(int kind, const opt_seg *seg, int nseg, size_t n);
 void   gopt_lr(gopt *, double lr);
+void   gopt_map(gopt *, int map);   /* opt_map's (OM_*); OM_ORC adds a device buffer of its own (not in gopt_bytes; orc dc_gain 1 only) */
 /* one step; g is overwritten (it becomes the update per unit step size). 0: a non-finite gradient, nothing changed. Kind 2 returns
    after its scalars came back (synchronous); kinds 0 and 1 leave the last kernels queued */
 int    gopt_step(gopt *, float *p, float *g, float *ema);

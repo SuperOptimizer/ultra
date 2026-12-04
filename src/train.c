@@ -149,6 +149,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         }
         ckpt_free(ik);
     }
+    net_opt_map(m, c->opt_map);   /* (before net_opt: kept by every later net_opt) */
     net_opt(m, c->opt);
     if (rk) {
         net_load(m, rk);

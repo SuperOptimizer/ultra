@@ -1,8 +1,8 @@
 /* The optimiser on the device (gopt.h; opt.c is the reference and the definition of every formula here). One step:
      fin_k                      any non-finite gradient -> a flag (4 bytes to the host; set: nothing is touched)
      adam_k / nest_k            per segment: Adam's u, or the matrix's Nesterov momentum x, both written over g; |x|^2 per matrix
-     per matrix                 x / (|x|_F + 1e-7), five Newton-Schulz iterations (three products each, mm_k, fp16 tensor cores with
-                                fp32 accumulation: A = X X^T, B = c A A + b A,
+     per matrix                 x / (s |x|_F + 1e-7), five iterations of the polar map (opt_k.h NSK, NSN: the quintic or Polar
+                                Express; three products each, mm_k, fp16 tensor cores with fp32 accumulation: A = X X^T, B = c A A + b A,
                                 Y = B X + a X; X and Y alternate between g and one scratch matrix), row powers, the row EMAs and
                                 the rescale to element RMS 1 times the row's own master sigma (the masters before the step)
                                 times the matrix's signal ratio q (from |x|^2 and the EMA of |g|^2, kept on the device;
@@ -56,9 +56,9 @@ __global__ void nest_k(float *__restrict__ g, float *__restrict__ m, size_t n, d
     bsum(s, ss);
     bsum(q, gg);
 }
-__global__ void nscale_k(float *__restrict__ x, size_t n, const double *ss)
+__global__ void nscale_k(float *__restrict__ x, size_t n, const double *ss, float fac)
 {
-    const float f = (float)(1.0 / (sqrt(*ss) + 1e-7));
+    const float f = (float)(1.0 / (fac * sqrt(*ss) + 1e-7));
     EACH(i, n) x[i] *= f;
 }
 
@@ -84,14 +84,17 @@ __device__ __forceinline__ void mma_h(float *c, const unsigned *a, const unsigne
 }
 enum { HK = 32, HS = HK + 8 };   /* K per stage; row stride in halves (20 words: the 32 lanes of a fragment load hit 32 banks) */
 __global__ void __launch_bounds__(256) mm_k(const float *__restrict__ L, const float *__restrict__ R, const float *__restrict__ D, float *__restrict__ C,
-                                             int M, int N, int K, int ks, int tr, int sym, float al, float be)
+                                             int M, int N, int K, int ks, int tr, int sym, float al, float be, int nb, unsigned bl, unsigned br, unsigned bc)
 {
+    const int nzs = (int)gridDim.z / nb, bz = (int)blockIdx.z % nzs, bb = (int)blockIdx.z / nzs;   /* batch bb, K slice bz */
+    L += bb * bl; R += bb * br; C += bb * bc;
+    if (D) D += bb * bc;
     enum { TS = 128, NT = 256 };
     const unsigned Nu = (unsigned)N, Ku = (unsigned)K;
     __shared__ __align__(16) unsigned short sL[TS * HS], sR[TS * HS];
     const int i0 = blockIdx.y * TS, j0 = blockIdx.x * TS;
     if (sym && j0 < i0) return;
-    const int k0 = blockIdx.z * ks, k1 = min(K, k0 + ks), warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int k0 = bz * ks, k1 = min(K, k0 + ks), warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int wi = warp / (TS / 64) * 32, wj = warp % (TS / 64) * 64;   /* this warp's 32 x 64 */
     const bool live = i0 + wi < M && j0 + wj < N;
     float acc[2][8][4];
@@ -143,7 +146,7 @@ __global__ void __launch_bounds__(256) mm_k(const float *__restrict__ L, const f
         __syncthreads();
     }
     if (!live) return;
-    const bool at = gridDim.z > 1, mir = sym && j0 > i0;
+    const bool at = nzs > 1, mir = sym && j0 > i0;
 #pragma unroll
     for (int a = 0; a < 2; a++)
 #pragma unroll
@@ -153,27 +156,29 @@ __global__ void __launch_bounds__(256) mm_k(const float *__restrict__ L, const f
                 const int r = i0 + wi + a * 16 + g + 8 * (q >> 1), c = j0 + wj + b * 8 + 2 * t + (q & 1);
                 if (r >= M || c >= N) continue;
                 float v = al * acc[a][b][q];
-                if (D && !blockIdx.z) v += be * __ldg(D + ((unsigned)r * Nu + (unsigned)c));
+                if (D && !bz) v += be * __ldg(D + ((unsigned)r * Nu + (unsigned)c));
                 if (at) atomicAdd(C + ((unsigned)r * Nu + (unsigned)c), v); else C[(unsigned)r * Nu + (unsigned)c] = v;
                 if (mir) { if (at) atomicAdd(C + ((unsigned)c * Nu + (unsigned)r), v); else C[(unsigned)c * Nu + (unsigned)r] = v; }
             }
 }
 enum { MM_BLOCKS = 256, MM_KMIN = 64 };   /* cut K until a product has about this many blocks, slices no shorter than KMIN */
-static void mm(const float *L, const float *R, const float *D, float *C, int M, int N, int K, int tr, int sym, float al, float be)
+/* nb products at once: L, R and C (and D, of C's shape) advance by their own matrix size per batch (packed back to back) */
+static void mmb(const float *L, const float *R, const float *D, float *C, int M, int N, int K, int tr, int sym, float al, float be, int nb)
 {
     if (M <= 0 || N <= 0 || K <= 0 || M > 65535 || N > 65535 || K > 65535) {   /* mm_k's 32-bit element indices */
         fprintf(stderr, "gopt: mm: a matrix of %d x %d x %d is outside mm_k's 32-bit indices (each side 1 .. 65535)\n", M, N, K);
         abort();
     }
-    const int ny = (M + 127) / 128, nx = (N + 127) / 128, nt = sym ? nx * (nx + 1) / 2 : nx * ny;
+    const int ny = (M + 127) / 128, nx = (N + 127) / 128, nt = (sym ? nx * (nx + 1) / 2 : nx * ny) * nb;
     int nz = (MM_BLOCKS + nt - 1) / nt;
     if (nz > K / MM_KMIN) nz = K / MM_KMIN;
     if (nz < 1) nz = 1;
     const int ks = ((K + nz - 1) / nz + HK - 1) / HK * HK;
     nz = (K + ks - 1) / ks;
-    if (nz > 1) GPU_CK(cudaMemsetAsync(C, 0, (size_t)M * N * 4, 0));
-    mm_k<<<dim3((unsigned)nx, (unsigned)ny, (unsigned)nz), 256>>>(L, R, D, C, M, N, K, ks, tr, sym, al, be);
+    if (nz > 1) GPU_CK(cudaMemsetAsync(C, 0, (size_t)M * N * 4 * nb, 0));
+    mm_k<<<dim3((unsigned)nx, (unsigned)ny, (unsigned)(nz * nb)), 256>>>(L, R, D, C, M, N, K, ks, tr, sym, al, be, nb, (unsigned)M * K, (unsigned)K * N, (unsigned)M * N);
 }
+static void mm(const float *L, const float *R, const float *D, float *C, int M, int N, int K, int tr, int sym, float al, float be) { mmb(L, R, D, C, M, N, K, tr, sym, al, be, 1); }
 
 /* block = row: part[row] = its mean square */
 __global__ void rowpow_k(const float *__restrict__ X, int k, float *part)
@@ -281,16 +286,100 @@ __global__ void axpby_k(float *__restrict__ y, const float *__restrict__ x, size
 }
 ULTRA_C void gopt_axpby(float *y, const float *x, size_t n, float a, float b) { axpby_k<<<nbe(n), 256>>>(y, x, n, a, b); }
 
+/* ---- OM_ORC (opt.c orc_dir, the definition; orc, github.com/giorgioangel/orc, MIT): the DFT over the 27 taps into 27 planes
+   q[p][co][ci] (p 0 the zero frequency, 1..13 Re and 14..26 Im of the representatives), Polar Express per frequency as batched
+   products, the real / imaginary parts recombined by their alignment, the inverse DFT. ss[p] = |plane p|^2, cr[p] = <plane p, its
+   polar factor> (the split route), both double. ---- */
+__global__ void orc_dft_k(const float *__restrict__ in, float *__restrict__ out, unsigned mc, const float *__restrict__ w, int inv)
+{
+    __shared__ float sw[729];
+    for (int i = threadIdx.x; i < 729; i += blockDim.x) sw[i] = w[i];
+    __syncthreads();
+    const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= mc) return;
+    float v[27];
+    if (!inv) {   /* in x[e][t] -> out q[p][e] */
+#pragma unroll
+        for (int t = 0; t < 27; t++) v[t] = in[e * 27u + t];
+        for (int p = 0; p < 27; p++) { float a = 0.f;
+#pragma unroll
+            for (int t = 0; t < 27; t++) a += sw[p * 27 + t] * v[t];
+            out[p * mc + e] = a; }
+    } else {      /* in q[p][e] -> out x[e][t] */
+#pragma unroll
+        for (int p = 0; p < 27; p++) v[p] = in[p * mc + e];
+        for (int t = 0; t < 27; t++) { float a = 0.f;
+#pragma unroll
+            for (int p = 0; p < 27; p++) a += sw[p * 27 + t] * v[p];
+            out[e * 27u + t] = a; }
+    }
+}
+__global__ void orc_ss_k(const float *__restrict__ q, size_t mc, double *ss)   /* block row y = plane */
+{
+    const float *x = q + blockIdx.y * mc;
+    float s = 0.f;
+    EACH(i, mc) s += x[i] * x[i];
+    bsum(s, ss + blockIdx.y);
+}
+/* the source index in a co x ci plane of element (i, j) of its wide form (m x n; the transpose when co > ci) */
+__device__ __forceinline__ unsigned orc_src(int i, int j, int ci, int tr) { return tr ? (unsigned)j * ci + i : (unsigned)i * ci + j; }
+/* batch b: plane p0 + b (cx 1), or representative p0 + b (cx 2: [[A, -B], [B, A]] of Re p and Im p + 13), times 1 / (fac |.|_F + 1e-7) */
+__global__ void orc_build_k(const float *__restrict__ q, float *__restrict__ W, int co, int ci, int p0, int cx, const double *ss, float fac)
+{
+    const int tr = co > ci, m = tr ? ci : co, n = tr ? co : ci, b = blockIdx.y, p = p0 + b, N = cx * n;
+    const unsigned mc = (unsigned)co * ci, e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (unsigned)m * n) return;
+    const int i = (int)(e / n), j = (int)(e % n);
+    const double s2 = ss[p] + (cx == 2 ? ss[p + 13] : 0.0);
+    const float sc = (float)(1.0 / (fac * sqrt(s2) + 1e-7)), a = sc * q[p * mc + orc_src(i, j, ci, tr)];
+    float *w = W + (size_t)b * cx * m * N;
+    w[(unsigned)i * N + j] = a;
+    if (cx == 2) {
+        const float c = sc * q[(p + 13) * mc + orc_src(i, j, ci, tr)];
+        w[(unsigned)i * N + n + j] = -c; w[(unsigned)(m + i) * N + j] = c; w[(unsigned)(m + i) * N + n + j] = a;
+    }
+}
+__global__ void orc_cr_k(const float *__restrict__ q, const float *__restrict__ W, int co, int ci, double *cr)   /* cx 1, p0 0 */
+{
+    const int tr = co > ci, m = tr ? ci : co, n = tr ? co : ci, b = blockIdx.y;
+    const unsigned mc = (unsigned)co * ci, e = blockIdx.x * blockDim.x + threadIdx.x;
+    float s = 0.f;
+    if (e < (unsigned)m * n) s = q[b * mc + orc_src((int)(e / n), (int)(e % n), ci, tr)] * W[(size_t)b * m * n + e];
+    bsum(s, cr + b);
+}
+/* the polar factors back into the planes: cx 2 Re and Im; cx 1 times the weight of the split route (split) or 1 */
+__global__ void orc_back_k(float *__restrict__ q, const float *__restrict__ W, int co, int ci, int p0, int cx, int split, const double *cr)
+{
+    const int tr = co > ci, m = tr ? ci : co, n = tr ? co : ci, b = blockIdx.y, p = p0 + b, N = cx * n;
+    const unsigned mc = (unsigned)co * ci, e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (unsigned)m * n) return;
+    const int i = (int)(e / n), j = (int)(e % n);
+    const float *w = W + (size_t)b * cx * m * N;
+    const unsigned d = orc_src(i, j, ci, tr);
+    float f = 1.f;
+    if (split && p) {
+        const int r = p <= 13 ? p : p - 13;
+        const double qa = fmax(cr[r], 0.0), qb = fmax(cr[r + 13], 0.0), sw = fmax(sqrt(qa * qa + qb * qb), 1e-30);
+        f = (float)((p <= 13 ? qa : qb) / sw);
+    }
+    q[p * mc + d] = f * w[(unsigned)i * N + j];
+    if (cx == 2) q[(p + 13) * mc + d] = w[(unsigned)(m + i) * N + j];
+}
+
 /* device scalars: |u|^2, the six probe statistics, |p - x0|^2, the flag, then |x|^2 per segment, then |g|^2 per segment */
 enum { SV2, SST, SDIST = SST + 6, SBAD, SSS };
 struct gopt {
-    int kind, nseg, mco;
+    int kind, nseg, mco, map;   /* map: the matrices' polar map (opt_k.h OM_*; gopt_map) */
     opt_seg *seg;
     size_t n, nv, nr, np, big, bigc, *voff, *roff;
     double lr, S[NST];
     int64_t t;
     float *m, *v, *row, *x0, *pr;   /* state, as opt.c's */
     double *gv;                     /* state: the EMA of |g|_F^2 per segment (matrices) */
+    char *ob;                       /* OM_ORC's buffer (gopt_map; not in gopt_bytes): the planes oq, two batched work matrices ow1, ow2,
+                                       two batched Grams oa, ob2, the DFT weights ofw, oiw, ss and cr (54 doubles) */
+    float *oq, *ow1, *ow2, *oa, *ob2, *ofw, *oiw;
+    double *ocr;
     float *Y, *A, *B, *part, *h, *sd;    /* scratch: a matrix, two Grams, per row */
     double *sc;
     char *base;
@@ -346,6 +435,35 @@ ULTRA_C gopt *gopt_open(int kind, const opt_seg *seg, int nseg, size_t n)
     return o;
 }
 ULTRA_C void gopt_lr(gopt *o, double lr) { o->lr = lr; }
+ULTRA_C void gopt_map(gopt *o, int map)
+{
+    if (map < OM_QUINTIC || map > OM_ORC) { fprintf(stderr, "gopt_map: no map %d\n", map); exit(2); }
+    o->map = map;
+    if (map != OM_ORC || !o->kind || o->ob) return;
+    size_t nq = 0, nw = 0, ng = 0;
+    for (int s = 0; s < o->nseg; s++) {
+        const opt_seg *g = &o->seg[s];
+        if (adam_seg(o, s) || !orc_ok(g->co, g->k)) continue;
+        const int ci = g->k / 27, m = g->co < ci ? g->co : ci; const size_t mn = (size_t)g->co * ci;
+        const size_t w = m < ORC_CUT ? 13 * 4 * mn : 27 * mn, a = m < ORC_CUT ? (size_t)13 * 4 * m * m : (size_t)27 * m * m;
+        if (27 * mn > nq) nq = 27 * mn;
+        if (w > nw) nw = w;
+        if (a > ng) ng = a;
+    }
+    size_t at = 0;
+    char *base = nullptr;
+    for (int pass = 0; pass < 2; pass++) {
+        at = 0;
+#define TAKE(p, T, cnt) ((p) = (T *)(base ? base + at : nullptr), at += al((size_t)(cnt) * sizeof(T)))
+        TAKE(o->oq, float, nq); TAKE(o->ow1, float, nw); TAKE(o->ow2, float, nw); TAKE(o->oa, float, ng); TAKE(o->ob2, float, ng);
+        TAKE(o->ofw, float, 729); TAKE(o->oiw, float, 729); TAKE(o->ocr, double, 54);
+#undef TAKE
+        if (!pass) { GPU_CK(cudaMalloc((void **)&base, at)); o->ob = base; }
+    }
+    float fw[27][27], iw[27][27];
+    orc_basis(fw, iw);
+    gpu_up(o->ofw, fw, sizeof fw); gpu_up(o->oiw, iw, sizeof iw);
+}
 ULTRA_C long gopt_ctl(const gopt *o, double *eta, double *kappa, double *cool)
 {
     const int on = o->kind == 2 && o->t;
@@ -356,26 +474,56 @@ ULTRA_C void gopt_close(gopt *o)
 {
     if (!o) return;
     GPU_CK(cudaFree(o->base));
+    if (o->ob) GPU_CK(cudaFree(o->ob));
     free(o->seg); free(o->voff); free(o->roff); free(o);
 }
 
+/* OM_ORC: Polar Express on nb frequency matrices at once (planes p0.. as cx 1, representatives p0.. as cx 2), back into o->oq */
+static void orc_pe(gopt *o, int co, int ci, int p0, int nb, int cx)
+{
+    const int m = co < ci ? co : ci, n = co < ci ? ci : co, M = cx * m, N = cx * n;
+    float *W = o->ow1, *Y = o->ow2;
+    orc_build_k<<<dim3((unsigned)(((size_t)m * n + 255) / 256), (unsigned)nb), 256>>>(o->oq, W, co, ci, p0, cx, o->ocr, NSN[1]);
+    for (int it = 0; it < 5; it++) {
+        mmb(W, W, nullptr, o->oa, M, M, N, 1, 1, 1.f, 0.f, nb);                     /* A = W W^T */
+        mmb(o->oa, o->oa, o->oa, o->ob2, M, M, M, 1, 1, NSK[1][it][2], NSK[1][it][1], nb);   /* B = c A A + b A */
+        mmb(o->ob2, W, W, Y, M, N, M, 0, 0, 1.f, NSK[1][it][0], nb);                /* Y = B W + a W */
+        float *t = W; W = Y; Y = t;
+    }
+    const int split = cx == 1 && nb == 27;
+    if (split) orc_cr_k<<<dim3((unsigned)(((size_t)m * n + 255) / 256), 27), 256>>>(o->oq, W, co, ci, o->ocr + 27);
+    orc_back_k<<<dim3((unsigned)(((size_t)m * n + 255) / 256), (unsigned)nb), 256>>>(o->oq, W, co, ci, p0, cx, split, o->ocr + 27);
+}
 /* matrix s: its Nesterov momentum in g -> q x NorMuon's direction x the rows' sigma (of the masters p, before the step) in g */
 static void normuon(gopt *o, int s, float *g, const float *p, double c2)
 {
     const opt_seg *q = &o->seg[s];
     const int co = q->co, k = q->k;
     float *X = g + q->off, *Y = o->Y;
-    nscale_k<<<nbe((size_t)co * k), 256>>>(X, (size_t)co * k, o->sc + SSS + s);
-    for (int it = 0; it < 5; it++) {
-        mm(X, X, nullptr, o->A, co, co, k, 1, 1, 1.f, 0.f);       /* A = X X^T */
-        mm(o->A, o->A, o->A, o->B, co, co, co, 1, 1, NSC, NSB);   /* B = c A A + b A */
-        mm(o->B, X, X, Y, co, k, co, 0, 0, 1.f, NSA);             /* Y = B X + a X */
-        float *t = X; X = Y; Y = t;
+    const float (*K)[3] = NSK[ns_coef(o->map)];
+    nscale_k<<<nbe((size_t)co * k), 256>>>(X, (size_t)co * k, o->sc + SSS + s, NSN[ns_coef(o->map)]);
+    if (o->map == OM_ORC && orc_ok(co, k)) {   /* orc_dir: the direction into Y, then on as the other maps */
+        const int ci = k / 27, cplx = (co < ci ? co : ci) < ORC_CUT;
+        const unsigned mc = (unsigned)co * ci;
+        orc_dft_k<<<(mc + 255) / 256, 256>>>(X, o->oq, mc, o->ofw, 0);
+        GPU_CK(cudaMemsetAsync(o->ocr, 0, 54 * 8, 0));
+        orc_ss_k<<<dim3(nbe(mc), 27), 256>>>(o->oq, mc, o->ocr);
+        if (cplx) { orc_pe(o, co, ci, 0, 1, 1); orc_pe(o, co, ci, 1, 13, 2); }
+        else orc_pe(o, co, ci, 0, 27, 1);
+        orc_dft_k<<<(mc + 255) / 256, 256>>>(o->oq, Y, mc, o->oiw, 1);
+        X = Y;
+    } else {
+        for (int it = 0; it < 5; it++) {
+            mm(X, X, nullptr, o->A, co, co, k, 1, 1, 1.f, 0.f);                /* A = X X^T */
+            mm(o->A, o->A, o->A, o->B, co, co, co, 1, 1, K[it][2], K[it][1]);  /* B = c A A + b A */
+            mm(o->B, X, X, Y, co, k, co, 0, 0, 1.f, K[it][0]);                 /* Y = B X + a X */
+            float *t = X; X = Y; Y = t;
+        }
     }
     rowpow_k<<<(unsigned)co, 256>>>(X, k, o->part);
     rowsd_k<<<(unsigned)co, 256>>>(p + q->off, k, o->sd);
     rowfin_k<<<1, 1>>>(o->part, o->sd, o->row + o->roff[s], o->h, co, k, o->sc + SSS + s, o->sc + SSS + o->nseg + s, o->gv + s, c2);
-    rscale_k<<<nbe((size_t)co * k), 256>>>(X, o->h, co, k, g + q->off);   /* five iterations: X is the scratch, not g */
+    rscale_k<<<nbe((size_t)co * k), 256>>>(X, o->h, co, k, g + q->off);   /* five iterations (or orc's inverse DFT): X is the scratch, not g */
 }
 ULTRA_C int gopt_step(gopt *o, float *p, float *g, float *ema)
 {

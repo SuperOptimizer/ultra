@@ -13,6 +13,7 @@ typedef struct cfg {
     int arenas;                                               /* windows per optimiser step, their gradients summed (net_accum; default 1) */
     int eval_tiles;                                           /* at most so many evaluation tiles, spread evenly over the test samples' (0: all of them) */
     int opt;                                                  /* 0 AdamW, 1 NorMuon, 2 adaptive Muon (the paired first run): net_opt */
+    int opt_map;    /* opts 1, 2: the matrices' polar map (opt.h OM_*): 0 the quintic (default), 1 Polar Express, 2 orc's Fourier map: net_opt_map */
     int intro_every;                                          /* introspection (intro.h, docs/MONITOR.md) every this many steps; 0 off; default 500 */
     int spec_var;                                             /* A/B: spec variant bits emulated by weight masks (net_gpu.c gnet_pcv; 0: NETSPEC); kept in the checkpoint */
     int rows;                                                 /* head rows K (ref.h's row groups): 3 (ink), 19, 21, 24 */
@@ -74,3 +75,4 @@ void cfg_free(cfg *);
 
 typedef struct net net;
 void net_opt(net *, int kind);       /* NETSPEC 7: the optimiser kind (opt.h) of a net, set before net_load and the first step (net.c) */
+void net_opt_map(net *, int map);    /* the polar map (opt.h OM_*) of this optimiser and of every later net_opt (net.c) */

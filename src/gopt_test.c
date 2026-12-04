@@ -79,17 +79,20 @@ static int test_gopt(void)
     rs = 5;
     for (size_t i = 0; i < n; i++) { p0[i] = (float)(0.1 * ur()); fix[i] = (float)ur(); }
     printf("  %d matrices (32x864 .. 192x34560, 1280x5184, a head with 3 live rows) and %d Adam values: %zu parameters, GPU %d; lr 3e-3\n", NM, NA, n, dev());
-    for (int kind = 0; kind < 3; kind++) {
+    const int km[7][2] = {{0, OM_QUINTIC}, {1, OM_QUINTIC}, {2, OM_QUINTIC}, {1, OM_PE}, {2, OM_PE}, {1, OM_ORC}, {2, OM_ORC}};   /* kind, the matrices' polar map */
+    for (int c = 0; c < 7; c++) {
+        const int kind = km[c][0], map = km[c][1];
         opt *h = opt_open(kind, s, NS, n, 1);
         gopt *d = gopt_open(kind, s, NS, n);
         opt_lr(h, 3e-3); gopt_lr(d, 3e-3);
+        if (kind) { opt_map(h, map); gopt_map(d, map); }
         memcpy(ph, p0, n * 4); memcpy(eh, p0, n * 4);
         gpu_up(dp, p0, n * 4); gpu_up(de, p0, n * 4);
         const size_t sz = opt_state(h, nullptr);
         void *sh = malloc(sz), *sd = malloc(sz), *sd2 = malloc(sz);
         double th = 0, td = 0, worst = 0, sc;
         CHECK(sz == gopt_state(d, nullptr), "kind %d: the state sizes differ", kind);
-        printf("  kind %d: |p_dev - p_host| / |p_host - p_0| after each step:", kind);
+        printf("  kind %d%s: |p_dev - p_host| / |p_host - p_0| after each step:", kind, map == OM_PE ? " Polar Express" : map == OM_ORC ? " orc" : "");
         for (int t = 0; t < T; t++) {
             if (t == 2) {   /* a non-finite gradient: nothing on the device may change */
                 grad(s, n, fix, g, t);
@@ -135,11 +138,14 @@ static int test_gopt(void)
             worst = fmax(worst, e);
         }
         for (size_t j = s[NM - 1].off + 3 * (size_t)s[NM - 1].k; j < s[NM].off; j++) if (pd[j] != p0[j]) { CHECK(0, "kind %d: a zero row of the head moved", kind); break; }
-        /* (fp16 operands in the Newton-Schulz products: about 1e-3 of the update; AdamW: fp32 rounding only) */
-        CHECK(worst < 5e-3 && ee < 1e-6 && se < 5e-3 && sc < 5e-3 && (kind || worst < 1e-5), "kind %d: device off the host (worst %.1e, EMA %.1e, state %.1e, scalars %.1e)", kind, worst, ee, se, sc);
+        /* (fp16 operands in the Newton-Schulz products: about 1e-3 of the update; AdamW: fp32 rounding only. Polar Express's first
+           stage has slope 8.24 at 0 where the quintic's has 3.44: the rounding of the small singular directions comes out about
+           2.5x larger, 5.6e-3 of the step on the head's 3 live rows, PRO 4500, 2026-12-04) */
+        CHECK(worst < (map == OM_QUINTIC ? 5e-3 : 1.5e-2) && ee < 1e-6 && se < 5e-3 && sc < 5e-3 && (kind || worst < 1e-5), "kind %d: device off the host (worst %.1e, EMA %.1e, state %.1e, scalars %.1e)", kind, worst, ee, se, sc);
         /* the states interchanged: the device's into a host optimiser, the host's into a device optimiser, one more step each */
         opt *h2 = opt_open(kind, s, NS, n, 1);
         gopt *d2 = gopt_open(kind, s, NS, n);
+        if (kind) { opt_map(h2, map); gopt_map(d2, map); }
         float *p2 = malloc(n * 4), *e2 = malloc(n * 4), *q = malloc(n * 4);
         float *dp2 = dnew(n * 4), *de2 = dnew(n * 4);
         opt_restore(h2, sd, sz); gopt_restore(d2, sh, sz);

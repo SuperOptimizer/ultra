@@ -161,11 +161,16 @@ static void sym_mirror(void *c_, int i) { const tr *q = c_; const size_t n = q->
 typedef struct { int s; size_t a, b; } piece;
 struct opt {
     int kind, nseg, npc, ppc;     /* ppc: probe chunks */
+    int map;                      /* the matrices' polar map (opt_k.h OM_*; opt_map) */
     opt_seg *seg; piece *pc; size_t n, nv, nr, np, *voff, *roff;
     double lr, S[NST]; int64_t t;
     float *m, *v, *row, *x0, *pr;  /* state: momentum / Adam's first moment (n), Adam's second moment (nv), NorMuon row EMAs (nr), DoG origin (n), probe (4 np) */
     double *gv, *pg;               /* state: EMA of |g|_F^2 per segment (matrices; nseg); scratch: its partials per piece */
     float *u, *X, *Y, *T, *A, *B, *G, *ps;   /* scratch: the step per unit size (n), Newton-Schulz buffers (G: the Gram's k slices), probe samples (2 np) */
+    float *C;                      /* scratch: three Co x Co matrices (the folded tail) */
+    size_t big, bigc, bigg;        /* the sizes of X, Y, T; A, B (C: 3 bigc); G */
+    float *Q, *W1, *W2, dcg;       /* OM_ORC: the DFT planes (big), the per-frequency matrix and its partner (nw each); orc's dc_gain (1) */
+    size_t nw; float fw[27][27], iw[27][27];   /* OM_ORC: the DFT over the taps (orc_basis) */
     double *part;
     pool P;
 };
@@ -194,7 +199,8 @@ opt *opt_open(int kind, const opt_seg *seg, int nseg, size_t n, uint64_t seed)
     for (int s = 0; s < nseg; s++)
         for (size_t a = 0, len = seg_len(&seg[s]); a < len; a += CH) o->pc[o->npc++] = (piece){s, seg[s].off + a, seg[s].off + (a + CH < len ? a + CH : len)};
     o->m = calloc(n, 4); o->v = calloc(o->nv, 4); o->row = calloc(o->nr, 4); o->u = calloc(n, 4);
-    o->X = malloc(big * 4); o->Y = malloc(big * 4); o->T = malloc(big * 4); o->A = malloc(bigc * 4); o->B = malloc(bigc * 4); o->G = malloc(bigg * 4);
+    o->X = malloc(big * 4); o->Y = malloc(big * 4); o->T = malloc(big * 4); o->A = malloc(bigc * 4); o->B = malloc(bigc * 4); o->G = malloc(bigg * 4); o->C = malloc(3 * bigc * 4);
+    o->big = big; o->bigc = bigc; o->bigg = bigg; o->dcg = 1.f;
     if (kind == 2) {
         o->np = (n + PS - 1) / PS; o->ppc = (int)((o->np + CH - 1) / CH);
         o->x0 = calloc(n, 4); o->pr = calloc(4 * o->np, 4); o->ps = malloc(2 * o->np * 4);
@@ -209,6 +215,14 @@ opt *opt_open(int kind, const opt_seg *seg, int nseg, size_t n, uint64_t seed)
     return o;
 }
 void opt_lr(opt *o, double lr) { o->lr = lr; }
+static void orc_alloc(opt *o);
+void opt_map(opt *o, int map)
+{
+    if (map < OM_QUINTIC || map > OM_ORC) { fprintf(stderr, "opt_map: no map %d\n", map); exit(2); }
+    o->map = map;
+    if (map == OM_ORC && o->kind) orc_alloc(o);
+}
+void opt_orc_dc(opt *o, float gain) { o->dcg = gain; }
 void opt_close(opt *o)
 {
     if (!o) return;
@@ -217,7 +231,7 @@ void opt_close(opt *o)
     for (int i = 1; i < P->nth; i++) pthread_join(P->th[i], nullptr);
     pthread_mutex_destroy(&P->mu); pthread_cond_destroy(&P->go); pthread_cond_destroy(&P->done);
     free(o->gv); free(o->pg); free(o->seg); free(o->pc); free(o->voff); free(o->roff); free(o->m); free(o->v); free(o->row); free(o->x0); free(o->pr);
-    free(o->u); free(o->X); free(o->Y); free(o->T); free(o->A); free(o->B); free(o->G); free(o->ps); free(o->part); free(o);
+    free(o->u); free(o->X); free(o->Y); free(o->T); free(o->A); free(o->B); free(o->G); free(o->C); free(o->Q); free(o->W1); free(o->W2); free(o->ps); free(o->part); free(o);
 }
 
 typedef struct { opt *o; float *p; const float *g; float *ema; float c1, c2, f; } sctx;
@@ -273,24 +287,163 @@ static void gram(opt *o, int co, int k, float *out)   /* out = X X^T */
     if (ns > 1) par(&o->P, co, sym_sum, &r);
     par(&o->P, co, sym_mirror, &r);
 }
-/* five Newton-Schulz iterations on o->X (co x k, co <= k) */
-static void ns5(opt *o, int co, int k)
+static void mirror(opt *o, int co, float *m) { tr q = {nullptr, m, co, co, 1, nullptr}; par(&o->P, co, sym_mirror, &q); }
+/* out = c G G + b G + a I (symmetric: a polynomial in G) */
+static void ns_poly(opt *o, int co, const float *G, const float *k3, float *out)
 {
-    for (int it = 0; it < 5; it++) {
+    gemm(&o->P, (gm){co, co, co, co, 1, G, G, out, 0, k3[2], k3[1], G});
+    mirror(o, co, out);
+    for (int i = 0; i < co; i++) out[(size_t)i * co + i] += k3[0];
+}
+/* out = L R for L, R polynomials in one symmetric matrix (they commute: the product is symmetric) */
+static void sym_mul(opt *o, int co, const float *L, const float *R, float *out)
+{
+    gemm(&o->P, (gm){co, co, co, co, 1, L, R, out, 0, 1.f, 0.f, nullptr});
+    mirror(o, co, out);
+}
+/* five iterations of the polar map (opt_k.h NSK[ns_coef(map)]) on o->X (co x k, co <= k, already divided by its start norm),
+   the last three folded onto the Gram when fold (ns_fold, opt_k.h, in the optimiser) */
+static void ns5(opt *o, int co, int k, int map, int fold)
+{
+    const float (*K)[3] = NSK[ns_coef(map)];
+    const int direct = fold ? 2 : 5;
+    for (int it = 0; it < direct; it++) {
         gram(o, co, k, o->A);                                                                    /* A = X X^T */
-        gemm(&o->P, (gm){co, co, co, co, 1, o->A, o->A, o->B, 0, NSC, NSB, o->A});              /* B = c A A + b A */
-        tr q = {nullptr, o->B, co, co, 1, nullptr}; par(&o->P, co, sym_mirror, &q);
-        gemm(&o->P, (gm){co, k, co, co, 0, o->B, o->X, o->Y, 0, 1.f, NSA, o->X});               /* Y = B X + a X */
+        gemm(&o->P, (gm){co, co, co, co, 1, o->A, o->A, o->B, 0, K[it][2], K[it][1], o->A});    /* B = c A A + b A */
+        mirror(o, co, o->B);
+        gemm(&o->P, (gm){co, k, co, co, 0, o->B, o->X, o->Y, 0, 1.f, K[it][0], o->X});          /* Y = B X + a X */
         float *t = o->X; o->X = o->Y; o->Y = t;
+    }
+    if (!fold) return;
+    const size_t c2 = (size_t)co * co; float *G = o->A, *F = o->B, *Pr = o->C, *T1 = o->C + c2, *T2 = o->C + 2 * c2;
+    gram(o, co, k, G);                                     /* G_2 */
+    ns_poly(o, co, G, K[2], Pr);                           /* the product so far: F_2 */
+    for (int it = 3; it < 5; it++) {
+        const float *Fp = it == 3 ? Pr : F;                /* F_{it-1} */
+        sym_mul(o, co, Fp, G, T1); sym_mul(o, co, T1, Fp, T2);   /* G_it = F G F */
+        float *t = G; G = T2; T2 = t;
+        ns_poly(o, co, G, K[it], F);                       /* F_it */
+        sym_mul(o, co, F, Pr, T1);                         /* product = F_it x product */
+        t = Pr; Pr = T1; T1 = t;
+    }
+    gemm(&o->P, (gm){co, k, co, co, 0, Pr, o->X, o->Y, 0, 1.f, 0.f, nullptr});              /* X_5 = product X_2 */
+    float *t = o->X; o->X = o->Y; o->Y = t;
+}
+/* ---- orc's Fourier map (OM_ORC), after github.com/giorgioangel/orc (MIT): _optimizer.py _raw_direction and _polar, _fourier.py
+   phase_weights, _optimizer.py _match_dc_gain. The momentum W[co][ci][27] of a 3x3x3 conv (NETSPEC 2: tap t = (kz 3 + ky) 3 + kx)
+   goes to its orthonormal DFT over the 27 taps: the zero frequency (a real co x ci matrix) and one representative of each of the 13
+   conjugate pairs (a complex co x ci matrix A + iB; 3 is odd: no other real frequency). Each frequency's matrix gets Polar Express
+   (opt_k.h NSK[1], after division by 1.01 times its own Frobenius norm): the zero frequency as it is; a representative as one complex
+   matrix when min(co, ci) < ORC_CUT, else A and B each on its own, recombined as w_A P(A) + i w_B P(B), w = max(<X, P(X)>, 0) scaled to
+   w_A^2 + w_B^2 = 1 (each part's alignment with the momentum). Back through the inverse DFT (the partner is the conjugate). Then orc's
+   dc_gain g (o->dcg; orc's default 1 does nothing): the zero-frequency part of every (co, ci) kernel times g, the rest times the s
+   that keeps |D|_F, when that exists. orc weighs the energy by the taps' zero-padding use counts; ultra trains on windows of 64^3 and
+   more, where the counts are within 5% of uniform, so the energy here is |.|_F^2. Not ported: orc's physical RMS target and its
+   transposed / grouped layouts (none in NETSPEC); NorMuon's row scaling, sigma, q and the relative step follow as for the other maps.
+   A matrix whose k is not 27 ci with ci a multiple of 16 (none of the 44 convs) takes Polar Express on the whole matrix. */
+static void orc_alloc(opt *o)
+{
+    size_t nw = 0, nc = o->bigc, nt = o->big;
+    for (int s = 0; s < o->nseg; s++) {
+        const opt_seg *g = &o->seg[s];
+        if (adam_seg(o, s) || !orc_ok(g->co, g->k)) continue;
+        const int ci = g->k / 27, m = g->co < ci ? g->co : ci, cx = m < ORC_CUT ? 2 : 1; const size_t w = (size_t)cx * cx * g->co * ci, c = (size_t)cx * cx * m * m;
+        if ((g->co > ci ? g->co : ci) * cx > GKS) { fprintf(stderr, "opt: orc: matrix %d's frequency matrices are longer than the Gram slice\n", s); exit(2); }
+        if (w > nw) nw = w;
+        if (c > nc) nc = c;
+        if (w > nt) nt = w;
+    }
+    if (nc > o->bigc) { free(o->A); free(o->B); free(o->C); o->A = malloc(nc * 4); o->B = malloc(nc * 4); o->C = malloc(3 * nc * 4); o->bigc = nc; }
+    if (nt > o->big) { free(o->T); o->T = malloc(nt * 4); }
+    if (!o->Q) o->Q = malloc(o->big * 4);
+    orc_basis(o->fw, o->iw);
+    if (nw > o->nw) { free(o->W1); free(o->W2); o->W1 = malloc(nw * 4); o->W2 = malloc(nw * 4); o->nw = nw; }
+}
+typedef struct { const float *x; float *q; int co, ci; const float (*w)[27]; } dctx;
+static void orc_fwd(void *c_, int r)   /* q[p][r][c] = sum_t w[p][t] x[r][c][t] */
+{
+    const dctx *d = c_;
+    for (int c = 0; c < d->ci; c++) {
+        const float *x = d->x + ((size_t)r * d->ci + c) * 27;
+        for (int p = 0; p < 27; p++) { float a = 0; for (int t = 0; t < 27; t++) a += d->w[p][t] * x[t]; d->q[((size_t)p * d->co + r) * d->ci + c] = a; }
+    }
+}
+static void orc_inv(void *c_, int r)   /* x[r][c][t] = sum_p w[p][t] q[p][r][c] */
+{
+    const dctx *d = c_; float *x = (float *)d->x;
+    for (int c = 0; c < d->ci; c++) {
+        float y[27] = {0};
+        for (int p = 0; p < 27; p++) { const float v = d->q[((size_t)p * d->co + r) * d->ci + c]; for (int t = 0; t < 27; t++) y[t] += d->w[p][t] * v; }
+        memcpy(x + ((size_t)r * d->ci + c) * 27, y, sizeof y);
+    }
+}
+static double dot(const float *a, const float *b, size_t n) { double s = 0; for (size_t i = 0; i < n; i++) s += (double)a[i] * b[i]; return s; }
+/* Polar Express (5 stages) of the co x ci matrix re (+ i im when im): into ore (and oim); returns <re, P(re)> for the real case.
+   The matrix goes wide (ci x co when co > ci) and, complex, into its real form [[A, -B], [B, A]] (whose polar factor is that of A + iB
+   in the same form), normalised by 1.01 |A + iB|_F as orc normalises the complex matrix */
+static double orc_pe(opt *o, int co, int ci, const float *re, const float *im, float *ore, float *oim)
+{
+    const int tr = co > ci, m = tr ? ci : co, n = tr ? co : ci, cx = im ? 2 : 1, M = cx * m, N = cx * n;
+    float *X0 = o->X, *Y0 = o->Y, *W = o->W1;
+    const double ss = dot(re, re, (size_t)co * ci) + (im ? dot(im, im, (size_t)co * ci) : 0);
+    const float sc = (float)(1.0 / (NSN[1] * sqrt(ss) + 1e-7));
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < n; j++) {
+            const size_t src = tr ? (size_t)j * ci + i : (size_t)i * ci + j; const float a = sc * re[src];
+            W[(size_t)i * N + j] = a;
+            if (im) { const float b = sc * im[src]; W[(size_t)i * N + n + j] = -b; W[(size_t)(m + i) * N + j] = b; W[(size_t)(m + i) * N + n + j] = a; }
+        }
+    o->X = o->W1; o->Y = o->W2;
+    ns5(o, M, N, OM_PE, ns_fold(M, N));
+    const float *Z = o->X;
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < n; j++) {
+            const size_t dst = tr ? (size_t)j * ci + i : (size_t)i * ci + j;
+            ore[dst] = Z[(size_t)i * N + j];
+            if (im) oim[dst] = Z[(size_t)(m + i) * N + j];
+        }
+    o->X = X0; o->Y = Y0;
+    return im ? 0 : dot(re, ore, (size_t)co * ci);
+}
+/* o->X (co x k, k = 27 ci) -> orc's direction in o->X */
+static void orc_dir(opt *o, int co, int k)
+{
+    const int ci = k / 27; const size_t mc = (size_t)co * ci;
+    dctx d = {o->X, o->Q, co, ci, (const float (*)[27])o->fw};
+    par(&o->P, co, orc_fwd, &d);
+    float *P = o->Q, *tmp = o->Y;   /* tmp: one mapped plane (Y is free until the next ns5, which orc_pe points elsewhere) */
+    orc_pe(o, co, ci, P, nullptr, tmp, nullptr);
+    memcpy(P, tmp, mc * 4);
+    const int cplx = (co < ci ? co : ci) < ORC_CUT;
+    for (int j = 1; j <= 13; j++) {
+        float *A = P + j * mc, *B = P + (13 + j) * mc;
+        if (cplx) { orc_pe(o, co, ci, A, B, tmp, tmp + mc); memcpy(A, tmp, mc * 4); memcpy(B, tmp + mc, mc * 4); continue; }
+        const double ca = orc_pe(o, co, ci, A, nullptr, tmp, nullptr), qa = ca > 0 ? ca : 0; memcpy(A, tmp, mc * 4);
+        const double cb = orc_pe(o, co, ci, B, nullptr, tmp, nullptr), qb = cb > 0 ? cb : 0; memcpy(B, tmp, mc * 4);
+        const double sw = sqrt(qa * qa + qb * qb), wa = qa / (sw > 1e-30 ? sw : 1e-30), wb = qb / (sw > 1e-30 ? sw : 1e-30);
+        for (size_t i = 0; i < mc; i++) { A[i] *= (float)wa; B[i] *= (float)wb; }
+    }
+    d.w = (const float (*)[27])o->iw;
+    par(&o->P, co, orc_inv, &d);
+    if (o->dcg != 1.f) {   /* orc's dc_gain at fixed |D|_F: D = g dc + s ac */
+        const double e = dot(o->X, o->X, (size_t)co * k), edc = dot(P, P, mc), eac = e - edc, s2 = eac > 0 ? (e - (double)o->dcg * o->dcg * edc) / eac : -1;
+        if (s2 >= 0) {
+            const float g = o->dcg, sa = (float)sqrt(s2);
+            for (size_t i = 0; i < mc; i++) {
+                float *x = o->X + i * 27, mu = 0; for (int t = 0; t < 27; t++) mu += x[t];
+                mu /= 27; for (int t = 0; t < 27; t++) x[t] = g * mu + sa * (x[t] - mu);
+            }
+        }
     }
 }
 /* matrix s: its Nesterov momentum in u -> q x NorMuon's direction x the rows' sigma in u */
 static void normuon(opt *o, int s, const double *ss, const float *p, double q)
 {
     const opt_seg *g = &o->seg[s]; const int co = g->co, k = g->k; float *u = o->u + g->off, *E = o->row + o->roff[s];
-    mctx c = {o, co, k, (float)(1.0 / (sqrt(*ss) + 1e-7)), nullptr, u};
+    mctx c = {o, co, k, (float)(1.0 / (NSN[ns_coef(o->map)] * sqrt(*ss) + 1e-7)), nullptr, u};
     par(&o->P, co, m_scale, &c);
-    ns5(o, co, k);
+    if (o->map == OM_ORC && orc_ok(co, k)) orc_dir(o, co, k);
+    else ns5(o, co, k, o->map, ns_fold(co, k));
     par(&o->P, co, m_rowpow, &c);
     float *h = o->A; double post = 0; int live = 0;
     for (int r = 0; r < co; r++) {
@@ -439,28 +592,158 @@ static void eig_ext(const float *G, int n, double *lmax, double *lmin)
     }
     free(x); free(y);
 }
+/* the singular values of o->X (co x k) from its Gram: extremes, mean s^2 and RMS(s^2 - 1) */
+static void sv_stats(opt *o, int co, int k, double r[4])
+{
+    gram(o, co, k, o->A);
+    double lmax, lmin, tr1 = 0, tr2 = 0; eig_ext(o->A, co, &lmax, &lmin);
+    for (int i = 0; i < co; i++) tr1 += o->A[(size_t)i * co + i];
+    for (size_t i = 0; i < (size_t)co * co; i++) tr2 += (double)o->A[i] * o->A[i];
+    r[0] = sqrt(fmax(lmin, 0)); r[1] = sqrt(lmax); r[2] = tr1 / co; r[3] = sqrt(fmax(tr2 - 2 * tr1 + co, 0) / co);
+}
+/* both maps (OM_QUINTIC, OM_PE), folded tail and not, on two spectra: Gaussian (singular values close together when k >> co) and
+   ill-conditioned (row i scaled by 10^(-3 i / co): the singular values spread over three decades, as a gradient's do) */
 static int test_opt_ns(void)
 {
     int bad = 0; const int sh[][2] = {{32, 864}, {192, 5184}, {192, 34560}, {1280, 5184}};
     for (int q = 0; q < 4; q++) {
-        const int co = sh[q][0], k = sh[q][1];
-        const opt_seg seg = {1, co, k, 0, 0}; opt *o = opt_open(1, &seg, 1, (size_t)co * k, 1);
-        fill(o->X, (size_t)co * k, 1.0); double ss = 0; for (size_t i = 0; i < (size_t)co * k; i++) ss += (double)o->X[i] * o->X[i];
-        for (size_t i = 0; i < (size_t)co * k; i++) o->X[i] *= (float)(1.0 / sqrt(ss));
-        const double t0 = now(); ns5(o, co, k); const double dt = now() - t0;
-        gram(o, co, k, o->A);
-        double lmax, lmin, tr1 = 0, tr2 = 0; eig_ext(o->A, co, &lmax, &lmin);
-        for (int i = 0; i < co; i++) tr1 += o->A[(size_t)i * co + i];
-        for (size_t i = 0; i < (size_t)co * co; i++) tr2 += (double)o->A[i] * o->A[i];
-        const double m1 = tr1 / co, rms = sqrt((tr2 - 2 * tr1 + co) / co);   /* mean of s^2, RMS of s^2 - 1 */
-        printf("ns5 %4d x %5d: singular values in [%.3f, %.3f], mean s^2 %.3f, RMS(s^2 - 1) %.3f, %.1f ms (%.0f GFLOP/s)\n", co, k, sqrt(fmax(lmin, 0)), sqrt(lmax), m1, rms,
-               1e3 * dt, 5.0 * 2 * ((double)co * co * k * 2 + (double)co * co * co) / dt * 1e-9);
-        CHECK(sqrt(lmax) < 1.25 && sqrt(fmax(lmin, 0)) > 0.6 && rms < 0.4, "Newton-Schulz %d x %d not orthogonal enough", co, k);
-        opt_close(o);
+        const int co = sh[q][0], k = sh[q][1]; const size_t n = (size_t)co * k;
+        const opt_seg seg = {1, co, k, 0, 0}; opt *o = opt_open(1, &seg, 1, n, 1); float *X0 = malloc(n * 4), *R = malloc(n * 4);
+        for (int sp = 0; sp < 2; sp++) {
+            trs = 5 + q; fill(X0, n, 1.0);
+            if (sp) for (int i = 0; i < co; i++) for (int j = 0; j < k; j++) X0[(size_t)i * k + j] *= (float)pow(10.0, -3.0 * i / co);
+            double ss = 0; for (size_t i = 0; i < n; i++) ss += (double)X0[i] * X0[i];
+            for (int map = OM_QUINTIC; map <= OM_PE; map++)
+                for (int fold = 0; fold < 2; fold++) {
+                    if (fold && !ns_fold(co, k)) continue;
+                    const float sc = (float)(1.0 / (NSN[ns_coef(map)] * sqrt(ss) + 1e-7));
+                    double dt = 1e30;
+                    for (int rep = 0; rep < 3; rep++) {   /* best of 3: the time */
+                        for (size_t i = 0; i < n; i++) o->X[i] = sc * X0[i];
+                        const double t0 = now(); ns5(o, co, k, map, fold); dt = fmin(dt, now() - t0);
+                    }
+                    double d = 0, rr = 0;
+                    if (fold) { for (size_t i = 0; i < n; i++) { d += ((double)o->X[i] - R[i]) * ((double)o->X[i] - R[i]); rr += (double)R[i] * R[i]; } }
+                    else memcpy(R, o->X, n * 4);
+                    double r[4]; sv_stats(o, co, k, r);
+                    printf("ns5 %4d x %5d %s %-7s %s: singular values in [%.3f, %.3f], mean s^2 %.3f, RMS(s^2 - 1) %.3f, %6.1f ms (best of 3)", co, k, sp ? "ill " : "gaus",
+                           map == OM_PE ? "PE" : "quintic", fold ? "fold" : "full", r[0], r[1], r[2], r[3], 1e3 * dt);
+                    if (fold) printf(", |fold - full| / |full| %.1e", sqrt(d / rr));
+                    printf("\n");
+                    if (fold) CHECK(sqrt(d / rr) < 1e-3, "the folded tail differs from the full iterations (%d x %d)", co, k);
+                    if (!sp && map == OM_QUINTIC) CHECK(r[1] < 1.25 && r[0] > 0.6 && r[3] < 0.4, "Newton-Schulz %d x %d not orthogonal enough", co, k);
+                    if (!sp && map == OM_PE) CHECK(r[1] < 1.14 && r[0] > 0.86, "Polar Express %d x %d outside its band [0.869, 1.131]", co, k);
+                }
+        }
+        free(X0); free(R); opt_close(o);
     }
     return bad;
 }
 ULTRA_TEST(opt_ns);
+
+/* orc's map against the flat maps, as conv operators: the frequency response H(w) = sum_t D[t] e^(-i w.t) of the direction D of
+   each map, its singular values at the 27 frequencies of orc's grid (w = 2 pi f / 3) and at 63 off it (w = 2 pi f / 4, f != 0),
+   in units of the RMS singular value over all 90 (the step's own scale is the NorMuon rescale's business). The flat maps make the
+   grid's mean Gram (1/27) sum_w H H^H = sum_t D_t D_t^T orthogonal, orc each H(w) on the grid. Two sources: Gaussian, and a smooth
+   ill-conditioned one (each kernel 1 + 0.3 noise over the taps, row r scaled by 10^(-2 r / co)), as a conv gradient (low frequencies
+   strong, a spread of row sizes). Also: the DFT's round trip, orc_dir's CPU time against the flat map's, orc's dc_gain at fixed |D|_F. */
+typedef struct { const float *D; int co, ci, nw; const int (*w)[4]; double *st; } fctx;
+static void fr_task(void *c_, int q)   /* st[q] = tr G, tr G^2, s_min^2, s_max^2 of H(w_q) */
+{
+    const fctx *c = c_; const int co = c->co, ci = c->ci, tr = co > ci, m = tr ? ci : co, n = tr ? co : ci, N = c->w[q][3];
+    double *hr = malloc((size_t)m * n * 8), *hi = malloc((size_t)m * n * 8), cs[27], sn[27];
+    for (int t = 0; t < 27; t++) { const double th = 6.283185307179586 / N * (c->w[q][0] * (t / 9) + c->w[q][1] * (t / 3 % 3) + c->w[q][2] * (t % 3)); cs[t] = cos(th); sn[t] = -sin(th); }
+    for (int r = 0; r < co; r++)
+        for (int cc = 0; cc < ci; cc++) {
+            const float *x = c->D + ((size_t)r * ci + cc) * 27; double a = 0, b = 0;
+            for (int t = 0; t < 27; t++) { a += x[t] * cs[t]; b += x[t] * sn[t]; }
+            const size_t o = tr ? (size_t)cc * n + r : (size_t)r * n + cc; hr[o] = a; hi[o] = tr ? -b : b;   /* (H^T: conj irrelevant to the singular values) */
+        }
+    float *E = malloc((size_t)4 * m * m * 4); double t1 = 0, t2 = 0;
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < m; j++) {
+            double gr = 0, gi = 0; const double *ar = hr + (size_t)i * n, *ai = hi + (size_t)i * n, *br = hr + (size_t)j * n, *bi = hi + (size_t)j * n;
+            for (int l = 0; l < n; l++) { gr += ar[l] * br[l] + ai[l] * bi[l]; gi += ai[l] * br[l] - ar[l] * bi[l]; }
+            if (i == j) t1 += gr;
+            t2 += gr * gr + gi * gi;
+            E[(size_t)i * 2 * m + j] = (float)gr; E[(size_t)i * 2 * m + m + j] = (float)-gi; E[(size_t)(m + i) * 2 * m + j] = (float)gi; E[(size_t)(m + i) * 2 * m + m + j] = (float)gr;
+        }
+    double lmax, lmin; eig_ext(E, 2 * m, &lmax, &lmin);
+    c->st[4 * q] = t1; c->st[4 * q + 1] = t2; c->st[4 * q + 2] = fmax(lmin, 0); c->st[4 * q + 3] = lmax;
+    free(hr); free(hi); free(E);
+}
+static int test_opt_orc(void)
+{
+    int bad = 0; const int sh[][2] = {{32, 32}, {32, 64}, {64, 256}, {192, 192}, {192, 1280}, {1280, 192}};
+    int w[90][4], nw = 0;
+    for (int f = 0; f < 27; f++) { w[nw][0] = f / 9; w[nw][1] = f / 3 % 3; w[nw][2] = f % 3; w[nw++][3] = 3; }
+    for (int f = 1; f < 64; f++) { w[nw][0] = f / 16; w[nw][1] = f / 4 % 4; w[nw][2] = f % 4; w[nw++][3] = 4; }
+    double *st = malloc(4 * 90 * sizeof(double));
+    for (int q = 0; q < 6; q++) {
+        const int co = sh[q][0], ci = sh[q][1], k = 27 * ci; const size_t n = (size_t)co * k;
+        const opt_seg seg = {1, co, k, 0, 0}; opt *o = opt_open(1, &seg, 1, n, 1); opt_map(o, OM_ORC);
+        float *X0 = malloc(n * 4), *D = malloc(n * 4), *R = malloc(n * 4);
+        if (q == 0) {   /* the DFT's round trip */
+            trs = 3; fill(X0, n, 1.0); memcpy(o->X, X0, n * 4);
+            dctx d = {o->X, o->Q, co, ci, (const float (*)[27])o->fw}; par(&o->P, co, orc_fwd, &d);
+            d.w = (const float (*)[27])o->iw; par(&o->P, co, orc_inv, &d);
+            double e = 0; for (size_t i = 0; i < n; i++) e = fmax(e, fabs((double)o->X[i] - X0[i]));
+            printf("orc: DFT over the taps and back: max error %.1e\n", e);
+            CHECK(e < 1e-5, "the DFT round trip is off");
+        }
+        for (int sp = 0; sp < 2; sp++) {
+            trs = 11 + q; fill(X0, n, 1.0);
+            if (sp) for (int r = 0; r < co; r++) for (int c = 0; c < ci; c++) {
+                float *x = X0 + ((size_t)r * ci + c) * 27; const float g0 = (float)grand(), d = (float)pow(10.0, -2.0 * r / co);
+                for (int t = 0; t < 27; t++) x[t] = d * (g0 + 0.3f * x[t]);
+            }
+            double ss = 0; for (size_t i = 0; i < n; i++) ss += (double)X0[i] * X0[i];
+            for (int map = OM_QUINTIC; map <= OM_ORC; map++) {
+                double dt = 1e30;
+                for (int rep = 0; rep < 2; rep++) {
+                    const float sc = (float)(1.0 / (NSN[ns_coef(map)] * sqrt(ss) + 1e-7));
+                    for (size_t i = 0; i < n; i++) o->X[i] = sc * X0[i];
+                    const double t0 = now();
+                    if (map == OM_ORC) orc_dir(o, co, k); else ns5(o, co, k, map, ns_fold(co, k));
+                    dt = fmin(dt, now() - t0);
+                }
+                memcpy(D, o->X, n * 4);
+                fctx fc = {D, co, ci, nw, (const int (*)[4])w, st}; par(&o->P, nw, fr_task, &fc);
+                const int m = co < ci ? co : ci; double tot = 0; for (int i = 0; i < nw; i++) tot += st[4 * i];
+                const double s2 = tot / ((double)nw * m);   /* the mean singular value^2 over the 90 frequencies */
+                double lo[2] = {1e30, 1e30}, hi[2] = {0, 0}, rms[2] = {0, 0}, elo[2] = {1e30, 1e30}, ehi[2] = {0, 0}; int cnt[2] = {0, 0};
+                for (int i = 0; i < nw; i++) {
+                    const int g = i >= 27, mm = m; const double t1 = st[4 * i] / s2, t2 = st[4 * i + 1] / (s2 * s2);
+                    lo[g] = fmin(lo[g], st[4 * i + 2] / s2); hi[g] = fmax(hi[g], st[4 * i + 3] / s2);
+                    rms[g] += (t2 - 2 * t1 + mm) / mm; cnt[g]++;
+                    elo[g] = fmin(elo[g], t1 / mm); ehi[g] = fmax(ehi[g], t1 / mm);
+                }
+                printf("orc %4d x %4d %s %-7s: grid s in [%.3f, %.3f] RMS(s^2-1) %.3f, energy/freq [%.3f, %.3f] | off grid s in [%.3f, %.3f] RMS %.3f, energy [%.3f, %.3f] | %7.1f ms\n",
+                       co, ci, sp ? "smooth" : "gauss ", map == OM_ORC ? "orc" : map == OM_PE ? "PE" : "quintic", sqrt(lo[0]), sqrt(hi[0]), sqrt(rms[0] / cnt[0]), elo[0], ehi[0],
+                       sqrt(lo[1]), sqrt(hi[1]), sqrt(rms[1] / cnt[1]), elo[1], ehi[1], 1e3 * dt);
+                if (map == OM_ORC && m < ORC_CUT && !sp) CHECK(sqrt(lo[0]) > 0.85 && sqrt(hi[0]) < 1.15, "orc's complex route: the grid's singular values off Polar Express's band");
+                /* (only the Gaussian source: the smooth one's zero-frequency matrix is conditioned past Polar Express's design range of 1e-3) */
+                if (map == OM_ORC) memcpy(R, D, n * 4);
+            }
+            if (q == 2 && sp == 1) {   /* dc_gain 2 and 0.5: |D|_F kept, the zero-frequency part times g */
+                for (int gi = 0; gi < 2; gi++) {
+                    const float g = gi ? 0.5f : 2.f; opt_orc_dc(o, g); memcpy(o->X, X0, n * 4); orc_dir(o, co, k); opt_orc_dc(o, 1.f);
+                    double e0 = 0, e1 = 0, d0 = 0, d1 = 0;
+                    for (size_t i = 0; i < (size_t)co * ci; i++) {
+                        double m0 = 0, m1 = 0; for (int t = 0; t < 27; t++) { m0 += R[i * 27 + t]; m1 += o->X[i * 27 + t]; e0 += (double)R[i * 27 + t] * R[i * 27 + t]; e1 += (double)o->X[i * 27 + t] * o->X[i * 27 + t]; }
+                        d0 += m0 * m0; d1 += m1 * m1;
+                    }
+                    printf("orc %d x %d dc_gain %.1f: |D|_F ratio %.6f, zero-frequency amplitude ratio %.4f\n", co, ci, g, sqrt(e1 / e0), sqrt(d1 / d0));
+                    CHECK(fabs(sqrt(e1 / e0) - 1) < 1e-4 && fabs(sqrt(d1 / d0) - g) < 1e-3, "dc_gain off");
+                }
+            }
+        }
+        free(X0); free(D); free(R); opt_close(o);
+    }
+    free(st);
+    return bad;
+}
+ULTRA_TEST(opt_orc);
 
 /* a small layout of real shapes: matrices, a head-like matrix with rows >= 3 zero, one Adam run */
 enum { NSM = 6 };
@@ -577,10 +860,11 @@ static int test_opt_full(void)
     for (size_t i = 0; i < n; i++) { g[i] = (float)(1e-3 * (urand() - 0.5)); p[i] = (float)(0.02 * (urand() - 0.5)); }
     printf("full layout: %d segments, %d matrices, %zu parameters (%.2fM)\n", ns, ns - 1, n, n * 1e-6);
     CHECK(ns == 45 && n > 53.5e6 && n < 54.5e6, "the full layout is not NETSPEC 2's");
-    for (int kind = 0; kind <= 2; kind++) {
-        memcpy(e, p, n * 4); opt *o = opt_open(kind, s, ns, n, 1); double dt = 1e30;
+    for (int c = 0; c < 5; c++) {
+        const int kind = c < 3 ? c : 2, map = c < 3 ? OM_QUINTIC : c == 3 ? OM_PE : OM_ORC;
+        memcpy(e, p, n * 4); opt *o = opt_open(kind, s, ns, n, 1); opt_map(o, map); double dt = 1e30;
         for (int t = 0; t < 3; t++) { const double t0 = now(); opt_step(o, p, g, e); dt = fmin(dt, now() - t0); }
-        printf("full layout: kind %d, %d threads: %.3f s per step (best of 3)\n", kind, o->P.nth, dt);
+        printf("full layout: kind %d%s, %d threads: %.3f s per step (best of 3)\n", kind, map == OM_PE ? " Polar Express" : map == OM_ORC ? " orc" : "", o->P.nth, dt);
         opt_close(o);
     }
     free(p); free(e); free(g);

@@ -330,7 +330,8 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 - Step: `p -= f·u`, `u` the update per unit step (Adam: `mhat / (sqrt(vhat) + 1e-8)`; matrices: NorMuon's direction), then
   `ema = 0.999·ema + 0.001·p`. `f` = `opt_lr` (default 1e-3) for kinds 0 and 1; kind 2: autocool factor x DoG's eta with eta0 = `opt_lr`.
 - NorMuon: Nesterov (`m = 0.95 m + g`, `x = g + 0.95 m`), `x / (|x|_F + 1e-7)`, 5 iterations of the quintic (3.4445, −4.7750, 2.0315)
-  through the `Co x Co` Gram, rows divided by sqrt of the EMA (0.95, ufsm's default, no bias correction) of their mean square, then
+  through the `Co x Co` Gram (the polar map: cfg `opt_map`, below; on the host the last three iterations are folded onto the Gram,
+  `ns_fold`, the same algebra to 1e-5), rows divided by sqrt of the EMA (0.95, ufsm's default, no bias correction) of their mean square, then
   rescaled to element RMS exactly 1 over the non-zero rows, then row `c` multiplied by `σ_c`, the population standard deviation of
   master row `c` before the step (double, over its `27·Ci` values; the head's rows too, its zero rows stay zero), and by the matrix's
   `q = min(1, 0.05·|x|_F / sqrt(v / (1 − 0.99^t)))`, `v = 0.99 v + 0.01 |g|_F²` (double, one per segment, in the optimiser state right
@@ -338,6 +339,13 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
   checkpoint written before this by its size). For kinds 1 and 2 `f·q` is therefore the matrices' update / weight ratio
   per step; for the Adam segments (and all of kind 0) `f` is Adam's step size. Kind 2's controllers pool these steps: a matrix row
   weighs about `2 q²`, a gain or bias up to 1.
+- Polar map (cfg `opt_map`, 2026-12-04, orc-2; `opt_map` / `gopt_map`, `opt_k.h`): 0 the quintic (default); 1 Polar Express (Amsel
+  et al. 2025: five stages with their own coefficients, the ones of github.com/giorgioangel/orc's `_pe5.py`, after `x / (1.01 |x|_F + 1e-7)`;
+  singular values [1e-3, 1] land in [0.857, 1.131], the quintic's in [0.471, 1.202]); 2 orc's Fourier map (`opt.c` `orc_dir`, after
+  orc, MIT): Polar Express per frequency of the kernel's 27-point DFT (complex below 64 channels, else real and imaginary parts apart,
+  recombined by their alignment with the momentum), then the inverse DFT; orc's `dc_gain` is 1 (host `opt_orc_dc` only). NorMuon's row
+  scaling, `σ_c`, `q` and the relative step follow every map. Not in the optimiser state: a resume may change it. The device's orc
+  buffer is allocated by `gopt_map` and is not in `gopt_bytes` (three times the largest matrix and two batched Grams: ~90 MB for NETSPEC 2).
 - Kind 2: DoG, online kappa and autocool pool every parameter (matrices and Adam segments); probe = every 64th element of the flat
   array; kappa EMA 0.98, DoG cap 2·eta0, autocool windows 100 x 3, delta 0.2, c 0.2, decay 0.5, floor 0.01 (ufsm's defaults).
 - `opt_open`'s seed is unused (nothing in the optimiser is random). Matrices need `co <= k`, both multiples of 16.

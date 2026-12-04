@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct net { ref *r; opt *o; float *ema, *g; uint64_t seed; gnet *gn; double *acc; float *dtap; size_t ntap; };   /* gn: the GPU net (gpu >= 0), on r's parameters; dtap: net_feat's device buffer of ntap bytes */
+struct net { ref *r; opt *o; float *ema, *g; uint64_t seed; gnet *gn; double *acc; float *dtap; size_t ntap; int map; };   /* gn: the GPU net (gpu >= 0), on r's parameters; dtap: net_feat's device buffer of ntap bytes */
 
 net *net_open(int gpu, uint64_t seed) { return net_open_k(gpu, seed, REF_K); }
 net *net_open_k(int gpu, uint64_t seed, int K)
@@ -42,10 +42,17 @@ int net_spec(const net *n) { return n->r->spec; }
 void net_set_spec(net *n, int s) { n->r->spec = s; if (n->gn) gnet_stale(n->gn); }
 void net_opt(net *n, int kind)
 {
-    if (n->gn) { gnet_opt(n->gn, kind, n->r->p, n->ema); return; }
+    if (n->gn) { gnet_opt(n->gn, kind, n->r->p, n->ema); gopt_map(n->gn->go, n->map); return; }
     opt_seg seg[REF_NCONV + 1];
     opt_close(n->o);
     n->o = opt_open(kind, seg, ref_segs(n->r, seg), n->r->np, n->seed);
+    opt_map(n->o, n->map);
+}
+void net_opt_map(net *n, int map)
+{
+    n->map = map;
+    if (n->gn) { if (n->gn->go) gopt_map(n->gn->go, map); }
+    else opt_map(n->o, map);
 }
 void net_close(net *n)
 {

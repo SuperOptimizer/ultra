@@ -1,13 +1,52 @@
 #pragma once
 /* The optimiser's constants and adaptive Muon's scalar controllers: one definition for the host optimiser (opt.c, the reference) and
-   the device optimiser (gopt.cu). Plain C that is also C++; needs the double fmin, fmax, sqrt and fabs declared. */
+   the device optimiser (gopt.cu). Plain C that is also C++; needs the double fmin, fmax, sqrt, fabs, cos and sin declared. */
 #include "fpbits.h"
+#include "opt.h"   /* OM_* */
 enum { PS = 64 };                 /* probe stride (ufsm's default when --muon-probe is unset) */
 static const float B1 = 0.9f, B2 = 0.99f, EPS = 1e-8f, EMA = 0.999f, MOM = 0.95f, NMB = 0.95f;
 /* the self-distillation teacher's EMA of the masters (docs/SSL.md 1): upstream's constant 0.994 (villa dinovol), not tuned; its own
    array, apart from the inference EMA above. A parameter of gteacher_update (net_gpu.h): the agreement curve may move it */
 static const float TEMA = 0.994f;
-static const float NSA = 3.4445f, NSB = -4.7750f, NSC = 2.0315f;   /* the quintic x -> a x + b x^3 + c x^5 (modded-nanogpt) */
+/* The polar map of the matrix steps (opt_map / gopt_map): OM_QUINTIC (default) five iterations of Keller Jordan's quintic x -> a x + b x^3 + c x^5
+   (3.4445, -4.7750, 2.0315; modded-nanogpt) after
+   x / (|x|_F + 1e-7); OM_PE Polar Express (Amsel, Persson, Musco, Gower 2025, its first five stages, the coefficients of orc's _pe5.py,
+   github.com/giorgioangel/orc, MIT) after x / (1.01 |x|_F + 1e-7), the 1.01 Polar Express's safety factor; OM_ORC orc's Fourier map
+   (opt.c orc_dir): Polar Express per frequency of the 3x3x3 kernel's DFT. Scalar composites on singular values in [1e-3, 1]
+   (scripts measured 2026-12-04): quintic [0.471, 1.202] ([0.682, 1.134] from 1e-2), Polar Express [0.857, 1.131] ([0.869, 1.131]
+   from 3e-3). NSK[ns_coef(map)][it] = a, b, c of iteration it; NSN[ns_coef(map)] the start normalisation's factor on |x|_F. */
+static const float NSK[2][5][3] = {
+    {{3.4445f, -4.7750f, 2.0315f}, {3.4445f, -4.7750f, 2.0315f}, {3.4445f, -4.7750f, 2.0315f}, {3.4445f, -4.7750f, 2.0315f}, {3.4445f, -4.7750f, 2.0315f}},
+    {{8.237312490495555f, -23.157747414558184f, 16.6805684114459f}, {4.082441999064836f, -2.893047735332589f, 0.5252849256975652f},
+     {3.9263479922546516f, -2.8547468034765267f, 0.5318022422894985f}, {3.298218713308513f, -2.424541981026707f, 0.486320083588441f},
+     {2.2970369434552573f, -1.6366255812590293f, 0.4002628455953622f}}};
+static const float NSN[2] = {1.0f, 1.01f};
+static int ns_coef(int map) { return map == OM_QUINTIC ? 0 : 1; }   /* OM_ORC's per-frequency map is Polar Express */
+/* the last three iterations folded onto the Co x Co Gram (orc's _fold_tail): with F_i = a_i + b_i G_i + c_i G_i^2 a polynomial in
+   G_2 = X_2 X_2^T, X_5 = F_4 F_3 F_2 X_2 and G_{i+1} = F_i G_i F_i: two Co x Co x k products instead of six, for six more Co^3
+   ones, worth it when 4 k > 6 co. Every NETSPEC matrix is that wide (k / co >= 4.05). Algebra, not a new map: rounding apart, the
+   result is the unfolded one's */
+static int ns_fold(int co, int k) { return 2 * k > 3 * co; }
+/* OM_ORC (opt.c orc_dir, gopt.cu): */
+/* OM_ORC (opt.c orc_dir, gopt.cu) */
+enum { ORC_CUT = 64 };   /* orc's SHORT_CHANNEL_CUTOFF: complex Polar Express below it, the real/imaginary split from it (orc's default, not tuned) */
+static int orc_ok(int co, int k) { (void)co; return k % 27 == 0 && (k / 27) % 16 == 0; }
+/* plane p of the DFT: forward weights fw[p][t], inverse iw[p][t]; p = 0 the zero frequency, 1..13 Re and 14..26 Im of the representatives */
+static void orc_basis(float fw[27][27], float iw[27][27])
+{
+    const double r = 1.0 / sqrt(27.0), tau = 6.283185307179586 / 3.0; int j = 0;
+    for (int t = 0; t < 27; t++) { fw[0][t] = (float)r; iw[0][t] = (float)r; }
+    for (int f = 1; f < 27; f++) {
+        const int fz = f / 9, fy = f / 3 % 3, fx = f % 3, pf = (3 - fz) % 3 * 9 + (3 - fy) % 3 * 3 + (3 - fx) % 3;
+        if (pf < f) continue;   /* the partner is the representative */
+        j++;
+        for (int t = 0; t < 27; t++) {
+            const double th = tau * (fz * (t / 9) + fy * (t / 3 % 3) + fx * (t % 3));
+            fw[j][t] = (float)(r * cos(th)); iw[j][t] = (float)(2 * r * cos(th));
+            fw[13 + j][t] = (float)(-r * sin(th)); iw[13 + j][t] = (float)(-2 * r * sin(th));
+        }
+    }
+}
 /* 0 < x <= DBL_MAX by its bits: NaN, inf, 0 and negatives are not (the build is fast-math: no comparison catches a NaN) */
 #define ad_pos fp_pos64   /* finite and > 0, by its bits (fpbits.h) */
 
