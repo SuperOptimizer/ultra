@@ -6,19 +6,20 @@
 #include <string.h>
 
 static size_t vol(const int n[3]) { return (size_t)n[0] * n[1] * n[2]; }
-/* the grid of crops s holding k of them with the smallest bounding volume (ties: the smaller longest side); returns the volume */
+/* the grid of crops s holding k of them with the smallest bounding volume (ties: the smaller longest side, then the longer z: the
+   net's workspaces scale with an arena's y x plane, so a long arena is cheapest laid along z); returns the volume */
 static size_t best(const int s[3], int k, int g[3], int side[3])
 {
     size_t bv = 0;
-    int bm = 0;
+    int bm = 0, bz = 0;
     for (int a = 1; a <= k; a++)
         for (int b = 1; a * b <= k + b - 1 && b <= k; b++) {
             const int c = (k + a * b - 1) / (a * b), q[3] = {a, b, c};
             int d[3], m = 0;
             for (int j = 0; j < 3; j++) d[j] = q[j] * s[j] + (q[j] - 1) * ARENA_SEP, m = d[j] > m ? d[j] : m;
             const size_t v = vol(d);
-            if (bv && (v > bv || (v == bv && m >= bm))) continue;
-            bv = v, bm = m;
+            if (bv && (v > bv || (v == bv && (m > bm || (m == bm && d[0] <= bz))))) continue;
+            bv = v, bm = m, bz = d[0];
             memcpy(g, q, sizeof q);
             memcpy(side, d, sizeof d);
         }

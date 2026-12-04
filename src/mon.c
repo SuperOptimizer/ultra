@@ -17,7 +17,7 @@ enum { MAXDEF = 1024 };
 static const char *const kinds[] = {"step", "mon", "intro", "eval", "q", "probe", "src"};
 enum { NK = sizeof kinds / sizeof *kinds };
 
-typedef struct { int kind; char *key, *unit, *what, *na; } def;
+typedef struct { int kind; char *key, *unit, *what, *na, *first; } def;   /* first: why the first record of its kind after a start has no value */
 struct mon {
     FILE *f;
     char *dir;
@@ -199,7 +199,7 @@ void mon_close(mon *m)
     if (!m) return;
     if (!m->ended) mon_event(m, -1, "end", "status -1: the stream was closed without mon_end");
     fclose(m->f);
-    for (int i = 0; i < m->nd; i++) free(m->d[i].key), free(m->d[i].unit), free(m->d[i].what), free(m->d[i].na);
+    for (int i = 0; i < m->nd; i++) free(m->d[i].key), free(m->d[i].unit), free(m->d[i].what), free(m->d[i].na), free(m->d[i].first);
     for (int k = 0; k < NK; k++) free(m->arr[k]);
     free(m->val), free(m->has), free(m->dir), free(m);
 }
@@ -225,7 +225,12 @@ void mon_def(mon *m, const char *kind, const char *key, const char *unit, const 
                 m->nd == MAXDEF ? "too many metrics" : "declared twice");
         return;
     }
-    m->d[m->nd++] = (def){k, strdup(key), strdup(unit ? unit : ""), strdup(what ? what : ""), na ? strdup(na) : nullptr};
+    m->d[m->nd++] = (def){k, strdup(key), strdup(unit ? unit : ""), strdup(what ? what : ""), na ? strdup(na) : nullptr, nullptr};
+}
+void mon_def_first(mon *m, const char *kind, const char *key, const char *unit, const char *what, const char *na, const char *first)
+{
+    mon_def(m, kind, key, unit, what, na);
+    if (m && m->nd && !strcmp(m->d[m->nd - 1].key, key) && !m->d[m->nd - 1].first && first) m->d[m->nd - 1].first = strdup(first);
 }
 void mon_defn(mon *m, const char *kind, const char *prefix, const char *const *names, int n, const char *unit, const char *what, const char *na)
 {
@@ -256,6 +261,7 @@ void mon_schema(mon *m)
         fprintf(m->f, ",\"what\":");
         jstr(m->f, d->what);
         if (d->na) { fprintf(m->f, ",\"na\":"); jstr(m->f, d->na); }
+        if (d->first) { fprintf(m->f, ",\"first\":"); jstr(m->f, d->first); }
         fputc('}', m->f);
     }
     fprintf(m->f, "}}\n");
@@ -344,8 +350,8 @@ const char *mon_dir(const mon *m) { return m ? m->dir : ""; }
 const mon_metric mon_train[] = {
     /* every log_every steps: means over the steps since the last row */
     {"step", "loss.tgt", "nats", "class-set loss of the labelled windows (NETSPEC 4), mean over the interval's finite window losses", MN_TGT},
-    {"step", "loss.dino", "nats", "DINO + w_koleo KoLeo of the self-distillation arenas, mean per step (ssl_head.h)", MN_SD},
-    {"step", "loss.ibot", "nats", "iBOT dense loss, mean per step", MN_SD},
+    {"step", "loss.dino", "nats", "DINO + w_koleo KoLeo of the self-distillation arenas, mean per step (ssl_head.h)", MN_DINO},
+    {"step", "loss.ibot", "nats", "iBOT dense loss, mean per step", MN_IBOT},
     {"step", "loss.mgm", "nats", "masked grey-level cross-entropy (16 bins) at masked voxels, mean per step; log 16 = 2.77 is chance", MN_MGM},
     {"step", "time.step_s", "s", "wall time per optimiser step (loader waits, evals excluded from the interval)", MN_ALL},
     {"step", "thru.mvox_s", "Mvox/s", "training-arena voxels (forward + backward, labelled and self-distillation; teacher forwards not counted) per wall second", MN_ALL},
@@ -355,13 +361,13 @@ const mon_metric mon_train[] = {
     {"step", "ssl.places", "count", "source places drawn per step", MN_SSL},
     {"step", "ssl.arenas", "count", "self-distillation arenas run per step (student globals and locals)", MN_SSL},
     {"step", "count.mgm_vox", "count", "MGM: masked voxels with a target per step (the loss's active voxels)", MN_MGM},
-    {"step", "count.ibot_rows", "count", "iBOT: scored dense token pairs per step", MN_SD},
-    {"step", "count.dino_pairs", "count", "DINO: (student token, teacher slot) pairs per step", MN_SD},
-    {"step", "count.koleo_tok", "count", "KoLeo: global tokens per step", MN_SD},
-    {"step", "d3.spread_s", "1", "student d_3 features at the scored cells: spread across tokens (ssl.tsv), mean over the interval's arenas", MN_SD},
-    {"step", "d3.rms_s", "1", "student d_3 features at the scored cells: RMS", MN_SD},
-    {"step", "d3.spread_t", "1", "teacher d_3 features at the mapped cells: spread across tokens", MN_SD},
-    {"step", "d3.rms_t", "1", "teacher d_3 features at the mapped cells: RMS", MN_SD},
+    {"step", "count.ibot_rows", "count", "iBOT: scored dense token pairs per step", MN_IBOT},
+    {"step", "count.dino_pairs", "count", "DINO: (student token, teacher slot) pairs per step", MN_DINO},
+    {"step", "count.koleo_tok", "count", "KoLeo: global tokens per step", MN_DINO},
+    {"step", "d3.spread_s", "1", "student d_3 features at the scored cells: spread across tokens (ssl.tsv), mean over the interval's arenas", MN_IBOT},
+    {"step", "d3.rms_s", "1", "student d_3 features at the scored cells: RMS", MN_IBOT},
+    {"step", "d3.spread_t", "1", "teacher d_3 features at the mapped cells: spread across tokens", MN_IBOT},
+    {"step", "d3.rms_t", "1", "teacher d_3 features at the mapped cells: RMS", MN_IBOT},
     {"step", "nonfinite.tgt", "count", "labelled windows with a non-finite loss in the interval", MN_TGT},
     {"step", "skip.heads", "count", "head optimiser steps skipped for a non-finite head gradient in the interval", MN_SD},
     {"step", "dev.mem_free_gb", "GB", "device memory free at the row (cudaMemGetInfo)", MN_GPU},
@@ -371,46 +377,51 @@ const mon_metric mon_train[] = {
     {"step", "dev.ms.wgrad", "ms", "GPU weight-gradient prep + matmul, same arena", MN_GPU},
     {"step", "dev.ms.other", "ms", "GPU elementwise, loss, packing and copies, same arena", MN_GPU},
     /* every SSL_MON_EVERY steps: the collapse monitors (docs/SSL.md 6; ssl_head.h ssl_mon) */
-    {"mon", "mon.emb_std", "1", "per-dimension std of the queue's unit global embeddings x sqrt(emb): 1 isotropic, trip below 0.1", MN_SD},
-    {"mon", "mon.ent_g", "nats", "global prototype usage entropy since the last row", MN_SD},
-    {"mon", "mon.ent_g_max", "nats", "log min(K, samples): what ent_g can reach", MN_SD},
-    {"mon", "mon.ent_d", "nats", "dense prototype usage entropy since the last row", MN_SD},
-    {"mon", "mon.ent_d_max", "nats", "log min(K, samples) for ent_d", MN_SD},
-    {"mon", "mon.ent_g_t", "nats", "usage entropy of the global TARGETS (argmax of the centred logits) since the last row: what the trip reads", MN_SD},
-    {"mon", "mon.ent_d_t", "nats", "usage entropy of the dense targets (argmax of Q after Sinkhorn)", MN_SD},
-    {"mon", "mon.tent_g", "nats", "mean per-row entropy of the global targets (softmax after centring); against log K_g: near it they teach nothing", MN_SD},
-    {"mon", "mon.tent_d", "nats", "mean per-row entropy of the dense targets (Q after Sinkhorn); against log K_d", MN_SD},
-    {"mon", "mon.un_g", "count", "consecutive reads with uninformative global targets and a student loss near log K_g (ssl_head.h SSL_UN_*); 3 trips bit 16", MN_SD},
-    {"mon", "mon.un_d", "count", "the same for the dense head; 3 trips bit 32", MN_SD},
-    {"mon", "mon.held_g", "steps", "steps since the last row in which the global head was held (optimiser step and teacher EMA skipped while trip bit 16 is set)", MN_SD},
-    {"mon", "mon.held_d", "steps", "the same for the dense head (trip bit 32)", MN_SD},
-    {"mon", "mon.probe_g", "flag", "1 at the read that opens a release probe of the global head (the next interval is free; that read logs held_g 0)", MN_SD},
-    {"mon", "mon.probe_d", "flag", "the same for the dense head", MN_SD},
+    {"mon", "mon.emb_std", "1", "per-dimension std of the queue's unit global embeddings x sqrt(emb): 1 isotropic, trip below 0.1", MN_DINO},
+    {"mon", "mon.ent_g", "nats", "global prototype usage entropy since the last row", MN_DINO},
+    {"mon", "mon.ent_g_max", "nats", "log min(K, samples): what ent_g can reach", MN_DINO},
+    {"mon", "mon.ent_d", "nats", "dense prototype usage entropy since the last row", MN_IBOT},
+    {"mon", "mon.ent_d_max", "nats", "log min(K, samples) for ent_d", MN_IBOT},
+    {"mon", "mon.ent_g_t", "nats", "usage entropy of the global TARGETS (argmax of the centred logits) since the last row: what the trip reads", MN_DINO},
+    {"mon", "mon.ent_d_t", "nats", "usage entropy of the dense targets (argmax of Q after Sinkhorn)", MN_IBOT},
+    {"mon", "mon.tent_g", "nats", "mean per-row entropy of the global targets (softmax after centring); against log K_g: near it they teach nothing", MN_DINO},
+    {"mon", "mon.tent_d", "nats", "mean per-row entropy of the dense targets (Q after Sinkhorn); against log K_d", MN_IBOT},
+    {"mon", "mon.un_g", "count", "consecutive reads with uninformative global targets and a student loss near log K_g (ssl_head.h SSL_UN_*); 3 trips bit 16", MN_DINO},
+    {"mon", "mon.un_d", "count", "the same for the dense head; 3 trips bit 32", MN_IBOT},
+    {"mon", "mon.held_g", "steps", "steps since the last row in which the global head was held (optimiser step and teacher EMA skipped while trip bit 16 is set)", MN_DINO},
+    {"mon", "mon.held_d", "steps", "the same for the dense head (trip bit 32)", MN_IBOT},
+    {"mon", "mon.probe_g", "flag", "1 at the read that opens a release probe of the global head (the next interval is free; that read logs held_g 0)", MN_DINO},
+    {"mon", "mon.probe_d", "flag", "the same for the dense head", MN_IBOT},
     {"mon", "mon.norel", "steps", "steps since the last row in which the heads' derived step (ssl_cfg rel) got no r from the trainer (ssl_rel): heads and their teacher did not step", MN_SD},
-    {"mon", "mon.koleo_clip", "count", "KoLeo rows since the last row whose nearest neighbour sat closer than SSL_KOLEO_FLOOR (near-duplicate global embeddings)", MN_SD},
-    {"mon", "mon.koleo_n", "count", "KoLeo rows since the last row that had a neighbour (koleo_clip's and koleo_nn's denominator)", MN_SD},
-    {"mon", "mon.tok_empty", "count", "student global tokens since the last row pooled over no cell (a crop box whose level-5 cells are all skipped)", MN_SD},
-    {"mon", "mon.k_g", "count", "global prototypes K_g (ssl_mon k_g)", MN_SD},
-    {"mon", "mon.k_d", "count", "dense prototypes K_d (ssl_mon k_d)", MN_SD},
-    {"mon", "mon.n_g", "count", "samples (teacher global tokens) behind ent_g", MN_SD},
-    {"mon", "mon.n_d", "count", "samples (teacher dense rows) behind ent_d", MN_SD},
-    {"mon", "mon.ent_g_v", "nats^2", "variance of the surprisal -log p under the global usage: the entropy's delta-method SE is sqrt(v / n_g)", MN_SD},
-    {"mon", "mon.ent_d_v", "nats^2", "the same for the dense usage", MN_SD},
-    {"mon", "mon.ent_g_tv", "nats^2", "variance of the surprisal under the global TARGETS' usage (ent_g_t): its SE is sqrt(v / n_g)", MN_SD},
-    {"mon", "mon.ent_d_tv", "nats^2", "the same for the dense targets' usage (ent_d_t)", MN_SD},
-    {"mon", "mon.agree", "1", "teacher-student argmax agreement on masked dense tokens since the last row (rise, plateau below 1; near 1 early = fingerprints)", MN_SD},
-    {"mon", "mon.koleo_nn", "1", "mean nearest-neighbour distance of the KoLeo tokens since the last row", MN_SD},
-    {"mon", "grad.raw.global", "1", "gradient RMS of DINO + KoLeo at the bottleneck tap, before the balancer", MN_SD},
-    {"mon", "grad.raw.dense", "1", "gradient RMS of iBOT at the d_3 tap, before the balancer", MN_SD},
+    {"mon", "mon.koleo_clip", "count", "KoLeo rows since the last row whose nearest neighbour sat closer than SSL_KOLEO_FLOOR (near-duplicate global embeddings)", MN_DINO},
+    {"mon", "mon.koleo_n", "count", "KoLeo rows since the last row that had a neighbour (koleo_clip's and koleo_nn's denominator)", MN_DINO},
+    {"mon", "mon.tok_empty", "count", "student global tokens since the last row pooled over no cell (a crop box whose level-5 cells are all skipped)", MN_DINO},
+    {"mon", "mon.k_g", "count", "global prototypes K_g (ssl_mon k_g)", MN_DINO},
+    {"mon", "mon.k_d", "count", "dense prototypes K_d (ssl_mon k_d)", MN_IBOT},
+    {"mon", "mon.n_g", "count", "samples (teacher global tokens) behind ent_g", MN_DINO},
+    {"mon", "mon.n_d", "count", "samples (teacher dense rows) behind ent_d", MN_IBOT},
+    {"mon", "mon.ent_g_v", "nats^2", "variance of the surprisal -log p under the global usage: the entropy's delta-method SE is sqrt(v / n_g)", MN_DINO},
+    {"mon", "mon.ent_d_v", "nats^2", "the same for the dense usage", MN_IBOT},
+    {"mon", "mon.ent_g_tv", "nats^2", "variance of the surprisal under the global TARGETS' usage (ent_g_t): its SE is sqrt(v / n_g)", MN_DINO},
+    {"mon", "mon.ent_d_tv", "nats^2", "the same for the dense targets' usage (ent_d_t)", MN_IBOT},
+    {"mon", "mon.agree", "1", "teacher-student argmax agreement on masked dense tokens since the last row (rise, plateau below 1; near 1 early = fingerprints)", MN_IBOT},
+    {"mon", "mon.teacher_cos", "1", "the teacher's global embeddings of a fixed set of crops: mean cosine to the previous row's (how stale a queued teacher row is after mon_every steps)", MN_DINO,
+     "no previous read to compare against"},
+    {"mon", "mon.koleo_nn", "1", "mean nearest-neighbour distance of the KoLeo tokens since the last row", MN_DINO},
+    {"mon", "grad.raw.global", "1", "gradient RMS of DINO + KoLeo at the bottleneck tap, before the balancer", MN_DINO},
+    {"mon", "grad.raw.dense", "1", "gradient RMS of iBOT at the d_3 tap, before the balancer", MN_IBOT},
     {"mon", "grad.raw.mgm", "1", "gradient RMS of MGM at the grey logits, before the balancer", MN_MGM},
-    {"mon", "grad.scale.global", "1", "balancer scale of the global slot (raw x scale = the RMS that reached the backbone; 0: no gradient yet)", MN_SD},
-    {"mon", "grad.scale.dense", "1", "balancer scale of the dense slot", MN_SD},
+    {"mon", "grad.scale.global", "1", "balancer scale of the global slot (raw x scale = the RMS that reached the backbone; 0: no gradient yet)", MN_DINO},
+    {"mon", "grad.scale.dense", "1", "balancer scale of the dense slot", MN_IBOT},
     {"mon", "grad.scale.mgm", "1", "balancer scale of the MGM slot", MN_MGM},
-    {"mon", "mon.loss.dino", "nats", "DINO + KoLeo as the heads saw it, mean over the steps since the last row (ssl_mon.tsv dino_koleo)", MN_SD},
-    {"mon", "mon.loss.koleo", "1", "the last step's KoLeo", MN_SD},
-    {"mon", "mon.loss.ibot", "nats", "iBOT, mean over the steps since the last row that had iBOT rows", MN_SD},
+    {"mon", "mon.loss.dino", "nats", "DINO + KoLeo as the heads saw it, mean over the steps since the last row (ssl_mon.tsv dino_koleo)", MN_DINO},
+    {"mon", "mon.loss.koleo", "1", "the last step's KoLeo", MN_DINO},
+    {"mon", "mon.loss.ibot", "nats", "iBOT, mean over the steps since the last row that had iBOT rows", MN_IBOT},
     {"mon", "mon.loss.mgm", "nats", "MGM as the heads saw it, mean over the steps since the last row (must agree with loss.mgm)", MN_MGM},
     {"mon", "mon.r_backbone", "1", "the backbone's relative update r passed to the heads (ssl_rel), mean over the steps since the last row", MN_SD},
+    {"mon", "mon.cen_mean", "1", "DINO's centre of the global teacher logits: its mean over the prototypes", MN_SD},
+    {"mon", "mon.cen_std", "1", "the centre's spread over the prototypes (a prototype the teacher favours stands out here)", MN_SD},
+    {"mon", "mon.cen_drift", "1", "the centre's RMS move since the last row", MN_SD},
     {"mon", "mon.trip", "bits", "collapse trips acted on: 1 emb_std, 2 ent_g_t, 4 ent_d_t, 8 agreement (fingerprints), 16 / 32 global / dense targets teach nothing; entropy bits only when the share did not rise since the last read, never at the first", MN_SD},
     {"mon", "mon.trip_raw", "bits", "the same bits before that persistence rule", MN_SD},
     /* every eval_every steps */
@@ -434,6 +445,8 @@ const char *mon_na_reason(int need, int w_sd, int w_mgm, int w_tgt, int gpu)
     switch (need) {
     case MN_TGT: return w_tgt ? nullptr : "no labelled windows when w_tgt = 0";
     case MN_SD: return w_sd ? nullptr : "no self-distillation when w_sd = 0";
+    case MN_DINO: return w_sd & 1 ? nullptr : w_sd ? "DINO + KoLeo off (cfg sd_terms without bit 0)" : "no self-distillation when w_sd = 0";
+    case MN_IBOT: return w_sd & 2 ? nullptr : w_sd ? "iBOT off (cfg sd_terms without bit 1)" : "no self-distillation when w_sd = 0";
     case MN_MGM: return w_mgm ? nullptr : "no masked grey-level loss when w_mgm = 0";
     case MN_SSL: return w_sd || w_mgm ? nullptr : "no two-view loader when w_sd = w_mgm = 0";
     case MN_GPU: return gpu >= 0 ? nullptr : "a CPU run has no device";
@@ -445,7 +458,7 @@ void mon_def_train(mon *m, int w_sd, int w_mgm, int w_tgt, int gpu)
 {
     for (int i = 0; i < mon_ntrain; i++) {
         const mon_metric *t = &mon_train[i];
-        mon_def(m, t->kind, t->key, t->unit, t->what, mon_na_reason(t->need, w_sd, w_mgm, w_tgt, gpu));
+        mon_def_first(m, t->kind, t->key, t->unit, t->what, mon_na_reason(t->need, w_sd, w_mgm, w_tgt, gpu), t->first);
     }
 }
 

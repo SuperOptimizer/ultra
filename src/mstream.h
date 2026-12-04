@@ -8,6 +8,7 @@
 enum { MS_VAL, MS_NONFINITE, MS_GAP };
 typedef struct {
     char *key, *kind, *unit, *what, *na;   /* na: the reason the metric is empty in this run, or nullptr */
+    char *first;          /* the first record of its kind after a start has no value by design (mon_def_first), or nullptr */
     int n, cap;
     int *step;
     double *v;            /* MS_NONFINITE: nan / inf as written */
@@ -33,6 +34,7 @@ typedef struct {
     mintro *in;
     int nrec[8];          /* records per kind: step mon intro eval q probe src */
     int starts;           /* start records (1 + resumes) */
+    int since[8];         /* records per kind since the last start */
     int last_step;        /* the largest step of any record */
     double last_t;        /* "t" of the last record (seconds since its start) */
     double age;           /* seconds since the stream file was last written (now - mtime) */

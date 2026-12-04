@@ -20,6 +20,7 @@ void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t 
 }
 #endif
 #include "ssl_head.h"
+#include "ssl_head_k.h"   /* the centre (struct ssl), for the monitor */
 #include "ssl_data.h"
 #include "ssl_watch.h"
 #include "mon.h"
@@ -77,6 +78,14 @@ struct ssl_train {
     double *dacc;          /* device scratch of ssl_relseg */
     int snapped, napply, rel;   /* ssl_cfg rel: the heads' step is derived from the backbone's */
     size_t roff[REF_NCONV], rlen[REF_NCONV];
+    double *cen0;          /* the centre at the previous monitor read */
+    double avail;          /* device bytes for an arena (the budget of ssl_train_open) */
+    int said;
+    /* teacher drift: the teacher's global embeddings of a fixed set of crops (DRIFT_N teacher views of draws far from the run's),
+       compared with the previous monitor read: how stale a queued teacher row may be */
+    uint8_t *dv[8];
+    int dn, dside;
+    float *dz0;
     double rsum;           /* the backbone's relative updates since the previous monitor read */
     int rn;
     int nupd;
@@ -116,6 +125,7 @@ static void bufs(ssl_train *t)
     if (t->w) t->tl = malloc(sizeof(double) * ((size_t)2 * ssl_defaults().max_row + 2 * (size_t)ssl_defaults().max_tok * MAXP + 16));
 }
 
+static void drift_open(ssl_train *);
 ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ckpt *resume, struct mon *mon)
 {
     if (!c->w_sd && !c->w_mgm) return nullptr;
@@ -141,11 +151,17 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     sc.max_tok = 8 * c->places;
     if (c->teacher_frozen) sc.ema = 1.f;   /* diagnostic: the heads' teacher stays where it starts */
     if (c->ssl_kd) sc.kd = c->ssl_kd;
+    if (c->ssl_kg) sc.kg = c->ssl_kg;
+    sc.gq = c->ssl_gq;
+    sc.bal_step = 1;   /* a slot's calls of one step (globals and locals) share one scale: their sum has RMS 1 */
     if (c->ssl_dq_from >= 0) sc.dq_from = c->ssl_dq_from;
     t->s = ssl_open(&sc, g->dev, c->seed);
     t->rel = sc.rel;
     if (!t->s) { free(t); return nullptr; }
-    if (resume && ckpt_get(resume, "ssl_p")) ssl_load(t->s, resume);
+    /* the heads from the checkpoint when they have this run's shape (ssl_np); else they start fresh and the backbone alone carries over */
+    const ckpt_t *hp = resume ? ckpt_get(resume, "ssl_p") : nullptr;
+    if (hp && hp->n == ssl_np(t->s)) ssl_load(t->s, resume);
+    else if (hp) fprintf(stderr, "ssl_train: the checkpoint's heads have another shape (%zu values, this run %zu): the heads start fresh\n", hp->n, ssl_np(t->s));
     if (resume) {
         const ckpt_t *k = ckpt_get(resume, "ssl_next");
         if (k && k->n == 2) memcpy(&t->next, k->d, 8);
@@ -164,14 +180,35 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     }
     const int th = c->loaders < 1 ? 1 : c->loaders > 8 ? 8 : c->loaders;
     t->L = ssld_loader_open(t->S, t->next, th, th + 2);
-    /* the arena budget: what the device has free now (heads, teacher and optimiser are allocated), plus the arena the net already
-       holds, less 0.5 GB of slack for the CUDA context's growth; gnet_bytes is linear in the voxels */
+    /* the arena budget: what the device has free once everything else exists (heads, teacher, optimiser, the watch, first-use
+       buffers, below), plus the arena the net already holds; gnet_bytes is linear in the voxels */
+    /* every device buffer the step allocates on first use (the teacher's packed weights, the student's training packing, cuBLAS-like
+       workspaces) is made now, on a small window: what is free afterwards is what the arena can have. Left beside it: the allocator's
+       granularity for the arena's buffers (2 MB pages, one per layout buffer) */
+    {
+        const int n0[3] = {64, 64, 64};
+        uint8_t *w0 = malloc(64 * 64 * 64);
+        memset(w0, 100, 64 * 64 * 64);
+        size_t f0, f1, tt;
+        GPU_CK(cudaMemGetInfo(&f0, &tt));
+        if (c->w_sd) gteacher_fwd(g, w0, n0, 3);
+        gnet_grad_accum(g, GA_BEGIN);
+        gnet_fwd(g, nullptr, w0, nullptr, nullptr, n0, 0, -1);   /* the whole net: the largest set of first-use buffers */
+        GPU_CK(cudaMemset(gnet_gz(g), 0, ref_mxbytes(32, (size_t)64 * 64 * 64)));   /* a zero loss gradient: the backward runs, changes nothing */
+        gnet_bwd(g);
+        gnet_grad_accum(g, GA_END);   /* the sum of nothing: the next step begins its own */
+        GPU_CK(cudaDeviceSynchronize());
+        GPU_CK(cudaMemGetInfo(&f1, &tt));
+        fprintf(stderr, "ssl_train: first-use device allocations %.2f GB (measured on a 64^3 window)\n", ((double)f0 - (double)f1) * 1e-9);
+        free(w0);
+    }
     size_t fr, tot;
     GPU_CK(cudaMemGetInfo(&fr, &tot));
     const int probe[3] = {224, 224, 480};
     const double bpv = (double)gnet_bytes(g->r, probe, 1, t->taps) / (double)vol3(probe) + extra_bpv();
-    const double avail = (double)fr + (double)g->cap - 0.5e9;
+    const double avail = (double)fr + (double)g->cap - 64.0 * 2 * (1 << 20);
     t->maxvox = avail > 0 ? (size_t)(avail / bpv) : 0;
+    t->avail = avail;
     const size_t need = c->long_every ? (size_t)512 * 512 * 512 : (size_t)224 * 224 * 224;
     if (t->maxvox < need) {
         fprintf(stderr, "ssl_train: %.2f GB free hold arenas of %.1f Mvox, a crop needs %.1f (long_every 0 on a 16 GB card)\n", avail * 1e-9,
@@ -180,6 +217,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         return nullptr;
     }
     bufs(t);
+    if (c->w_sd) drift_open(t);
     char p[1100];
     snprintf(p, sizeof p, "%s/ssl.tsv", out);
     t->log = fopen(p, resume ? "a" : "w");
@@ -193,8 +231,10 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         ssld_manifest_head(t->S, h, sizeof h);
         fprintf(t->man, "%s\n", h);
         fprintf(t->log, "# step\tdino_koleo\tibot\tmgm\tplaces/step\tarenas/step\tbad_draws\tssl_wait_s/step\ts/step\tmgm_vox/step\tibot_rows/step\tdino_pairs/step\tkoleo_tok/step\thead_skips\td3_spread_student\td3_rms_student\td3_spread_teacher\td3_rms_teacher\n");
-        fprintf(t->mon, "# step\temb_std\tent_g\tent_g_t\tent_g_max\tent_d\tent_d_t\tent_d_max\tagree\tkoleo_nn\trms_global\trms_dense\trms_mgm\tdino_koleo\tibot\tmgm\tsteps\tibot_steps\tmgm_steps\ttrip\ttrip_raw\tr_backbone\n");
+        fprintf(t->mon, "# step\temb_std\tent_g\tent_g_t\tent_g_max\tent_d\tent_d_t\tent_d_max\tagree\tkoleo_nn\trms_global\trms_dense\trms_mgm\tdino_koleo\tibot\tmgm\tsteps\tibot_steps\tmgm_steps\ttrip\ttrip_raw\tr_backbone\tcen_mean\tcen_std\tcen_drift\tteacher_cos\tafter_global\tafter_dense\tafter_mgm\n");
     }
+    fprintf(stderr, "ssl_train: global prototypes %d, global teacher queue %d rows (%.0f steps of %d global teacher tokens)\n", t->s->c.kg,
+            ssl_gq_len(t->s), 2.0 * c->places > 0 ? ssl_gq_len(t->s) / (2.0 * c->places) : 0.0, 2 * c->places);
     fprintf(stderr, "ssl_train: w_sd %d w_mgm %d, %d places a step, arenas up to %.1f Mvox (%.0f bytes a voxel, %.2f GB free), loader from draw %llu\n",
             c->w_sd, c->w_mgm, c->places, t->maxvox * 1e-6, bpv, avail * 1e-9, (unsigned long long)t->next);
     return t;
@@ -215,7 +255,8 @@ void ssl_train_close(ssl_train *t)
     if (t->man) fclose(t->man);
     if (t->mon) fclose(t->mon);
     if (t->upd) fclose(t->upd);
-    free(t->P0), free(t->P1), free(t->H0);
+    free(t->P0), free(t->P1), free(t->H0), free(t->cen0), free(t->dz0);
+    for (int i = 0; i < t->dn; i++) free(t->dv[i]);
     if (t->dP0) GPU_CK(cudaFree(t->dP0));
     if (t->dacc) GPU_CK(cudaFree(t->dacc));
     free(t);
@@ -281,6 +322,23 @@ static void tokw(ssl_train *t, const ssld_sample *sm, const ssl_tok *tok, int nt
 {
     if (!t->w) return;
     src_global(t->w, sm, tok, nt, t->tl, ssl_tok_losses(t->s, 0, t->tl));
+}
+/* pack n crops (arena.h), then check each arena's exact layout (gnet_bytes plus the tap and MGM buffers) against the device budget:
+   the budget's bytes a voxel come from one probe shape, and thin arenas (locals tiled along one axis) need more a voxel; a pack that
+   does not fit is redone at a 10 % smaller voxel cap. The crops get their places (cr[i].c); returns the arenas, -1 if none fits */
+static int pack_fit(const ssl_train *t, crop *cr, int n, acrop *ac, int (*an)[3])
+{
+    int na = -1;
+    for (size_t cap = t->maxvox; cap >= (size_t)32 * 32 * 32; cap = cap / 10 * 9) {
+        for (int i = 0; i < n; i++) ac[i] = cr[i].c;
+        na = arena_pack(ac, n, cap, an);
+        int fit = na >= 0;
+        for (int k = 0; fit && k < na; k++) fit = (double)gnet_bytes(t->g->r, an[k], 1, t->taps) + extra_bpv() * (double)vol3(an[k]) <= t->avail;
+        if (fit) break;
+        if (na < 0) return -1;
+    }
+    for (int i = 0; i < n; i++) cr[i].c = ac[i];
+    return na;
 }
 /* ---- the step's host part (sprep): crops, arenas, dense rows and every arena's host bytes, built from the draws without the device, so a
    thread can build step s + 1 while the device runs step s ---- */
@@ -388,12 +446,18 @@ static void prep_build(const ssl_train *t, sprep *q, ssld_sample *sm, int P, uin
             const int n = sm[p].v[a].n;
             *x = (crop){p, a, &sm[p].v[a], {{n, n, n}, 0, {0, 0, 0}}};
         }
-    for (int i = 0; i < ng; i++) ac[i] = gc[i].c;
-    const int nga = arena_pack(ac, ng, t->maxvox, gan);
-    for (int i = 0; i < ng; i++) gc[i].c = ac[i];
-    for (int i = 0; i < nl; i++) ac[i] = lc[i].c;
-    const int nla = c->w_sd && (c->sd_terms & 1) && nl ? arena_pack(ac, nl, t->maxvox, lan) : 0;
-    for (int i = 0; i < nl; i++) lc[i].c = ac[i];
+    /* pack, then check each arena's exact layout (gnet_bytes) against the device budget: the budget's bytes a voxel come from one probe
+       shape and arenas of other shapes can need more; a pack that does not fit is redone with a smaller voxel cap */
+    const int nga = pack_fit(t, gc, ng, ac, gan);
+    const int nla = c->w_sd && (c->sd_terms & 1) && nl ? pack_fit(t, lc, nl, ac, lan) : 0;
+    if (!((ssl_train *)t)->said++) {   /* the first step's arenas against the budget, once (the prep thread: the first step only, no race) */
+        for (int k = 0; k < nga; k++)
+            fprintf(stderr, "ssl_train: global arena %d: %dx%dx%d, %.2f GB of %.2f GB\n", k, gan[k][0], gan[k][1], gan[k][2],
+                    ((double)gnet_bytes(t->g->r, gan[k], 1, t->taps) + extra_bpv() * (double)vol3(gan[k])) * 1e-9, t->avail * 1e-9);
+        for (int k = 0; k < nla; k++)
+            fprintf(stderr, "ssl_train: local arena %d: %dx%dx%d, %.2f GB\n", k, lan[k][0], lan[k][1], lan[k][2],
+                    ((double)gnet_bytes(t->g->r, lan[k], 1, t->taps) + extra_bpv() * (double)vol3(lan[k])) * 1e-9);
+    }
     free(ac);
     if (nga < 0 || nla < 0) { fprintf(stderr, "ssl_train: crops do not fit the arena budget\n"); abort(); }
     q->gc = gc, q->lc = lc, q->gan = gan, q->lan = lan, q->ng = ng, q->nl = nl, q->nga = nga, q->nla = nla;
@@ -875,14 +939,83 @@ void ssl_train_log(ssl_train *t, int step, const ssl_stats *s, int ns, double se
     mon_put(mo, "step", "loader.ssl_wait_share", sec > 0 ? s->wait / sec : NAN);
     mon_put(mo, "step", "count.mgm_vox", s->mgm_vox / d), mon_put(mo, "step", "count.ibot_rows", s->ibot_rows / d);
     mon_put(mo, "step", "count.dino_pairs", s->dino_pairs / d), mon_put(mo, "step", "count.koleo_tok", s->koleo_tok / d), mon_put(mo, "step", "skip.heads", s->head_skips);
-    mon_put(mo, "step", "d3.spread_s", s->sp_s[2] ? s->sp_s[0] / s->sp_s[2] : NAN), mon_put(mo, "step", "d3.rms_s", s->sp_s[2] ? s->sp_s[1] / s->sp_s[2] : NAN);
-    mon_put(mo, "step", "d3.spread_t", s->sp_t[2] ? s->sp_t[0] / s->sp_t[2] : NAN), mon_put(mo, "step", "d3.rms_t", s->sp_t[2] ? s->sp_t[1] / s->sp_t[2] : NAN);
+    /* the d_3 spread exists only over scored cells: an interval without any leaves the keys out (a gap health reports), not NaN */
+    if (s->sp_s[2]) mon_put(mo, "step", "d3.spread_s", s->sp_s[0] / s->sp_s[2]), mon_put(mo, "step", "d3.rms_s", s->sp_s[1] / s->sp_s[2]);
+    if (s->sp_t[2]) mon_put(mo, "step", "d3.spread_t", s->sp_t[0] / s->sp_t[2]), mon_put(mo, "step", "d3.rms_t", s->sp_t[1] / s->sp_t[2]);
 }
 
+enum { DRIFT_N = 8 };
+/* one fixed crop (a teacher view of side n) into the drift set, while it has room and n matches the crops held (0: added) */
+static int drift_add(ssl_train *t, const uint8_t *tch, int n)
+{
+    if (!tch || t->dn >= DRIFT_N || (t->dside && n != t->dside)) return -1;
+    t->dside = n;
+    t->dv[t->dn] = malloc((size_t)n * n * n);
+    memcpy(t->dv[t->dn++], tch, (size_t)n * n * n);
+    return 0;
+}
+/* the fixed crops: the teacher views of draws 2^61 + k (never a training draw), until DRIFT_N same-sized globals are held */
+static void drift_open(ssl_train *t)
+{
+    for (uint64_t k = 0; k < 64 && t->dn < DRIFT_N; k++) {
+        ssld_sample sm;
+        if (ssld_draw(t->S, ((uint64_t)1 << 61) + k, &sm)) { ssld_free(&sm); continue; }
+        for (int a = 0; a < sm.ng && t->dn < DRIFT_N; a++) drift_add(t, sm.v[a].tch, sm.v[a].n);
+        ssld_free(&sm);
+    }
+}
+/* mean cosine of the teacher's global embeddings of the fixed crops against the previous call's (NAN at the first) */
+static double drift_read(ssl_train *t)
+{
+    if (!t->dn) return NAN;
+    const int n = t->dside, n5[3] = {n / 32, n / 32, n / 32}, C = t->s->c.cg, E = t->s->c.emb;
+    const size_t V5 = (size_t)n5[0] * n5[1] * n5[2];
+    float *x = calloc((size_t)t->dn * C, 4), *h = malloc(V5 * C * 4), *z = malloc((size_t)t->dn * E * 4);
+    uint8_t *m = malloc(V5);
+    for (int i = 0; i < t->dn; i++) {
+        gteacher_fwd(t->g, t->dv[i], (const int[3]){n, n, n}, 3);
+        gnet_tap(t->g, 5, t->d5);
+        gnet_tap_mask(t->g, 5, t->m5);
+        gpu_down(h, t->d5, V5 * C * 4);
+        gpu_down(m, t->m5, V5);
+        int c = 0;
+        for (size_t v = 0; v < V5; v++) {
+            if (m[v]) continue;
+            for (int k = 0; k < C; k++) x[(size_t)i * C + k] += h[v * C + k];
+            c++;
+        }
+        for (int k = 0; k < C && c; k++) x[(size_t)i * C + k] /= (float)c;
+    }
+    ssl_embed(t->s, 0, 1, x, t->dn, z);
+    double cs = NAN;
+    if (t->dz0) {
+        cs = 0;
+        for (int i = 0; i < t->dn; i++) {
+            double d = 0;
+            for (int e = 0; e < E; e++) d += (double)z[(size_t)i * E + e] * t->dz0[(size_t)i * E + e];
+            cs += d / t->dn;
+        }
+    } else t->dz0 = malloc((size_t)t->dn * E * 4);
+    memcpy(t->dz0, z, (size_t)t->dn * E * 4);
+    free(x), free(h), free(z), free(m);
+    return cs;
+}
 int ssl_train_monitor(ssl_train *t, int step)
 {
     ssl_mon m = {};
     ssl_monitor(t->s, &m);
+    /* DINO's centre of the global teacher logits: its spread over the prototypes and its RMS move since the previous read */
+    const int KG = t->s->c.kg;
+    double cm = 0, cv = 0, cd = 0;
+    for (int k = 0; k < KG; k++) cm += t->s->cen[k] / KG;
+    for (int k = 0; k < KG; k++) cv += (t->s->cen[k] - cm) * (t->s->cen[k] - cm) / KG;
+    if (!t->cen0) t->cen0 = calloc((size_t)KG, 8);
+    else for (int k = 0; k < KG; k++) cd += (t->s->cen[k] - t->cen0[k]) * (t->s->cen[k] - t->cen0[k]) / KG;
+    memcpy(t->cen0, t->s->cen, (size_t)KG * 8);
+    const double cen_std = sqrt(cv), cen_drift = sqrt(cd);
+    const double tdrift = t->c.w_sd ? drift_read(t) : NAN;   /* the teacher's global embeddings of the fixed crops: cosine to the previous read */
+    if (fp_isfinite(tdrift)) mon_put(t->ms, "mon", "mon.teacher_cos", tdrift);   /* none at the first read */
+    mon_put(t->ms, "mon", "mon.cen_mean", cm), mon_put(t->ms, "mon", "mon.cen_std", cen_std), mon_put(t->ms, "mon", "mon.cen_drift", cen_drift);
     const int raw = t->c.w_sd ? m.trip : 0;   /* MGM alone: no head, no queue, no prototypes; only its gradient RMS and loss mean anything */
     /* Usage entropy of the targets (bits 1, 2; ent_g_t / ent_d_t; the raw teacher argmax ent_g / ent_d is logged beside it): collapse is
        the entropy low AND not rising, so these bits count only when the share of the maximum has not grown since the previous read (never
@@ -892,8 +1025,8 @@ int ssl_train_monitor(ssl_train *t, int step)
     if ((raw & 2) && t->nmon && !(sg > t->sg)) trip |= 2;
     if ((raw & 4) && t->nmon && !(sd > t->sd)) trip |= 4;
     t->sg = sg, t->sd = sd, t->nmon++;
-    fprintf(t->mon, "%d\t%.4f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.4f\t%.4f\t%.3e\t%.3e\t%.3e\t%.5f\t%.5f\t%.5f\t%d\t%d\t%d\t%d\t%d\t%.3e\n", step, m.emb_std, m.ent_g, m.ent_g_t, m.ent_g_max,
-            m.ent_d, m.ent_d_t, m.ent_d_max, m.agree, m.koleo_nn, m.rms[SSL_GLOBAL], m.rms[SSL_DENSE], m.rms[SSL_MGM], t->mn ? t->md / t->mn : 0, t->mni ? t->mi / t->mni : 0, t->mnm ? t->mm / t->mnm : 0, t->mn, t->mni, t->mnm, trip, raw, t->rn ? t->rsum / t->rn : 0);
+    fprintf(t->mon, "%d\t%.4f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.4f\t%.4f\t%.3e\t%.3e\t%.3e\t%.5f\t%.5f\t%.5f\t%d\t%d\t%d\t%d\t%d\t%.3e\t%.4g\t%.4g\t%.4g\t%.5f\t%.4f\t%.4f\t%.4f\n", step, m.emb_std, m.ent_g, m.ent_g_t, m.ent_g_max,
+            m.ent_d, m.ent_d_t, m.ent_d_max, m.agree, m.koleo_nn, m.rms[SSL_GLOBAL], m.rms[SSL_DENSE], m.rms[SSL_MGM], t->mn ? t->md / t->mn : 0, t->mni ? t->mi / t->mni : 0, t->mnm ? t->mm / t->mnm : 0, t->mn, t->mni, t->mnm, trip, raw, t->rn ? t->rsum / t->rn : 0, cm, cen_std, cen_drift, tdrift, m.rms_after[SSL_GLOBAL], m.rms_after[SSL_DENSE], m.rms_after[SSL_MGM]);
     /* the stream's monitor record: every ssl_mon field the catalog names; keys of losses that are off are n/a and dropped */
     mon *mo = t->ms;
     mon_put(mo, "mon", "mon.emb_std", m.emb_std), mon_put(mo, "mon", "mon.agree", m.agree), mon_put(mo, "mon", "mon.koleo_nn", m.koleo_nn);
@@ -987,6 +1120,7 @@ static ssl_train *stest_open(int dev, size_t maxvox, int sd, int mgm, float w_ko
     t->s = ssl_open(&sc, dev, 5);
     gteacher_update(t->g, 0.f);
     t->maxvox = maxvox;
+    t->avail = 1e18;   /* tests: the voxel cap alone decides the packing */
     bufs(t);
     relbufs(t);
     t->rel = sc.rel;
@@ -1220,7 +1354,7 @@ static int test_sslmon(void)
     cfg *c = cfg_parse("seed 5\nw_sd 1\nw_mgm 1\nw_tgt 0\nplaces 2\nrows 19\n");
     char *argv[] = {(char *)"ultra", (char *)"test", (char *)"sslmon"};
     mon *mo = mon_open(dir, c, 0, nullptr, dev, 3, argv);
-    mon_def_train(mo, 1, 1, 0, dev);
+    mon_def_train(mo, 3, 1, 0, dev);
     mon_schema(mo);
     net *m;
     ssl_train *t = stest_open(dev, (size_t)1 << 24, 1, 1, ssl_defaults().w_koleo, mo, &m);
@@ -1230,6 +1364,13 @@ static int test_sslmon(void)
     snprintf(p, sizeof p, "%s/ssl_mon.tsv", dir), t->mon = fopen(p, "w");
     uint64_t z = 99;
     int r = 0;
+    {   /* the drift set (mon.teacher_cos): a production run takes it from the loader (drift_open); here the synthetic draws' teacher views */
+        uint64_t z0 = 7;
+        ssld_sample dsm[2];
+        for (int q = 0; q < 2; q++) synth(&dsm[q], q, &z0);
+        for (int q = 0; q < 2; q++) for (int a = 0; a < dsm[q].ng; a++) drift_add(t, dsm[q].v[a].tch, dsm[q].v[a].n);
+        for (int q = 0; q < 2; q++) ssld_free(&dsm[q]);
+    }
     for (int s = 1; s <= 4 && !r; s++) {
         ssld_sample sm[2];
         for (int q = 0; q < 2; q++) synth(&sm[q], q + s, &z);
@@ -1267,7 +1408,8 @@ static int test_sslmon(void)
         for (size_t k = 0; k < sizeof vary / sizeof *vary; k++) must |= !strncmp(s->key, vary[k], strlen(vary[k]));
         int gaps = 0, nonfin = 0, same = 1;
         for (int k = 0; k < s->n; k++) gaps += s->st[k] == MS_GAP, nonfin += s->st[k] == MS_NONFINITE, same &= k == 0 || s->v[k] == s->v[0];
-        const int fail = s->n != 4 || gaps || nonfin || (must && same);
+        /* a mon_def_first metric has no value in the first record after the start: 3 points */
+        const int fail = s->n != (s->first ? 3 : 4) || gaps || nonfin || (must && same);
         checked++;
         if (fail) printf("  %s: %d points, %d gaps, %d non-finite, %s (first %g)\n", s->key, s->n, gaps, nonfin, same ? "constant" : "varies", s->n ? s->v[0] : NAN);
         bad |= fail;
@@ -1402,3 +1544,119 @@ static int test_sslwsrc(void)
     return bad;
 }
 ULTRA_TEST(sslwsrc);
+/* gbstep: what the heads' derived step costs the trainer each step: the device copy of the conv weights before net_apply and the
+   per-conv reduction after it (ssl_train_snap, backbone_r), timed over 20 repetitions on the full net, against a plain training step
+   of 224^3 on the same card */
+static int test_gbstep(void)
+{
+    GPU_TEST_DEV(dev);
+    net *m = net_open_k(dev, 5, REF_ROW_SURF);
+    ssl_train *t = calloc(1, sizeof *t);
+    t->g = net_gnet(m);
+    relbufs(t);
+    enum { R = 20 };
+    GPU_CK(cudaDeviceSynchronize());
+    double t0 = now(), r = 0;
+    for (int i = 0; i < R; i++) {
+        GPU_CK(cudaMemcpyAsync(t->dP0, t->g->dP, t->g->r->nw * 4, cudaMemcpyDeviceToDevice, 0));
+        r += backbone_r(t);
+    }
+    GPU_CK(cudaDeviceSynchronize());
+    const double per = (now() - t0) / R;
+    const int n[3] = {224, 224, 224};
+    const size_t V = (size_t)n[0] * n[1] * n[2];
+    uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V);
+    for (size_t v = 0; v < V; v++) ct[v] = (uint8_t)(1 + v * 2654435761u % 250), set[v] = (uint8_t)(1 + v % 7), wt[v] = (uint8_t)(v % 5 * 60);
+    net_grad(m, ct, set, wt, n, 0);
+    net_apply(m);
+    GPU_CK(cudaDeviceSynchronize());
+    t0 = now();
+    for (int i = 0; i < 3; i++) { net_grad(m, ct, set, wt, n, (uint64_t)i + 1); net_apply(m); }
+    GPU_CK(cudaDeviceSynchronize());
+    const double step = (now() - t0) / 3;
+    printf("  derived head step's cost: %.2f ms a step (copy of %.0f MB of conv weights + 44 reductions; r of identical copies %.1e) against "
+           "a 224^3 training step of %.0f ms: %.2f %%\n", per * 1e3, t->g->r->nw * 4e-6, r / R, step * 1e3, 100 * per / step);
+    GPU_CK(cudaFree(t->dP0)), GPU_CK(cudaFree(t->dacc));
+    free(t), free(ct), free(set), free(wt);
+    net_close(m);
+    return !(r == 0) || !(per < 0.05 * step);
+}
+ULTRA_TEST(gbstep);
+
+/* sslempty [--draws N] [--corpus_root DIR] [--index FILE] [--exclude LIST]: views whose every 32^3 cell is CT 0 (the net skips them all:
+   a global token pooled over no cell), counted per kind over N draws; also views with fewer than a quarter of their cells live */
+static int cmd_sslempty(int argc, char **argv)
+{
+    int nd = 50;
+    const char *cr = nullptr, *ix = nullptr, *ex = nullptr;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--draws")) nd = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--corpus_root")) cr = argv[i + 1];
+        else if (!strcmp(argv[i], "--index")) ix = argv[i + 1];
+        else if (!strcmp(argv[i], "--exclude")) ex = argv[i + 1];
+    }
+    ssld_opt o = {.roots = "/vesuvius/ufsm/v2/ct,/vesuvius/nas/volcomp", .corpus_root = cr, .index = ix, .exclude = ex, .norm_dir = "/vesuvius/ultra/norm", .seed = 1};
+    ssld_src *S = ssld_open(&o);
+    if (!S) return 1;
+    long views[2] = {0}, empty[2] = {0}, sparse[2] = {0}, tch_empty[2] = {0};
+    for (int d = 0; d < nd; d++) {
+        ssld_sample s;
+        if (ssld_draw(S, (uint64_t)1300 + d, &s)) { ssld_free(&s); continue; }
+        for (int a = 0; a < s.nv; a++) {
+            const ssld_view *v = &s.v[a];
+            const int n = v->n, T = n / 32, g = a < s.ng ? 0 : 1;
+            for (int pass = 0; pass < 2; pass++) {
+                const uint8_t *x = pass ? v->tch : v->ct;
+                if (!x) continue;
+                int live = 0;
+                for (int cz = 0; cz < T; cz++) for (int cy = 0; cy < T; cy++) for (int cx = 0; cx < T; cx++) {
+                    int any = 0;
+                    for (int z = 0; z < 32 && !any; z++) for (int y = 0; y < 32 && !any; y++) for (int xx = 0; xx < 32 && !any; xx++)
+                        any = x[((size_t)(cz * 32 + z) * n + cy * 32 + y) * n + cx * 32 + xx] != 0;
+                    live += any;
+                }
+                if (pass) { tch_empty[g] += !live; continue; }
+                views[g]++, empty[g] += !live, sparse[g] += live * 4 < T * T * T;
+            }
+        }
+        ssld_free(&s);
+    }
+    printf("globals: %ld views, %ld with no live 32^3 cell (teacher view: %ld), %ld with under a quarter live\n", views[0], empty[0], tch_empty[0], sparse[0]);
+    printf("locals:  %ld views, %ld with no live 32^3 cell, %ld with under a quarter live\n", views[1], empty[1], sparse[1]);
+    ssld_close(S);
+    return 0;
+}
+ULTRA_CMD(sslempty, cmd_sslempty, "sslempty [--draws N] [--corpus_root DIR] [--index FILE] [--exclude LIST]: views the net skips entirely, per kind");
+
+/* sslbalstep: with bal_step, a slot's two calls of a step (a global arena and a local arena of different raw RMS, as DINO's) share one
+   scale, and their combined RMS after scaling is 1 once the EMA has the steps (within the jitter); the per-call balancer gives each
+   call RMS 1 alone, so their combination is not the slot's intended scale */
+static int test_sslbalstep(void)
+{
+    ssl_cfg sc = ssl_defaults();
+    sc.hid = 64, sc.kg = 64, sc.kd = 64, sc.dq = 0, sc.max_slot = 4, sc.max_tok = 8, sc.max_row = 64, sc.bal_step = 1;
+    ssl *s = ssl_open(&sc, -1, 3);
+    double worst = 0, last = 0;
+    uint64_t z = 5;
+    for (int t = 0; t < 400; t++) {
+        ssl_begin(s, (uint64_t)t, 1, 1);
+        z = z * 6364136223846793005ull + 1442695040888963407ull;
+        const double j = 1 + 0.2 * (((z >> 11) * 0x1p-53) - 0.5);
+        const double r1 = 3e-4 * j, r2 = 4e-5 / j, n1 = 1127 * 192, n2 = 1035 * 192;   /* a global arena's and a local arena's taps */
+        const double f1 = ssl_balance(s, SSL_GLOBAL, r1 * r1 * n1, (size_t)n1), f2 = ssl_balance(s, SSL_GLOBAL, r2 * r2 * n2, (size_t)n2);
+        const double comb = sqrt((f1 * f1 * r1 * r1 * n1 + f2 * f2 * r2 * r2 * n2) / (n1 + n2));
+        if (t >= 100) worst = fmax(worst, fabs(comb - 1));
+        last = comb;
+        if (t == 399) {   /* the monitor's rms_after is the previous step's combined RMS after the scale: the same quantity */
+            ssl_begin(s, 400, 1, 1);
+            ssl_mon m = {};
+            ssl_monitor(s, &m);
+            printf("  monitor rms_after (global) %.4f against the computed %.4f\n", m.rms_after[SSL_GLOBAL], comb);
+            if (!(fabs(m.rms_after[SSL_GLOBAL] - comb) < 1e-6 * comb)) worst = 1;
+        }
+    }
+    printf("  two calls a step (raw RMS 3e-4 and 4e-5, +-10 %% jitter): combined RMS after the shared scale %.4f, worst |rms - 1| after 100 steps %.3f\n", last, worst);
+    ssl_close(s);
+    return !(worst < 0.15);
+}
+ULTRA_TEST(sslbalstep);

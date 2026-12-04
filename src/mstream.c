@@ -61,6 +61,7 @@ static void switches(mrun *r)
 {
     const char *c = r->cfg ? r->cfg : "";
     r->w_sd = mrun_cfg_int(c, "w_sd", 0), r->w_mgm = mrun_cfg_int(c, "w_mgm", 0);
+    if (r->w_sd) r->w_sd = mrun_cfg_int(c, "sd_terms", 3);   /* the terms that are on (bit 0 DINO + KoLeo, bit 1 iBOT): mon_na_reason's w_sd */
     /* targets default on when there is no self-distillation at all (train.c: data_open unless w_sd or w_mgm without w_tgt) */
     r->w_tgt = mrun_cfg_int(c, "w_tgt", !r->w_sd && !r->w_mgm);
     r->steps = mrun_cfg_int(c, "steps", 10000), r->log_every = mrun_cfg_int(c, "log_every", 10), r->intro_every = mrun_cfg_int(c, "intro_every", 500);
@@ -87,6 +88,8 @@ static void schema(mrun *r, const json *m)
         const json *d = m->items[i];
         mseries *s = series(r, m->keys[i], 1);
         def(s, json_str(json_get(d, "kind"), "step"), json_str(json_get(d, "unit"), ""), json_str(json_get(d, "what"), ""), json_str(json_get(d, "na"), nullptr));
+        free(s->first);
+        s->first = json_get(d, "first") ? strdup(json_str(json_get(d, "first"), "")) : nullptr;
     }
 }
 
@@ -98,6 +101,7 @@ static void record(mrun *r, const json *j)
     if (step > r->last_step) r->last_step = step;
     if (!strcmp(kind, "start")) {
         r->starts++;
+        memset(r->since, 0, sizeof r->since);
         free(r->cfg), free(r->git), free(r->mcc), free(r->host), free(r->started);
         r->cfg = dup0(json_str(json_get(j, "cfg"), "")), r->git = dup0(json_str(json_get(j, "ultra_git"), "")), r->mcc = dup0(json_str(json_get(j, "mcc"), ""));
         r->host = dup0(json_str(json_get(j, "host"), "")), r->started = dup0(json_str(json_get(j, "started"), ""));
@@ -149,10 +153,12 @@ static void record(mrun *r, const json *j)
         const double x = numv(v, &st);
         add(s, step, x, st);
     }
-    /* gaps: declared for this kind, not n/a, absent from the record */
+    /* gaps: declared for this kind, not n/a, absent from the record (the first record of the kind after a start excepted for mon_def_first's) */
+    r->since[k]++;
     for (int i = 0; i < r->ns; i++) {
         mseries *s = &r->s[i];
         if (s->na || !s->kind || strcmp(s->kind, kind) || json_get(j, s->key)) continue;
+        if (s->first && r->since[k] == 1) continue;
         add(s, step, NAN, MS_GAP);
     }
 }
@@ -315,6 +321,18 @@ mrun *mrun_load(const char *dir)
         rc = load_legacy(r, dir);
     }
     if (rc) { fprintf(stderr, "mstream: cannot read the metrics of %s\n", dir); mrun_free(r); return nullptr; }
+    /* the catalog's n/a rules applied again with the switches of the manifest's cfg: a stream written by an older binary may declare
+       a metric that this run's switches leave off (e.g. iBOT with cfg sd_terms 1); its values are then not judged */
+    for (int i = 0; i < r->ns; i++) {
+        mseries *se = &r->s[i];
+        if (se->na) continue;
+        for (int k = 0; k < mon_ntrain; k++) {
+            if (strcmp(mon_train[k].key, se->key)) continue;
+            const char *na = mon_na_reason(mon_train[k].need, r->w_sd, r->w_mgm, r->w_tgt, r->gpu);
+            if (na) free(se->na), se->na = strdup(na), se->n = 0;
+            break;
+        }
+    }
     r->age = difftime(time(nullptr), sb.st_mtime);
     return r;
 }
@@ -324,7 +342,7 @@ void mrun_free(mrun *r)
     if (!r) return;
     for (int i = 0; i < r->ns; i++) {
         mseries *s = &r->s[i];
-        free(s->key), free(s->kind), free(s->unit), free(s->what), free(s->na), free(s->step), free(s->v), free(s->st);
+        free(s->key), free(s->kind), free(s->unit), free(s->what), free(s->na), free(s->first), free(s->step), free(s->v), free(s->st);
     }
     for (int i = 0; i < r->ne; i++) free(r->e[i].ev), free(r->e[i].msg);
     for (int i = 0; i < r->ni; i++) {

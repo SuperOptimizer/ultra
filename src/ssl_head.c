@@ -128,6 +128,14 @@ float ssl_balance(ssl *s, int slot, double sumsq, size_t nelem)
     if (slot < 0 || slot >= SSL_NL) { fprintf(stderr, "ssl_balance: slot %d\n", slot); exit(2); }
     if (!fp_pos64(sumsq) || !nelem) return 1;   /* no gradient (or a non-finite one, which the step's own guard refuses): nothing to scale */
     const double ms = sumsq / (double)nelem;
+    if (s->c.bal_step && s->c.balance) {   /* the step's calls share one scale; the EMA takes the step's sum at the next ssl_begin */
+        s->bss[slot] += sumsq, s->bnn[slot] += (double)nelem;
+        if (!s->bt[slot]) s->brms[slot] = sqrt(s->bss[slot] / s->bnn[slot]);
+        const double v = s->bt[slot] ? s->bv[slot] / (1.0 - pow((double)B2, (double)s->bt[slot])) : s->bss[slot] / s->bnn[slot];
+        const float f = (float)(s->bsc[slot] = 1.0 / sqrt(v));
+        s->bsa[slot] += (double)f * f * sumsq;
+        return f;
+    }
     s->brms[slot] = sqrt(ms);
     if (!s->c.balance) return (float)(s->bsc[slot] = 1);
     s->bv[slot] = (double)B2 * s->bv[slot] + (1.0 - (double)B2) * ms;
@@ -480,6 +488,15 @@ static void sinkhorn(double *Eq, int N, int K, int iters)
 void ssl_begin(ssl *s, uint64_t step, int npair, int nkoleo)
 {
     s->step = step;
+    for (int k = 0; k < SSL_NL; k++)   /* bal_step: the previous step's combined mean square per slot into its EMA */
+        if (s->bnn[k] > 0) {
+            const double ms = s->bss[k] / s->bnn[k];
+            s->brms[k] = sqrt(ms);
+            s->bv[k] = (double)B2 * s->bv[k] + (1.0 - (double)B2) * ms;
+            s->bt[k]++;
+            s->baf[k] = sqrt(s->bsa[k] / s->bnn[k]);
+            s->bss[k] = s->bnn[k] = s->bsa[k] = 0;
+        }
     const double f = s->c.tt_steps > 0 && step < (uint64_t)s->c.tt_steps ? (double)step / s->c.tt_steps : 1;
     s->tt = (double)s->c.tt0 + ((double)s->c.tt1 - (double)s->c.tt0) * f;
     s->npair = npair; s->nkoleo = nkoleo;
@@ -907,6 +924,7 @@ void ssl_monitor(ssl *s, ssl_mon *m)
     m->koleo_clip = s->kclip; m->tok_empty = s->tok0; m->koleo_n = s->nn_n;
     s->kclip = s->tok0 = 0;
     memcpy(m->rms, s->brms, sizeof m->rms);
+    memcpy(m->rms_after, s->baf, sizeof m->rms_after);
     memcpy(m->scale, s->bsc, sizeof m->scale);
     memcpy(m->loss, s->loss, sizeof m->loss);
     s->ng = s->nd = s->agree_n = s->nn_n = s->xagree_n = 0;

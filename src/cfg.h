@@ -19,6 +19,8 @@ typedef struct cfg {
        two-view loader per step, its long-range draw every long_every draws (0: never; 512^3 training arenas need more than 16 GB) */
     int w_sd, w_mgm, w_tgt, places, long_every;
     int mon_every;                                            /* collapse monitors every this many steps (docs/SSL.md 6: 100) */
+    int ssl_gq;                                               /* the global teacher queue (ssl_cfg gq): 0 off, -1 derived (K_g rows), else its length */
+    int ssl_kg;                                               /* the global head's prototypes (ssl_cfg kg); 0: ssl_head's default */
     int ssl_kd, ssl_dq_from;                                  /* the dense head's prototypes, the dense queue's first step (ssl_cfg kd, dq_from); 0 / -1: ssl_head's default */
     int mask_noise;                                           /* 1: the student's masked voxels are the fill plus noise of the view's own spread, not the constant fill (experiment) */
     int sd_terms, teacher_frozen;                             /* diagnostics: w_sd's terms (bit 0 DINO + KoLeo, bit 1 iBOT; 3); 1: no teacher EMA (backbone and heads) */
@@ -31,6 +33,8 @@ typedef struct cfg {
        64); the probe records from the spec file `watch` (nullptr: no probe) */
     int watch_every, watch_draws;
     char *watch;
+    char *health_stop;   /* health rules (health.h ids, comma-separated) whose FAIL in the in-process check at each mon row stops the run (exit 4); nullptr:
+                            "collapse,nonfinite" (without collapse when trip_stop is 0, whose arms continue through trips); "none": no stop */
     unsigned tgt_kinds;                                       /* bit WK_* (wdesc.h) per target kind of tgt_kinds a,b,...; default ink */
     int nsamples;
     /* sample PATH [train|test [Z0 Z1]]: with a z range (the sample's own voxels, Z1 exclusive; volume pairs only, docs/DATA.md 9) a train sample

@@ -64,6 +64,8 @@ struct ssl {
     int gqn, gqpos;              /* filled rows, next slot */
     double bv[SSL_NL], brms[SSL_NL];   /* balancer: EMA of each loss's mean square, its count; the last raw RMS */
     double bsc[SSL_NL];          /* the last scale ssl_balance gave each slot (0: none yet) */
+    double bss[SSL_NL], bnn[SSL_NL];   /* bal_step: this step's summed square and element count per slot */
+    double bsa[SSL_NL], baf[SSL_NL];   /* bal_step: this step's summed square after the scale; the previous step's combined RMS after it */
     long bt[SSL_NL];
     /* monitors */
     double *hg, *hd;             /* prototype usage counts since the last ssl_monitor (argmax of the raw teacher logits) */

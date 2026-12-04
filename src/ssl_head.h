@@ -88,6 +88,16 @@ typedef struct {
     int opt;               /* the heads' optimiser kind (opt.h): 0 */
     float lr;              /* its step size (kind 0) or first step (kind 2): 1e-3, opt.h's default */
     int balance;           /* 1; 0: every scale is 1 (the gradient tests) */
+    int bal_step;          /* 0: each call's mean square updates its slot's EMA (one call per slot a step); 1: a slot's calls of one step
+                              (e.g. DINO + KoLeo of the global and the local arenas) are summed, the EMA takes the step's combined mean
+                              square at the next ssl_begin, and every call of a step gets the scale of the EMA so far: the step's whole
+                              contribution at the entry tensors has RMS 1 (the trainer sets 1). The scale lags a step: a slot's first
+                              step, with the EMA empty, scales by its calls so far (the first call alone, then the running sum), so the
+                              first step's calls are balanced only approximately. Every slot goes through it (DINO / KoLeo, iBOT, MGM,
+                              the row groups of ssl_rows_ce). The fold is at ssl_begin (MGM-only runs never call ssl_apply): a
+                              checkpoint between steps loses nothing; one taken inside a step would miss that step's sum, and the
+                              trainer saves only between steps. ssl_mon rms then is the previous step's combined raw RMS, no longer the
+                              last call's */
     int rel;               /* 1: the heads' step is derived from the backbone's (ssl_rel): each head tensor moves by r x its RMS (a bias
                               by r x its layer matrix's RMS) along the optimiser's direction, lr unused; 0: the optimiser at lr (tests) */
 } ssl_cfg;
@@ -205,6 +215,8 @@ typedef struct {
     long   koleo_n;        /* KoLeo rows since the last read (those with a neighbour: koleo_clip's and koleo_nn's denominator) */
     long   tok_empty;      /* student global tokens pooled over no cell (an all-skip crop box) since the last read: no KoLeo, not queued */
     double rms[SSL_NL];    /* each loss's last raw gradient RMS at its entry tensor (before the balancer) */
+    double rms_after[SSL_NL];   /* bal_step: the previous step's combined RMS after the balancer per slot, over all its calls of that step
+                              (global: its global and local arenas; MGM: its arenas, before the trainer's share weights); 1 by design; 0: none */
     double scale[SSL_NL];  /* the scale the balancer last applied to it (rms x scale: the RMS that reached the backbone; 0: the slot
                               has had no gradient yet; 1 with the balancer off) */
     double loss[6];        /* the last step's DINO, KoLeo, iBOT, MGM, cross-scan DINO (global over the overlap), cross-scan iBOT */

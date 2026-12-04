@@ -33,6 +33,9 @@ int mon_reserved(mon *, int saw);
    when the metric must be filled in every record of its kind, else the reason it is empty in this run (the metric is then never
    written). Declarations after the first record of a kind is written are an error (stderr; ignored). key: [a-z0-9_.]+ */
 void mon_def(mon *, const char *kind, const char *key, const char *unit, const char *what, const char *na);
+/* the same, for a metric that has no value in the first record of its kind after a start (e.g. a change since the previous read); first:
+   why. Health does not count that record as a gap */
+void mon_def_first(mon *, const char *kind, const char *key, const char *unit, const char *what, const char *na, const char *first);
 /* declare a family with one call: key = prefix + name for each name (e.g. per-loss counts) */
 void mon_defn(mon *, const char *kind, const char *prefix, const char *const *names, int n, const char *unit, const char *what, const char *na);
 /* the schema record: once, after the declarations (mon_row does it itself if needed) */
@@ -57,10 +60,11 @@ const char *mon_dir(const mon *);
 
 /* The training run's standard metrics (docs/MONITOR.md has the table): one catalog, used by train.c (mon_def_train) and by the
    readers of older runs (mstream.c maps their TSV columns to these keys). need: when the metric exists */
-enum { MN_ALL, MN_TGT, MN_SD, MN_MGM, MN_SSL, MN_GPU };
-typedef struct { const char *kind, *key, *unit, *what; int need; } mon_metric;
+enum { MN_ALL, MN_TGT, MN_SD, MN_MGM, MN_SSL, MN_GPU, MN_DINO, MN_IBOT };   /* MN_SD: any self-distillation term; DINO / IBOT: that term */
+typedef struct { const char *kind, *key, *unit, *what; int need; const char *first; } mon_metric;   /* first: mon_def_first's reason, or nullptr */
 extern const mon_metric mon_train[];
 extern const int mon_ntrain;
-/* nullptr when a metric of that need exists under the switches, else the reason it is legitimately empty */
+/* nullptr when a metric of that need exists under the switches, else the reason it is legitimately empty. w_sd is the self-distillation
+   terms that are on: 0 none, else cfg sd_terms (bit 0 DINO + KoLeo, bit 1 iBOT; 3 both) */
 const char *mon_na_reason(int need, int w_sd, int w_mgm, int w_tgt, int gpu);
 void mon_def_train(mon *, int w_sd, int w_mgm, int w_tgt, int gpu);

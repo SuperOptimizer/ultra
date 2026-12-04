@@ -7,6 +7,7 @@
 #include "ref.h"
 #include "mon.h"
 #include "intro.h"
+#include "health.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
 #include "fp.h"
@@ -54,7 +55,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
        introspection step, eval and event. Opened before the data so that a failed start ends the stream with its reason */
     const int tgt = c->w_tgt || (!c->w_sd && !c->w_mgm);   /* labelled windows: data_open below */
     mon *mo = mon_open(out, c, rk ? atoi(ckpt_key(rk, "step")) : 0, resume, gpu, targc, targv);
-    mon_def_train(mo, c->w_sd, c->w_mgm, tgt, gpu);   /* the schema record is written after ssl_train_open: ssl-d's watch declares its keys there */
+    mon_def_train(mo, c->w_sd ? c->sd_terms : 0, c->w_mgm, tgt, gpu);   /* the schema record is written after ssl_train_open: ssl-d's watch declares its keys there */
 #define FAIL_START(why) do { mon_end(mo, 0, 1, why); mon_close(mo); } while (0)
     /* the reserved switch before any data is opened (its limits follow the mode, the SSL loader's included), its line on stdout and in the
        stream; a resumed checkpoint's saw_reserved carries over or is refused; run.json's saw_reserved follows every checkpoint */
@@ -82,6 +83,8 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     if (!st && (c->w_sd || c->w_mgm)) { FAIL_START("ssl_train_open failed"); return 1; }
 #undef FAIL_START
     mon_schema(mo);
+    /* health in-process at each mon row (health.h): verdict changes as events and stderr lines; a FAIL of a cfg health_stop rule ends the run */
+    hlive *hl = mo ? health_live_open(out, c->health_stop, c->trip_stop) : nullptr;
     intro *io = c->intro_every > 0 ? intro_open(net_gnet(m)) : nullptr;   /* GPU only (net_gnet is nullptr on the CPU) */
     char p[1100];
     snprintf(p, sizeof p, "%s/log.tsv", out);
@@ -170,6 +173,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
                 mon_event(mo, done, "trip", "collapse monitor bits %#x; resume from the last checkpoint with w_sd 0", trip);
                 mon_end(mo, done, 3, "collapse monitor tripped");
                 mon_close(mo);
+                health_live_close(hl);
                 intro_close(io);
                 if (l) loader_close(l);
                 ssl_train_close(st);
@@ -177,6 +181,23 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
                 net_close(m);
                 if (d) data_close(d);
                 return 3;
+            }
+        }
+        if (hl && done % c->mon_every == 0) {
+            char why[320];
+            if (health_live(hl, mo, done, why, sizeof why)) {   /* before this step's checkpoint: the last one written is the last good one */
+                fprintf(stderr, "train: health stop at step %d (%s); resume from the last checkpoint\n", done, why);
+                mon_event(mo, done, "health_stop", "%s", why);
+                mon_end(mo, done, 4, why);
+                mon_close(mo);
+                health_live_close(hl);
+                intro_close(io);
+                if (l) loader_close(l);
+                ssl_train_close(st);
+                fclose(log), fclose(ev);
+                net_close(m);
+                if (d) data_close(d);
+                return 4;
             }
         }
         if (done % c->eval_every == 0 && d && data_neval(d)) {
@@ -198,6 +219,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     }
     mon_end(mo, c->steps, 0, "finished");
     mon_close(mo);
+    health_live_close(hl);
     intro_close(io);
     if (l) loader_close(l);
     ssl_train_close(st);

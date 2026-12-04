@@ -103,3 +103,11 @@ files. `--term`: the verdicts and a sparkline of the last 40 rows per metric.
   is 5.265 +- 0.015 nats (20,000 simulations; log N = 5.298). The desk run sd1's 1.55 nats at step 100 (about 4.7 effective
   prototypes) is concentration, not sampling noise; health's usage_entropy rule judges it only where |H - trip| >= 3 SE.
 - fp4 at init (64^3 synthetic window): activations about 12% zero codes, 1-3% top codes; gradients about 60% zero codes.
+
+## In-process health (train.c)
+
+At each mon row (`mon_every` steps) the trainer re-reads its own stream and runs the same rules as `ultra health`. Each verdict that
+changes into or out of warn / fail is written as a `health` event and one stderr line (`health: step S rule old -> new: message`).
+A FAIL of a rule listed in cfg `health_stop` (comma-separated rule ids) ends the run with exit status 4, before that step's checkpoint,
+after a `health_stop` event and an `end` event with the reason. Default: `collapse,nonfinite`; without `collapse` when `trip_stop` is 0
+(those arms continue through trips); `health_stop none` never stops.

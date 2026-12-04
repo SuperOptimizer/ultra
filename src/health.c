@@ -57,9 +57,9 @@ const hrule health_rules[] = {
                "never cut such a crop); warn when mon.koleo_clip > 0 (KoLeo rows with a neighbour closer than SSL_KOLEO_FLOOR: tokens "
                "merging) for SSL_UN_READS reads in a row. The baseline is 0 clipped rows in sslrun's healthy and collapsed runs (0 of 4,792), "
                "so any clipping is outside everything observed; koleo_clip / koleo_n (or the rows derived from count.koleo_tok) is reported"},
-    {"balancer", "each ON loss's raw gradient RMS is non-zero, and with the balancer's scale logged its gradient after the balancer "
-                 "(raw x scale; 1 by design) is within [0.5, 2] after 200 steps: otherwise the loss is on but contributes (almost) nothing, "
-                 "or dominates"},
+    {"balancer", "each ON loss's raw gradient RMS is non-zero (fail when it is 0); the balancer's scale is reported beside it. "
+                 "The gradient after the balancer is not judged: raw x scale is the last call's, and a slot is rescaled in "
+                 "several calls a step (global and local crops; MGM per arena) from one EMA, so it is not 1 by construction"},
     {"loader", "warn when the step waits for data more than 20% of wall time (median of the last 5 rows), fail above 60% (most of the "
                "device idle: hand-set policy); warn when more than 10% of two-view draws are refused or unreadable"},
     {"throughput", "step time: the median of the last 5 rows against the run's best 5-row median. warn above 1.5x, fail above 3x "
@@ -247,7 +247,7 @@ static void r_gaps(const mrun *r, hcheck *c)
         int g = 0, f = -1;
         for (int k = 0; k < s->n; k++) if (s->st[k] == MS_GAP) { g++; if (f < 0) f = s->step[k]; }
         if (!g) continue;
-        if (keys++ < 5) ev(c, "%s %d/%d rows from %d; ", s->key, g, s->n, f);
+        if (keys++ < 5) ev(c, "%s missing in %d of %d records, first at %d; ", s->key, g, s->n, f);
         set(c, H_WARN, f, "the code that puts the first key listed (mon_put) on that record kind", "declared metrics missing from their records");
     }
     if (keys) snprintf(c->msg, sizeof c->msg, "%d declared metrics missing from their records (the code path that fills them did not run)", keys);
@@ -605,12 +605,14 @@ static void r_tokens(const mrun *r, hcheck *c)
     c->v = H_OK;
     snprintf(c->msg, sizeof c->msg, "no empty tokens, no steady near-duplicate KoLeo neighbours");
     long tot = 0;
+    int nr = 0, nz = 0, f = -1;
     for (int i = 0; te && i < te->n; i++)
-        if (te->st[i] == MS_VAL && te->v[i] > 0) {
-            if (!tot) set(c, H_WARN, te->step[i], "the two-view loader's crop placement: a global crop over skipped (zero) cells only", "%.0f empty global tokens in the read at step %d", te->v[i], te->step[i]);
-            tot += (long)te->v[i];
+        if (te->st[i] == MS_VAL) {
+            nr++;
+            if (te->v[i] > 0) { nz++, tot += (long)te->v[i]; if (f < 0) f = te->step[i]; }
         }
-    if (tot) ev(c, "empty tokens %ld in all; ", tot);
+    if (nz) set(c, H_WARN, f, "the two-view loader's crop placement: a global crop over skipped (zero) cells only",
+                "%ld empty global tokens in %d of %d reads (from step %d)", tot, nz, nr, f);
     int run = 0, prev = -1;
     double last = NAN;
     for (int i = 0; kc && i < kc->n; i++) {
@@ -650,14 +652,11 @@ static void r_balancer(const mrun *r, hcheck *c)
         ev(c, "%s %.3g", a, raw);
         for (int k = 0; k < x->n; k++)
             if (x->st[k] == MS_VAL && x->v[k] == 0) { set(c, H_FAIL, x->step[k], "the loss's gradient is zero at its entry tensor: is it computed before it is read?", "%s is 0: the loss contributes nothing", a); break; }
-        if (y) {
-            for (int k = 0; k < x->n && k < y->n; k++) {
-                if (x->st[k] != MS_VAL || y->st[k] != MS_VAL || x->step[k] < 200) continue;
-                const double after = x->v[k] * y->v[k];
-                if (after < 0.5 || after > 2) { set(c, H_WARN, x->step[k], "the balancer's EMA for this slot (ssl_balance)", "%s after the balancer %.3g (1 by design)", sl[i], after); break; }
-            }
-            ev(c, " x scale %.3g", hs_last(y, nullptr));
-        }
+        /* raw x scale is not the gradient that reached the backbone: a slot is rescaled in several calls a step (global: global and local
+           crops; MGM: one call per arena, weighted by its share of the masked voxels) from one EMA of their mixed sums of squares, and
+           ssl_mon's rms is the last call's (ssl-a-2, fix1). Until ssl_head logs the step's combined RMS after the balancer, only the zero
+           check applies; raw and scale are reported */
+        if (y) ev(c, " x scale %.3g", hs_last(y, nullptr));
         ev(c, "; ");
     }
 }
@@ -1119,7 +1118,7 @@ static void synth_run(const char *dir, const synth *x)
     cfg c = {.text = t, .intro_every = 100};
     char *argv[] = {(char *)"ultra", (char *)"train", nullptr};
     mon *m = mon_open(dir, &c, 0, nullptr, x->gpu, 2, argv);
-    mon_def_train(m, x->w_sd, x->w_mgm, x->w_tgt, x->gpu);
+    mon_def_train(m, x->w_sd ? 3 : 0, x->w_mgm, x->w_tgt, x->gpu);
     static const char *const q[] = {"scroll_id_acc", "scroll_id_chance", "scroll_id_se", "erank_global"};
     mon_defn(m, "q", "q.", q, 4, "1", "ssl-d's probes (test)", nullptr);
     mon_schema(m);
@@ -1179,7 +1178,9 @@ static void synth_run(const char *dir, const synth *x)
             mon_put(m, "mon", "mon.tok_empty", x->tokens == 1 && rd == 4 ? 3 : 0);
             mon_put(m, "mon", "mon.koleo_clip", x->tokens >= 2 ? (rd >= 3 ? 6 : 0) : rd == 2 ? 1 : 0);   /* one clipped row in one read: below the persistence count, ok */
             if (x->tokens != 2) mon_put(m, "mon", "mon.koleo_n", x->tokens == 3 ? 150 : 200);   /* 2: not logged (an older ssl_head): rows derived */
+            if (rd > 1) mon_put(m, "mon", "mon.teacher_cos", 0.99 + 0.001 * hn(&z));   /* none at the first read: mon_def_first */
             mon_put(m, "mon", "mon.r_backbone", 1e-3 * (1 + 0.1 * hn(&z)));
+            mon_put(m, "mon", "mon.cen_mean", 0.1 + 1e-4 * s), mon_put(m, "mon", "mon.cen_std", 0.02 + 1e-5 * s), mon_put(m, "mon", "mon.cen_drift", 0.005 + 1e-6 * s);   /* no draws: the stream's random sequence stays as the rules were tuned on */
             mon_put(m, "mon", "mon.norel", x->norel == 1 && rd == 5 ? 7 : x->norel == 2 && rd >= 3 ? 100 : 0);
             if (held || probe) mon_put(m, "mon", "mon.tent_g", (x->hold == 1 || x->hold == 4 ? 0.9994 - 0.0055 * (rd - 2) : 1.0) * log(kg));
             else mon_put(m, "mon", "mon.tent_g", (bad ? 0.9975 : x->teach == 4 ? 0.876 : x->teach == 5 ? 0.90 : 0.75 + 0.01 * hn(&z)) * log(kg)), mon_put(m, "mon", "mon.tent_d", (0.7 + 0.01 * hn(&z)) * log(kd));
@@ -1291,7 +1292,7 @@ static const hcheck *replay_hold(const char *root, const char *name, int upto, h
     cfg cf = {.text = (char *)"steps 6000\nlog_every 100\nw_sd 1\nw_mgm 1\nw_tgt 0\n", .intro_every = 0};
     char *argv[] = {(char *)"ultra", nullptr};
     mon *m = mon_open(d, &cf, 0, nullptr, 0, 1, argv);
-    mon_def_train(m, 1, 1, 0, 0);
+    mon_def_train(m, 3, 1, 0, 0);
     mon_schema(m);
     for (size_t i = 0; i < sizeof hold_replay / sizeof *hold_replay && hold_replay[i].step <= upto; i++) {
         mon_put(m, "mon", "mon.held_d", hold_replay[i].held), mon_put(m, "mon", "mon.probe_d", hold_replay[i].probe);
@@ -1385,6 +1386,53 @@ static int test_health(void)
     snprintf(d, sizeof d, "%s/empty", root);
     mrun *r = mrun_load(d);
     const mseries *lt = r ? mrun_get(r, "loss.tgt") : nullptr, *ms = r ? mrun_get(r, "mon.emb_std") : nullptr, *dm = r ? mrun_get(r, "dev.mem_free_gb") : nullptr;
+    /* mon_def_first: a key with no value in the first record of its kind after a start (teacher_cos) is no gap there, and is one later */
+    {
+        char d1[512];
+        snprintf(d1, sizeof d1, "%s/first", root);
+        mkdir(d1, 0777);
+        cfg cf = {.text = (char *)"steps 500\nw_sd 1\n"};
+        char *av[] = {(char *)"ultra", nullptr};
+        mon *m = mon_open(d1, &cf, 0, nullptr, 0, 1, av);
+        mon_def_first(m, "mon", "mon.teacher_cos", "1", "cosine to the previous read (test)", nullptr, "no previous read to compare against");
+        mon_schema(m);
+        for (int s = 100; s <= 500; s += 100) {
+            if (s != 100 && s != 400) mon_put(m, "mon", "mon.teacher_cos", 0.99);
+            mon_row(m, "mon", s);
+        }
+        mon_end(m, 500, 0, "test");
+        mon_close(m);
+        mrun *rr = mrun_load(d1);
+        const mseries *tc = rr ? mrun_get(rr, "mon.teacher_cos") : nullptr;
+        int g = 0, gs = -1;
+        for (int k = 0; tc && k < tc->n; k++) if (tc->st[k] == MS_GAP) g++, gs = tc->step[k];
+        printf("  first-row n/a (mon_def_first): %d gap(s), at step %d (want 1, at 400: the first record at 100 is no gap)\n", g, gs);
+        bad |= g != 1 || gs != 400;
+        mrun_free(rr);
+    }
+    /* a stream whose schema declared iBOT (an older binary) for a run with cfg sd_terms 1: the reader takes the iBOT keys as n/a */
+    {
+        char d1[512];
+        snprintf(d1, sizeof d1, "%s/noibot", root);
+        mkdir(d1, 0777);
+        cfg cf = {.text = (char *)"steps 300\nw_sd 1\nw_mgm 1\nw_tgt 0\nsd_terms 1\n"};
+        char *av[] = {(char *)"ultra", nullptr};
+        mon *m = mon_open(d1, &cf, 0, nullptr, 0, 1, av);
+        mon_def_train(m, 3, 1, 0, 0);   /* the old binary: both terms declared */
+        mon_schema(m);
+        for (int s = 100; s <= 300; s += 100) mon_put(m, "mon", "mon.loss.ibot", 0), mon_put(m, "mon", "mon.agree", 0), mon_put(m, "mon", "mon.emb_std", 0.9 - s * 1e-4), mon_row(m, "mon", s);
+        mon_end(m, 300, 0, "test");
+        mon_close(m);
+        mrun *rr = mrun_load(d1);
+        hcheck cc[64];
+        if (rr) health_eval(rr, cc);
+        const mseries *ib = rr ? mrun_get(rr, "mon.loss.ibot") : nullptr, *eg = rr ? mrun_get(rr, "mon.emb_std") : nullptr;
+        const int okk = ib && ib->na && !ib->n && eg && !eg->na && eg->n == 3 && vof(cc, "dead_metric") == H_OK;
+        printf("  iBOT off by cfg sd_terms 1 in a stream that declared it: mon.loss.ibot %s ('%s'), dead_metric %s\n", ib && ib->na ? "n/a" : "JUDGED", ib && ib->na ? ib->na : "",
+               health_vname(vof(cc, "dead_metric")));
+        bad |= !okk;
+        mrun_free(rr);
+    }
     printf("  legitimately empty: loss.tgt '%s' (%d points), mon.emb_std '%s', dev.mem_free_gb '%s'; eval %s, collapse %s, memory %s, gaps %s; worst %s\n",
            lt && lt->na ? lt->na : "?", lt ? lt->n : -1, ms && ms->na ? ms->na : "?", dm && dm->na ? dm->na : "?", health_vname(vof(c, "eval")), health_vname(vof(c, "collapse")),
            health_vname(vof(c, "memory")), health_vname(vof(c, "gaps")), health_vname(w));
@@ -1406,3 +1454,115 @@ static int test_health(void)
     return bad;
 }
 ULTRA_TEST(health);
+
+/* ---------------- in-process health (health.h) ---------------- */
+struct hlive {
+    char *dir;
+    unsigned char stop[64];   /* per rule: its FAIL stops the run */
+    int prev[64];
+};
+hlive *health_live_open(const char *dir, const char *stop, int trip_stop)
+{
+    hlive *h = calloc(1, sizeof *h);
+    h->dir = strdup(dir);
+    for (int i = 0; i < health_nrules; i++) h->prev[i] = H_NA;
+    const char *list = stop ? stop : trip_stop ? "collapse,nonfinite" : "nonfinite";
+    if (strcmp(list, "none")) {
+        char *t = strdup(list), *sv = nullptr;
+        for (char *w = strtok_r(t, ", ", &sv); w; w = strtok_r(nullptr, ", ", &sv)) {
+            int k = 0;
+            while (k < health_nrules && strcmp(health_rules[k].id, w)) k++;
+            if (k < health_nrules) h->stop[k] = 1;
+            else fprintf(stderr, "health: health_stop names no rule '%s' (ultra health --rules lists them)\n", w);
+        }
+        free(t);
+    }
+    return h;
+}
+int health_live(hlive *h, struct mon *m, int step, char *why, size_t n)
+{
+    if (!h) return 0;
+    mrun *r = mrun_load(h->dir);
+    if (!r) return 0;
+    hcheck c[64];
+    health_eval(r, c);
+    mrun_free(r);
+    int stop = 0;
+    for (int i = 0; i < health_nrules; i++) {
+        const int v = c[i].v, p = h->prev[i];
+        h->prev[i] = v;
+        if (v == p || (v < H_WARN && p < H_WARN)) continue;   /* quiet between ok and n/a */
+        fprintf(stderr, "health: step %d %s %s -> %s: %s\n", step, c[i].id, health_vname(p), health_vname(v), c[i].msg);
+        mon_event(m, step, "health", "%s %s -> %s: %s", c[i].id, health_vname(p), health_vname(v), c[i].msg);
+        if (v == H_FAIL && h->stop[i] && !stop) {
+            stop = 1;
+            if (why) snprintf(why, n, "%s: %s", c[i].id, c[i].msg);
+        }
+    }
+    return stop;
+}
+void health_live_close(hlive *h)
+{
+    if (!h) return;
+    free(h->dir);
+    free(h);
+}
+
+/* healthlive: the in-process path on a stream written as a run writes it. Healthy rows: no event. A non-finite MGM loss at step 300: a
+   "health" event, and with the default stop list the stop (nonfinite is fatal); with health_stop none: the event, no stop. A collapse
+   FAIL (a trip event) stops by default, but not when trip_stop is 0 */
+static int live_case(const char *root, const char *name, const char *stop, int trip_stop, int fault, int *stopped_at, int *events)
+{
+    char d[512];
+    snprintf(d, sizeof d, "%s/%s", root, name);
+    mkdir(d, 0777);
+    cfg cf = {.text = (char *)"steps 1000\nlog_every 10\nw_sd 1\nw_mgm 1\nw_tgt 0\n"};
+    char *av[] = {(char *)"ultra", nullptr};
+    mon *m = mon_open(d, &cf, 0, nullptr, -1, 1, av);
+    mon_def(m, "step", "loss.mgm", "nats", "test", nullptr);
+    mon_def(m, "mon", "mon.emb_std", "1", "test", nullptr);
+    mon_schema(m);
+    hlive *h = health_live_open(d, stop, trip_stop);
+    *stopped_at = -1;
+    for (int s = 10; s <= 600 && *stopped_at < 0; s += 10) {
+        mon_put(m, "step", "loss.mgm", fault == 1 && s == 300 ? NAN : 2.0 - s * 1e-3);
+        mon_row(m, "step", s);
+        if (s % 100) continue;
+        mon_put(m, "mon", "mon.emb_std", 0.9 - s * 1e-4), mon_row(m, "mon", s);
+        if (fault == 2 && s == 300) mon_event(m, s, "trip", "collapse monitor bits 0x1 (test)");
+        char why[320];
+        if (health_live(h, m, s, why, sizeof why)) *stopped_at = s;
+    }
+    mon_close(m);
+    health_live_close(h);
+    mrun *r = mrun_load(d);
+    *events = 0;
+    for (int i = 0; r && i < r->ne; i++) *events += !strcmp(r->e[i].ev, "health");
+    mrun_free(r);
+    return 0;
+}
+static int test_healthlive(void)
+{
+    char root[256];
+    snprintf(root, sizeof root, "/tmp/ultra_test_healthlive.%d", (int)getpid());
+    mkdir(root, 0777);
+    int bad = 0, at, ev;
+    live_case(root, "healthy", nullptr, 1, 0, &at, &ev);
+    printf("  healthy: stopped at %d, %d health events\n", at, ev);
+    bad |= at >= 0 || ev != 0;
+    live_case(root, "nan", nullptr, 1, 1, &at, &ev);
+    printf("  non-finite MGM at 300, default stop list: stopped at %d, %d health events\n", at, ev);
+    bad |= at != 300 || ev < 1;
+    live_case(root, "nannostop", "none", 1, 1, &at, &ev);
+    printf("  the same with health_stop none: stopped at %d, %d health events\n", at, ev);
+    bad |= at >= 0 || ev < 1;
+    live_case(root, "trip", nullptr, 1, 2, &at, &ev);
+    printf("  a trip event at 300, trip_stop 1: stopped at %d\n", at);
+    bad |= at != 300;
+    live_case(root, "tripcont", nullptr, 0, 2, &at, &ev);
+    printf("  the same with trip_stop 0 (default list without collapse): stopped at %d, %d health events\n", at, ev);
+    bad |= at >= 0 || ev < 1;
+    nftw(root, rmcb, 16, FTW_DEPTH | FTW_PHYS);
+    return bad;
+}
+ULTRA_TEST(healthlive);
