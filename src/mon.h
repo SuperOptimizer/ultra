@@ -8,7 +8,7 @@
 
    Record kinds (a kind is a cadence): "start" (the manifest, at each start and resume), "schema", "step" (every log_every steps:
    losses, timing, loader), "mon" (the collapse monitors, every SSL_MON_EVERY steps), "intro" (introspection, every intro_every
-   steps: per-conv arrays, intro.h), "eval", "q" (learning-quality metrics, ssl-d's: RankMe on the held set), "probe" (ssl-d's in-training probes), "src" (per-source losses as arrays: names = source ids, only the sources drawn in the interval), "event" (trips, skipped steps, checkpoints,
+   steps: per-conv arrays, intro.h), "eval", "q" (learning-quality metrics, ssl-d's: RankMe on the held set), "probe" (ssl-d's in-training probes), "src" (per-source losses as arrays: names = source ids, only the sources drawn in the interval), "act" (per-conv activation RMS, ReLU-active share and effective rank of the student on the held set, against a random initialisation: ssl_watch.h), "event" (trips, skipped steps, checkpoints,
    the end). Every record has "kind", "step" and "t" (seconds since this start). Appending only: a resumed run adds a start and a
    schema record and goes on; readers take the last schema before a record as its schema.
 

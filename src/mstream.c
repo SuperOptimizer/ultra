@@ -10,8 +10,8 @@
 #include <sys/stat.h>
 #include <time.h>
 
-static const char *const kinds[] = {"step", "mon", "intro", "eval", "q", "probe", "src"};
-int mrun_kind(const char *k) { for (int i = 0; i < 7; i++) if (k && !strcmp(kinds[i], k)) return i; return -1; }
+static const char *const kinds[] = {"step", "mon", "intro", "eval", "q", "probe", "src", "act"};
+int mrun_kind(const char *k) { for (int i = 0; i < 8; i++) if (k && !strcmp(kinds[i], k)) return i; return -1; }
 
 static char *dup0(const char *s) { return s ? strdup(s) : nullptr; }
 

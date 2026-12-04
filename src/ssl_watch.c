@@ -10,6 +10,8 @@
 #include "fill.h"
 #include "gpu.h"
 #include "mon.h"
+#include "actstat.h"
+#include "intro.h"
 #include "fp.h"
 #include "ultra.h"
 #include <cuda_runtime_api.h>
@@ -71,6 +73,11 @@ struct sslw {
     /* per source: sums and counts per volume and kind */
     int nvol;
     double *ss[SSLW_NK], *sn[SSLW_NK];
+    /* kind act: the student's activation statistics on ACT_CROPS held crops, and a random initialisation's on the same crops */
+    double aref[3][REF_HEAD];    /* rms, positive share, effective rank of the random initialisation (NaN: not measured) */
+    float *hP;                   /* host copy of the student's masters */
+    double *dacc;                /* device accumulators, conv i at aoff[i] */
+    size_t aoff[REF_HEAD + 1];
 };
 /* ---------------- RankMe ---------------- */
 /* eigenvalues of the symmetric d x d matrix A (destroyed) by cyclic Jacobi */
@@ -455,6 +462,87 @@ static void held_open(sslw *w, const char *cache)
     free(idx);
 }
 
+/* ---------------- kind act: activation scale, ReLU-active share and rank per conv (actstat.h) ---------------- */
+enum { ACT_CROPS = 4, ACT_CELLS = 65536, ACT_D0A = 41, ACT_BB = 27, ACT_D3 = 33 };   /* convs: d_0a, the bottleneck r8b, d_3b (net_feat_cv) */
+typedef struct { sslw *w; } ahook;
+static void act_hook(void *ctx, int what, int i, const uint8_t *d)
+{
+    sslw *w = ((ahook *)ctx)->w;
+    if (what != 4 || i < 0 || i >= REF_HEAD) return;
+    const refcv *c = &w->g->r->cv[i];
+    const size_t V = (size_t)(w->g->n[0] >> c->lev) * (size_t)(w->g->n[1] >> c->lev) * (size_t)(w->g->n[2] >> c->lev);
+    act_mx(d, c->co, V, V > ACT_CELLS ? V / ACT_CELLS : 1, w->dacc + w->aoff[i]);
+}
+/* the statistics of the forward at parameters P (host, ref.h layout) on the first ACT_CROPS held draws (one global crop each) */
+static void act_measure(sslw *w, const float *P, double o[3][REF_HEAD])
+{
+    const ref *r = w->g->r;
+    if (!w->dacc) {
+        for (int i = 0; i < REF_HEAD; i++) w->aoff[i + 1] = w->aoff[i] + act_acc_n(r->cv[i].co);
+        GPU_CK(cudaMalloc((void **)&w->dacc, w->aoff[REF_HEAD] * sizeof(double)));
+    }
+    GPU_CK(cudaMemset(w->dacc, 0, w->aoff[REF_HEAD] * sizeof(double)));
+    ahook h = {w};
+    void (*tp)(void *, int, int, const uint8_t *) = w->g->tap;
+    void *tc = w->g->tctx;
+    w->g->tap = act_hook, w->g->tctx = &h;
+    for (int k = 0; k < ACT_CROPS && 2 * k < w->nh; k++) {
+        const int i = 2 * k, n[3] = {w->hn[i], w->hn[i], w->hn[i]};
+        gnet_stale(w->g);
+        gnet_infer(w->g, P, w->hct[i], n, w->prob);
+    }
+    w->g->tap = tp, w->g->tctx = tc;
+    gnet_stale(w->g);   /* the next inference packs the EMA again */
+    double *a = malloc(w->aoff[REF_HEAD] * sizeof(double));
+    gpu_down(a, w->dacc, w->aoff[REF_HEAD] * sizeof(double));
+    for (int i = 0; i < REF_HEAD; i++) act_fin(a + w->aoff[i], r->cv[i].co, &o[0][i], &o[1][i], &o[2][i]);
+    free(a);
+}
+/* the reference: a random initialisation of the net (ref.h's, seed 1, the run's head rows) on the same crops */
+static void act_open(sslw *w)
+{
+    for (int f = 0; f < 3; f++) for (int i = 0; i < REF_HEAD; i++) w->aref[f][i] = NAN;
+    if (!w->g || !w->nh || !w->prob) return;
+    ref *r0 = ref_open_k(REF_FP4, 1, 1, w->g->r->K);
+    act_measure(w, r0->p, w->aref);
+    ref_close(r0);
+    w->hP = malloc(w->g->r->np * 4);
+}
+static void arec(sslw *w, int step)
+{
+    if (!w->hP || !w->m) return;
+    const double t0 = now();
+    double o[3][REF_HEAD], x[2][REF_HEAD];
+    gpu_down(w->hP, w->g->dP, w->g->r->np * 4);
+    act_measure(w, w->hP, o);
+    double xmax = 0;
+    int imax = -1;
+    for (int i = 0; i < REF_HEAD; i++) {
+        x[0][i] = o[0][i] / w->aref[0][i], x[1][i] = o[2][i] / w->aref[2][i];
+        if (fp_isfinite(x[0][i]) && x[0][i] > xmax) xmax = x[0][i], imax = i;
+    }
+    const char *nm[REF_HEAD];
+    for (int i = 0; i < REF_HEAD; i++) nm[i] = intro_name(i);
+    mon *m = w->m;
+    mon_arr_begin(m, "act", nm, REF_HEAD);
+    mon_arr(m, "act", "rms", o[0], REF_HEAD), mon_arr(m, "act", "pos", o[1], REF_HEAD), mon_arr(m, "act", "erank", o[2], REF_HEAD);
+    mon_arr(m, "act", "rms_x", x[0], REF_HEAD), mon_arr(m, "act", "erank_x", x[1], REF_HEAD);
+    mon_put(m, "act", "act.rms_x_max", imax >= 0 ? xmax : NAN), mon_put(m, "act", "act.rms_x_conv", imax);
+    mon_put(m, "act", "act.d0a_pos", o[1][ACT_D0A]), mon_put(m, "act", "act.d0a_pos_ref", w->aref[1][ACT_D0A]);
+    mon_put(m, "act", "act.erank_bb_x", x[1][ACT_BB]), mon_put(m, "act", "act.erank_d3_x", x[1][ACT_D3]);
+    mon_put(m, "act", "act.s", now() - t0);
+    mon_row(m, "act", step);
+}
+static const char *const AKEYS[][3] = {   /* kind act */
+    {"act.rms_x_max", "1", "the largest per-conv ratio of the student's activation RMS to a random initialisation's on the same held crops"},
+    {"act.rms_x_conv", "1", "the conv of act.rms_x_max (index, intro.h names)"},
+    {"act.d0a_pos", "1", "share of d_0a's stored values that are positive (ReLU active on read by d_0b): the fine-tune gradient's gate"},
+    {"act.d0a_pos_ref", "1", "act.d0a_pos of the random initialisation"},
+    {"act.erank_bb_x", "1", "effective rank of the bottleneck's channel covariance over cells, relative to the random initialisation's"},
+    {"act.erank_d3_x", "1", "the same for d_3b"},
+    {"act.s", "s", "seconds the act record took"},
+};
+
 /* ---------------- open / close ---------------- */
 static void prec(sslw *, int step);
 static void qrec(sslw *, int step, int emit);
@@ -493,7 +581,7 @@ sslw *sslw_open(int every, int draws, const char *spec, int w_sd, gnet *g, ssl *
     w->last_probe = -1, w->last_step = -1, w->last_q = -1, w->pstep = -1, w->pdone = -1;
     char cache[1024] = "";
     if (spec) kv(spec, "held_cache", cache, sizeof cache);
-    if (w_sd) held_open(w, cache[0] ? cache : nullptr);
+    if (w_sd || g) held_open(w, cache[0] ? cache : nullptr);   /* the q record (teacher) and the act record (student, any GPU run) */
     int side = 0;
     for (int i = 0; i < w->nh; i++) side = w->hn[i] > side ? w->hn[i] : side;
     /* the probe */
@@ -534,12 +622,14 @@ sslw *sslw_open(int every, int draws, const char *spec, int w_sd, gnet *g, ssl *
     if (m) {
         const char *naq = !w_sd ? "no teacher with w_sd = 0" : nullptr, *nap = !w->probe ? "no probe spec (cfg watch)" : nullptr;
         for (size_t i = 0; i < sizeof QKEYS / sizeof *QKEYS; i++) mon_def(m, "q", QKEYS[i][0], QKEYS[i][1], QKEYS[i][2], naq ? naq : i >= 6 && i < 9 && w->ncls < 2 ? "the held set has one scroll" : nullptr);
+        for (size_t i = 0; i < sizeof AKEYS / sizeof *AKEYS; i++) mon_def(m, "act", AKEYS[i][0], AKEYS[i][1], AKEYS[i][2], !g ? "no GPU net" : !w->nh ? "no held set" : nullptr);
         for (size_t i = 0; i < sizeof PKEYS / sizeof *PKEYS; i++)
             mon_def(m, "probe", PKEYS[i][0], PKEYS[i][1], PKEYS[i][2], nap ? nap : i >= 4 && i < 8 && !w->x137.nb ? "no 137 keV boxes in the probe spec" : nullptr);
     }
     /* the baseline: the probe of the net as it starts (untrained, or the resumed one), written with the first records */
     if (w->probe) { prec(w, step0); w->last_probe = step0; }
     qrec(w, step0, 0);   /* the staleness reference of the first q record: the teacher as the run starts */
+    act_open(w);
     fprintf(stderr, "sslw: q every %d steps; probe %s (%d fit, %d test, %d 137 keV boxes of %d^3, %d voxels each)\n", every, w->probe ? "on" : "off", w->fit.nb,
             w->test.nb, w->x137.nb, w->fit.side, w->per_box);
     return w;
@@ -548,7 +638,8 @@ void sslw_close(sslw *w)
 {
     if (!w) return;
     for (int i = 0; i < w->nh; i++) free(w->hct[i]);
-    free(w->hct); free(w->hn); free(w->hvol); free(w->hcls); free(w->hgrp); free(w->zprev);
+    free(w->hct); free(w->hn); free(w->hvol); free(w->hcls); free(w->hgrp); free(w->zprev); free(w->hP);
+    if (w->dacc) GPU_CK(cudaFree(w->dacc));
     pset_close(&w->fit); pset_close(&w->test); pset_close(&w->x137);
     if (w->dtap) GPU_CK(cudaFree(w->dtap));
     if (w->dmk) GPU_CK(cudaFree(w->dmk));
@@ -736,7 +827,7 @@ void sslw_monitor(sslw *w, int step)
     if (w->last_step >= 0 && step > w->last_step) t_step = (t0 - w->last_wall) / (double)(step - w->last_step);
     srec(w, step);
     const int due = w->last_q < 0 || step / w->every != w->last_q / w->every;
-    if (due) { qrec(w, step, 1); w->last_q = step; }
+    if (due) { qrec(w, step, 1); arec(w, step); w->last_q = step; }
     if (w->probe) {
         if (!w->N && fp_isfinite(t_step) && t_step > 0) {   /* N from the first probe's cost and the steps' time */
             const double k = ceil(w->t_probe / (WALL_SHARE * t_step * w->every));

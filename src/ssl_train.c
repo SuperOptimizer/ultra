@@ -1909,8 +1909,16 @@ static int test_gsslwq(void)
     char *line = nullptr;
     size_t cap = 0;
     double cs[2] = {NAN, NAN}, se[2] = {NAN, NAN}, st[2] = {NAN, NAN}, rg[2] = {NAN, NAN}, rgm[2] = {NAN, NAN}, rb[2] = {NAN, NAN};
-    int nq = 0;
+    int nq = 0, na = 0;
+    double ax[2] = {NAN, NAN}, ad[2] = {NAN, NAN}, ab[2] = {NAN, NAN};
     while (f && getline(&line, &cap, f) > 0) {
+        if (strstr(line, "\"kind\":\"act\",\"step\"")) {   /* the act record: an untrained net (seed 5) against the seed-1 reference */
+            json *j = json_parse(line, strlen(line));
+            if (j && na < 2) ax[na] = json_num(json_get(j, "act.rms_x_max"), NAN), ad[na] = json_num(json_get(j, "act.d0a_pos"), NAN), ab[na] = json_num(json_get(j, "act.erank_bb_x"), NAN);
+            json_free(j);
+            na++;
+            continue;
+        }
         if (!strstr(line, "\"kind\":\"q\",\"step\"")) continue;
         json *j = json_parse(line, strlen(line));
         if (j && nq < 2) {
@@ -1924,6 +1932,8 @@ static int test_gsslwq(void)
     if (f) fclose(f);
     printf("  %d q records; unchanged teacher: stale_cos %.7f +- %.2e over %.0f steps; moved heads: %.5f +- %.5f over %.0f steps; erank_global %.2f / %.2f of %.0f, erank_bb %.2f\n",
            nq, cs[0], se[0], st[0], cs[1], se[1], st[1], rg[0], rg[1], rgm[0], rb[0]);
+    printf("  %d act records: untrained student vs the reference init: rms ratio max %.3f, d0a active %.3f, bottleneck rank ratio %.3f\n", na, ax[0], ad[0], ab[0]);
+    bad |= na != 2 || !(ax[0] > 0.8 && ax[0] < 2.0) || !(ad[0] > 0.2 && ad[0] < 0.8) || !(ab[0] > 0.6 && ab[0] < 1.6);
     bad |= nq != 2 || !fp_le(fabs(cs[0] - 1), 1e-5) || st[0] != 100 || st[1] != 100;
     bad |= !(cs[1] < 1 - 5 * se[1]) || !(se[1] > 0) || !(rg[0] >= 1 && rg[0] <= rgm[0]) || !(rb[0] >= 1);
     if (S) ssld_close(S);

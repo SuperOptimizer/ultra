@@ -76,6 +76,11 @@ const hrule health_rules[] = {
                   "probe (position leak): against the untrained net's value at the same scoring margin, logged by the watch (q.edge_ctrl, "
                   "q.edge_ctrl_se, q.edge_margin): 3 SE above warns, 5 SE fails; without a logged control it is evidence only (near the box "
                   "edge zero padding gives position away by architecture: ssl-e-2's sweep). Effective rank below half its first value warns"},
+    {"activations", "the watch's act record (student vs a random initialisation on the held crops). Thresholds from ssl-a-2's actcmp and "
+                    "fine-tune tests (2026-12-04): checkpoints that fine-tuned normally (MGM-only warmX, g256p10 at 2000) read RMS ratio <= 1.2, "
+                    "d_0a active >= 0.18, rank ratio >= 0.57; the ones that did not (fix1, fix2, glob160b 4500 / 7000) 4.6-15, 0.036-0.056, "
+                    "0.19-0.63. warn: largest per-conv RMS ratio > 3, d_0a's ReLU-active share < 0.15, or the bottleneck's or d_3b's "
+                    "effective-rank ratio < 0.5; fail: RMS ratio > 5 or d_0a active < 0.08"},
 };
 const int health_nrules = sizeof health_rules / sizeof *health_rules;
 const char *health_vname(int v) { return v == H_NA ? "n/a" : v == H_OK ? "ok" : v == H_WARN ? "warn" : "fail"; }
@@ -930,8 +935,36 @@ static void r_shortcuts(const mrun *r, hcheck *c)
     }
 }
 
+/* the watch's act record: thresholds in health_rules' text */
+static void r_act(const mrun *r, hcheck *c)
+{
+    c->v = H_NA;
+    snprintf(c->msg, sizeof c->msg, "no act record in the stream (the watch's activation statistics)");
+    typedef struct { const char *key; int below; double warn, fail; const char *what; } th;
+    static const th T[] = {
+        {"act.rms_x_max", 0, 3, 5, "activation RMS against a random initialisation (scale growth)"},
+        {"act.d0a_pos", 1, 0.15, 0.08, "d_0a's ReLU-active share (the fine-tune gradient's gate)"},
+        {"act.erank_bb_x", 1, 0.5, -1, "the bottleneck's effective rank against a random initialisation"},
+        {"act.erank_d3_x", 1, 0.5, -1, "d_3b's effective rank against a random initialisation"},
+    };
+    static double v[FCAP];
+    static int st[FCAP];
+    for (size_t t = 0; t < sizeof T / sizeof *T; t++) {
+        const mseries *a = on(r, T[t].key);
+        const int n = a ? fin(a, v, st) : 0;
+        if (!n) continue;
+        if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "activation scale, d_0a and rank within their bands");
+        ev(c, "%s %.3g (first %.3g); ", T[t].key, v[n - 1], v[0]);
+        for (int i = 0; i < n; i++) {
+            const int w = T[t].below ? v[i] < T[t].warn : v[i] > T[t].warn, f = T[t].fail >= 0 && (T[t].below ? v[i] < T[t].fail : v[i] > T[t].fail);
+            if (f) { set(c, H_FAIL, st[i], "docs/SSL.md 6: the pretraining's backbone health; fine-tunes from it need init_restd or a decoder re-init", "%s %.3g: %s", T[t].key, v[i], T[t].what); break; }
+            if (w) set(c, H_WARN, st[i], "docs/SSL.md 6: the pretraining's backbone health", "%s %.3g: %s", T[t].key, v[i], T[t].what);
+        }
+    }
+}
+
 typedef void (*rulefn)(const mrun *, hcheck *);
-static const rulefn fns[] = {r_state, r_nonfinite, r_gaps, r_dead, r_consistency, r_trend, r_collapse, r_usage, r_teach, r_hold, r_hstep, r_tokens, r_balancer, r_loader, r_throughput, r_memory, r_fp4, r_eval, r_shortcuts};
+static const rulefn fns[] = {r_state, r_nonfinite, r_gaps, r_dead, r_consistency, r_trend, r_collapse, r_usage, r_teach, r_hold, r_hstep, r_tokens, r_balancer, r_loader, r_throughput, r_memory, r_fp4, r_eval, r_shortcuts, r_act};
 static_assert(sizeof fns / sizeof *fns == sizeof health_rules / sizeof *health_rules, "one function per rule");
 
 int health_eval(const mrun *r, hcheck *out)
@@ -1177,6 +1210,7 @@ typedef struct {
     int eval;              /* 1 AUC falls, 2 no eval rows */
     double sid_z;          /* scroll-ID probe z (q.*), 0 none */
     int erank;             /* effective rank halves */
+    int act;               /* act records: 1 healthy, 2 RMS grows to x6, 3 rank ratio falls to 0.3, 4 d_0a active falls to 0.05 */
 } synth;
 
 static uint64_t hz(uint64_t *s)
@@ -1211,6 +1245,8 @@ static void synth_run(const char *dir, const synth *x)
     mon_defn(m, "q", "q.", q, 4, "1", "ssl-d's probes (test)", nullptr);
     static const char *const qe[] = {"edge_auc", "edge_auc_se", "edge_ctrl", "edge_ctrl_se", "edge_margin"};
     if (x->edge) mon_defn(m, "q", "q.", qe, x->edge == 1 ? 2 : 5, "1", "the edge probe (test)", nullptr);
+    static const char *const ak[] = {"rms_x_max", "d0a_pos", "erank_bb_x", "erank_d3_x"};
+    if (x->act) mon_defn(m, "act", "act.", ak, 4, "1", "the watch's activation statistics (test)", nullptr);
     mon_schema(m);
     uint64_t z = 42;
     const char *nm[4] = {"e0a", "e5a", "r1a", "head"};
@@ -1317,6 +1353,13 @@ static void synth_run(const char *dir, const synth *x)
                 mon_put(m, "eval", "eval.pfrac", auc - 0.3), mon_put(m, "eval", "eval.ce", 0.3 + 0.01 * hn(&z));
                 mon_row(m, "eval", s);
             }
+            if (x->act) {   /* healthy: g256p10-like values; each fault moves one of them over the run */
+                mon_put(m, "act", "act.rms_x_max", x->act == 2 ? 1 + 5 * u : 1.1 + 0.05 * hn(&z));
+                mon_put(m, "act", "act.d0a_pos", x->act == 4 ? 0.3 - 0.25 * u : 0.3 + 0.01 * hn(&z));
+                mon_put(m, "act", "act.erank_bb_x", x->act == 3 ? 1 - 0.7 * u : 0.9 + 0.02 * hn(&z));
+                mon_put(m, "act", "act.erank_d3_x", 0.9 + 0.02 * hn(&z));
+                mon_row(m, "act", s);
+            }
             if (x->sid_z > 0 || x->erank) {
                 mon_put(m, "q", "q.scroll_id_acc", 0.30 + (u - 0.1) / 0.9 * (x->sid_z > 0 ? x->sid_z : 0.5) * 0.02 * sqrt(2.0)), mon_put(m, "q", "q.scroll_id_chance", 0.25), mon_put(m, "q", "q.scroll_id_se", 0.02);
                 mon_put(m, "q", "q.erank_global", x->erank ? 100 - 60 * u : 100 + hn(&z));
@@ -1422,7 +1465,7 @@ static int test_health(void)
     mkdir(root, 0777);
     hcheck c[64];
     int bad = 0;
-    const synth ok = {.w_sd = 1, .w_mgm = 1, .w_tgt = 1, .gpu = 0, .steps = 1000, .sid_z = 0.5};
+    const synth ok = {.w_sd = 1, .w_mgm = 1, .w_tgt = 1, .gpu = 0, .steps = 1000, .sid_z = 0.5, .act = 1};
     /* 1. a healthy run: nothing fires, every rule that can check says ok */
     int w = synth_eval(root, "healthy", &ok, c);
     for (int i = 0; i < health_nrules; i++)
@@ -1440,6 +1483,7 @@ static int test_health(void)
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
         {"fp4upd", "fp4_levels", H_WARN, -1, ok}, {"fp4frozen", "fp4_levels", H_FAIL, -1, ok}, {"evalfall", "eval", H_WARN, -1, ok}, {"evalnone", "eval", H_WARN, -1, ok},
         {"sidwarn", "shortcuts", H_WARN, -1, ok}, {"sidfail", "shortcuts", H_FAIL, -1, ok}, {"erank", "shortcuts", H_WARN, -1, ok},
+        {"actok", "activations", H_OK, -1, ok}, {"actrms", "activations", H_FAIL, -1, ok}, {"actrank", "activations", H_WARN, -1, ok}, {"actd0", "activations", H_FAIL, -1, ok},
     };
     enum { NC = sizeof cs / sizeof *cs };
     /* a case by name (a missing name aborts the test: a typo here must not pass silently) */
@@ -1515,6 +1559,7 @@ static int test_health(void)
     CS("sidwarn").sid_z = 4;
     CS("sidfail").sid_z = 6;
     CS("erank").erank = 1;
+    CS("actok").act = 1, CS("actrms").act = 2, CS("actrank").act = 3, CS("actd0").act = 4;
     int fired = 0;
     for (int i = 0; i < NC; i++) {
         synth_eval(root, cs[i].name, &cs[i].x, c);

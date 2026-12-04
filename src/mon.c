@@ -14,7 +14,7 @@
 #endif
 
 enum { MAXDEF = 1024 };
-static const char *const kinds[] = {"step", "mon", "intro", "eval", "q", "probe", "src"};
+static const char *const kinds[] = {"step", "mon", "intro", "eval", "q", "probe", "src", "act"};
 enum { NK = sizeof kinds / sizeof *kinds };
 
 typedef struct { int kind; char *key, *unit, *what, *na, *first; } def;   /* first: why the first record of its kind after a start has no value */

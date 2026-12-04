@@ -37,6 +37,7 @@ Reading it by hand: `grep '"kind":"step"' metrics.jsonl | tail -3`, or `ultra re
 | eval | `eval.auc` `eval.ap` `eval.ink_vox` `eval.papyrus_vox` `eval.void_mass` `eval.void_mean` |
 | intro | `intro.w_norm` `intro.g_norm` `intro.upd_ratio`, and the per-conv arrays below |
 | q | ssl-d's keys (`q.*`): declared by their producer with `mon_def` |
+| act | the watch (ssl_watch.c), at the q cadence, any GPU run with a held set: the STUDENT's masters on 4 held global crops against a random initialisation (seed 1) on the same crops, measured at sslw_open. Per-conv arrays `rms`, `pos` (share of positive stored values: ReLU active on read), `erank` (participation ratio of the channel covariance over live cells; convs of at most 256 channels), `rms_x`, `erank_x` (ratios to the random init); scalars `act.rms_x_max` `act.rms_x_conv` `act.d0a_pos` `act.d0a_pos_ref` `act.erank_bb_x` `act.erank_d3_x` `act.s`. Health's `activations` rule reads them (actstat.h) |
 
 Each key's unit and one-line meaning are in the schema record and in `ultra report`'s schema table.
 Switch rules: `loss.tgt`, `loader.wait_share`, `nonfinite.tgt`, `eval.*` need labelled windows (w_tgt); DINO / iBOT /
@@ -102,6 +103,10 @@ files. `--term`: the verdicts and a sparkline of the last 40 rows per metric.
 - Usage entropy of a teacher with uniform prototype usage: at N = 200 samples over K = 4,096 prototypes the plug-in entropy
   is 5.265 +- 0.015 nats (20,000 simulations; log N = 5.298). The desk run sd1's 1.55 nats at step 100 (about 4.7 effective
   prototypes) is concentration, not sampling noise; health's usage_entropy rule judges it only where |H - trip| >= 3 SE.
+- Activations against a random init (ssl-a-2's `actcmp`, PHerc0814 9.6 um, three 128^3 crops, 2026-12-04): MGM-only warmX
+  RMS 0.3-0.6x, d_0a active 0.22, ranks kept; g256p10 at 2000 about 1x, 0.18, bottleneck rank 0.68; fix1 / fix2 / glob160b 4500 /
+  7000 (whose fine-tunes did not learn) RMS up to 5-15x, d_0a active 0.036-0.056, d_3b rank 0.19-0.32. The `activations` rule's
+  bands sit between the two groups.
 - fp4 at init (64^3 synthetic window): activations about 12% zero codes, 1-3% top codes; gradients about 60% zero codes.
 
 ## In-process health (train.c)
