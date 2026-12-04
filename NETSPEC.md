@@ -143,7 +143,13 @@ Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zer
   gradients up to the order of float sums (tests `ginfslab`, `gtrainslab`).
 - First run trains on the two labelled fragments only (PHerc0343P, PHerc0500P2). ESRF BM18 2025-2026 scans only.
 - Inference window 2.5 mm per side: 288 voxels at 8.64 um; 264 at 9.362 um, zero-padded to 288 and cropped back.
-  Stride and blending from the seam test (start: 0.75, tent). An all-zero crop outputs zero. Output `round(255·p_ink)`.
+  The prize crop is one window (`predict --crop`). A region (`predict --box`) is tiled by windows W^3 at stride s, blended
+  with a separable integer ramp over the overlap L = W - s (weights sum to (L + 1)^3 everywhere); output chunks s^3 depend
+  on their own windows only, so z-range splits, resumed runs and column blocks give the same bytes (tests `pvol`, `gpvol`).
+  Stride: the checkpoint's `infer_stride`, else 3/4 W. `ultra seamtest` measures the mean |p_A - p_B| of two windows shifted
+  W/2 against the distance to the nearer border: on Paris4 L2 (base1, 36 pairs) it falls from 0.063 at the border to a
+  plateau of 0.018 by ~29 voxels for both W 288 and 192, so s = 230 for W 288 (overlap 58). An all-zero window is not run
+  (it outputs zero). Output `round(255·p_ink)`, prior-corrected, OME-Zarr v2 with a completion marker written last.
 - Input is the raw u8 crop; nothing is normalised per crop or per scroll at inference. One fixed repair is applied to
   every window, in training, evaluation and inference alike (`zfill`, `src/fill.c`): a 0 voxel with no other 0 in the
   7x7x7 cube around it (clipped to the window) is a dropout inside the dense volume, not mask, and is replaced by the

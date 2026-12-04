@@ -1,8 +1,14 @@
-/* `ultra predict`: p_ink of a checkpoint (its inference EMA) over a box of a CT array, written as a u8 zarr array round(255 p_ink) of the
-   box's shape. Tiles of WIN^3 voxels (default 256, a multiple of 32) overlap by 32 voxels on every side (one multiple of the net's coarsest
-   stride): each tile keeps its central WIN - 64 voxels per axis, so every kept voxel has at least 32 voxels of context, except where the
-   box meets the array's edge or the scan's mask (read as 0, the skip value, as in training). The window gets zfill like every other
-   window (NETSPEC 5). Not the evaluation's tiling: eval scores 256^3 crops with no context beyond them (data_eval); this is for looking. */
+/* `ultra predict`: p_ink of a checkpoint (its inference EMA), as u8 round(255 p_ink) prior-corrected, in an OME-Zarr v2 group (array 0,
+   group metadata, a completion marker written last). Two modes:
+   --crop  the prize mode: one crop of at most 2.5 mm a side as one window, nothing beyond the crop read (predict_crop);
+   --box   a region of any size (a whole volume for renders): windows of a fixed W^3 at stride s overlap by L = W - s, and every
+           voxel's p is the blend of the windows holding it with a separable integer ramp that sums to the same total everywhere
+           (predict_vol). The windows read the CT around them (the scan's context), zfill per window as in training (NETSPEC 5).
+           Output chunks of s^3 are computed from their own windows only, in integers, so a run split in z ranges, resumed from the
+           chunks already written, or cut into column blocks for host memory gives the same bytes.
+   The window size never follows the free memory: --win, or the checkpoint's infer_win line (crop: the crop rounded up to 32; box:
+   288, 2.5 mm at 8.64 um); the stride --stride, the checkpoint's infer_stride, or 3/4 W (`ultra seamtest` measures it). On the GPU a
+   window that does not fit the device memory free runs in z-slabs (gnet_infer_slab: the same bytes) */
 #include "data.h"
 #include "feat.h"
 #include "net_gpu.h"
@@ -10,6 +16,7 @@
 #include "fill.h"
 #include "ckpt.h"
 #include "zarr.h"
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -20,22 +27,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { PMARGIN = 32 };
-
 static double pnow(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec * 1e-9;
-}
-
-/* the tiles of one axis: kept ranges [k0, k1) of the box, each with its window origin w (box coordinates) */
-static int ptiles(int64_t n, int W, int64_t *w, int64_t *k0, int64_t *k1)
-{
-    const int S = W - 2 * PMARGIN;
-    int t = 0;
-    for (int64_t a = 0; a < n; a += S, t++) w[t] = a - PMARGIN, k0[t] = a, k1[t] = a + S < n ? a + S : n;
-    return t;
 }
 
 /* a window read (zarr_read + zfill) on its own thread: the next window is read while the net runs on this one */
@@ -50,12 +46,15 @@ static void *wread_run(void *a)
     r->t = pnow() - t;
     return nullptr;
 }
-/* the output written while the net runs: each window's kept block is one chunk of the output array (chunks of WIN - 64, on the
-   tiles' grid), queued to a pool of writer threads that compress and store it (zarr_write of distinct chunks runs concurrently); the
-   queue holds at most a block per writer and two more, then the net waits for room */
-typedef struct { int64_t lo[3], n[3]; uint8_t *b; } wblk;
+/* the output written while the net runs: finished chunks are queued to a pool of writer threads that compress and store them
+   (zarr_write of distinct chunks runs concurrently); the queue holds at most a chunk per writer and two more, then the net waits for
+   room. A failed write is seen by the next put (wpool_put returns -1), so the run stops at once. With a done directory, each chunk's
+   marker (done/cz/cy.cx, an empty file) follows its write: zarr stores no file for a chunk of zeros, so the markers, not the chunk
+   files, say which chunks a resumed run may skip */
+typedef struct { int64_t lo[3], n[3]; int c[3]; uint8_t *b; } wblk;
 typedef struct {
     zarr *zo;
+    const char *dd;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     wblk *q;
@@ -74,31 +73,43 @@ static void *wpool_run(void *a)
         p->head = (p->head + 1) % p->cap, p->len--;
         pthread_cond_broadcast(&p->cv);
         pthread_mutex_unlock(&p->mu);
-        const int rc = zarr_write(p->zo, w.lo, w.n, w.b);
+        int rc = p->fail ? -1 : zarr_write(p->zo, w.lo, w.n, w.b);   /* after a failure the rest is dropped */
+        if (!rc && p->dd) {
+            char q[4200];
+            snprintf(q, sizeof q, "%s/%d/%d.%d", p->dd, w.c[0], w.c[1], w.c[2]);
+            FILE *f = fopen(q, "w");
+            rc = !f || fclose(f) ? -1 : 0;
+        }
         free(w.b);
         if (rc) { pthread_mutex_lock(&p->mu); p->fail = 1; pthread_mutex_unlock(&p->mu); }
     }
 }
-static void wpool_open(wpool *p, zarr *zo)
+static int wpool_open(wpool *p, zarr *zo, const char *dd)
 {
-    *p = (wpool){.zo = zo};
+    *p = (wpool){.zo = zo, .dd = dd};
     const long t = ultra_threads();
     p->nth = t < 1 ? 1 : t > 16 ? 16 : (int)t;
     p->cap = p->nth + 2;
-    p->q = calloc((size_t)p->cap, sizeof *p->q);
+    if (!(p->q = calloc((size_t)p->cap, sizeof *p->q))) return -1;
     pthread_mutex_init(&p->mu, nullptr), pthread_cond_init(&p->cv, nullptr);
     for (int i = 0; i < p->nth; i++) ultra_spawn(&p->th[i], wpool_run, p, "predict pool");
+    return 0;
 }
-static void wpool_put(wpool *p, const int64_t lo[3], const int64_t n[3], uint8_t *b)
+static int wpool_put(wpool *p, const int64_t lo[3], const int64_t n[3], const int c[3], uint8_t *b)   /* takes b; -1 if a write has failed */
 {
     const double t = pnow();
     pthread_mutex_lock(&p->mu);
-    while (p->len == p->cap) pthread_cond_wait(&p->cv, &p->mu);
-    p->q[(p->head + p->len) % p->cap] = (wblk){{lo[0], lo[1], lo[2]}, {n[0], n[1], n[2]}, b};
-    p->len++;
-    pthread_cond_broadcast(&p->cv);
+    while (p->len == p->cap && !p->fail) pthread_cond_wait(&p->cv, &p->mu);
+    const int fail = p->fail;
+    if (!fail) {
+        p->q[(p->head + p->len) % p->cap] = (wblk){{lo[0], lo[1], lo[2]}, {n[0], n[1], n[2]}, {c[0], c[1], c[2]}, b};
+        p->len++;
+        pthread_cond_broadcast(&p->cv);
+    }
     pthread_mutex_unlock(&p->mu);
+    if (fail) free(b);
     p->tw += pnow() - t;
+    return fail ? -1 : 0;
 }
 static int wpool_close(wpool *p)   /* drains the queue; 0, or -1 if a write failed */
 {
@@ -111,70 +122,226 @@ static int wpool_close(wpool *p)   /* drains the queue; 0, or -1 if a write fail
     free(p->q);
     return p->fail ? -1 : 0;
 }
-/* p_ink over the box: into out (the box's u8 array), or streamed into the output array zo (out nullptr; zo's chunks WIN - 64) */
-static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, double ipi, uint8_t *out, zarr *zo)
+
+/* the probabilities [3][V] of one window w (sides multiples of 32): on the GPU in z-slabs when its arena does not fit the device
+   memory free (the largest even slab that does; the same bytes), else whole. 0, or -1 */
+static int pinfer_slab;   /* test: z-slabs of this many planes whatever the free memory (0: as it fits) */
+static int pinfer(net *m, const uint8_t *ct, const int w[3], uint8_t *prob)
 {
-    int64_t w[3][512], k0[3][512], k1[3][512];
-    int nt[3];
-    for (int a = 0; a < 3; a++) {
-        if ((n[a] + W - 2 * PMARGIN - 1) / (W - 2 * PMARGIN) > 512) { fprintf(stderr, "predict: box too large\n"); return -1; }
-        nt[a] = ptiles(n[a], W, w[a], k0[a], k1[a]);
+    gnet *g = net_gnet(m);
+    if (!g) { net_infer(m, ct, w, prob); return 0; }
+    if (pinfer_slab) { gnet_infer_slab(g, nullptr, ct, w, prob, pinfer_slab); return 0; }
+    size_t fr, tot;
+    GPU_CK(cudaMemGetInfo(&fr, &tot));
+    const size_t room = (fr > ((size_t)256 << 20) ? fr - ((size_t)256 << 20) : 0) + g->cap;   /* the arena this net holds is reused */
+    if (gnet_bytes_call(g->r, w, 0, -1, 0, 0) <= room) { net_infer(m, ct, w, prob); return 0; }
+    int S = w[0] & ~1;
+    while (S > 8 && gnet_bytes_slab(g->r, w, S) > room) S = S > 64 ? S - 32 : S - 8;
+    if (gnet_bytes_slab(g->r, w, S) > room) {
+        fprintf(stderr, "predict: a %dx%dx%d window does not fit %.2f GB free, even in slabs of %d planes\n", w[0], w[1], w[2], fr * 1e-9, S);
+        return -1;
     }
-    const int wn[3] = {W, W, W}, NT = nt[0] * nt[1] * nt[2];
-    const size_t V = (size_t)W * W * W;
-    uint8_t *ct[2] = {malloc(V), malloc(V)}, *prob = malloc(V * 3);
-    double tr = 0, ti = 0, tc = 0, tw = 0;   /* seconds reading (on the reader), in the net, keeping, waiting for a read */
-    /* the prior correction (data.h) on the kept voxels only, as they are copied: one table lookup per voxel */
-    uint16_t *T = ipi > 0 && ipi < 1 ? malloc(65536 * sizeof *T) : nullptr;
-    if (T) ink_prior_table(ipi, T);
+    static int told;
+    if (!told++) fprintf(stderr, "predict: window %dx%dx%d in z-slabs of %d planes (%.2f GB free)\n", w[0], w[1], w[2], S, fr * 1e-9);
+    gnet_infer_slab(g, nullptr, ct, w, prob, S);
+    return 0;
+}
+
+/* ---------- the volume mode ---------- */
+/* Window k of an axis (k = 0 .. K, K = ceil(n / s)) covers box coordinates [(k - 1) s, (k - 1) s + W); output chunk c = [c s, c s + s)
+   lies in windows c (its first L planes) and c + 1 (all of it). A window's weight along an axis at local u: u + 1 on its first L
+   (rising), L + 1 in its middle, W - u on its last L (falling): two windows' ramps over their overlap sum to L + 1, so every voxel's
+   weights sum to M^3, M = L + 1, and p = sum w p_window / M^3 in integers (u32: M^3 255 < 2^32 for L <= 128). Needs s >= W / 2 */
+typedef struct { int W, s, L, K[3]; int64_t n[3]; } vgrid;
+static inline unsigned vwt(const vgrid *g, int u) { return u < g->L ? (unsigned)u + 1 : u >= g->s ? (unsigned)(g->W - u) : (unsigned)g->L + 1; }
+static int vgrid_make(vgrid *g, int W, int s, const int64_t n[3])
+{
+    *g = (vgrid){W, s, W - s, {0}, {n[0], n[1], n[2]}};
+    if (s < (W + 1) / 2 || s > W || W - s > 128) { fprintf(stderr, "predict: stride %d for window %d: W/2 .. W, overlap at most 128\n", s, W); return -1; }
+    for (int a = 0; a < 3; a++) g->K[a] = (int)((n[a] + s - 1) / s);
+    return 0;
+}
+/* output chunk (cz, cy, cx) is written: its marker in the done directory dd (wpool) */
+static int vdone(const char *dd, int cz, int cy, int cx)
+{
+    char p[4200];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/%d/%d.%d", dd, cz, cy, cx);
+    return !stat(p, &st);
+}
+static int pvol_sb;   /* test: column blocks of this many chunks a side (0: as host memory allows) */
+/* host bytes the column block's accumulators may take: half of what the machine has available beyond 16 GB, at least 1 GB */
+static size_t vbudget(void)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[256];
+    long long kb = -1;
+    while (f && fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+    if (f) fclose(f);
+    const double av = kb < 0 ? 0 : (kb * 1024.0 - 16e9) / 2;
+    return av > 1e9 ? (size_t)av : (size_t)1 << 30;
+}
+/* fn(arg, i0, i1) over [0, n) split across up to 8 threads (the CPU work beside the net: blending, chunk output, clearing) */
+typedef struct { void (*fn)(void *, int64_t, int64_t); void *arg; int64_t i0, i1; } prun;
+static void *prun_main(void *a) { prun *r = a; r->fn(r->arg, r->i0, r->i1); return nullptr; }
+static void prange(int64_t n, void (*fn)(void *, int64_t, int64_t), void *arg)
+{
+    long t = ultra_threads();
+    int nt = t < 1 ? 1 : t > 8 ? 8 : (int)t;
+    nt = n < nt ? (int)(n > 0 ? n : 1) : nt;
+    prun r[8];
+    pthread_t th[8];
+    int ok[8] = {0};
+    for (int i = 0; i < nt; i++) r[i] = (prun){fn, arg, n * i / nt, n * (i + 1) / nt};
+    for (int i = 1; i < nt; i++) ok[i] = !pthread_create(&th[i], nullptr, prun_main, &r[i]);
+    prun_main(&r[0]);
+    for (int i = 1; i < nt; i++)
+        if (ok[i]) pthread_join(th[i], nullptr);
+        else prun_main(&r[i]);
+}
+/* one window's weighted p into the block's chunk planes (uz: the window's planes) */
+typedef struct { const vgrid *g; uint32_t *acc[2]; const uint8_t *pi, *pp; int kz, ky, kx, c0, c1; int64_t Y0, X0, Ry, Rx; } vbl;
+static void vblend(void *a, int64_t uz0, int64_t uz1)
+{
+    const vbl *b = a;
+    const vgrid *g = b->g;
+    const int W = g->W, s = g->s;
+    for (int uz = (int)uz0; uz < uz1; uz++) {
+        const int64_t zz = (int64_t)(b->kz - 1) * s + uz;
+        const int cp = b->kz - 1 + (uz >= s);
+        if (zz < 0 || zz >= g->n[0] || cp < b->c0 || cp >= b->c1) continue;
+        uint32_t *A = b->acc[cp & 1] + (size_t)(zz - (int64_t)cp * s) * b->Ry * b->Rx * 2;
+        const unsigned wz = vwt(g, uz);
+        for (int uy = 0; uy < W; uy++) {
+            const int64_t yy = (int64_t)(b->ky - 1) * s + uy - b->Y0;
+            if (yy < 0 || yy >= b->Ry) continue;
+            const unsigned wzy = wz * vwt(g, uy);
+            const int64_t xa = (int64_t)(b->kx - 1) * s - b->X0;
+            const int u0 = xa < 0 ? (int)-xa : 0, u1 = xa + W > b->Rx ? (int)(b->Rx - xa) : W;
+            uint32_t *Ar = A + ((size_t)yy * b->Rx + (size_t)(xa + u0)) * 2;
+            const size_t src = ((size_t)uz * W + uy) * W;
+            for (int ux = u0; ux < u1; ux++, Ar += 2) {
+                const unsigned wt = wzy * vwt(g, ux);
+                Ar[0] += wt * b->pi[src + ux];
+                Ar[1] += wt * b->pp[src + ux];
+            }
+        }
+    }
+}
+/* one chunk's u8 from the accumulator (zz: the chunk's planes) */
+typedef struct { const uint32_t *A; const uint16_t *T; uint8_t *b; unsigned M3; int64_t Ry, Rx, oy, ox, ny, nx; } vem;
+static void vemit(void *a, int64_t z0, int64_t z1)
+{
+    const vem *e = a;
+    for (int64_t zz = z0; zz < z1; zz++)
+        for (int64_t yy = 0; yy < e->ny; yy++) {
+            const uint32_t *q = e->A + (((size_t)zz * e->Ry + e->oy + yy) * e->Rx + e->ox) * 2;
+            uint8_t *o = e->b + ((size_t)zz * e->ny + yy) * e->nx;
+            for (int64_t x = 0; x < e->nx; x++) {
+                const unsigned vi = (q[2 * x] + e->M3 / 2) / e->M3, vp = (q[2 * x + 1] + e->M3 / 2) / e->M3;
+                o[x] = (uint8_t)e->T[vi << 8 | vp];
+            }
+        }
+}
+typedef struct { uint8_t *p; size_t n; } vclr;
+static void vclear(void *a, int64_t i0, int64_t i1) { const vclr *c = a; memset(c->p + (size_t)i0 * c->n, 0, (size_t)(i1 - i0) * c->n); }
+typedef struct { int nwin, nzero, nchunk; double tr, tn, ta, tw; } vstat;
+/* chunk planes c0 .. c1 - 1 of the box at lo (array z) into zo (the output array, chunks s^3; markers in dd), the chunks marked done
+   skipped and so every window that only they need; a window whose CT is all zero (outside the scan) is not run (p = 0 there, as the
+   net gives). 0, or -1 (a read, the net, a write or memory failed: stops at once) */
+static int predict_vol(net *m, zarr *z, const int64_t lo[3], const vgrid *g, int c0, int c1, double ipi, zarr *zo, const char *dd, vstat *st)
+{
+    const int W = g->W, s = g->s, w3[3] = {W, W, W};
+    const size_t Vw = (size_t)W * W * W;
+    const unsigned M3 = (unsigned)(g->L + 1) * (g->L + 1) * (g->L + 1);
+    int B = pvol_sb;
+    if (!B) {   /* column blocks of B x B chunks: two chunk planes of u32 pairs */
+        B = (int)sqrt((double)vbudget() / (2.0 * s * (double)s * s * 8));
+        B = B < 1 ? 1 : B > 62 ? 62 : B;   /* (B + 1)^2 windows a block plane, within the list below */
+    }
+    uint8_t *ct[2] = {malloc(Vw), malloc(Vw)}, *prob = malloc(3 * Vw);
+    uint16_t *T = malloc(65536 * sizeof *T);
     wpool wp;
-    if (!out) wpool_open(&wp, zo);
-    wread rd[2] = {};
-    pthread_t th;
-    int bad = 0;
-    for (int t = 0; t <= NT && !bad; t++) {
-        /* window t is read (or being read) into ct[t & 1]; start window t + 1, run window t */
-        if (t < NT) {
-            const int i = t / (nt[1] * nt[2]), j = t / nt[2] % nt[1], k = t % nt[2];
-            rd[t & 1] = (wread){z, {lo[0] + w[0][i], lo[1] + w[1][j], lo[2] + w[2][k]}, W, 0, ct[t & 1], 0};
-            if (!t) wread_run(&rd[0]);
-            else if (pthread_create(&th, nullptr, wread_run, &rd[t & 1])) wread_run(&rd[t & 1]), th = 0;
-        }
-        if (t) {   /* window t - 1 */
-            const int u = t - 1, i = u / (nt[1] * nt[2]), j = u / nt[2] % nt[1], k = u % nt[2];
-            double c = pnow();
-            net_infer(m, ct[u & 1], wn, prob);
-            ti += pnow() - c, c = pnow();
-            const uint8_t *pi = prob + 2 * V, *pp = prob + V;
-            const int64_t L = k1[2][k] - k0[2][k], bo[3] = {k0[0][i], k0[1][j], k0[2][k]}, bn[3] = {k1[0][i] - bo[0], k1[1][j] - bo[1], L};
-            uint8_t *blk = out ? nullptr : malloc((size_t)bn[0] * bn[1] * bn[2]);
-            for (int64_t zz = k0[0][i]; zz < k1[0][i]; zz++)
-                for (int64_t yy = k0[1][j]; yy < k1[1][j]; yy++) {
-                    const size_t src = ((size_t)(zz - w[0][i]) * W + (size_t)(yy - w[1][j])) * W + (size_t)(k0[2][k] - w[2][k]);
-                    uint8_t *o = out ? out + ((size_t)zz * n[1] + yy) * n[2] + k0[2][k] : blk + ((size_t)(zz - bo[0]) * bn[1] + (yy - bo[1])) * L;
-                    if (!T) memcpy(o, pi + src, (size_t)L);
-                    else
-                        for (int64_t x = 0; x < L; x++) o[x] = (uint8_t)T[pi[src + x] << 8 | pp[src + x]];   /* p_ink on the training zone's ink prior */
+    int bad = !ct[0] || !ct[1] || !prob || !T || wpool_open(&wp, zo, dd);
+    if (bad) { free(ct[0]), free(ct[1]), free(prob), free(T); fprintf(stderr, "predict: out of host memory\n"); return -1; }
+    ink_prior_table(ipi, T);
+    *st = (vstat){0};
+    for (int by = 0; by < g->K[1] && !bad; by += B)
+        for (int bx = 0; bx < g->K[2] && !bad; bx += B) {
+            const int y1 = by + B < g->K[1] ? by + B : g->K[1], x1 = bx + B < g->K[2] ? bx + B : g->K[2];
+            const int64_t Y0 = (int64_t)by * s, X0 = (int64_t)bx * s;
+            const int64_t Ry = ((int64_t)y1 * s < g->n[1] ? (int64_t)y1 * s : g->n[1]) - Y0, Rx = ((int64_t)x1 * s < g->n[2] ? (int64_t)x1 * s : g->n[2]) - X0;
+            const size_t pl = (size_t)s * Ry * Rx * 2;   /* one chunk plane of the block: [z][y][x][ink, papyrus] */
+            uint32_t *acc[2] = {calloc(pl, 4), calloc(pl, 4)};
+            if (!acc[0] || !acc[1]) { free(acc[0]), free(acc[1]); fprintf(stderr, "predict: out of host memory (%.2f GB per chunk plane)\n", pl * 4e-9); bad = 1; break; }
+            for (int kz = c0; kz <= c1 && !bad; kz++) {
+                /* the windows of plane kz that a missing chunk of planes kz - 1, kz (in c0 .. c1 - 1) needs */
+                int list[4096][2], nl = 0;
+                for (int ky = by; ky <= y1; ky++)
+                    for (int kx = bx; kx <= x1; kx++) {
+                        int need = 0;
+                        for (int cz = kz - 1; cz <= kz && !need; cz++)
+                            for (int cy = ky - 1; cy <= ky && !need; cy++)
+                                for (int cx = kx - 1; cx <= kx && !need; cx++)
+                                    need = cz >= c0 && cz < c1 && cz < g->K[0] && cy >= by && cy < y1 && cx >= bx && cx < x1 && !vdone(dd, cz, cy, cx);
+                        if (need && nl < 4096) list[nl][0] = ky, list[nl][1] = kx, nl++;
+                        else if (need) { fprintf(stderr, "predict: more than 4096 windows in a block plane\n"); bad = 1; }
+                    }
+                wread rd[2] = {};
+                pthread_t th = 0;
+                for (int t = 0; t <= nl && !bad; t++) {
+                    if (t < nl) {   /* read window t (the first now, the next on a thread while the net runs) */
+                        const int64_t o[3] = {lo[0] + (int64_t)(kz - 1) * s, lo[1] + (int64_t)(list[t][0] - 1) * s, lo[2] + (int64_t)(list[t][1] - 1) * s};
+                        rd[t & 1] = (wread){z, {o[0], o[1], o[2]}, W, 0, ct[t & 1], 0};
+                        if (!t) wread_run(&rd[0]);
+                        else if (pthread_create(&th, nullptr, wread_run, &rd[t & 1])) wread_run(&rd[t & 1]), th = 0;
+                    }
+                    if (t) {   /* window t - 1: the net, then its weighted p into the block's chunk planes kz - 1 and kz */
+                        const int u = t - 1, ky = list[u][0], kx = list[u][1];
+                        if (rd[u & 1].rc) { fprintf(stderr, "predict: cannot read the CT\n"); bad = 1; }
+                        double c = pnow();
+                        size_t nzv = 0;
+                        for (const uint8_t *q = ct[u & 1], *qe = q + Vw; q < qe && !nzv; q++) nzv = *q;
+                        if (!nzv) st->nzero++;   /* all zero: contributes 0 */
+                        else if (!bad && pinfer(m, ct[u & 1], w3, prob)) bad = 1;
+                        st->tn += pnow() - c, c = pnow();
+                        st->nwin += nzv != 0;
+                        if (nzv && !bad) {
+                            vbl bl = {g, {acc[0], acc[1]}, prob + 2 * Vw, prob + Vw, kz, ky, kx, c0, c1, Y0, X0, Ry, Rx};
+                            prange(W, vblend, &bl);
+                        }
+                        st->ta += pnow() - c;
+                    }
+                    if (t && t < nl && th) { const double c = pnow(); pthread_join(th, nullptr); th = 0; st->tr += pnow() - c; }
                 }
-            if (blk) wpool_put(&wp, bo, bn, blk);
-            tc += pnow() - c;
+                if (th) pthread_join(th, nullptr);
+                /* chunk plane kz - 1 is complete: its missing chunks to the writers; its accumulator cleared for plane kz + 1 */
+                const int cz = kz - 1;
+                if (cz >= c0 && cz < c1 && cz < g->K[0] && !bad) {
+                    uint32_t *A = acc[cz & 1];
+                    char q[4200];
+                    snprintf(q, sizeof q, "%s/%d", dd, cz);
+                    if (mkdir(q, 0777) && errno != EEXIST) { fprintf(stderr, "predict: cannot create %s\n", q); bad = 1; }
+                    const int64_t nz = ((int64_t)cz * s + s < g->n[0] ? (int64_t)s : g->n[0] - (int64_t)cz * s);
+                    for (int cy = by; cy < y1 && !bad; cy++)
+                        for (int cx = bx; cx < x1 && !bad; cx++) {
+                            if (vdone(dd, cz, cy, cx)) continue;
+                            const int64_t oy = (int64_t)cy * s - Y0, ox = (int64_t)cx * s - X0, ny = oy + s < Ry ? s : Ry - oy, nx = ox + s < Rx ? s : Rx - ox;
+                            uint8_t *b = malloc((size_t)nz * ny * nx);
+                            if (!b) { fprintf(stderr, "predict: out of host memory\n"); bad = 1; break; }
+                            vem em = {A, T, b, M3, Ry, Rx, oy, ox, ny, nx};
+                            prange(nz, vemit, &em);
+                            const int64_t clo[3] = {(int64_t)cz * s, (int64_t)cy * s, (int64_t)cx * s}, cn[3] = {nz, ny, nx};
+                            if (wpool_put(&wp, clo, cn, (const int[3]){cz, cy, cx}, b)) { fprintf(stderr, "predict: a chunk write failed: stopping\n"); bad = 1; }
+                            st->nchunk++;
+                        }
+                    prange(s, vclear, &(vclr){(uint8_t *)A, (size_t)Ry * Rx * 8});
+                }
+            }
+            free(acc[0]), free(acc[1]);
         }
-        if (t && t < NT) {
-            const double c = pnow();
-            if (th) pthread_join(th, nullptr);
-            tw += pnow() - c;
-        }
-        if (t < NT) tr += rd[t & 1].t, bad = rd[t & 1].rc != 0;
-    }
-    double tq = 0;
-    if (!out) {
-        tq = wp.tw;
-        const double c = pnow();
-        bad |= wpool_close(&wp) != 0;
-        tq += pnow() - c;
-    }
-    fprintf(stderr, "predict: %d windows of %d^3: read %.2f s (on the reader thread, the net waited %.2f s of it), net %.2f s, keep %.2f s, "
-                    "writes waited for %.2f s\n", NT, W, tr, tw, ti, tc, tq);
+    st->tw = wp.tw;
+    bad |= wpool_close(&wp) != 0;
     free(ct[0]), free(ct[1]), free(prob), free(T);
     return bad ? -1 : 0;
 }
@@ -183,10 +350,8 @@ static int predict_box(net *m, zarr *z, const int64_t lo[3], const int64_t n[3],
 /* p_ink of one crop as one window: only the crop's CT is read (nothing beyond it), zfill runs on the crop alone, and zeros (the
    skip value) fill the window beyond it. The window: each side of the crop rounded up to a multiple of 32, or W^3 when W > 0 (a
    fixed size: --win or the checkpoint's infer_win). The zeros beyond the crop are masked cells whose activations are zero, as the
-   convs' own padding, so the result does not depend on how far the window extends (test predict_crop). On the GPU the window runs
-   in z-slabs when its arena does not fit the device memory free (gnet_infer_slab: the same bytes; the free memory picks the slab
-   size, never the window). out: the crop's u8 round(255 p_ink), prior-corrected with ipi (0 < ipi < 1). 0, or -1 */
-static int pcrop_slab;   /* test: z-slabs of this many planes whatever the free memory (0: as it fits) */
+   convs' own padding, so the result does not depend on how far the window extends (test predict_crop). pinfer runs it (z-slabs
+   when it does not fit: the free memory picks the slab size, never the window). out: the crop's u8 round(255 p_ink), prior-corrected with ipi (0 < ipi < 1). 0, or -1 */
 static int predict_crop(net *m, zarr *z, const int64_t lo[3], const int64_t n[3], int W, double ipi, uint8_t *out)
 {
     int w[3];
@@ -203,23 +368,7 @@ static int predict_crop(net *m, zarr *z, const int64_t lo[3], const int64_t n[3]
         zfill(c, (const int[3]){(int)n[0], (int)n[1], (int)n[2]});
         for (int64_t zz = 0; zz < n[0]; zz++)
             for (int64_t y = 0; y < n[1]; y++) memcpy(ct + ((size_t)zz * w[1] + y) * w[2], c + ((size_t)zz * n[1] + y) * n[2], (size_t)n[2]);
-        gnet *g = net_gnet(m);
-        size_t fr = 0, tot;
-        if (g) GPU_CK(cudaMemGetInfo(&fr, &tot));
-        const size_t room = fr > ((size_t)256 << 20) ? fr - ((size_t)256 << 20) : 0;
-        if (g && pcrop_slab) gnet_infer_slab(g, nullptr, ct, w, prob, pcrop_slab);
-        else if (!g || gnet_bytes_call(g->r, w, 0, -1, 0, 0) <= room) net_infer(m, ct, w, prob);
-        else {   /* the largest even slab that fits */
-            int S = w[0] & ~1;
-            while (S > 8 && gnet_bytes_slab(g->r, w, S) > room) S = S > 64 ? S - 32 : S - 8;
-            if (gnet_bytes_slab(g->r, w, S) > room) {
-                fprintf(stderr, "predict: a %dx%dx%d window does not fit %.2f GB free, even in slabs of %d planes\n", w[0], w[1], w[2], fr * 1e-9, S);
-                bad = 1;
-            } else {
-                fprintf(stderr, "predict: window %dx%dx%d in z-slabs of %d planes (%.2f GB free)\n", w[0], w[1], w[2], S, fr * 1e-9);
-                gnet_infer_slab(g, nullptr, ct, w, prob, S);
-            }
-        }
+        bad = pinfer(m, ct, w, prob) != 0;
     }
     if (!bad) {
         ink_prior_table(ipi, T);
@@ -325,11 +474,203 @@ static int cmd_crop(const char *ctp, const char *ck, const char *out, const long
     zarr_close(z);
     return bad;
 }
+/* ---------- the volume mode's command ---------- */
+/* the output group for a run of the volume mode: created when absent; when it exists it must be ours, and of the same run (key: the
+   checkpoint, CT, box, window, stride and prior) to be resumed (its chunks kept), unless overwrite clears it; complete (its marker)
+   and not overwrite: *done = 1. 0, or -1 (refused) */
+static int vol_open(const char *out, const char *key, const char *at, const int64_t n[3], int s, double um, int overwrite, zarr **zo, int *done)
+{
+    char p[4096], buf[16384] = "";
+    struct stat st;
+    *zo = nullptr, *done = 0;
+    snprintf(p, sizeof p, "%s/0", out);
+    if (!stat(out, &st)) {
+        char q[4200];
+        snprintf(q, sizeof q, "%s/.zattrs", p);
+        FILE *f = fopen(q, "r");
+        const size_t nb = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+        if (f) fclose(f);
+        buf[nb] = 0;
+        if (!strstr(buf, "\"tool\": \"ultra predict\"")) { fprintf(stderr, "predict: %s exists and is not an output of ultra predict: refused\n", out); return -1; }
+        const int same = strstr(buf, key) != nullptr;
+        snprintf(q, sizeof q, "%s/%s", out, PDONE);
+        const int complete = !stat(q, &st);
+        if (!overwrite && !same) {
+            fprintf(stderr, "predict: %s holds another run (checkpoint, CT, box, window, stride or prior differ): --overwrite to replace it\n", out);
+            return -1;
+        }
+        if (!overwrite && complete) { *done = 1; return 0; }
+        if (!overwrite) {   /* resume: the chunks written so far stay */
+            *zo = zarr_open(p, nullptr, 0);
+            return *zo ? 0 : -1;
+        }
+        fprintf(stderr, "predict: clearing %s (--overwrite)\n", out);
+        if (nftw(out, prm, 16, FTW_DEPTH | FTW_PHYS)) { fprintf(stderr, "predict: cannot clear %s\n", out); return -1; }
+    }
+    if (mkdir(out, 0777) && errno != EEXIST) { fprintf(stderr, "predict: cannot create %s\n", out); return -1; }
+    *zo = zarr_create(p, 0, n, (const int[3]){s, s, s}, 1, um, at);
+    if (!*zo || zarr_pyramid(out, 1)) { fprintf(stderr, "predict: cannot create %s\n", p); return -1; }
+    return 0;
+}
+static vstat pvol_last;   /* test: the last run's counts */
+/* ultra predict --box: the volume mode (predict_vol) over chunk planes [c0, c1) of the box (c1 < 0: to the end), into the group out;
+   its marker once every chunk of the box exists (a run that does a z range writes it when the last range finishes) */
+static int cmd_vol(const char *ctp, const char *ck, const char *out, const long long b[6], int gpu, int W, int s, int c0, int c1, double um, int overwrite)
+{
+    const int64_t lo[3] = {b[0], b[1], b[2]}, n[3] = {b[3], b[4], b[5]};
+    if (n[0] < 1 || n[1] < 1 || n[2] < 1) { fprintf(stderr, "predict: box sides 1 ..\n"); return 2; }
+    const double ipi = ckpt_ink_prior(ck);
+    if (!(ipi > 0 && ipi < 1)) { fprintf(stderr, "predict: %s has no ink prior (ink_prior or class_weight line): the output needs it\n", ck); return 2; }
+    ckpt *k = ckpt_read(ck);
+    const char *iw = k ? ckpt_key(k, "infer_win") : nullptr, *is = k ? ckpt_key(k, "infer_stride") : nullptr;
+    if (!W) W = iw ? atoi(iw) : 288;
+    if (!s) s = is ? atoi(is) : W * 3 / 4;
+    ckpt_free(k);
+    vgrid g;
+    if (W < 32 || W % 32) { fprintf(stderr, "predict: window %d: a multiple of 32\n", W); return 2; }
+    if (vgrid_make(&g, W, s, n)) return 2;
+    if (c1 < 0 || c1 > g.K[0]) c1 = g.K[0];
+    if (c0 < 0 || c0 >= c1) { fprintf(stderr, "predict: z range %d .. %d of %d chunk planes\n", c0, c1, g.K[0]); return 2; }
+    zarr *z = zarr_open(ctp, nullptr, 0);
+    if (!z) return 1;
+    if (!(um > 0)) um = zarr_voxel_um(z);
+    char key[6000], at[8192], a[4096];
+    snprintf(key, sizeof key, "ckpt=%s ct=%s box=%lld,%lld,%lld,%lld,%lld,%lld win=%d stride=%d prior=%.9g", ck, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
+    const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"box\", \"run\": \"%s\", \"box_zyx\": [%lld, %lld, %lld], \"size_zyx\": [%lld, %lld, %lld],"
+                            " \"win\": %d, \"stride\": %d, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink): windows blended by a separable ramp over their "
+                            "overlap, inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", key, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
+    if (nt >= (int)sizeof at) { fprintf(stderr, "predict: paths too long for the attributes\n"); zarr_close(z); return 2; }
+    zarr *zo;
+    int done;
+    if (vol_open(out, key, at, n, s, um, overwrite, &zo, &done)) { zarr_close(z); return 1; }
+    if (done) { printf("predict: %s is complete already: nothing to do (--overwrite to compute it again)\n", out); pvol_last = (vstat){0}; zarr_close(z); return 0; }
+    net *m = feat_net(ck, 1, gpu, nullptr);
+    if (!m) { zarr_close(zo), zarr_close(z); return 1; }
+    if (net_gnet(m)) gnet_keep(net_gnet(m), 0);
+    snprintf(a, sizeof a, "%s/done", out);   /* the chunk markers */
+    if (mkdir(a, 0777) && errno != EEXIST) { fprintf(stderr, "predict: cannot create %s\n", a); net_close(m), zarr_close(zo), zarr_close(z); return 1; }
+    const double t0 = pnow();
+    vstat st;
+    int bad = predict_vol(m, z, lo, &g, c0, c1, ipi, zo, a, &st) != 0;
+    pvol_last = st;
+    zarr_close(zo);
+    int all = !bad;   /* every chunk of the box written: the marker */
+    for (int cz = 0; cz < g.K[0] && all; cz++)
+        for (int cy = 0; cy < g.K[1] && all; cy++)
+            for (int cx = 0; cx < g.K[2] && all; cx++) all = vdone(a, cz, cy, cx);
+    if (all && put_file(out, PDONE, at)) { fprintf(stderr, "predict: cannot write the marker of %s\n", out); bad = 1; }
+    printf("predict: %s box %lld,%lld,%lld size %lld,%lld,%lld planes %d..%d of %d -> %s: %d windows of %d^3 at stride %d, %d chunks, %.1f s "
+           "(%d all-zero windows skipped; net %.1f, blend %.1f, waited for reads %.1f, for writes %.1f) (%s)%s\n", ctp, b[0], b[1], b[2], b[3], b[4], b[5], c0, c1, g.K[0], out, st.nwin, W, s,
+           st.nchunk, pnow() - t0, st.nzero, st.tn, st.ta, st.tr, st.tw, gpu < 0 ? "cpu" : "gpu", bad ? ": FAILED" : all ? ": complete" : "");
+    net_close(m);
+    zarr_close(z);
+    return bad;
+}
+
+/* ---------- seamtest: how far from a window's border its p_ink differs from a neighbour's ---------- */
+/* N pairs of windows W^3 in the box, the second shifted by W/2 along one axis (z, y, x in turn); over their overlap, the mean |p_ink A
+   - p_ink B| (raw, unmasked voxels) against d, a voxel's distance to the nearer border of either window (0 .. W/4). The plateau is the
+   mean over the deepest W/16; h the smallest d from which every deeper d stays within 10 % of it; suggested stride W - 2 h (the blend's
+   overlap covers the h nearest each border from both sides) */
+static int cmd_seam(int argc, char **argv)
+{
+    const char *ctp = nullptr, *ck = nullptr, *boxs = nullptr;
+    int gpu = -1, cpu = 0, W = 0, N = 24;
+    for (int i = 1; i < argc; i++) {
+        const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (!strcmp(k, "--cpu")) { cpu = 1; continue; }
+        if (!v) goto usage;
+        i++;
+        if (!strcmp(k, "--ct")) ctp = v;
+        else if (!strcmp(k, "--ckpt")) ck = v;
+        else if (!strcmp(k, "--gpu")) gpu = atoi(v);
+        else if (!strcmp(k, "--box")) boxs = v;
+        else if (!strcmp(k, "--win")) W = atoi(v);
+        else if (!strcmp(k, "--n")) N = atoi(v);
+        else goto usage;
+    }
+    long long b[6];
+    if (!ctp || !ck || !boxs || sscanf(boxs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6 || N < 1) goto usage;
+    if ((gpu < 0) == !cpu) { fprintf(stderr, "seamtest: name the device: --gpu G or --cpu\n"); return 2; }
+    if (!W) {
+        ckpt *k = ck ? ckpt_read(ck) : nullptr;
+        const char *iw = k ? ckpt_key(k, "infer_win") : nullptr;
+        W = iw ? atoi(iw) : 288;
+        ckpt_free(k);
+    }
+    if (W < 64 || W % 32) { fprintf(stderr, "seamtest: window %d: a multiple of 32, at least 64\n", W); return 2; }
+    for (int a = 0; a < 3; a++)
+        if (b[3 + a] < W + W / 2) { fprintf(stderr, "seamtest: the box needs sides of at least %d (W + W/2)\n", W + W / 2); return 2; }
+    zarr *z = zarr_open(ctp, nullptr, 0);
+    if (!z) return 1;
+    net *m = feat_net(ck, 1, gpu, nullptr);
+    if (!m) { zarr_close(z); return 1; }
+    if (net_gnet(m)) gnet_keep(net_gnet(m), 0);
+    const int w3[3] = {W, W, W}, H = W / 4;
+    const size_t V = (size_t)W * W * W;
+    uint8_t *ca = malloc(V), *cb = malloc(V), *pa = malloc(3 * V), *pb = malloc(3 * V);
+    double *sum = calloc((size_t)H, sizeof *sum), *cnt = calloc((size_t)H, sizeof *cnt);
+    int bad = !ca || !cb || !pa || !pb || !sum || !cnt;
+    uint64_t rs = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < N && !bad; i++) {
+        const int ax = i % 3;
+        int64_t o[3], q[3];
+        for (int a = 0; a < 3; a++) {
+            rs = rs * 6364136223846793005ull + 1442695040888963407ull;
+            const int64_t span = b[3 + a] - W - (a == ax ? W / 2 : 0) + 1;
+            o[a] = b[a] + (int64_t)((rs >> 33) % (uint64_t)span);
+            q[a] = o[a] + (a == ax ? W / 2 : 0);
+        }
+        const int64_t wv[3] = {W, W, W};
+        if (zarr_read(z, o, wv, ca) || zarr_read(z, q, wv, cb)) { bad = 1; break; }
+        zfill(ca, w3), zfill(cb, w3);
+        if (pinfer(m, ca, w3, pa) || pinfer(m, cb, w3, pb)) { bad = 1; break; }
+        const uint8_t *ia = pa + 2 * V, *ib = pb + 2 * V;
+        for (int u0 = 0; u0 < W; u0++)
+            for (int u1 = 0; u1 < W; u1++)
+                for (int u2 = 0; u2 < W; u2++) {
+                    const int u[3] = {u0, u1, u2};
+                    if (u[ax] < W / 2) continue;
+                    const size_t va = ((size_t)u0 * W + u1) * W + u2;
+                    if (!ca[va]) continue;
+                    int v[3] = {u0, u1, u2}, d = W;
+                    v[ax] -= W / 2;
+                    for (int a = 0; a < 3; a++) {
+                        const int da = u[a] < W - 1 - u[a] ? u[a] : W - 1 - u[a], db = v[a] < W - 1 - v[a] ? v[a] : W - 1 - v[a];
+                        d = da < d ? da : d, d = db < d ? db : d;
+                    }
+                    if (d >= H) continue;
+                    const size_t vb = ((size_t)v[0] * W + v[1]) * W + v[2];
+                    sum[d] += abs((int)ia[va] - (int)ib[vb]), cnt[d]++;
+                }
+    }
+    if (!bad) {
+        double pl = 0, pc = 0;
+        for (int d = H - W / 16; d < H; d++) pl += sum[d], pc += cnt[d];
+        pl = pc > 0 ? pl / pc : 0;
+        int h = H;
+        while (h > 0 && cnt[h - 1] > 0 && sum[h - 1] / cnt[h - 1] <= 1.1 * pl) h--;
+        printf("seamtest: %d window pairs of %d^3 shifted by %d; mean |p_ink A - p_ink B| (of 1) against the distance to the nearer border:\n", N, W, W / 2);
+        for (int d = 0; d < H; d += d < 16 ? 1 : 4)
+            printf("  d %3d: %.4f (%.0f voxels)\n", d, cnt[d] > 0 ? sum[d] / cnt[d] / 255 : 0, cnt[d]);
+        int s = W - 2 * h;
+        s = s < W / 2 ? W / 2 : s;
+        printf("seamtest: plateau %.4f; within 10 %% of it from d = %d: stride %d (overlap %d) for window %d\n", pl / 255, h, s, W - s, W);
+    }
+    free(ca), free(cb), free(pa), free(pb), free(sum), free(cnt);
+    net_close(m);
+    zarr_close(z);
+    return bad;
+usage:
+    fprintf(stderr, "usage: ultra seamtest --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx (--gpu G | --cpu) [--win W] [--n 24]\n");
+    return 2;
+}
+ULTRA_CMD(seamtest, cmd_seam, "seamtest: --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx (--gpu G | --cpu) [--win W] [--n 24]: the disagreement of overlapping windows against the distance to their borders, and the stride it suggests");
 
 static int cmd_predict(int argc, char **argv)
 {
-    const char *ctp = nullptr, *ck = nullptr, *out = nullptr, *boxs = nullptr, *crops = nullptr;
-    int gpu = -1, W = -1, cpu = 0, overwrite = 0;
+    const char *ctp = nullptr, *ck = nullptr, *out = nullptr, *boxs = nullptr, *crops = nullptr, *zrs = nullptr;
+    int gpu = -1, W = 0, s = 0, cpu = 0, overwrite = 0;
     double um = 0;
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -344,133 +685,29 @@ static int cmd_predict(int argc, char **argv)
         else if (!strcmp(k, "--box")) boxs = v;
         else if (!strcmp(k, "--crop")) crops = v;
         else if (!strcmp(k, "--win")) W = atoi(v);
+        else if (!strcmp(k, "--stride")) s = atoi(v);
+        else if (!strcmp(k, "--zr")) zrs = v;
         else if (!strcmp(k, "--um")) um = atof(v);
         else goto usage;
     }
     if ((gpu < 0) == !cpu) { fprintf(stderr, "predict: name the device: --gpu G, or --cpu for the CPU reference net (hours per crop)\n"); return 2; }
     long long b[6];
+    const char *bs = crops ? crops : boxs;
+    if (!ctp || !ck || !out || !bs || (crops && boxs) || sscanf(bs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) goto usage;
     if (crops) {
-        if (!ctp || !ck || !out || boxs || sscanf(crops, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) goto usage;
-        return cmd_crop(ctp, ck, out, b, gpu, W < 0 ? 0 : W, um, overwrite);
+        if (s || zrs) goto usage;
+        return cmd_crop(ctp, ck, out, b, gpu, W, um, overwrite);
     }
-    if (W < 0) W = 256;
-    if (!ctp || !ck || !out || !boxs || sscanf(boxs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6 || (W && (W < 128 || W % 32)))
-        goto usage;
-    const int64_t lo[3] = {b[0], b[1], b[2]}, n[3] = {b[3], b[4], b[5]};
-    if (n[0] < 1 || n[1] < 1 || n[2] < 1) { fprintf(stderr, "predict: box sides 1 ..\n"); return 2; }
-    zarr *z = zarr_open(ctp, nullptr, 0);
-    if (!z) return 1;
-    net *m = feat_net(ck, 1, gpu, nullptr);
-    if (!m) return 1;
-    if (net_gnet(m)) gnet_keep(net_gnet(m), 0);   /* no feature is read after a window: its activations are freed as they are consumed */
-    if (!W) {   /* the largest window whose inference arena fits the device memory free now, no larger than the box needs */
-        int64_t mx = n[0] > n[1] ? n[0] : n[1];
-        mx = mx > n[2] ? mx : n[2];
-        const int cap = (int)((mx + 2 * PMARGIN + 31) / 32 * 32);
-        W = 128;
-        if (net_gnet(m)) {
-            size_t fr, tot;
-            GPU_CK(cudaMemGetInfo(&fr, &tot));
-            const ref *r = net_gnet(m)->r;
-            while (W + 32 <= cap && gnet_bytes_call(r, (const int[3]){W + 32, W + 32, W + 32}, 0, -1, 0, 0) + ((size_t)256 << 20) < fr) W += 32;
-            fprintf(stderr, "predict: --win 0: window %d^3 (arena %.2f GB of %.2f GB free)\n", W, gnet_bytes_call(r, (const int[3]){W, W, W}, 0, -1, 0, 0) * 1e-9, fr * 1e-9);
-        } else W = 256 < cap ? 256 : cap < 128 ? 128 : cap;
-    }
-    const double t0 = pnow();
-    const double ipi = ckpt_ink_prior(ck);
-    if (!(ipi > 0 && ipi < 1)) fprintf(stderr, "predict: %s has no ink prior (ink_prior or class_weight line): p_ink is not prior-corrected\n", ck);
-    char at[8192];
-    snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"ckpt\": \"%s\", \"ct\": \"%s\", \"box_zyx\": [%lld, %lld, %lld], \"size_zyx\": [%lld, %lld, %lld],"
-             " \"win\": %d, \"margin\": %d, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink), inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", ck, ctp,
-             b[0], b[1], b[2], b[3], b[4], b[5], W, PMARGIN, ipi > 0 && ipi < 1 ? ipi : -1.0);
-    const int S = W - 2 * PMARGIN, ch[3] = {S, S, S};   /* one chunk per window's kept block: written as the windows finish */
-    zarr *zo = zarr_create(out, 0, n, ch, 1, zarr_voxel_um(z), at);
-    const int bad = !zo || predict_box(m, z, lo, n, W, ipi, nullptr, zo);
-    if (bad) fprintf(stderr, "predict: cannot read %s or write %s\n", ctp, out);
-    if (zo) zarr_close(zo);
-    printf("predict: %s box %lld,%lld,%lld size %lld,%lld,%lld -> %s, %.1f s (%s)\n", ctp, b[0], b[1], b[2], b[3], b[4], b[5], out, pnow() - t0, gpu < 0 ? "cpu" : "gpu");
-    net_close(m);
-    zarr_close(z);
-    return bad;
+    int c0 = 0, c1 = -1;
+    if (zrs && sscanf(zrs, "%d,%d", &c0, &c1) != 2) goto usage;
+    return cmd_vol(ctp, ck, out, b, gpu, W, s, c0, c1, um, overwrite);
 usage:
-    fprintf(stderr, "usage: ultra predict --ckpt CKPT --ct ARRAY (--gpu G | --cpu)\n"
-                    "         --crop z0,y0,x0,nz,ny,nx --out GROUP [--win W] [--um UM] [--overwrite]   the prize mode: one crop of at most 2.5 mm a side\n"
-                    "         --box z0,y0,x0,nz,ny,nx --out ARRAY [--win 256 | 0: the largest that fits the GPU]   a box in overlapping tiles, for looking\n");
+    fprintf(stderr, "usage: ultra predict --ckpt CKPT --ct ARRAY (--gpu G | --cpu) --out GROUP [--win W] [--um UM] [--overwrite]\n"
+                    "         --crop z0,y0,x0,nz,ny,nx   the prize mode: one crop of at most 2.5 mm a side as one window\n"
+                    "         --box z0,y0,x0,nz,ny,nx [--stride S] [--zr c0,c1]   any region: blended windows, chunk planes c0 .. c1 - 1 of s planes\n");
     return 2;
 }
-ULTRA_CMD(predict, cmd_predict, "predict: --ckpt CKPT --ct ARRAY (--gpu G | --cpu) (--crop z0,y0,x0,nz,ny,nx --out GROUP [--win W] [--um UM] [--overwrite] | --box z0,y0,x0,nz,ny,nx --out ARRAY [--win 256 | 0]): p_ink of a checkpoint over one prize crop (OME-Zarr, completion marker last) or a box");
-
-/* the tiles cover the box exactly once (disjoint kept ranges, union [0, n)), each kept range lies PMARGIN inside its window except at
-   the box's ends; and a box that one window holds equals that window's own inference (random-init net on the CPU reference, a
-   synthetic CT on disk) */
-static int test_predict(void)
-{
-    int bad = 0;
-    for (int64_t n = 1; n <= 700; n += 37)
-        for (int W = 128; W <= 256; W += 128) {
-            int64_t w[64], k0[64], k1[64], at = 0;
-            const int t = ptiles(n, W, w, k0, k1);
-            for (int i = 0; i < t; i++) {
-                bad |= k0[i] != at || k1[i] <= k0[i] || k0[i] - w[i] != PMARGIN || w[i] + W - k1[i] < PMARGIN;
-                at = k1[i];
-            }
-            bad |= at != n;
-        }
-    char d[96];
-    snprintf(d, sizeof d, "/tmp/ultra_test_predict.%d.zarr", (int)getpid());
-    const int64_t S[3] = {176, 176, 176};
-    uint8_t *ct = malloc((size_t)S[0] * S[1] * S[2]);
-    for (int64_t z = 0; z < S[0]; z++)
-        for (int64_t y = 0; y < S[1]; y++)
-            for (int64_t x = 0; x < S[2]; x++)
-                ct[(z * S[1] + y) * S[2] + x] = (uint8_t)(100 + 60 * sin(0.3 * z) * cos(0.2 * y + 0.1 * x) + (x * 7 + y * 3 + z) % 11);
-    zarr *z = zarr_create(d, 0, S, (const int[3]){64, 64, 64}, 0, 9.6, nullptr);
-    bad |= !z || zarr_write(z, (int64_t[3]){0, 0, 0}, S, ct);
-    if (z) zarr_close(z);
-    z = zarr_open(d, nullptr, 0);
-    net *m = net_open(-1, 1);
-    const int64_t lo[3] = {40, 40, 40}, n[3] = {64, 64, 64};
-    uint8_t *o = malloc(64 * 64 * 64), *wct = malloc(128 * 128 * 128), *prob = malloc((size_t)3 * 128 * 128 * 128);
-    bad |= !z || predict_box(m, z, lo, n, 128, NAN, o, nullptr);
-    bad |= zarr_read(z, (int64_t[3]){8, 8, 8}, (int64_t[3]){128, 128, 128}, wct);
-    zfill(wct, (const int[3]){128, 128, 128});
-    net_infer(m, wct, (const int[3]){128, 128, 128}, prob);
-    int dmax = 0;
-    for (int a = 0; a < 64; a++)
-        for (int b = 0; b < 64; b++)
-            for (int c = 0; c < 64; c++) {
-                const int e = abs(o[(a * 64 + b) * 64 + c] - prob[2 * 128 * 128 * 128 + ((size_t)(a + 32) * 128 + b + 32) * 128 + c + 32]);
-                dmax = e > dmax ? e : dmax;
-            }
-    printf("  predict: tiles cover every box once; one-window box vs that window's inference: max |difference| %d of 255\n", dmax);
-    bad |= dmax > 1;
-    /* the streamed output (writer pool, chunks of a window's kept block, an edge chunk short) against the in-memory box, two windows */
-    {
-        const int64_t n2[3] = {64, 100, 64};
-        const size_t V2 = (size_t)n2[0] * n2[1] * n2[2];
-        uint8_t *a = malloc(V2), *b2 = malloc(V2);
-        char d2[128];
-        snprintf(d2, sizeof d2, "%s.out", d);
-        zarr *zo = zarr_create(d2, 0, n2, (const int[3]){64, 64, 64}, 1, 9.6, nullptr);
-        bad |= !z || !zo || predict_box(m, z, lo, n2, 128, 0.2, a, nullptr) || predict_box(m, z, lo, n2, 128, 0.2, nullptr, zo);
-        if (zo) zarr_close(zo);
-        zo = zarr_open(d2, nullptr, 0);
-        bad |= !zo || zarr_read(zo, (int64_t[3]){0, 0, 0}, n2, b2);
-        size_t diff = 0;
-        for (size_t v = 0; v < V2; v++) diff += abs(a[v] - b2[v]) > 1;
-        printf("  predict: streamed output vs in-memory box: %zu of %zu voxels differ by more than 1\n", diff, V2);
-        bad |= diff != 0;
-        if (zo) zarr_close(zo);
-        free(a), free(b2);
-        nftw(d2, prm, 16, FTW_DEPTH | FTW_PHYS);
-    }
-    net_close(m);
-    if (z) zarr_close(z);
-    free(ct), free(o), free(wct), free(prob);
-    nftw(d, prm, 16, FTW_DEPTH | FTW_PHYS);
-    return bad;
-}
-ULTRA_TEST(predict);
+ULTRA_CMD(predict, cmd_predict, "predict: --ckpt CKPT --ct ARRAY (--gpu G | --cpu) --out GROUP (--crop z0,y0,x0,nz,ny,nx | --box z0,y0,x0,nz,ny,nx [--stride S] [--zr c0,c1]) [--win W] [--um UM] [--overwrite]: p_ink of a checkpoint over a prize crop (one window) or a region (blended windows, resumable, z ranges), an OME-Zarr group with its completion marker");
 
 /* the prize mode reads only its crop: a crop inside a larger array gives the same bytes as that crop alone (an array of its own,
    the larger array's CT outside the crop made different, so any read beyond the crop would show); the result does not depend on how
@@ -509,9 +746,9 @@ static int pcrop_run(int dev)
     printf("  predict_crop: crop in a larger array vs alone: %zu of %zu voxels differ; window 96x64x96 vs 128^3: %zu differ (%zu non-zero)\n", d1, Vc, d2, nz);
     bad |= d1 || d2 || !nz;
     if (dev >= 0) {   /* the z-slab path gives the same bytes */
-        pcrop_slab = 32;
+        pinfer_slab = 32;
         bad |= predict_crop(m, z, lo, n, 0, 0.3, o[2]);
-        pcrop_slab = 0;
+        pinfer_slab = 0;
         size_t d3 = 0;
         for (size_t v = 0; v < Vc; v++) d3 += o[0][v] != o[2][v];
         printf("  predict_crop: z-slabs of 32 vs one window: %zu of %zu voxels differ\n", d3, Vc);
@@ -585,3 +822,194 @@ static int test_gpredict_crop(void)
     return pcrop_run(dev);
 }
 ULTRA_TEST(gpredict_crop);
+
+/* ---------- tests of the volume mode ---------- */
+/* the blend weights of every axis position sum to M = L + 1 over the windows holding it (W 64 .. 320, s W/2 .. W) */
+static int test_predict(void)
+{
+    int bad = 0, nchk = 0;
+    for (int W = 64; W <= 320; W += 32)
+        for (int s = W / 2; s <= W; s += 8) {
+            vgrid g;
+            if (W - s > 128 || vgrid_make(&g, W, s, (const int64_t[3]){1000, 1, 1})) continue;
+            for (int64_t x = 0; x < 1000; x++) {
+                unsigned t = 0;
+                for (int k = 0; k <= g.K[0]; k++) {
+                    const int64_t u = x - (int64_t)(k - 1) * s;
+                    if (u >= 0 && u < W) t += vwt(&g, (int)u);
+                }
+                bad |= t != (unsigned)g.L + 1;
+            }
+            nchk++;
+        }
+    printf("  predict: blend weights sum to L + 1 at every position, %d window / stride pairs\n", nchk);
+    return bad;
+}
+ULTRA_TEST(predict);
+
+static int pv_cmd(int dev, const char *ckp, const char *ct, const char *box, const char *out, const char *x0, const char *x1, const char *x2, const char *x3)
+{
+    char dv[16];
+    snprintf(dv, sizeof dv, "%d", dev);
+    const char *av[20] = {"predict", "--ckpt", ckp, "--ct", ct, "--box", box, "--out", out, "--win", "64"};
+    int n = 11;
+    if (dev >= 0) av[n++] = "--gpu", av[n++] = dv;
+    else av[n++] = "--cpu";
+    const char *x[4] = {x0, x1, x2, x3};
+    for (int i = 0; i < 4 && x[i]; i++) av[n++] = x[i];
+    return cmd_predict(n, (char **)av);
+}
+static int pv_read(const char *out, const int64_t n[3], uint8_t *b)
+{
+    char p[256];
+    snprintf(p, sizeof p, "%s/0", out);
+    zarr *z = zarr_open(p, nullptr, 0);
+    const int r = !z || zarr_read(z, (const int64_t[3]){0, 0, 0}, n, b);
+    if (z) zarr_close(z);
+    return r;
+}
+static int pv_has(const char *out, const char *name)
+{
+    char p[256];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/%s", out, name);
+    return !stat(p, &st);
+}
+/* the volume mode against windows blended in the test (each window read, zfilled and run on its own, weights and sums in doubles);
+   then the command: z-range splits in either order, a resumed run (markers removed), column blocks of 2 x 2 chunks, the z-slab path
+   (GPU) all give the same bytes; the completion marker only once every chunk is written; a complete output is not recomputed and
+   another run's settings are refused; a failed chunk write stops the run before its windows are done */
+static int pvol_run(int dev)
+{
+    int bad = 0;
+    char d[96], ckp[128], o[4][128];
+    snprintf(d, sizeof d, "/tmp/ultra_test_pvol.%d.zarr", (int)getpid());
+    snprintf(ckp, sizeof ckp, "%s.ckpt", d);
+    for (int i = 0; i < 4; i++) snprintf(o[i], sizeof o[i], "%s.out%d", d, i);
+    const int64_t S[3] = {224, 224, 224}, lo[3] = {16, 20, 12}, n[3] = {150, 130, 140};
+    const int W = 64, s = 48;
+    const size_t VS = (size_t)S[0] * S[1] * S[2], V = (size_t)n[0] * n[1] * n[2], Vw = (size_t)W * W * W;
+    uint8_t *ct = malloc(VS), *ref = malloc(V), *got = malloc(V), *wct = malloc(Vw), *prob = malloc(3 * Vw);
+    double *acc = calloc(3 * V, sizeof *acc);
+    uint16_t *T = malloc(65536 * sizeof *T);
+    for (int64_t z = 0; z < S[0]; z++)
+        for (int64_t y = 0; y < S[1]; y++)
+            for (int64_t x = 0; x < S[2]; x++) {
+                uint8_t v = (uint8_t)(100 + 60 * sin(0.3 * z) * cos(0.2 * y + 0.1 * x) + (x * 7 + y * 3 + z) % 11);
+                if ((x * 13 + y * 7 + z) % 97 == 0 || (z < 70 && y < 70 && x < 70)) v = 0;   /* zfill's voxels; a corner of air */
+                ct[(z * S[1] + y) * S[2] + x] = v;
+            }
+    zarr *z = zarr_create(d, 0, S, (const int[3]){64, 64, 64}, 0, 8.64, nullptr);
+    bad |= !z || zarr_write(z, (int64_t[3]){0, 0, 0}, S, ct);
+    if (z) zarr_close(z);
+    z = zarr_open(d, nullptr, 0);
+    net *m = net_open(dev, 1);
+    if (m && net_gnet(m)) gnet_keep(net_gnet(m), 0);
+    vgrid g;
+    bad |= !z || !m || vgrid_make(&g, W, s, n);
+    int nref = 0;
+    for (int kz = 0; kz <= g.K[0] && !bad; kz++)
+        for (int ky = 0; ky <= g.K[1]; ky++)
+            for (int kx = 0; kx <= g.K[2]; kx++) {
+                const int64_t wo[3] = {(int64_t)(kz - 1) * s, (int64_t)(ky - 1) * s, (int64_t)(kx - 1) * s};
+                bad |= zarr_read(z, (const int64_t[3]){lo[0] + wo[0], lo[1] + wo[1], lo[2] + wo[2]}, (const int64_t[3]){W, W, W}, wct);
+                zfill(wct, (const int[3]){W, W, W});
+                int any = 0;
+                for (size_t v = 0; v < Vw && !any; v++) any = wct[v];
+                if (any) net_infer(m, wct, (const int[3]){W, W, W}, prob), nref++;
+                else memset(prob, 0, 3 * Vw);
+                for (int u0 = 0; u0 < W; u0++)
+                    for (int u1 = 0; u1 < W; u1++)
+                        for (int u2 = 0; u2 < W; u2++) {
+                            const int64_t b0 = wo[0] + u0, b1 = wo[1] + u1, b2 = wo[2] + u2;
+                            if (b0 < 0 || b1 < 0 || b2 < 0 || b0 >= n[0] || b1 >= n[1] || b2 >= n[2]) continue;
+                            const double w = (double)vwt(&g, u0) * vwt(&g, u1) * vwt(&g, u2);
+                            const size_t v = ((size_t)b0 * n[1] + b1) * n[2] + b2, q = ((size_t)u0 * W + u1) * W + u2;
+                            acc[3 * v] += w * prob[2 * Vw + q], acc[3 * v + 1] += w * prob[Vw + q], acc[3 * v + 2] += w;
+                        }
+            }
+    ink_prior_table(0.3, T);
+    const double M3 = pow(g.L + 1, 3);
+    size_t wsbad = 0, nz = 0;
+    for (size_t v = 0; v < V; v++) {
+        wsbad += acc[3 * v + 2] != M3;
+        ref[v] = (uint8_t)T[(int)floor(acc[3 * v] / acc[3 * v + 2] + 0.5) << 8 | (int)floor(acc[3 * v + 1] / acc[3 * v + 2] + 0.5)];
+        nz += ref[v] != 0;
+    }
+    printf("  pvol: reference: %d windows run, weights sum to (L + 1)^3 at %zu of %zu voxels, %zu voxels non-zero\n", nref, V - wsbad, V, nz);
+    bad |= wsbad != 0 || !nz;
+    ckpt *k = ckpt_new();
+    if (m) net_save(m, k);
+    k->header = strdup("ink_prior 0.3\n");
+    bad |= ckpt_write(k, ckp) != 0;
+    ckpt_free(k);
+    if (m) net_close(m);   /* one net per thread: the command opens its own */
+    char box[96];
+    snprintf(box, sizeof box, "%lld,%lld,%lld,%lld,%lld,%lld", (long long)lo[0], (long long)lo[1], (long long)lo[2], (long long)n[0], (long long)n[1], (long long)n[2]);
+    /* the whole box */
+    int r = pv_cmd(dev, ckp, d, box, o[0], "--stride", "48", nullptr, nullptr);
+    const vstat full = pvol_last;
+    bad |= r || pv_read(o[0], n, got);
+    size_t dif = 0, d1 = 0;
+    for (size_t v = 0; v < V; v++) dif += got[v] != ref[v], d1 += abs(got[v] - ref[v]) > 1;
+    const int meta = pv_has(o[0], PDONE) && pv_has(o[0], ".zgroup") && pv_has(o[0], ".zattrs");
+    printf("  pvol: whole box rc %d, %d windows (%d all zero skipped), %d chunks; vs the reference %zu voxels differ (%zu by more than 1); "
+           "group + marker %s\n", r, full.nwin, full.nzero, full.nchunk, dif, d1, meta ? "present" : "MISSING");
+    bad |= d1 != 0 || !meta || full.nwin != nref || full.nchunk != g.K[0] * g.K[1] * g.K[2];
+    uint8_t *b2 = malloc(V);
+    /* z ranges in reverse order: the marker after the second only; the same bytes */
+    const int r1 = pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", "--zr", "2,4");
+    const int m1 = pv_has(o[1], PDONE);
+    const int r2 = pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", "--zr", "0,2");
+    const int m2 = pv_has(o[1], PDONE);
+    bad |= pv_read(o[1], n, b2);
+    const int same1 = !memcmp(b2, got, V);
+    /* resume: some markers (and the final one) removed */
+    char p[256];
+    const int rm[4][3] = {{0, 0, 1}, {1, 2, 2}, {3, 1, 0}, {2, 0, 0}};
+    for (int i = 0; i < 4; i++) snprintf(p, sizeof p, "%s/done/%d/%d.%d", o[1], rm[i][0], rm[i][1], rm[i][2]), unlink(p);
+    snprintf(p, sizeof p, "%s/%s", o[1], PDONE), unlink(p);
+    const int r3 = pv_cmd(dev, ckp, d, box, o[1], "--stride", "48", nullptr, nullptr);
+    const vstat res = pvol_last;
+    bad |= pv_read(o[1], n, b2);
+    const int same2 = !memcmp(b2, got, V) && pv_has(o[1], PDONE);
+    printf("  pvol: z ranges 2..4 then 0..2: rc %d %d, marker after the first %d, after the second %d, %s; resumed with 4 chunks missing: "
+           "rc %d, %d windows, %d chunks, %s\n", r1, r2, m1, m2, same1 ? "same bytes" : "BYTES DIFFER", r3, res.nwin, res.nchunk, same2 ? "same bytes" : "BYTES DIFFER");
+    bad |= r1 || r2 || m1 || !m2 || !same1 || r3 || !same2 || res.nchunk != 4 || res.nwin >= full.nwin;
+    /* complete: nothing to do; other settings refused */
+    const int r4 = pv_cmd(dev, ckp, d, box, o[0], "--stride", "48", nullptr, nullptr);
+    const int w4 = pvol_last.nwin;
+    const int r5 = pv_cmd(dev, ckp, d, box, o[0], "--stride", "56", nullptr, nullptr);
+    /* column blocks of 2 x 2 chunks (and on the GPU z-slabs of 32 planes) */
+    pvol_sb = 2, pinfer_slab = dev >= 0 ? 32 : 0;
+    const int r6 = pv_cmd(dev, ckp, d, box, o[2], "--stride", "48", nullptr, nullptr);
+    pvol_sb = 0, pinfer_slab = 0;
+    bad |= pv_read(o[2], n, b2);
+    const int same3 = !memcmp(b2, got, V);
+    printf("  pvol: complete rerun rc %d with %d windows; other stride rc %d (refused); column blocks of 2 x 2 chunks%s: rc %d, %s\n", r4, w4, r5,
+           dev >= 0 ? " in z-slabs of 32" : "", r6, same3 ? "same bytes" : "BYTES DIFFER");
+    bad |= r4 || w4 || !r5 || r6 || !same3;
+    /* a failed write: the output array's directory made read-only after plane 3 exists, so plane 0's chunk files cannot be created */
+    const int r7 = pv_cmd(dev, ckp, d, box, o[3], "--stride", "48", "--zr", "3,4");
+    snprintf(p, sizeof p, "%s/0", o[3]);
+    chmod(p, 0555);
+    const int r8 = pv_cmd(dev, ckp, d, box, o[3], "--stride", "48", nullptr, nullptr);
+    const vstat fl = pvol_last;
+    chmod(p, 0777);
+    printf("  pvol: chunk writes failing: rc %d after %d windows of the %d the rest needs, marker %d\n", r8, fl.nwin, full.nwin - 16, pv_has(o[3], PDONE));
+    bad |= r7 || !r8 || fl.nwin >= full.nwin - 16 || pv_has(o[3], PDONE);
+    for (int i = 0; i < 4; i++) nftw(o[i], prm, 16, FTW_DEPTH | FTW_PHYS);
+    unlink(ckp);
+    if (z) zarr_close(z);
+    free(ct), free(ref), free(got), free(b2), free(wct), free(prob), free(acc), free(T);
+    nftw(d, prm, 16, FTW_DEPTH | FTW_PHYS);
+    return bad;
+}
+static int test_pvol(void) { return pvol_run(-1); }
+ULTRA_TEST(pvol);
+static int test_gpvol(void)
+{
+    GPU_TEST_DEV(dev);
+    return pvol_run(dev);
+}
+ULTRA_TEST(gpvol);
