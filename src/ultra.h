@@ -25,6 +25,15 @@ void   net_set_spec(net *, int);
 void   net_load(net *, const ckpt *);
 void   net_eval_raw(net *, int raw);
 void   net_set_seed(net *, uint64_t seed);   /* the run's seed after net_load brought a checkpoint's (cfg init) */   /* 1: inference uses the raw masters (not the EMA) until called with 0 (GPU nets) */
+/* cfg init_restd (train.c): net_actrms, the RMS of each conv's stored pre-activation output (convs 0 .. 42, not the head) of the forward
+   at the masters over nw windows; net_restd rescales each conv's gain and bias in forward order until that RMS is target's (LSUV),
+   fac[43] the factors applied; the EMA becomes the masters. Returns the convs left off by more than 10 % */
+void   net_actrms(net *, const uint8_t *const *ct, const int (*n)[3], int nw, double *rms);
+int    net_restd(net *, const uint8_t *const *ct, const int (*n)[3], int nw, const double *target, double *fac);
+/* cfg head_warm: phase 0 before net_apply holds the masters and EMA, 1 after it gives every parameter outside the head (conv 43)
+   its held value back, 2 frees the hold; net_opt_fresh: a fresh optimiser of kind on the current masters (the warm-up's end) */
+void   net_head_only(net *, int phase);
+void   net_opt_fresh(net *, int kind);
 /* what the net computes, stored in a checkpoint (tensor "net") and required by net_load: 2 = masked regions are skipped (NETSPEC 5) */
 enum { NET_VERSION = 2 };
 void   net_save(const net *, ckpt *);

@@ -9,6 +9,7 @@
 #include "opt.h"
 #include "net_gpu.h"
 #include "gopt.h"
+#include "intro.h"
 #include "gpu.h"
 #include <cuda_runtime_api.h>
 #include "fp.h"
@@ -367,3 +368,276 @@ void net_set_seed(net *n, uint64_t seed)
     n->seed = seed;
     n->r->run = (uint32_t)(seed ^ seed >> 32);
 }
+
+/* ---- cfg init_restd: activation scales of an init checkpoint re-standardised to this run's own initialisation (LSUV-style) ----
+   act RMS per conv (0 .. REF_HEAD - 1, the stored pre-activation a[i]) of the forward at the masters over nw windows. The GPU reads
+   the tensors through gnet's hook (what 4: a[i] after its conv; the inference forward runs at the host copy r->p, packed afresh);
+   the CPU decodes r->a[i] after ref_infer. The RMS counts every cell of the conv's grid (skipped cells are 0 in both nets of a
+   comparison: the same windows give the same cells, so a ratio of two RMS is that of the live cells) */
+typedef struct { gnet *g; double *dacc; } rhook;
+static void restd_hook(void *ctx, int what, int i, const uint8_t *d)
+{
+    const rhook *h = ctx;
+    if (what != 4 || i < 0 || i >= REF_HEAD) return;
+    const refcv *c = &h->g->r->cv[i];
+    const size_t V = (size_t)(h->g->n[0] >> c->lev) * (size_t)(h->g->n[1] >> c->lev) * (size_t)(h->g->n[2] >> c->lev);
+    intro_mxstat(d, c->co, V, h->dacc + (size_t)i * 6);
+}
+void net_actrms(net *n, const uint8_t *const *ct, const int (*s)[3], int nw, double *rms)
+{
+    double ss[REF_HEAD] = {0}, cnt[REF_HEAD] = {0};
+    if (n->gn) {
+        gnet *g = n->gn;
+        gnet_down(g, n->r->p, n->ema);
+        rhook h = {g, nullptr};
+        GPU_CK(cudaMalloc((void **)&h.dacc, REF_HEAD * 6 * sizeof(double)));
+        GPU_CK(cudaMemset(h.dacc, 0, REF_HEAD * 6 * sizeof(double)));
+        void (*tp)(void *, int, int, const uint8_t *) = g->tap;
+        void *tc = g->tctx;
+        g->tap = restd_hook, g->tctx = &h;
+        for (int w = 0; w < nw; w++) {
+            const size_t V = (size_t)s[w][0] * s[w][1] * s[w][2];
+            uint8_t *prob = malloc(V * REF_K);
+            gnet_stale(g);
+            gnet_infer(g, n->r->p, ct[w], s[w], prob);
+            free(prob);
+            for (int i = 0; i < REF_HEAD; i++) {
+                const refcv *c = &n->r->cv[i];
+                cnt[i] += (double)c->co * (double)(V >> 3 * c->lev);
+            }
+        }
+        gpu_sync();
+        g->tap = tp, g->tctx = tc;
+        double a[REF_HEAD * 6];
+        gpu_down(a, h.dacc, sizeof a);
+        cudaFree(h.dacc);
+        for (int i = 0; i < REF_HEAD; i++) ss[i] = a[i * 6 + 4];
+        gnet_stale(g);   /* inference packs the EMA again */
+    } else {
+        for (int w = 0; w < nw; w++) {
+            const size_t V = (size_t)s[w][0] * s[w][1] * s[w][2];
+            uint8_t *prob = malloc(V * REF_K);
+            ref_infer(n->r, ct[w], s[w], prob);
+            free(prob);
+            for (int i = 0; i < REF_HEAD; i++) {
+                const ref_t *t = &n->r->a[i];
+                float *f = malloc(t->V * (size_t)t->C * 4);
+                if (t->q) ref_mxdec(t->q, t->C, t->V, f);
+                else if (t->es == 4) memcpy(f, t->f, t->V * (size_t)t->C * 4);
+                else for (size_t k = 0; k < t->V * (size_t)t->C; k++) f[k] = (float)((const double *)t->f)[k];
+                for (size_t k = 0; k < t->V * (size_t)t->C; k++) ss[i] += (double)f[k] * f[k];
+                cnt[i] += (double)t->V * t->C;
+                free(f);
+            }
+        }
+    }
+    for (int i = 0; i < REF_HEAD; i++) rms[i] = cnt[i] > 0 ? sqrt(ss[i] / cnt[i]) : NAN;
+}
+
+/* conv i's output scaled by f: its gains and biases (the standardised weights' scale is the gain; the residual added into a
+   residual block's second conv is not scaled) */
+static void scale_conv(net *n, int i, double f)
+{
+    const refcv *c = &n->r->cv[i];
+    for (int k = 0; k < c->rows; k++) n->r->p[c->g + k] = (float)(n->r->p[c->g + k] * f), n->r->p[c->b + k] = (float)(n->r->p[c->b + k] * f);
+}
+
+/* LSUV in the net's forward order (conv index order is topological, ref.h): conv i's measured RMS m_i (every conv before it already
+   rescaled) is brought to target[i] by its gain and bias, re-measured, and again while it is off by more than 3 % (at most 4 tries:
+   a residual block's second conv adds an unscaled residual, so one factor is not exact). The factor per try is capped to [1/8, 8];
+   fac[i] the product applied. The head (REF_HEAD) is not touched. Afterwards the inference EMA is the rescaled masters and the
+   device holds them (the caller's net_opt then starts a fresh optimiser on them). Returns the number of convs left off by more than
+   10 %. */
+int net_restd(net *n, const uint8_t *const *ct, const int (*s)[3], int nw, const double *target, double *fac)
+{
+    double m[REF_HEAD];
+    if (n->gn) gnet_down(n->gn, n->r->p, n->ema);
+    int off = 0;
+    for (int i = 0; i < REF_HEAD; i++) {
+        fac[i] = 1;
+        for (int t = 0; t < 4; t++) {
+            net_actrms(n, ct, s, nw, m);
+            if (!(m[i] > 0) || !(target[i] > 0)) break;   /* a conv with no live output (or none in the reference): left alone */
+            double f = target[i] / m[i];
+            if (fabs(log(f)) < log(1.03)) break;
+            f = fmin(fmax(f, 0.125), 8.0);
+            scale_conv(n, i, f);
+            fac[i] *= f;
+            if (n->gn) gnet_up(n->gn, n->r->p, n->ema);
+        }
+    }
+    net_actrms(n, ct, s, nw, m);
+    for (int i = 0; i < REF_HEAD; i++) off += m[i] > 0 && target[i] > 0 && fabs(log(target[i] / m[i])) > log(1.10);
+    memcpy(n->ema, n->r->p, n->r->np * 4);
+    if (n->gn) gnet_up(n->gn, n->r->p, n->ema), gnet_stale(n->gn);
+    return off;
+}
+
+/* ---- cfg head_warm: steps where only the head (conv REF_HEAD: weights, biases, gains) moves ----
+   phase 0 before net_apply: the masters and EMA are held; phase 1 after it: every parameter outside the head gets its held value
+   back (the optimiser's state for them is discarded by the caller's fresh net_opt when the warm-up ends); phase 2: the hold freed */
+static void head_ranges(const ref *r, size_t q[3][2])
+{
+    const refcv *h = &r->cv[REF_HEAD];
+    q[0][0] = h->w, q[0][1] = h->w + (size_t)h->co * 27 * h->ci;
+    q[1][0] = h->b, q[1][1] = h->b + (size_t)h->rows;
+    q[2][0] = h->g, q[2][1] = h->g + (size_t)h->rows;
+}
+void net_head_only(net *n, int phase)
+{
+    static float *hp, *he;   /* the hold: device or host copies (one net per process trains) */
+    static int dev;
+    const size_t np = n->r->np, B = np * 4;
+    if (phase == 2) {
+        if (dev) cudaFree(hp), cudaFree(he); else free(hp), free(he);
+        hp = he = nullptr;
+        return;
+    }
+    if (phase == 0) {
+        dev = n->gn != nullptr;
+        if (!hp) {
+            if (dev) GPU_CK(cudaMalloc((void **)&hp, B)), GPU_CK(cudaMalloc((void **)&he, B));
+            else hp = malloc(B), he = malloc(B);
+        }
+        if (dev) GPU_CK(cudaMemcpyAsync(hp, n->gn->dP, B, cudaMemcpyDeviceToDevice, 0)), GPU_CK(cudaMemcpyAsync(he, n->gn->dE, B, cudaMemcpyDeviceToDevice, 0));
+        else memcpy(hp, n->r->p, B), memcpy(he, n->ema, B);
+        return;
+    }
+    size_t q[3][2];
+    head_ranges(n->r, q);
+    /* everything back except the three head ranges: copy the held arrays over the gaps between them */
+    size_t cut[8] = {0, q[0][0], q[0][1], q[1][0], q[1][1], q[2][0], q[2][1], np};
+    for (int k = 0; k < 4; k++) {
+        const size_t a = cut[2 * k], b = cut[2 * k + 1];
+        if (b <= a) continue;
+        if (dev) {
+            GPU_CK(cudaMemcpyAsync(n->gn->dP + a, hp + a, (b - a) * 4, cudaMemcpyDeviceToDevice, 0));
+            GPU_CK(cudaMemcpyAsync(n->gn->dE + a, he + a, (b - a) * 4, cudaMemcpyDeviceToDevice, 0));
+        } else memcpy(n->r->p + a, hp + a, (b - a) * 4), memcpy(n->ema + a, he + a, (b - a) * 4);
+    }
+    if (dev) gnet_stale(n->gn);
+}
+/* the warm-up's end: a fresh optimiser on the current masters (its state for the held parameters is meaningless) */
+void net_opt_fresh(net *n, int kind)
+{
+    if (n->gn) gnet_down(n->gn, n->r->p, n->ema);
+    net_opt(n, kind);
+}
+
+/* init_restd on the CPU net: a net of another seed with some convs' outputs scaled (x4, x0.3, x5, x0.5, and every gain x1.5) is
+   brought back to the reference net's activation RMS within 10 % at every conv; its head is untouched and its EMA is its masters */
+static int test_restd(void)
+{
+    enum { NW = 2, S = 32, V = S * S * S };
+    static uint8_t ctb[NW][V];
+    const uint8_t *ct[NW];
+    int n[NW][3];
+    for (int w = 0; w < NW; w++) {
+        for (size_t v = 0; v < V; v++) ctb[w][v] = (uint8_t)(1 + (v * (w ? 40503u : 2654435761u) >> 20) % 255);
+        ct[w] = ctb[w], n[w][0] = n[w][1] = n[w][2] = S;
+    }
+    net *a = net_open(-1, 7), *b = net_open(-1, 9);
+    double t[REF_HEAD], m0[REF_HEAD], m1[REF_HEAD], fac[REF_HEAD];
+    net_actrms(a, ct, (const int (*)[3])n, NW, t);
+    for (int i = 0; i < REF_HEAD; i++) scale_conv(b, i, 1.5);
+    scale_conv(b, 1, 4), scale_conv(b, 14, 0.3), scale_conv(b, 30, 5), scale_conv(b, 40, 0.5);
+    const refcv *h = &b->r->cv[REF_HEAD];
+    const size_t hb = (size_t)h->co * 27 * h->ci;
+    float *head = malloc(hb * 4);
+    memcpy(head, b->r->p + h->w, hb * 4);
+    net_actrms(b, ct, (const int (*)[3])n, NW, m0);
+    const int off = net_restd(b, ct, (const int (*)[3])n, NW, t, fac);
+    net_actrms(b, ct, (const int (*)[3])n, NW, m1);
+    double e0 = 0, e1 = 0;
+    for (int i = 0; i < REF_HEAD; i++) e0 = fmax(e0, fabs(log(m0[i] / t[i]))), e1 = fmax(e1, fabs(log(m1[i] / t[i])));
+    const int hsame = !memcmp(head, b->r->p + h->w, hb * 4), esame = !memcmp(b->ema, b->r->p, b->r->np * 4);
+    printf("  restd: max |log rms / reference| %.3f before, %.3f after (%d convs off by > 10 %%); factors e0b %.3f r2a %.3f d3b %.3f d1a %.3f; head %s, EMA %s\n",
+           e0, e1, off, fac[1], fac[14], fac[30], fac[40], hsame ? "untouched" : "CHANGED", esame ? "= masters" : "DIFFERS");
+    free(head);
+    net_close(a), net_close(b);
+    return off || !(e1 < log(1.10)) || !(e0 > log(2.0)) || !hsame || !esame;
+}
+ULTRA_TEST(restd);
+
+/* head_warm on the CPU net: a step with the hold moves the head's weights, biases and gains and nothing else (masters and EMA) */
+static int test_headonly(void)
+{
+    enum { S = 32, V = S * S * S };
+    const int s[3] = {S, S, S};
+    static uint8_t ct[V], set[V], wt[V];
+    for (size_t v = 0; v < V; v++) { ct[v] = (uint8_t)(v * 2654435761u >> 24); set[v] = (uint8_t)(1 + v % 7); wt[v] = (uint8_t)(v % 5 * 60); }
+    net *a = net_open(-1, 7);
+    const size_t np = a->r->np;
+    float *p0 = malloc(np * 4), *e0 = malloc(np * 4);
+    memcpy(p0, a->r->p, np * 4), memcpy(e0, a->ema, np * 4);
+    net_grad(a, ct, set, wt, s, 0);
+    net_head_only(a, 0);
+    net_apply(a);
+    net_head_only(a, 1);
+    net_head_only(a, 2);
+    size_t q[3][2], in = 0, moved = 0, out = 0;
+    head_ranges(a->r, q);
+    const size_t wlive = q[0][0] + (size_t)a->r->K * 27 * a->r->cv[REF_HEAD].ci;   /* the head's rows >= K are zero and get no gradient */
+    for (size_t i = 0; i < np; i++) {
+        if (i >= wlive && i < q[0][1]) continue;
+        const int hd = (i >= q[0][0] && i < q[0][1]) || (i >= q[1][0] && i < q[1][1]) || (i >= q[2][0] && i < q[2][1]);
+        const int ch = memcmp(p0 + i, a->r->p + i, 4) || memcmp(e0 + i, a->ema + i, 4);
+        if (hd) in++, moved += ch; else out += ch;
+    }
+    printf("  head_only: %zu of %zu head parameters moved, %zu others moved\n", moved, in, out);
+    free(p0), free(e0);
+    net_close(a);
+    return out || moved < in / 2;
+}
+ULTRA_TEST(headonly);
+
+/* the same on the GPU net: its activation RMS agrees with the CPU net's (same seed, same windows: both RN forwards of the same
+   masters, within 5 % per conv), init_restd brings a scaled net back within 10 %, and a head-only step moves only the head */
+static int test_grestd(void)
+{
+    GPU_TEST_DEV(dev);
+    enum { NW = 2, S = 64, V = S * S * S };
+    static uint8_t ctb[NW][V], set[V], wt[V];
+    const uint8_t *ct[NW];
+    int n[NW][3];
+    for (int w = 0; w < NW; w++) {
+        for (size_t v = 0; v < V; v++) ctb[w][v] = (uint8_t)(1 + (v * (w ? 40503u : 2654435761u) >> 20) % 255);
+        ct[w] = ctb[w], n[w][0] = n[w][1] = n[w][2] = S;
+    }
+    for (size_t v = 0; v < V; v++) set[v] = (uint8_t)(1 + v % 7), wt[v] = (uint8_t)(v % 5 * 60);
+    net *c = net_open(-1, 7), *g = net_open(dev, 7), *b = net_open(dev, 9);
+    double tc[REF_HEAD], tg[REF_HEAD], m1[REF_HEAD], fac[REF_HEAD], e = 0, e1 = 0;
+    net_actrms(c, ct, (const int (*)[3])n, NW, tc);
+    net_actrms(g, ct, (const int (*)[3])n, NW, tg);
+    for (int i = 0; i < REF_HEAD; i++) e = fmax(e, fabs(log(tg[i] / tc[i])));
+    gnet_down(b->gn, b->r->p, b->ema);
+    for (int i = 0; i < REF_HEAD; i++) scale_conv(b, i, 1.5);
+    scale_conv(b, 1, 4), scale_conv(b, 30, 5);
+    gnet_up(b->gn, b->r->p, b->ema);
+    const int off = net_restd(b, ct, (const int (*)[3])n, NW, tg, fac);
+    net_actrms(b, ct, (const int (*)[3])n, NW, m1);
+    for (int i = 0; i < REF_HEAD; i++) e1 = fmax(e1, fabs(log(m1[i] / tg[i])));
+    /* head-only step on the device */
+    const size_t np = g->r->np;
+    float *p0 = malloc(np * 4), *e0 = malloc(np * 4), *p1 = malloc(np * 4), *e1v = malloc(np * 4);
+    gnet_down(g->gn, p0, e0);
+    net_grad(g, ctb[0], set, wt, n[0], 0);
+    net_head_only(g, 0);
+    net_apply(g);
+    net_head_only(g, 1);
+    net_head_only(g, 2);
+    gnet_down(g->gn, p1, e1v);
+    size_t q[3][2], moved = 0, out = 0;
+    head_ranges(g->r, q);
+    for (size_t i = 0; i < np; i++) {
+        const int hd = (i >= q[0][0] && i < q[0][1]) || (i >= q[1][0] && i < q[1][1]) || (i >= q[2][0] && i < q[2][1]);
+        const int ch = memcmp(p0 + i, p1 + i, 4) || memcmp(e0 + i, e1v + i, 4);
+        if (hd) moved += ch; else out += ch;
+    }
+    printf("  GPU: act RMS against the CPU net max |log| %.4f; restd %d convs off, max |log| after %.3f; head-only step: %zu head values moved, %zu others\n",
+           e, off, e1, moved, out);
+    free(p0), free(e0), free(p1), free(e1v);
+    net_close(c), net_close(g), net_close(b);
+    return !(e < log(1.05)) || off || !(e1 < log(1.10)) || out || !moved;
+}
+ULTRA_TEST(grestd);

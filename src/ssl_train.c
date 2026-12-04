@@ -1980,3 +1980,89 @@ static int cmd_gpuhold(int argc, char **argv)
     return 0;
 }
 ULTRA_CMD(gpuhold, cmd_gpuhold, "gpuhold --gpu G --gb X --sec S: hold device memory (tests of the trainer's budget)");
+
+/* ckstat --ckpt CKPT [--ckpt2 CKPT2]: per conv of a checkpoint's net ("p"): the gains' mean and max, the biases' RMS, and the residual
+   scales s[8]; with a second checkpoint side by side (e.g. a fine-tune's init against a random init) */
+static int cmd_ckstat(int argc, char **argv)
+{
+    const char *p[2] = {nullptr, nullptr};
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--ckpt")) p[0] = argv[i + 1];
+        else if (!strcmp(argv[i], "--ckpt2")) p[1] = argv[i + 1];
+    }
+    if (!p[0]) { fprintf(stderr, "ckstat --ckpt CKPT [--ckpt2 CKPT2]\n"); return 2; }
+    ref *r[2] = {nullptr, nullptr};
+    const float *P[2] = {nullptr, nullptr};
+    ckpt *k[2] = {nullptr, nullptr};
+    for (int j = 0; j < 2 && p[j]; j++) {
+        k[j] = ckpt_read(p[j]);
+        const ckpt_t *Kt = k[j] ? ckpt_get(k[j], "K") : nullptr, *t = k[j] ? ckpt_get(k[j], "p") : nullptr;
+        if (!t) { fprintf(stderr, "ckstat: %s has no p\n", p[j]); return 1; }
+        r[j] = ref_open_k(REF_F32, 1, 1, Kt && Kt->n == 1 ? (int)Kt->d[0] : REF_K);
+        if (t->n != r[j]->np) { fprintf(stderr, "ckstat: %s: p has %zu values, K %d gives %zu\n", p[j], t->n, r[j]->K, r[j]->np); return 1; }
+        P[j] = t->d;
+    }
+    printf("%-5s", "conv");
+    for (int j = 0; j < 2 && p[j]; j++) printf(" | %9s %9s %9s", "g_mean", "g_max", "b_rms");
+    printf("\n");
+    for (int i = 0; i < REF_NCONV; i++) {
+        printf("%-5d", i);
+        for (int j = 0; j < 2 && p[j]; j++) {
+            const refcv *c = &r[j]->cv[i];
+            const int n = i == REF_HEAD ? r[j]->K : c->co;
+            double gm = 0, gx = 0, b2 = 0;
+            for (int o = 0; o < n; o++) { const double g = P[j][c->g + o], b = P[j][c->b + o]; gm += fabs(g) / n, gx = fmax(gx, fabs(g)), b2 += b * b / n; }
+            printf(" | %9.4g %9.4g %9.4g", gm, gx, sqrt(b2));
+        }
+        printf("\n");
+    }
+    for (int j = 0; j < 2 && p[j]; j++) {
+        printf("s[8] of %s:", p[j]);
+        for (int q = 0; q < 8; q++) printf(" %.4g", P[j][r[j]->soff + q]);
+        printf("\n");
+    }
+    for (int j = 0; j < 2; j++) { if (r[j]) ref_close(r[j]); ckpt_free(k[j]); }
+    return 0;
+}
+ULTRA_CMD(ckstat, cmd_ckstat, "ckstat --ckpt CKPT [--ckpt2 CKPT2]: per-conv gains, bias RMS and residual scales of checkpoints' nets");
+
+/* ckmix --ckpt CKPT --fresh LO-HI --seed S --out OUT: CKPT with convs LO..HI (weights, biases, gains; 43 = the head) in "p" and "ema"
+   replaced by a random initialisation of seed S (that of `ultra train` with seed S and the checkpoint's head rows); everything else
+   (tensors, header, teacher) as it was. For fine-tune tests that keep part of a pretrained net (e.g. --fresh 28-43: encoder and
+   bottleneck kept, decoder and head new) */
+static int cmd_ckmix(int argc, char **argv)
+{
+    const char *in = nullptr, *out = nullptr;
+    int lo = -1, hi = -1;
+    uint64_t seed = 1;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--ckpt")) in = argv[i + 1];
+        else if (!strcmp(argv[i], "--out")) out = argv[i + 1];
+        else if (!strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], nullptr, 10);
+        else if (!strcmp(argv[i], "--fresh") && sscanf(argv[i + 1], "%d-%d", &lo, &hi) != 2) lo = -1;
+    }
+    if (!in || !out || lo < 0 || hi < lo || hi >= REF_NCONV) { fprintf(stderr, "ckmix --ckpt CKPT --fresh LO-HI (convs 0..43) --seed S --out OUT\n"); return 2; }
+    ckpt *k = ckpt_read(in);
+    if (!k) { fprintf(stderr, "ckmix: cannot read %s\n", in); return 1; }
+    const ckpt_t *Kt = ckpt_get(k, "K");
+    ref *r = ref_open_k(REF_FP4, seed, 1, Kt && Kt->n == 1 ? (int)Kt->d[0] : REF_K);   /* net_open_k's initialisation */
+    size_t moved = 0;
+    for (int j = 0; j < 2; j++) {
+        const ckpt_t *t = ckpt_get(k, j ? "ema" : "p");
+        if (!t || t->n != r->np) { fprintf(stderr, "ckmix: %s: %s missing or not %zu values\n", in, j ? "ema" : "p", r->np); ref_close(r); ckpt_free(k); return 1; }
+        for (int i = lo; i <= hi; i++) {
+            const refcv *c = &r->cv[i];
+            const size_t nw = (size_t)c->co * 27 * c->ci;
+            memcpy(t->d + c->w, r->p + c->w, nw * 4);
+            memcpy(t->d + c->b, r->p + c->b, (size_t)c->rows * 4);
+            memcpy(t->d + c->g, r->p + c->g, (size_t)c->rows * 4);
+            moved += j ? 0 : nw + 2 * (size_t)c->rows;
+        }
+    }
+    const int bad = ckpt_write(k, out);
+    printf("ckmix: %s convs %d-%d (%zu parameters) from seed %llu's initialisation -> %s%s\n", in, lo, hi, moved, (unsigned long long)seed, out, bad ? ": WRITE FAILED" : "");
+    ref_close(r);
+    ckpt_free(k);
+    return bad ? 1 : 0;
+}
+ULTRA_CMD(ckmix, cmd_ckmix, "ckmix --ckpt CKPT --fresh LO-HI --seed S --out OUT: a checkpoint with convs LO..HI re-initialised (fine-tune tests)");

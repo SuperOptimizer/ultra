@@ -43,6 +43,10 @@ typedef struct cfg {
     int eval_raw;       /* 1: each eval also scores the raw weights (eval_raw.tsv): the inference EMA keeps a residue of the initial weights */
     char *init;         /* `init CKPT`: start from that checkpoint's net weights only (step 0, a fresh optimiser; heads, teacher and loader state
                            ignored; a head of another row count keeps the rows both have): fine-tuning from a self-distillation run */
+    int init_restd;     /* 1 (with init): before step 1 each conv's activation RMS (convs 0-42, on 2 training windows) is brought to this run's own
+                           random initialisation's by its gain and bias, in forward order (LSUV; net_restd); the scales SSL training left are removed,
+                           the learned directions kept */
+    int head_warm;      /* N > 0: the first N steps move only the head (conv 43: the rest of the net is held), then a fresh optimiser on all of it */
     char *zarr_cache;   /* `zarr_cache DIR`: a disk cache for zarr arrays read over https (a group whose ct link is absent, data.c ct_open), capped at
                            half the free space of DIR at the first open, one budget for every array; nullptr: none */
     char *health_stop;   /* health rules (health.h ids, comma-separated) whose FAIL in the in-process check at each mon row stops the run (exit 4); nullptr:

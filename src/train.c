@@ -109,15 +109,27 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     if (c->spec_var && gpu < 0) { net_close(m); data_close(d); ckpt_free(rk), ckpt_free(ik); FAIL_START("spec_var needs the GPU net"); return 1; }
     net_set_spec(m, c->spec_var);   /* before the first pack (gnet_pcv) */
     int step = 0;
+    if (c->init_restd && !rk && (!ik || !d)) fprintf(stderr, "train: init_restd ignored (it needs init and labelled windows)\n");
     if (ik) {   /* weights only: step 0 and a fresh optimiser */
         /* net_load reads the optimiser state as the checkpoint's kind has it (then dropped): the init checkpoint's kind first */
         const char *ko = ckpt_key(ik, "opt");
         net_opt(m, ko && atoi(ko) >= 0 && atoi(ko) <= 2 ? atoi(ko) : c->opt);
+        enum { RW = 2 };   /* init_restd: training windows far from the run's own (window indices from 2^40) */
+        win rw[RW] = {};
+        const uint8_t *rct[RW];
+        int rn[RW][3];
+        double rtgt[REF_HEAD];
+        const int restd = c->init_restd && d;
+        if (restd) {   /* the reference: this run's own random initialisation, before the checkpoint replaces it */
+            for (int k = 0; k < RW; k++) data_window(d, ((uint64_t)1 << 40) + (uint64_t)k, &rw[k]), rct[k] = rw[k].ct, memcpy(rn[k], rw[k].n, sizeof rn[k]);
+            net_actrms(m, rct, (const int (*)[3])rn, RW, rtgt);
+        }
         net_load(m, ik);
         /* the weights were trained for the checkpoint's spec variant, which net_load takes: the cfg must say the same, or the stored cfg and
            every later resume would name another function than the weights compute */
         if (net_spec(m) != c->spec_var) {
             fprintf(stderr, "train: refused: the init checkpoint's spec variant is %d, the cfg's spec_var %d\n", net_spec(m), c->spec_var);
+            for (int k = 0; k < RW; k++) win_free(&rw[k]);
             net_close(m); data_close(d); ckpt_free(ik);
             FAIL_START("spec_var differs from the init checkpoint's");
             return 1;
@@ -125,6 +137,16 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         net_set_seed(m, c->seed);   /* net_load set the checkpoint's seed: this run keeps its own rounding streams */
         fprintf(stderr, "train: init from %s (its step %s, saw_reserved %s): the net's weights only, step 0, a fresh optimiser\n", c->init,
                 ckpt_key(ik, "step") ? ckpt_key(ik, "step") : "?", ckpt_key(ik, "saw_reserved") ? ckpt_key(ik, "saw_reserved") : "not recorded");
+        if (restd) {
+            const double t = now();
+            double m0[REF_HEAD], fac[REF_HEAD];
+            net_actrms(m, rct, (const int (*)[3])rn, RW, m0);
+            const int off = net_restd(m, rct, (const int (*)[3])rn, RW, rtgt, fac);
+            fprintf(stderr, "train: init_restd on %d windows, %.1f s, %d convs still off by > 10 %%; conv: rms of init / of the random init -> factor\n", RW, now() - t, off);
+            for (int i = 0; i < REF_HEAD; i++) fprintf(stderr, "  %-4s %8.3g / %8.3g -> %.3g%s", intro_name(i), m0[i], rtgt[i], fac[i], i % 4 == 3 || i == REF_HEAD - 1 ? "\n" : "");
+            mon_event(mo, 0, "init_restd", "%d convs rescaled to the random init's activation RMS, %d still off by > 10 %%", REF_HEAD, off);
+            for (int k = 0; k < RW; k++) win_free(&rw[k]);
+        }
         ckpt_free(ik);
     }
     net_opt(m, c->opt);
@@ -219,7 +241,15 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         /* the optimiser's step, skipped (nothing moves: weights, optimiser state and its step count, the heads and the teacher) when a labelled
            window's loss is non-finite (a labelling error, setloss: its gradient alone can be finite) or the summed gradient is (net_apply).
            Counted in log.tsv's skipped column and skip.step, which health's nonfinite rule fails on */
+        const int hw = s < c->head_warm;   /* cfg head_warm: only the head moves */
+        if (hw) net_head_only(m, 0);
         const int took = !lbad && net_apply(m);
+        if (hw) net_head_only(m, 1);
+        if (hw && s + 1 == c->head_warm) {
+            net_head_only(m, 2);
+            net_opt_fresh(m, c->opt);
+            fprintf(stderr, "train: head_warm: %d head-only steps done, the whole net trains from step %d with a fresh optimiser\n", c->head_warm, s + 1);
+        }
         if (!took) {
             skips++;
             if (nskipev++ < 4) mon_event(mo, s + 1, "skip", "optimiser step %d skipped: %s", s, lbad ? "a labelled window's loss is non-finite" : "the gradient is non-finite");
@@ -567,6 +597,32 @@ static int test_train(void)
     printf("  arenas 2: %d finite log rows, checkpoint at step %d\n", rows, a ? atoi(ckpt_key(a, "step")) : -1);
     CHECK(rows == 2 && a && atoi(ckpt_key(a, "step")) == 2);
     ckpt_free(a), cfg_free(c);
+    /* a fine-tune start (init) with init_restd and one head-only step: it runs, and the backbone's weights move only in step 2 */
+    char p4[256];
+    snprintf(p4, sizeof p4, "%s/ckpt.bin", r1);
+    ref *rr = ref_open_k(REF_F32, 5, 1, REF_K);
+    const size_t hw = rr->cv[REF_HEAD].w;   /* W_0 .. W_42: the backbone's conv weights */
+    ref_close(rr);
+    float *w1 = malloc(hw * 4);
+    for (int st = 1; st <= 2; st++) {
+        snprintf(t, sizeof t, "sample %s train\nseed 5\nsteps %d\nlog_every 1\neval_every 100\nckpt_every 1\nloaders 1\ninit %s\ninit_restd 1\nhead_warm 1\n", syn, st, p4);
+        c = cfg_parse(t);
+        rmrf(r2);
+        CHECK(c && !train_run(c, n, r2, nullptr, -1));
+        cfg_free(c);
+        a = ckpt_read(p);
+        const ckpt_t *pa = a ? ckpt_get(a, "p") : nullptr;
+        CHECK(pa && pa->n > hw && atoi(ckpt_key(a, "step")) == st);
+        if (st == 1) memcpy(w1, pa->d, hw * 4);
+        else {
+            size_t moved = 0;
+            for (size_t i = 0; i < hw; i++) moved += w1[i] != pa->d[i];
+            printf("  init + init_restd + head_warm 1: step 2 moved %zu of %zu backbone weights\n", moved, hw);
+            CHECK(moved > hw / 2);
+        }
+        ckpt_free(a);
+    }
+    free(w1);
     rmrf(syn), rmrf(r1), rmrf(r2);
     return 0;
 }
