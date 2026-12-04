@@ -82,6 +82,8 @@ struct ssl_train {
     size_t roff[REF_NCONV], rlen[REF_NCONV];
     double *cen0;          /* the centre at the previous monitor read */
     double avail;          /* device bytes for an arena (the budget of ssl_train_open) */
+    int best_seen;         /* the step of the last ink probe looked at; the best probe's AUC so far */
+    double best_auc;
     int keep;              /* gnet_keep: the levels readable after a teacher forward (3, 5; every level when the watch reads features) */
     int said;
     /* teacher drift: the teacher's global embeddings of a fixed set of crops (DRIFT_N teacher views of draws far from the run's),
@@ -152,6 +154,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     t->g = g;
     t->K = K;
     t->ms = mon;
+    t->best_seen = -1, t->best_auc = 0;
     snprintf(t->out, sizeof t->out, "%s", out);
     t->taps = c->w_sd ? 1 << 5 | 1 << 3 : 0;
     gnet_taps(g, t->taps);
@@ -238,8 +241,16 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         ssl_train_close(t);
         return nullptr;
     }
-    bufs(t);
+    bufs(t);   /* the tap, gradient and MGM buffers at the voxel cap: allocated before the arena's budget is fixed */
     if (c->ssl_views) t->dA = dnew(t->maxvox);
+    {   /* the arena's budget once everything else of the step exists (dA included): what is free now plus the arena the net holds, less
+           the allocator's granularity for the arena's buffers (2 MB pages); auto recompute picks within it (gnet_budget) and pack_fit
+           checks every arena against it */
+        size_t f2, t2;
+        GPU_CK(cudaMemGetInfo(&f2, &t2));
+        t->avail = (double)f2 + (double)g->cap - 64.0 * 2 * (1 << 20);
+        gnet_budget(g, t->avail > 0 ? (size_t)t->avail : 0);
+    }
     if (c->w_sd) drift_open(t);
     char p[1100];
     snprintf(p, sizeof p, "%s/ssl.tsv", out);
@@ -363,7 +374,7 @@ static double arena_bytes(const ssl_train *t, const int an[3], int loc)
         b = (double)gnet_bytes_call(r, an, 1, t->c.w_mgm ? -1 : 3, t->taps, 0);
         if (t->c.w_sd) b = fmax(b, (double)gnet_bytes_call(r, an, 0, 3, 0, t->keep));
     }
-    return b + extra_bpv() * (double)vol3(an);
+    return b;   /* the tap and MGM buffers are allocated once at the voxel cap, outside the budget (ssl_train_open) */
 }
 static int pack_fit(const ssl_train *t, crop *cr, int n, acrop *ac, int (*an)[3], int loc)
 {
@@ -1080,6 +1091,16 @@ static double drift_read(ssl_train *t)
     free(x), free(h), free(z), free(m);
     return cs;
 }
+int ssl_train_best(ssl_train *t, int *step, double *auc, double *auc137)
+{
+    if (!t || !t->w) return 0;
+    const int s = sslw_probe_last(t->w, auc, auc137);
+    if (s < 0 || s == t->best_seen) return 0;
+    t->best_seen = s;
+    if (!(*auc > t->best_auc)) return 0;
+    t->best_auc = *auc, *step = s;
+    return 1;
+}
 int ssl_train_monitor(ssl_train *t, int step)
 {
     ssl_mon m = {};
@@ -1199,7 +1220,7 @@ static ssl_train *stest_open(int dev, size_t maxvox, int sd, int mgm, float w_ko
     t->c.text = nullptr;   /* the copy keeps the scalars; the parsed text goes with c */
     cfg_free(c);
     t->g = net_gnet(*m);
-    if (t->c.recompute >= 0) gnet_recompute(t->g, t->c.recompute);   /* auto (-1) only with gnet_budget: the packing assumes the default */
+    gnet_recompute(t->g, t->c.recompute);   /* auto (-1) within the test's unbounded budget: the default rung */
     t->K = t->g->r->K;
     t->taps = 1 << 5 | 1 << 3;
     gnet_taps(t->g, t->taps);
@@ -1927,3 +1948,25 @@ static int test_sslbalmode(void)
     return bad;
 }
 ULTRA_TEST(sslbalmode);
+
+/* gpuhold --gpu G --gb X --sec S: hold X GB of device memory for S seconds (a stand-in for another job on the card, to test the
+   trainer's budget and auto recompute against less free memory) */
+static int cmd_gpuhold(int argc, char **argv)
+{
+    int dev = 0, sec = 600;
+    double gb = 4;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--gpu")) dev = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--gb")) gb = atof(argv[i + 1]);
+        else if (!strcmp(argv[i], "--sec")) sec = atoi(argv[i + 1]);
+    }
+    GPU_CK(cudaSetDevice(dev));
+    void *p = dnew((size_t)(gb * 1e9));
+    GPU_CK(cudaMemset(p, 1, (size_t)(gb * 1e9)));
+    GPU_CK(cudaDeviceSynchronize());
+    fprintf(stderr, "gpuhold: %.1f GB on GPU %d for %d s\n", gb, dev, sec);
+    sleep((unsigned)sec);
+    GPU_CK(cudaFree(p));
+    return 0;
+}
+ULTRA_CMD(gpuhold, cmd_gpuhold, "gpuhold --gpu G --gb X --sec S: hold device memory (tests of the trainer's budget)");

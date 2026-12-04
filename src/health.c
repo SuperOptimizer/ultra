@@ -1231,6 +1231,7 @@ static void synth_run(const char *dir, const synth *x)
         mon_put(m, "step", "d3.spread_s", 0.8 + 0.01 * hn(&z)), mon_put(m, "step", "d3.rms_s", 1.1 + 0.01 * hn(&z));
         mon_put(m, "step", "d3.spread_t", 0.7 + 0.01 * hn(&z)), mon_put(m, "step", "d3.rms_t", 1.0 + 0.01 * hn(&z));
         mon_put(m, "step", "dev.mem_free_gb", x->mem > 0 ? 4 - (4 - x->mem) * u : 4), mon_put(m, "step", "dev.mem_total_gb", 16);
+        mon_put(m, "step", "opt.eta", 1e-3 * (1 + 1e-4 * s)), mon_put(m, "step", "opt.kappa", 0.5), mon_put(m, "step", "opt.cool", 1);   /* no draws */
         mon_put(m, "step", "dev.ms.fwd", 300 + 5 * hn(&z)), mon_put(m, "step", "dev.ms.bwd", 400 + 5 * hn(&z)), mon_put(m, "step", "dev.ms.wgrad", 200 + 5 * hn(&z)), mon_put(m, "step", "dev.ms.other", 50 + hn(&z));
         mon_row(m, "step", s);
         if (s % 100 == 0) {   /* the monitors */

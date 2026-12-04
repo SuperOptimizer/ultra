@@ -3,6 +3,8 @@
    self-distillation arenas of ssl_train.c join each step's sum after the labelled windows; w_tgt 0: no labelled windows. */
 #include "data.h"
 #include "ssl_train.h"
+#include "gopt.h"
+#include "net_gpu.h"
 #include "ssl_head.h"
 #include "ref.h"
 #include "mon.h"
@@ -26,7 +28,7 @@ static int targc;   /* the command line, for the run manifest (mon.h) */
 static char **targv;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int step, const char *out)
+static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int step, const char *out, const char *name)
 {
     ckpt *k = ckpt_new();
     char *man = d ? data_manifest(d) : strdup("");
@@ -38,7 +40,7 @@ static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int st
     net_save(n, k);
     if (st) ssl_train_save(st, k);
     char p[1100];
-    snprintf(p, sizeof p, "%s/ckpt.bin", out);
+    snprintf(p, sizeof p, "%s/%s", out, name);
     const int r = ckpt_write(k, p);
     ckpt_free(k);
     return r;
@@ -88,9 +90,9 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     mon_schema(mo);
     /* health in-process at each mon row (health.h): verdict changes as events and stderr lines; a FAIL of a cfg health_stop rule ends the run */
     hlive *hl = mo ? health_live_open(out, c->health_stop, c->trip_stop) : nullptr;
-    /* the memory / time knob of every training call; with self-distillation auto (-1) waits for gnet_budget (ssl_train's packing
-       assumes the default policy and its heads live beside the arena), an explicit rung applies */
-    if (net_gnet(m) && (!st || c->recompute >= 0)) gnet_recompute(net_gnet(m), c->recompute);
+    /* the memory / time knob of every training call; with self-distillation ssl_train_open has set gnet_budget, so auto (-1) picks
+       within the measured arena budget */
+    if (net_gnet(m)) gnet_recompute(net_gnet(m), c->recompute);
     intro *io = c->intro_every > 0 ? intro_open(net_gnet(m)) : nullptr;   /* GPU only (net_gnet is nullptr on the CPU) */
     char p[1100];
     snprintf(p, sizeof p, "%s/log.tsv", out);
@@ -155,6 +157,11 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             /* the step record: this loop's values, ssl_train_log's (it puts its own), the device's memory and time split */
             mon_put(mo, "step", "loss.tgt", nl ? lsum / nl : NAN);   /* every window non-finite: NaN, which health reports */
             mon_put(mo, "step", "time.step_s", (t - t0) / ns);
+            if (net_gnet(m) && net_gnet(m)->go) {   /* the backbone optimiser's controllers (gopt_ctl: adaptive Muon's DoG step, kappa, cooling) */
+                double eta = NAN, kappa = NAN, cool = NAN;
+                gopt_ctl(net_gnet(m)->go, &eta, &kappa, &cool);
+                mon_put(mo, "step", "opt.eta", eta), mon_put(mo, "step", "opt.kappa", kappa), mon_put(mo, "step", "opt.cool", cool);
+            }
             mon_put(mo, "step", "thru.mvox_s", vox / (t - t0) * 1e-6);
             mon_put(mo, "step", "loader.wait_share", (wt - w0) / (t - t0));
             mon_put(mo, "step", "nonfinite.tgt", bad);
@@ -171,6 +178,17 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
            one, from which the run continues with w_sd 0 (the MGM + targets fallback) */
         if (st && done % c->mon_every == 0) {
             const int trip = ssl_train_monitor(st, done);
+            {   /* the best ink probe so far: its weights kept as ckpt-best.bin (runs peak early; the regular checkpoint moves on) */
+                int bs;
+                double ba, b137;
+                if (ssl_train_best(st, &bs, &ba, &b137)) {
+                    if (save(m, d, st, c, done, out, "ckpt-best.bin")) fprintf(stderr, "train: cannot write ckpt-best.bin\n");
+                    else {
+                        fprintf(stderr, "train: ckpt-best.bin at step %d: ink AUC %.4f, 137 keV %.4f (the best probe so far, at step %d)\n", done, ba, b137, bs);
+                        mon_event(mo, done, "best", "ckpt-best.bin: ink AUC %.4f, 137 keV %.4f (probe at step %d)", ba, b137, bs);
+                    }
+                }
+            }
             if (trip && !c->trip_stop) {
                 fprintf(stderr, "train: collapse monitor bits %#x at step %d (trip_stop 0: continuing)\n", trip, done);
                 mon_event(mo, done, "trip", "collapse monitor bits %#x (trip_stop 0: continuing)", trip);
@@ -220,7 +238,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             const double tc = now();
             /* a failed write (disk full) does not stop the run: training goes on and the next checkpoint tries again; the last one failing
                ends the run with rc 1 (no weights) */
-            if (save(m, d, st, c, done, out)) {
+            if (save(m, d, st, c, done, out, "ckpt.bin")) {
                 fprintf(stderr, "train: cannot write the checkpoint at step %d%s\n", done, done == c->steps ? "" : ": training continues");
                 mon_event(mo, done, "ckpt", "ckpt.bin NOT written");
                 if (done == c->steps) { mon_end(mo, done, 1, "cannot write the checkpoint"); mon_close(mo); return 1; }

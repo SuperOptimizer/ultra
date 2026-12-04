@@ -40,6 +40,8 @@ sslw *sslw_open(int every, int draws, const char *spec, int w_sd, struct gnet *,
 void sslw_close(sslw *);
 /* the records due at monitor step `step`; between the trainer's steps (no forward held) */
 void sslw_monitor(sslw *, int step);
+/* the step of the last ink probe computed (-1: none yet) and its Paris4 78 keV ink AUC and 137 keV AUC (NAN without that set) */
+int  sslw_probe_last(const sslw *, double *auc, double *auc137);
 /* losses of the step, per source volume (ssld_sample.vol): kind 0 DINO, 1 KoLeo, 2 iBOT, 3 MGM; sum of the losses and their count */
 enum { SSLW_DINO, SSLW_KOLEO, SSLW_IBOT, SSLW_MGM, SSLW_NK };
 void sslw_add(sslw *, int kind, int vol, double sum, double n);

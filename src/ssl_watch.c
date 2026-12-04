@@ -63,6 +63,7 @@ struct sslw {
     int last_probe, N;           /* step of the last probe; probe every N steps (0: not measured yet) */
     double t_probe, pv[11];
     int pstep;                   /* the step of a probe computed but not yet written (-1: none) */
+    int pdone;                   /* the step of the last probe computed (-1: none); its values stay in pv */
     int last_step, last_q;
     float *zprev;                /* the teacher's global unit embeddings of the held set at the previous q read (staleness) */
     int zprev_step;
@@ -489,7 +490,7 @@ sslw *sslw_open(int every, int draws, const char *spec, int w_sd, gnet *g, ssl *
     if (every <= 0) return nullptr;
     sslw *w = calloc(1, sizeof *w);
     w->every = every, w->draws = draws > 0 ? draws : 64, w->w_sd = w_sd, w->g = g, w->s = s, w->S = S, w->m = m;
-    w->last_probe = -1, w->last_step = -1, w->last_q = -1, w->pstep = -1;
+    w->last_probe = -1, w->last_step = -1, w->last_q = -1, w->pstep = -1, w->pdone = -1;
     char cache[1024] = "";
     if (spec) kv(spec, "held_cache", cache, sizeof cache);
     if (w_sd) held_open(w, cache[0] ? cache : nullptr);
@@ -660,8 +661,15 @@ static void prec(sslw *w, int step)
     o[0] = T[0].out[0], o[1] = T[0].out[1], o[2] = T[0].out[2], o[3] = T[0].out[3], o[4] = T[1].out[0], o[5] = T[1].out[1], o[6] = drop, o[7] = dse;
     o[8] = E.out[2], o[9] = E.out[3], o[10] = w->t_probe;
     w->pstep = step;
+    w->pdone = step;
     fprintf(stderr, "sslw: step %d: ink AUC %.4f +- %.4f, 137 keV %.4f +- %.4f, drop %.4f +- %.4f, edge %.4f +- %.4f (%.1f s)\n", step, o[0], o[1], o[4], o[5], o[6],
             o[7], o[8], o[9], o[10]);
+}
+int sslw_probe_last(const sslw *w, double *auc, double *auc137)
+{
+    if (!w || w->pdone < 0) return -1;
+    *auc = w->pv[0], *auc137 = w->x137.nb ? w->pv[4] : NAN;
+    return w->pdone;
 }
 /* the probe record of the last prec */
 static void pemit(sslw *w)
