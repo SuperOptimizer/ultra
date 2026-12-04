@@ -647,3 +647,27 @@ ramp, which is the two u8 roundings). One task per 128³ output chunk on every c
 - "No target in this whole window" already works and costs nothing new: a window whose weights are all 0 has loss 0 and a zero logit
   gradient (max(Σw, 1) guards the division). The loader produces one only by chance (a window of mask); an explicit unlabelled window is
   a `win` with `wt` all 0, and the target loss could then be skipped instead of computed.
+
+
+## 10. Mesh ink segment samples (`ultra label --face sheet`, `scripts/segs_cfg.sh`)
+
+The team's mesh ink label segments (28 label sets on 7 non-prize scrolls, `/vesuvius/ultra/labels/ink-segments`, labels on the
+2.2-2.4 um scans) become labelled samples at CT level 2 (9.6 um) of each label's own scan, with the label's own mesh (no registration).
+Build and finder: `ultra label --face sheet` (src/label.c): the sheet-side finder (default since 2026-12-03, user-approved) looks for the
+face of the mesh's own sheet only behind the mesh, up to a reach measured per sample, keeps a face only if it joins faces within
+2 voxels of the mesh through small steps (a per-sample step limit), and labels ink / no ink on [f-1, f+2] voxels about the face, no ink
+deeper in the same sheet (`band`, `band_deep` in the group's attributes). Columns it is not sure about get no target; they are recorded
+with reason codes in the unlabelled inventory (README there). `--finder old` gives the previous finder, for comparison.
+
+**Default label source** (2026-12-03, approved for training by the user): the desk build `/scratch/soft-2/segs11` (46 sample groups,
+link-ct, sampler caches beside them). A cfg's sample lines come from `scripts/segs_cfg.sh /scratch/soft-2/segs11`. For A/B against the
+previous finder (gap-side search, no continuity check) the old build stays readable at `/scratch/soft-2/segs10`, same script.
+
+**Test only** (segs_cfg.sh marks them `test`):
+- every `-test` group: the label set's validation canvas (`validation.zarr`), and for PHercParis4 the columns inside the Paris4 volume
+  pair's held-out slab (level-0 z 28,080..56,316, section 9; `--zhold 56316`), so the pair's yardstick stays clean;
+- all PHerc0841 groups: the leave-one-scroll-out scroll (docs/SSL.md); the Paris4 fullsup teacher saw its surface labels;
+- PHerc0500P2: its validation canvas covers its whole supervision, so it has no train side.
+
+A sample's table is a streaming pass over its whole linked CT box at the first open (about 3 min for PHerc0814's 7 Gvox box on 8 cores;
+the large Paris4 and 1667 boxes take longer); it is cached beside the group (`X.sampler`, `X.test.sampler`).
