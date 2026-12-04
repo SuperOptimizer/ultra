@@ -78,6 +78,14 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     net_set_spec(m, c->spec_var);   /* before the first pack (gnet_pcv) */
     net_opt(m, c->opt);
     int step = 0;
+    if (c->init && !rk) {   /* weights only: step 0 and a fresh optimiser */
+        ckpt *ik = ckpt_read(c->init);
+        if (!ik) { net_close(m); data_close(d); FAIL_START("cannot read the init checkpoint"); return 1; }
+        net_load(m, ik);
+        net_opt(m, c->opt);
+        fprintf(stderr, "train: init from %s (its step %s): the net's weights only, step 0, a fresh optimiser\n", c->init, ckpt_key(ik, "step") ? ckpt_key(ik, "step") : "?");
+        ckpt_free(ik);
+    }
     if (rk) {
         net_load(m, rk);
         step = atoi(ckpt_key(rk, "step"));
