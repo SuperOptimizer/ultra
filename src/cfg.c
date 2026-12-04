@@ -39,9 +39,9 @@ static int line(cfg *c, char **t, int nt)
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
         return nt == 2 && *t[1] >= '0' && *t[1] <= '9' && !*e ? 0 : -1;
     }
-    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws", "ssl_kg", "ssl_gq", "spec_var", "ssl_global"};
-    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws, &c->ssl_kg, &c->ssl_gq, &c->spec_var, &c->ssl_global};
-    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, -1, 0, 64}, hi[] = {[30] = 15, [10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1, [31] = 0};   /* hi 0: no bound */
+    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws", "ssl_kg", "ssl_gq", "spec_var", "ssl_global", "recompute"};
+    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws, &c->ssl_kg, &c->ssl_gq, &c->spec_var, &c->ssl_global, &c->recompute};
+    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, -1, 0, 64, -1}, hi[] = {[30] = 15, [10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1, [31] = 0};   /* hi 0: no bound */
     for (int i = 0; i < (int)(sizeof keys / sizeof *keys); i++) {
         double v;
         if (strcmp(t[0], keys[i])) continue;
@@ -82,7 +82,7 @@ cfg *cfg_parse(const char *text)
 {
     cfg *c = calloc(1, sizeof *c);
     *c = (cfg){.text = strdup(text), .seed = 1, .steps = 10000, .log_every = 10, .eval_every = 1000, .ckpt_every = 1000, .loaders = 2, .opt = 2, .arenas = 1, .rows = 3, .intro_every = 500, .reserved = 1,
-            .w_tgt = 1, .places = 1, .mon_every = 100, .trip_stop = 1, .ssl_dq_from = -1, .sd_terms = 3, .tgt_kinds = 1u << WK_INK, .watch_every = 500, .watch_draws = 64};
+            .w_tgt = 1, .places = 1, .mon_every = 100, .trip_stop = 1, .ssl_dq_from = -1, .sd_terms = 3, .tgt_kinds = 1u << WK_INK, .watch_every = 500, .watch_draws = 64, .recompute = -1};
     char *buf = strdup(text), *save = nullptr;
     int ln = 0;
     for (char *l = strtok_r(buf, "\n", &save); l; l = strtok_r(nullptr, "\n", &save)) {

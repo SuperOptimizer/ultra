@@ -206,7 +206,7 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
             for (int j = 0; j < 16; j++) am = amax_u(am, v[j]);
             am = max(am, __shfl_xor_sync(0xffffffffu, am, 1));
             const int e = mx_exp(__uint_as_float(am));
-            const size_t row = (size_t)cb * V + vv[r];
+            const size_t row = (size_t)(cb + p.cb0) * V + vv[r];   /* the SR key counts output blocks of the whole conv (cb0: this launch's first) */
             unsigned w[2];
             mx4_enc16(v, exp2i(-e), p.seed, row * 4 + 2 * qd, w);
             if (ok) {

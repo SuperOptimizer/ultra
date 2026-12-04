@@ -77,28 +77,89 @@ static gp_call gcall(const gnet *g, const int n[3], int train, int lev)
     const int keep = train ? 0x3f : g->keep;   /* training: every feature the forward reached stays readable until gnet_bwd (the stored ones are alive then anyway) */
     return (gp_call){{n[0], n[1], n[2]}, train, lev, train ? g->tapm : 0, keep, g->r->K};
 }
-size_t gnet_bytes_call(const ref *r, const int n[3], int train, int lev, int taps, int keep)
+size_t gnet_bytes_pol(const ref *r, const int n[3], int train, int lev, int taps, int keep, const gp_pol *pol)
 {
     static thread_local gplan P;
     gnet g = {.r = (ref *)r};
     const gp_call c = {{n[0], n[1], n[2]}, train, lev, train ? taps : 0, train ? 0x3f : keep, r->K};
-    const gp_pol pol = gnet_pol_default();
-    if (gplan_make(&P, r, &c, &pol)) abort();
+    const gp_pol def = gnet_pol_default();
+    if (gplan_make(&P, r, &c, train ? (pol ? pol : &def) : &(gp_pol){})) abort();
     return fixed(&g, n, train, nullptr) + P.peak + slack(n);
+}
+size_t gnet_bytes_call(const ref *r, const int n[3], int train, int lev, int taps, int keep)
+{
+    return gnet_bytes_pol(r, n, train, lev, taps, keep, nullptr);
 }
 size_t gnet_bytes(const ref *r, const int n[3], int train, int taps)
 {
     return gnet_bytes_call(r, n, train, -1, taps, train ? 0 : 0x3f);
 }
 /* the arena holds the plan of the call; the tiles of its six grids uploaded */
+/* host RAM this process may pin: what the machine has available, less KEEP for the rest of it (data.c's rule), plus what it pinned */
+static size_t host_avail(const gnet *g)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[256];
+    long long kb = -1;
+    while (f && fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+    if (f) fclose(f);
+    const double av = kb < 0 ? 0 : kb * 1024.0 - 16e9 + (g ? (double)g->hcap : 0);
+    return av > 0 ? (size_t)av : 0;
+}
+/* the policy of a training call: rung rc of the call's ladder, or (rc < 0) the fastest rung whose arena fits the device memory free
+   now plus the arena already held, less the buffers gnet_grad_accum and the teacher still allocate on first use */
+static void choose(gnet *g, const gp_call *c, const int n[3])
+{
+    if (!c->train) { memset(&g->pol, 0, sizeof g->pol); return; }
+    if (!g->rcset) return;   /* gnet_recompute not called: the policy as set (gnet_pol_default) */
+    const ref *r = g->r;
+    double conv[REF_NCONV];
+    int meas = 1;
+    for (int i = 0; i < REF_NCONV; i++) meas = meas && g->cns[i] > 0, conv[i] = g->cns[i] * vol(n);
+    double fw = 0;   /* the forward's ms at this window from the measured convs; the last full training call's classes over it */
+    for (int i = 0; i < REF_NCONV && meas; i++) fw += 1e-6 * conv[i];
+    const gp_cost m = {meas ? conv : nullptr, g->bw > 0 ? g->bw : 1 / GP_NS_BYTE, host_avail(g), fw > 0 ? g->mt[NG_BWD] / fw : 0,
+                       fw > 0 ? (g->mt[NG_WPREP] + g->mt[NG_WMM]) / fw : 0};
+    if (!g->lad) g->lad = malloc(sizeof *g->lad);
+    struct gladder *L = g->lad;
+    if (!L->ok || memcmp(&L->c, c, sizeof *c) || L->meas != meas || L->rc != g->rc) {
+        L->nr = gplan_ladder(r, c, &m, L->rung, GP_RUNGS);
+        L->c = *c, L->meas = meas, L->rc = g->rc, L->ok = 1;
+        if (!L->nr) { fprintf(stderr, "net_gpu: no recompute policy for this call\n"); abort(); }
+        int pick = L->nr - 1;
+        if (g->rc >= 0) pick = g->rc < L->nr ? g->rc : L->nr - 1;
+        else {
+            size_t fr, tot;
+            GPU_CK(cudaMemGetInfo(&fr, &tot));
+            double budget = (double)fr + (double)g->cap - 2.0 * (1 << 20);   /* the allocation's 2 MiB granularity */
+            if (g->go && !g->dA) budget -= (double)al(r->np * 4);
+            if (g->go && !g->dT) budget -= (double)al(r->np * 4);
+            if (g->budget) budget = (double)g->budget;   /* the caller's (gnet_budget) */
+            static thread_local gplan P;
+            for (int k = 0; k < L->nr; k++) {
+                gplan_make(&P, r, c, &L->rung[k]);
+                if ((double)(fixed(g, n, 1, nullptr) + P.peak + slack(n)) <= budget) { pick = k; break; }
+            }
+        }
+        L->pick = pick;
+    }
+    g->pol = L->rung[L->pick];
+    g->rung = L->pick, g->nrung = L->nr;
+}
 static void setup(gnet *g, const int n[3], int train, int lev)
 {
     const gp_call c = gcall(g, n, train, lev);
+    choose(g, &c, n);
     if (!g->pl) g->pl = malloc(sizeof *g->pl);
     if (!g->plok || memcmp(&c, &g->pl->c, sizeof c) || memcmp(&g->pol, &g->plpol, sizeof g->pol)) {
         if (gplan_make(g->pl, g->r, &c, train ? &g->pol : &(gp_pol){})) abort();
         g->plpol = g->pol;
         g->plok = 1;
+    }
+    if (g->pl->host > g->hcap) {   /* pinned host memory for the GP_HOST copies, and the link's speed once */
+        if (g->hpin) GPU_CK(cudaFreeHost(g->hpin));
+        g->hcap = g->pl->host;
+        GPU_CK(cudaMallocHost((void **)&g->hpin, g->hcap));
     }
     const size_t fx = fixed(g, n, train, nullptr), need = fx + g->pl->peak;
     if (need + slack(n) > g->cap) {
@@ -106,6 +167,22 @@ static void setup(gnet *g, const int n[3], int train, int lev)
         g->cap = need + slack(n);
         gpu_open(g->dev, g->cap);
         g->wok = 0;
+    }
+    if (g->hcap && g->bw <= 0) {   /* bytes per ns of the host link: one copy of up to 256 MiB each way */
+        const size_t b = g->hcap < ((size_t)256 << 20) ? g->hcap : (size_t)256 << 20, d = g->cap < b ? g->cap : b;
+        gpu_reset(0);
+        cudaEvent_t e0, e1;
+        GPU_CK(cudaEventCreate(&e0)), GPU_CK(cudaEventCreate(&e1));
+        GPU_CK(cudaEventRecord(e0, (cudaStream_t)g->cs));
+        GPU_CK(cudaMemcpyAsync(g->hpin, gpu_alloc(0), d, cudaMemcpyDeviceToHost, (cudaStream_t)g->cs));
+        GPU_CK(cudaMemcpyAsync(gpu_alloc(0), g->hpin, d, cudaMemcpyHostToDevice, (cudaStream_t)g->cs));
+        GPU_CK(cudaEventRecord(e1, (cudaStream_t)g->cs));
+        GPU_CK(cudaEventSynchronize(e1));
+        float ms;
+        GPU_CK(cudaEventElapsedTime(&ms, e0, e1));
+        g->bw = 2.0 * d / (1e6 * ms);
+        GPU_CK(cudaEventDestroy(e0)), GPU_CK(cudaEventDestroy(e1));
+        /* the arena's first bytes went to the host and back unchanged */
     }
     gpu_reset(0);
     char *base = gpu_alloc(need);
@@ -145,6 +222,13 @@ gnet *gnet_open(ref *r, int gpu)
     g->dev = gpu;
     g->pol = gnet_pol_default();
     g->keep = 0x3f;
+    g->rc = -1;
+    GPU_CK(cudaSetDevice(gpu));
+    GPU_CK(cudaStreamCreateWithFlags((cudaStream_t *)&g->cs, cudaStreamNonBlocking));
+    for (int q = 0; q < GN_CP; q++) {
+        GPU_CK(cudaEventCreateWithFlags((cudaEvent_t *)&g->cpe[q], cudaEventDisableTiming));
+        GPU_CK(cudaEventCreateWithFlags((cudaEvent_t *)&g->cpr[q], cudaEventDisableTiming));
+    }
     GPU_CK(cudaSetDevice(gpu));
     for (int i = 0; i < NG_EV; i++) GPU_CK(cudaEventCreate((cudaEvent_t *)&g->ev[i]));
     g->hw = malloc(2 * wpack_woff(r, REF_NCONV));
@@ -165,11 +249,27 @@ void gnet_close(gnet *g)
     GPU_CK(cudaFreeHost(g->hG));
     gnet_opt(g, -1, nullptr, nullptr);
     free(g->hw); free(g->hb);
+    GPU_CK(cudaStreamSynchronize((cudaStream_t)g->cs));
+    for (int q = 0; q < GN_CP; q++) GPU_CK(cudaEventDestroy((cudaEvent_t)g->cpe[q])), GPU_CK(cudaEventDestroy((cudaEvent_t)g->cpr[q]));
+    GPU_CK(cudaStreamDestroy((cudaStream_t)g->cs));
+    if (g->hpin) GPU_CK(cudaFreeHost(g->hpin));
     free(g->pl);
+    free(g->lad);
     free(g);
 }
 void gnet_stale(gnet *g) { g->wok = 0; }
 void gnet_keep(gnet *g, int levels) { g->keep = levels & 0x3f; }
+void gnet_budget(gnet *g, size_t bytes) { g->budget = bytes; if (g->lad) g->lad->ok = 0; }
+size_t gnet_bytes_least(const ref *r, const int n[3], int train, int lev, int taps, int keep)
+{
+    if (!train) return gnet_bytes_call(r, n, train, lev, taps, keep);
+    const gp_call c = {{n[0], n[1], n[2]}, train, lev, taps, 0x3f, r->K};
+    static thread_local gp_pol rung[GP_RUNGS];
+    const gp_cost m = {nullptr, 1 / GP_NS_BYTE, host_avail(nullptr)};
+    const int nr = gplan_ladder(r, &c, &m, rung, GP_RUNGS);
+    return gnet_bytes_pol(r, n, train, lev, taps, keep, nr ? &rung[nr - 1] : nullptr);
+}
+void gnet_recompute(gnet *g, int rung) { g->rc = rung < 0 ? -1 : rung; g->rcset = 1; if (g->lad) g->lad->ok = 0; }
 
 /* ---- the device optimiser and the device side of wpack ---- */
 static size_t dbytes(const ref *r) { return al(r->np * 4) * 3 + al(wpack_boff(r, REF_NCONV) * 24); }
@@ -249,6 +349,7 @@ static void tick(gnet *g, int ph)
 {
     if (g->ne == NG_EV) { fprintf(stderr, "net_gpu: more than %d timing events in a call\n", NG_EV); abort(); }
     GPU_CK(cudaEventRecord((cudaEvent_t)g->ev[g->ne], 0));
+    g->pi[g->ne] = -1;
     g->ph[g->ne++] = ph;
 }
 /* the GPU time of the call per class */
@@ -259,12 +360,14 @@ static void tally(gnet *g)
         float ms;
         GPU_CK(cudaEventElapsedTime(&ms, (cudaEvent_t)g->ev[i - 1], (cudaEvent_t)g->ev[i]));
         g->ms[g->ph[i]] += ms;
+        if (g->pi[i] >= 0) g->cns[g->pi[i]] = 1e6 * ms / vol(g->n);   /* conv pi's forward, ns per voxel of the window (the ladder's time model) */
     }
 }
 /* conv i (bwd: its backward-data) */
 /* x1, xh: the input of the forward conv in two parts (input()); bwd: they are the mask's parts, and y1 the output's second */
+/* sub (backward-data of d_la only): 1 the up part of its output, 2 the skip part (mask: e_lb), as two convs (gplan.h split) */
 static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *res, const uint8_t *mask, void *y, uint32_t seed,
-               const uint8_t *x1, int xh, void *y1)
+               const uint8_t *x1, int xh, void *y1, int sub)
 {
     const refcv *c = &g->r->cv[i];
     conv_p p = {.x = x, .w = (bwd ? g->wb : g->w) + wpack_woff(g->r, i), .bias = bwd ? nullptr : g->bias + wpack_boff(g->r, i), .res = res,
@@ -273,6 +376,11 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
     grid(g->n, c->lev, p.n);
     if (bwd) { p.mask1 = x1; p.mh = xh / 32; p.y1 = y1; p.yh = y1 ? xh / 32 : 0; }
     else { p.x1 = x1; p.xh = xh / 32; }
+    if (sub) {
+        p.mask1 = nullptr, p.y1 = nullptr, p.mh = p.yh = 0;
+        p.co = sub == 1 ? c->co : c->ci - c->co;
+        if (sub == 2) p.cb0 = c->co / 32, p.w += (size_t)p.cb0 * (p.ci / 32) * CONV_WSEG;
+    }
     conv(&p);
     /* the masked voxels of the tiles the conv computed (NETSPEC 5: every stored tensor is zero in the mask) */
     const uint8_t *mk = g->mk[c->lev], *ts = g->tsk[c->lev];
@@ -304,6 +412,12 @@ static void gmask(gnet *g)
         if (g->train && (g->hm[l][0] || g->hm[l][1])) wgrad_mask(g->mk[l], m, g->wm[l]);
     }
 }
+/* stream 0 waits for every host copy still outstanding (the end of a call: the next call reuses the arena) */
+static void copies_done(gnet *g)
+{
+    for (int q = 0; q < g->ncp; q++) if (g->cpw[q] != -2) GPU_CK(cudaStreamWaitEvent(0, (cudaEvent_t)g->cpe[q], 0));
+    g->ncp = 0;
+}
 /* the instance's bytes */
 static uint8_t *ip(const gnet *g, int k) { return k < 0 ? nullptr : g->pb + g->pl->in[k].off; }
 /* operations from .. to - 1 of the plan (gplan.h) */
@@ -316,6 +430,8 @@ static void run(gnet *g, int from, int to)
     for (int k = from; k < to; k++) {
         const gp_op *o = &P->op[k];
         const int i = o->i;
+        for (int q = 0; q < g->ncp; q++)   /* copies this operation must see finished */
+            if (g->cpw[q] == k) GPU_CK(cudaStreamWaitEvent(0, (cudaEvent_t)g->cpe[q], 0)), g->cpw[q] = -2;
         const refcv *c = i >= 0 && i < REF_NCONV ? &r->cv[i] : nullptr;
         uint8_t *in0 = ip(g, o->in[0]), *in1 = ip(g, o->in[1]), *in2 = ip(g, o->in[2]), *in3 = ip(g, o->in[3]), *out = ip(g, o->out[0]);
         const int fwd = k < P->bound;   /* the forward itself (taps, hooks) or the backward's recompute */
@@ -333,8 +449,9 @@ static void run(gnet *g, int from, int to)
             break;
         case GO_FWD: {
             const int h = c->kind == RK_DA ? c->co : 0;
-            cv(g, i, 0, in0, in2, nullptr, out, 0, in1, h, nullptr);
+            cv(g, i, 0, in0, in2, nullptr, out, 0, in1, h, nullptr, 0);
             tick(g, NG_FWD);
+            g->pi[g->ne - 1] = i;
             if (i < REF_HEAD) {
                 g->a[i] = out;
                 if (fwd) tap(g, 4, i, out);
@@ -355,6 +472,19 @@ static void run(gnet *g, int from, int to)
             break;
         case GO_BOUND: case GO_END:
             break;
+        case GO_D2H: case GO_H2D: {   /* on the copy stream, after what stream 0 has issued so far */
+            if (g->ncp == GN_CP) { fprintf(stderr, "net_gpu: more than %d host copies in a call\n", GN_CP); abort(); }
+            const int q = g->ncp++, d2h = o->op == GO_D2H;
+            const gp_inst *t = &P->in[d2h ? o->in[0] : o->out[0]];
+            GPU_CK(cudaEventRecord((cudaEvent_t)g->cpr[q], 0));
+            GPU_CK(cudaStreamWaitEvent((cudaStream_t)g->cs, (cudaEvent_t)g->cpr[q], 0));
+            uint8_t *h = g->hpin + P->hoff[i], *dv8 = g->pb + t->off;
+            GPU_CK(cudaMemcpyAsync(d2h ? (void *)h : dv8, d2h ? (const void *)dv8 : h, t->bytes, d2h ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, (cudaStream_t)g->cs));
+            GPU_CK(cudaEventRecord((cudaEvent_t)g->cpe[q], (cudaStream_t)g->cs));
+            g->cpw[q] = o->aux;   /* -1: no reader or writer in this call; waited for at its end */
+            g->cpb[q] = t->bytes;
+            break;
+        }
         case GO_WG:
             grid(n, c->lev, m);
             for (int s = 0, ns = wgrad_slabs(c->ci, c->co, m); s < ns; s++) {
@@ -380,7 +510,13 @@ static void run(gnet *g, int from, int to)
             const uint8_t *res = in3;
             if (c->kind == RK_U && !g->tgon[c->l + 1]) res = nullptr;
             const int da = c->kind == RK_DA;
-            cv(g, i, 1, in0, res, in1, out, mx_seed(r->run, step, i, 1), in2, da ? c->co : 0, da ? ip(g, o->out[1]) : nullptr);
+            if (o->sub) {   /* half of a split d_la: the up part's mask is u_l's, the skip part's e_lb's */
+                cv(g, i, 1, in0, nullptr, o->sub == 1 ? in1 : in2, out, mx_seed(r->run, step, i, 1), nullptr, 0, nullptr, o->sub);
+                tick(g, NG_BWD);
+                tap(g, o->sub == 1 ? 1 : 5, c->l, out);
+                break;
+            }
+            cv(g, i, 1, in0, res, in1, out, mx_seed(r->run, step, i, 1), in2, da ? c->co : 0, da ? ip(g, o->out[1]) : nullptr, 0);
             tick(g, NG_BWD);
             if (c->kind == RK_EA) tap(g, 2, c->l, out);
             else if (da) tap(g, 1, c->l, out), tap(g, 5, c->l, ip(g, o->out[1]));
@@ -454,6 +590,7 @@ void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, co
     memset(g->hs, 0, sizeof g->hs);
     const int dv = !P;   /* the device masters, gradient and optimiser (gnet_opt) */
     double t = now();
+    copies_done(g);
     setup(g, n, 1, lev);
     if (!dv) wpack(r, P, g->hw, g->hwb, g->hb), g->wok = 0;
     g->hs[NH_PACK] = 1e3 * (now() - t);
@@ -558,11 +695,13 @@ double gnet_bwd(gnet *g)
         tap(g, 3, 0, g->gz);
     } else if (!g->tgon[lo]) top = -1;   /* a stopped forward without its tap gradient: no gradient at all */
     if (top >= 0) run(g, g->pl->bound + 1, g->pl->no);
+    copies_done(g);
     g->fst = 0;
     memset(g->tgon, 0, sizeof g->tgon);
     r->bad = !fp_isfinite(loss);
     if (dv) {
         tally(g);
+        if (top >= 0 && g->pl->c.lev < 0) memcpy(g->mt, g->ms, sizeof g->mt);
         return loss;
     }
     memset(r->g, 0, r->np * 8);
@@ -631,6 +770,7 @@ void gteacher_fwd(gnet *g, const uint8_t *ct, const int n[3], int lev)
     if (lev < 0 || lev > 5) { fprintf(stderr, "gteacher_fwd: level %d (0..5)\n", lev); abort(); }
     memset(g->ms, 0, sizeof g->ms);
     memset(g->hs, 0, sizeof g->hs);
+    copies_done(g);
     setup(g, n, 0, lev);
     g->ne = 0;
     tick(g, NG_UP);
@@ -659,6 +799,7 @@ void gnet_infer(gnet *g, const float *P, const uint8_t *ct, const int n[3], uint
     if (i == V) { memset(prob, 0, V * REF_K); return; }
     memset(g->ms, 0, sizeof g->ms);
     memset(g->hs, 0, sizeof g->hs);
+    copies_done(g);
     setup(g, n, 0, -1);
     g->ne = 0;
     tick(g, NG_UP);

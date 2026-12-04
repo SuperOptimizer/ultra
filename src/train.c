@@ -88,6 +88,9 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     mon_schema(mo);
     /* health in-process at each mon row (health.h): verdict changes as events and stderr lines; a FAIL of a cfg health_stop rule ends the run */
     hlive *hl = mo ? health_live_open(out, c->health_stop, c->trip_stop) : nullptr;
+    /* the memory / time knob of every training call; with self-distillation auto (-1) waits for gnet_budget (ssl_train's packing
+       assumes the default policy and its heads live beside the arena), an explicit rung applies */
+    if (net_gnet(m) && (!st || c->recompute >= 0)) gnet_recompute(net_gnet(m), c->recompute);
     intro *io = c->intro_every > 0 ? intro_open(net_gnet(m)) : nullptr;   /* GPU only (net_gnet is nullptr on the CPU) */
     char p[1100];
     snprintf(p, sizeof p, "%s/log.tsv", out);

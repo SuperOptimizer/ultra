@@ -8,14 +8,16 @@
    bytes: results do not change, only memory and time). The policy says per tensor:
      GP_STORE   kept from the forward to its last backward reader;
      GP_ONCE    dropped after the forward, computed again once, before its first backward reader, then kept to its last;
-     GP_EACH    computed again before each backward conv that reads it and dropped after that conv (least memory, most time).
+     GP_EACH    computed again before each backward conv that reads it and dropped after that conv (least memory, most time);
+     GP_HOST    copied to pinned host memory at the end of the forward and back before each backward conv that reads it (one conv
+                ahead, on a copy stream), dropped after that conv: memory as GP_EACH, time in PCIe copies instead of convs.
    A dropped tensor whose producer needs another dropped tensor computes that one too (and drops it again by its own policy).
    The plan is a pure function of (net, window, call kind, policy): no device access (gplan.c). */
 #include "ref.h"
 #include <stddef.h>
 #include <stdint.h>
 
-enum { GP_STORE, GP_ONCE, GP_EACH };
+enum { GP_STORE, GP_ONCE, GP_EACH, GP_HOST };
 /* tensor kinds; index i: a conv for GT_A, GT_G (gradient of conv i's output), GT_WS (workspace of conv i's weight gradient); a level l
    for the others */
 enum {
@@ -46,17 +48,20 @@ enum {
     GO_GFOLD,   /* GS[l] -> GF[l] */
     GO_GUNF,    /* GIN of e_la -> G[e_{l-1}b] */
     GO_GUPF,    /* GIN of d_la -> G[u_l] */
-    GO_END      /* the end of an inference / teacher forward: reads the taps kept for gnet_tap */
+    GO_END,     /* the end of an inference / teacher forward: reads the taps kept for gnet_tap */
+    GO_D2H,     /* in: a GP_HOST tensor -> its host copy (i: the tensor's key, gplan_key); aux: the first operation that overwrites its bytes */
+    GO_H2D      /* the host copy -> out (i: key); aux: the first operation that reads out */
 };
 typedef struct { int k, i; size_t bytes, off; int t0, t1; } gp_inst;
-typedef struct { int op, i; int in[8], out[8]; } gp_op;   /* instance ids, -1: none */
+typedef struct { int op, i, sub, aux; int in[8], out[8]; } gp_op;   /* instance ids, -1: none; sub: GO_BWD of a split d_la, 1 the up part, 2 the skip part (0: whole) */
+static inline int gplan_key(int k, int i) { return k == GT_UU ? REF_HEAD + i : i; }   /* host-copy key of A[i] / UU[l] */
 enum { GP_MAXI = 1024, GP_MAXO = 1024 };
 /* the call: train 0 = inference (all rows' head, probabilities), 1 = training; lev: -1 whole net (training: head and loss), 0..5:
    stop at d_lev (inference: the teacher; training: a stopped forward); taps: the levels whose gradients may be handed in (training);
    keep: the levels whose features must still be readable after the forward (gnet_tap); K: head rows of a training call */
 typedef struct { int n[3], train, lev, taps, keep, K; } gp_call;
 /* policy: mode of A[i] (i < REF_HEAD; u_l's entry is the mode of UU[l]) */
-typedef struct { uint8_t a[REF_HEAD]; } gp_pol;
+typedef struct { uint8_t a[REF_HEAD], split[5]; } gp_pol;   /* split[l]: d_la's backward-data as two convs, skip part then up part */
 typedef struct gplan {
     gp_call c;
     int ni, no;
@@ -66,6 +71,8 @@ typedef struct gplan {
     size_t live;                  /* the most bytes alive at one operation (a lower bound of peak), at operation tlive */
     int tlive;
     double cost;                  /* forward convs run again by the backward, in multiply-adds per voxel of the window */
+    size_t host, hoff[REF_HEAD + 6];   /* pinned host bytes of the GP_HOST copies; each key's offset there */
+    size_t hmove;                 /* bytes copied each way per call (a tensor reloaded for several convs counts each time) */
     int bound;                    /* index of GO_BOUND (training) / GO_END, -1 none */
     int tap[6];                   /* instance of each level's feature that is alive at bound / end (-1: not readable) */
 } gplan;
@@ -74,9 +81,19 @@ int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol);
 /* bytes of an MX4 tensor of C channels on level l of window n (256-aligned), and of every instance kind */
 size_t gplan_mxb(int C, const int n[3], int l);
 size_t gplan_bytes(const ref *r, const gp_call *c, int k, int i);
-/* the ladder of policies: rung 0 stores everything; each further rung drops the next group of tensors, groups ordered by bytes
-   saved per forward work added at window n (ms[i]: the measured forward time of conv i, or nullptr: its multiply-adds). Returns
-   the number of rungs (<= GP_RUNGS) */
+/* the time model of the ladder: per conv its forward time (ns, measured) and the host link's bytes per ns; nullptr conv: multiply-adds
+   at GP_NS_MAC ns per multiply-add per voxel and GP_NS_BYTE ns per byte per voxel (the 5060 Ti at 480^3: forward convs 525 ms for
+   544 kMAC/voxel over 110.6 Mvox; PCIe 5.0 x8 measured at about 25 GB/s); hmax: pinned host bytes available for GP_HOST copies */
+typedef struct { const double *conv; double bw; size_t hmax; double rbd, rwg; } gp_cost;
+#define GP_NS_MAC 8.7e-6
+#define GP_NS_BYTE 0.04
+/* backward-data and weight gradient time per conv as multiples of its forward (rbd, rwg; 0: these, the 5060 Ti at 480^3: bwd-data
+   411 ms, wgrad prep + mm 1046 ms, forward 526 ms) */
+#define GP_R_BD 0.78
+#define GP_R_WG 2.0
+double gplan_time(const gplan *, const ref *, const gp_cost *);   /* ns per call (conv: measured) or per voxel (model) added by the policy */
+/* the ladder of policies: rung 0 stores everything; each further rung adds the group of tensors (gplan.c) that lowers the peak most
+   per unit of time added. Returns the number of rungs (<= GP_RUNGS) */
 enum { GP_RUNGS = 16 };
-int gplan_ladder(const ref *r, const gp_call *c, const double *ms, gp_pol *rung, int maxr);
+int gplan_ladder(const ref *r, const gp_call *c, const gp_cost *m, gp_pol *rung, int maxr);
 const char *gplan_kind(int k);

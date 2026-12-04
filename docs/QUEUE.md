@@ -152,6 +152,16 @@ Measured at 320^3 on one 5060 Ti: step 2.13 s = optimiser 1.22 s + GPU 0.67 s + 
     together), fp16 logits (inference only now). No saving in: the remaining level-0 tensors (e_0b is needed at both ends of the
     backward), the two slots (they are level-0 activations in the forward), unallocated masked tiles (the arena must fit the
     least-masked window).
+    Configurable recompute (user, 2026-12-03: "configurable amounts of recompute ... depending on the available hardware"):
+    stage 1 DONE (bde7a67): the liveness planner `src/gplan.c` replaces the hand layout (training 480^3 129 -> 116 B/voxel,
+    inference 288^3 2.72 -> 1.45 GB, same step time; `ultra vram` prints any call's plan). Stage 2: host offload (GP_HOST),
+    `d_la`'s backward-data split, the ladder and cfg `recompute` / `predict --win 0`. Measured on the 5060 Ti (16.27 GB free,
+    `ultra grungs`, rungs of the 384^3 ladder; s per step at the largest cube each rung fits, Mvox/s, arena B/voxel, pinned host GB):
+    rung 0 448^3 1.715 s 52.4 150; rung 2 480^3 2.155 s 51.3 129 (2.35 host); rung 3 480^3 2.132 s 51.9 124 (2.88);
+    rung 4 (old default) 480^3 2.215 s 49.9 116; rung 6 512^3 2.757 s 48.7 99 (2.85); rung 7 512^3 2.775 s 48.4 94 (3.49);
+    rung 8 544^3 3.761 s 42.8 86 (2.74); rung 10 544^3 3.800 s 42.4 81 (3.50); rung 11 576^3 4.731 s 40.4 77 (8.22).
+    Host copies hide under the backward's convs (rungs 1-3 run as fast as storing everything). Next: level-0 z-slab
+    streaming (r6), then ssl_train's per-arena sizing with `gnet_budget`.
 Each item reports before/after timings from `ultra gbench` and stays within tolerance of the CPU reference.
 
 ## Swap to microc's own SASS (user, 2026-12-01: production ultra uses only our compiler stack)

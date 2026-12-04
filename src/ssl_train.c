@@ -1128,6 +1128,7 @@ static ssl_train *stest_open(int dev, size_t maxvox, int sd, int mgm, float w_ko
     t->c.text = nullptr;   /* the copy keeps the scalars; the parsed text goes with c */
     cfg_free(c);
     t->g = net_gnet(*m);
+    if (t->c.recompute >= 0) gnet_recompute(t->g, t->c.recompute);   /* auto (-1) only with gnet_budget: the packing assumes the default */
     t->K = t->g->r->K;
     t->taps = 1 << 5 | 1 << 3;
     gnet_taps(t->g, t->taps);

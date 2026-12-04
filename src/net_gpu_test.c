@@ -862,3 +862,120 @@ static int test_grows(void)
     return bad;
 }
 ULTRA_TEST(grows);
+
+/* every rung of the recompute ladder (gplan.h; host copies, split d_la backward-data, level-0 / level-1 recompute) trains alike to
+   rung 0, which stores everything: the first loss to the bit (the forward is the same), the weights after one step within 3e-5 of
+   max |p| (the device optimiser's atomics, as gnet: rung 0 against itself shows the floor; measured 4-6e-8 for every rung). The
+   second step's loss is printed only: rung 0 against itself moves it up to 3e-3 relative (FP4 rounding flips amplify the atomics); the knob itself (gnet_recompute) at its last rung and at auto */
+static int test_grecompute(void)
+{
+    GPU_TEST_DEV(dev);
+    const int s[3] = {64, 64, 64};
+    enum { V = 64 * 64 * 64 };
+    static uint8_t ct[V], set[V], wt[V];
+    window(s, 5, ct, set, wt);
+    net *a = net_open(dev, 7);
+    const gp_call c = {{s[0], s[1], s[2]}, 1, -1, 0, 0x3f, net_gnet(a)->r->K};
+    gp_pol rung[GP_RUNGS];
+    const int nr = gplan_ladder(net_gnet(a)->r, &c, nullptr, rung, GP_RUNGS);
+    net_close(a);
+    double l0[2] = {0};
+    ckpt *c0 = nullptr;
+    int bad = nr < 3;
+    for (int k = -1; k < nr + 2; k++) {   /* -1, 0: rung 0 twice; nr: the knob at its last rung, nr + 1: the knob at auto */
+        net *m = net_open(dev, 7);
+        gnet *g = net_gnet(m);
+        if (k < nr) g->pol = rung[k < 0 ? 0 : k];
+        else gnet_recompute(g, k == nr ? 99 : -1);
+        double l[2];
+        l[0] = net_grad(m, ct, set, wt, s, 0);
+        net_apply(m);
+        ckpt *ck = ckpt_new();
+        net_save(m, ck);
+        l[1] = net_grad(m, ct, set, wt, s, 1);
+        gplan P;
+        gplan_make(&P, g->r, &c, &g->pol);
+        if (k < 0) {
+            c0 = ck;
+            l0[0] = l[0], l0[1] = l[1];
+            printf("  rung 0 (reference): peak %.1f MB; losses %.6f %.6f\n", P.peak * 1e-6, l[0], l[1]);
+        } else {
+            char what[64];
+            if (k < nr) snprintf(what, sizeof what, "rung %d", k);
+            else snprintf(what, sizeof what, "knob %s: rung %d of %d", k == nr ? "last" : "auto", g->rung, g->nrung);
+            printf("  %s: peak %.1f MB, host %.1f MB, moved %.1f MB; losses %.6f %.6f\n", what, P.peak * 1e-6, P.host * 1e-6, P.hmove * 1e-6, l[0], l[1]);
+            const int d = (l[0] != l0[0]) | ckdiff(what, c0, ck, 3e-5);
+            if (d) printf("    DIFFERS\n");
+            bad |= d;
+            ckpt_free(ck);
+        }
+        net_close(m);
+    }
+    ckpt_free(c0);
+    return bad;
+}
+ULTRA_TEST(grecompute);
+
+/* ---------------- grungs: device memory and step time per rung of the recompute ladder ---------------- */
+/* per rung (the ladder of the cube's call, gplan_ladder with the model costs): at --win N, and at the largest cube (multiple of 32)
+   whose arena + optimiser fit the device memory free now, the training step's time (mean of 3 after one), the arena, the host copies */
+static int grungs(int argc, char **argv)
+{
+    int dev = 0, win = 384;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--gpu") && i + 1 < argc) dev = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--win") && i + 1 < argc) win = atoi(argv[++i]);
+        else { fprintf(stderr, "usage: ultra grungs [--gpu G] [--win N]\n"); return 2; }
+    }
+    ref *r = ref_open(REF_FP4, 1, 0);
+    GPU_CK(cudaSetDevice(dev));
+    size_t f0, tot;
+    GPU_CK(cudaMemGetInfo(&f0, &tot));
+    float *ema = malloc(r->np * 4);
+    memcpy(ema, r->p, r->np * 4);
+    const size_t ob = gnet_obytes(r, 2);
+    const gp_call c = {{win, win, win}, 1, -1, 0, 0x3f, r->K};
+    gp_pol rung[GP_RUNGS];
+    const int nr = gplan_ladder(r, &c, nullptr, rung, GP_RUNGS);
+    printf("GPU %d: %.2f of %.2f GB free; optimiser (kind 2) %.2f GB; %d rungs\n", dev, f0 * 1e-9, tot * 1e-9, ob * 1e-9, nr);
+    for (int k = 0; k < nr; k++) {
+        int big = 64;
+        while (gnet_bytes_pol(r, (const int[3]){big + 32, big + 32, big + 32}, 1, -1, 0, 0x3f, &rung[k]) + ob + ((size_t)400 << 20) < f0) big += 32;
+        const int sz[2] = {win, big};
+        for (int q = 0; q < 2; q++) {
+            const int n[3] = {sz[q], sz[q], sz[q]};
+            if (gnet_bytes_pol(r, n, 1, -1, 0, 0x3f, &rung[k]) + ob + ((size_t)400 << 20) >= f0) { printf("rung %d at %d^3: does not fit\n", k, sz[q]); continue; }
+            const size_t V = vol(n);
+            uint8_t *ct = malloc(V), *set = malloc(V), *wt = malloc(V);
+            window(n, 9, ct, set, wt);
+            gnet *g = gnet_open(r, dev);
+            gnet_opt(g, 2, r->p, ema);
+            g->pol = rung[k];
+            double tg = 0, ms[NG_N] = {0};
+            for (int s = 0; s <= 3; s++) {
+                const double t0 = now();
+                gnet_grad(g, nullptr, ct, set, wt, n, (uint64_t)s);
+                gnet_apply(g);
+                gpu_sync();
+                if (s) {
+                    tg += (now() - t0) / 3;
+                    for (int e = 0; e < NG_N; e++) ms[e] += g->ms[e] / 3;
+                }
+            }
+            size_t f1;
+            GPU_CK(cudaMemGetInfo(&f1, &tot));
+            printf("rung %d at %d^3: %.3f s/step (%.1f Mvox/s); arena %.2f GB (%.1f B/voxel), host copies %.2f GB at %.1f GB/s; process holds %.2f GB; GPU",
+                   k, sz[q], tg, V / tg * 1e-6, g->cap * 1e-9, (double)g->used / V, g->pl->host * 1e-9, g->bw, (f0 - f1) * 1e-9);
+            for (int e = 0; e < NG_N; e++) if (ms[e] > 0.05) printf(" %s %.0f", GN[e], ms[e]);
+            printf(" ms\n");
+            fflush(stdout);
+            gnet_close(g);
+            free(ct); free(set); free(wt);
+            if (big == win) break;
+        }
+    }
+    free(ema);
+    ref_close(r);
+    return 0;
+}
+ULTRA_CMD(grungs, grungs, "GPU training memory and time per rung of the recompute ladder (gplan.h), at --win N and at the largest cube each rung fits: grungs [--gpu G] [--win N]");

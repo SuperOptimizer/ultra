@@ -35,6 +35,7 @@ typedef struct cfg {
     /* learning-quality records (ssl_watch.h): kind q every watch_every steps (0: off; default 500) on watch_draws held draws (default
        64); the probe records from the spec file `watch` (nullptr: no probe) */
     int watch_every, watch_draws;
+    int recompute;            /* GPU training memory vs time (net_gpu.h gnet_recompute): rung of the ladder, -1 (default) the fastest that fits (with w_sd / w_mgm: the default policy until ssl_train sets gnet_budget) */
     char *watch;
     char *zarr_cache;   /* `zarr_cache DIR`: a disk cache for zarr arrays read over https (a group whose ct link is absent, data.c ct_open), capped at
                            half the free space of DIR at the open; nullptr: none */

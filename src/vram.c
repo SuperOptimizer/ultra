@@ -37,8 +37,9 @@ static int cmd_vram(int argc, char **argv)
             char *e;
             const long i = strtol(q, &e, 10);
             if (e == q) break;
-            rung[0].a[i] = *e == '*' ? GP_EACH : GP_ONCE;
-            q = e + (*e == '*');
+            if (*e == 's') { rung[0].split[i] = 1; q = e + 1; if (*q == ',') q++; continue; }   /* "0s": split d_0a's backward-data */
+            rung[0].a[i] = *e == '*' ? GP_EACH : *e == 'h' ? GP_HOST : GP_ONCE;
+            q = e + (*e == '*' || *e == 'h');
             if (*q == ',') q++;
         }
         nr = 1;
@@ -49,8 +50,10 @@ static int cmd_vram(int argc, char **argv)
     printf("plan (liveness + recompute ladder), %s lev %d taps %#x keep %#x: forward %.0f kMAC/voxel\n", train ? "train" : "infer", lev, c.taps, c.keep, fw * 1e-3);
     for (int k = 0; k < nr; k++) {
         gplan_make(&P, r, &c, &rung[k]);
-        printf("  rung %d: %.3f GB, %.2f B/voxel (live %.2f at op %d); recompute %.1f kMAC/voxel (%.1f %% of a forward); dropped:", k, P.peak * 1e-9, P.peak / V, P.live / V, P.tlive, P.cost * 1e-3, 100 * P.cost / fw);
-        for (int i = 0; i < REF_HEAD; i++) if (rung[k].a[i]) printf(" %d%s", i, rung[k].a[i] == GP_EACH ? "*" : "");
+        printf("  rung %d: %.3f GB, %.2f B/voxel (live %.2f at op %d); recompute %.1f kMAC/voxel (%.1f %% of a forward); model +%.0f ms at this size on the 5060 Ti; dropped:", k, P.peak * 1e-9, P.peak / V, P.live / V, P.tlive, P.cost * 1e-3, 100 * P.cost / fw, gplan_time(&P, r, nullptr) * V * 1e-6);
+        for (int i = 0; i < REF_HEAD; i++) if (rung[k].a[i]) printf(" %d%s", i, rung[k].a[i] == GP_EACH ? "*" : rung[k].a[i] == GP_HOST ? "h" : "");
+        for (int l = 0; l < 5; l++) if (rung[k].split[l]) printf(" %ds", l);
+        if (P.host) printf("; host %.2f GB, moved %.2f GB each way", P.host * 1e-9, P.hmove * 1e-9);
         printf("\n");
         if (k == dump) {
             for (int o = 0; o < P.no; o++) {

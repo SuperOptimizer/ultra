@@ -43,6 +43,10 @@ typedef struct {
     const ref *r;
     const gp_pol *pol;
     int cur[GT_NK][REF_NCONV + 1];   /* the live instance of each tensor, -1: none */
+    uint8_t pf[GT_NK][REF_NCONV + 1];   /* fetched ahead for the next backward conv: survives one drop */
+    uint8_t hset[REF_HEAD + 6];       /* GP_HOST tensors with a host copy */
+    int it, lastit[GP_MAXI];           /* the forward's conv (-1: not in the forward); per instance the last conv of the forward that read it */
+    const int *dl;                     /* per host key: the forward conv after which it goes to the host (-1: at the end of the forward) */
     int err;
 } pctx;
 
@@ -58,13 +62,14 @@ static int emit(pctx *x, int op, int i, const int *in, int nin, const int *out, 
     gplan *p = x->p;
     if (p->no == GP_MAXO || x->err) { x->err = 1; return -1; }
     gp_op *o = &p->op[p->no];
-    *o = (gp_op){op, i, {-1, -1, -1, -1, -1, -1, -1, -1}, {-1, -1, -1, -1, -1, -1, -1, -1}};
+    *o = (gp_op){op, i, 0, -1, {-1, -1, -1, -1, -1, -1, -1, -1}, {-1, -1, -1, -1, -1, -1, -1, -1}};
     for (int k = 0; k < nin; k++) {
         o->in[k] = in[k];
         if (in[k] < 0) continue;
         gp_inst *t = &p->in[in[k]];
         if (t->t0 < 0) t->t0 = p->no;
         t->t1 = p->no;
+        if (x->it >= 0) x->lastit[in[k]] = x->it;
     }
     for (int k = 0; k < nout; k++) {
         o->out[k] = out[k];
@@ -95,6 +100,13 @@ static int make(pctx *x, int k, int i)
 {
     const refcv *cv = x->r->cv;
     int o = -1, fr[4][2], nf = 0;
+    if ((k == GT_A || k == GT_UU) && mode(x, k, i) == GP_HOST && x->hset[gplan_key(k, i)]) {   /* back from the host */
+        o = newi(x, k, i);
+        emit(x, GO_H2D, gplan_key(k, i), nullptr, 0, &o, 1);
+        x->p->hmove += x->p->in[o].bytes;
+        x->cur[k][i] = o;
+        return o;
+    }
     if (k == GT_X) {
         o = newi(x, GT_X, 0);
         emit(x, GO_X, 0, nullptr, 0, &o, 1);
@@ -130,8 +142,9 @@ static void drop(pctx *x, int each)
     for (int l = 0; l < 6; l++) x->cur[GT_FOLD][l] = -1;
     for (int i = 0; i < REF_HEAD && each; i++) {
         const refcv *c = &x->r->cv[i];
-        if (c->kind == RK_U) { if (mode(x, GT_UU, c->l) >= each) x->cur[GT_UU][c->l] = -1; }
-        else if (mode(x, GT_A, i) >= each) x->cur[GT_A][i] = -1;
+        const int k = c->kind == RK_U ? GT_UU : GT_A, j = c->kind == RK_U ? c->l : i;
+        if (x->pf[k][j]) x->pf[k][j] = 0;
+        else if (mode(x, k, j) >= each) x->cur[k][j] = -1;
     }
 }
 
@@ -208,20 +221,35 @@ static double fwd_cost(const ref *r, int i)
     return 27.0 * c->ci * c->co / (double)((size_t)1 << 3 * c->lev);
 }
 
-int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol)
+/* the forward tensors the backward conv i reads (a fold: the tensor it is folded from) */
+static int direct(const ref *r, int i, int (*t)[2])
+{
+    const refcv *c = &r->cv[i];
+    if (c->src < 0) return 0;
+    if (c->kind == RK_EA) { t[0][0] = GT_A, t[0][1] = 2 * c->l - 1; return 1; }
+    if (c->kind == RK_DA) { t[0][0] = GT_UU, t[0][1] = c->l, t[1][0] = GT_A, t[1][1] = 2 * c->l + 1; return 2; }
+    t[0][0] = GT_A, t[0][1] = c->src;
+    return 1;
+}
+static int make1(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol, const int *dl, int *dlo)
 {
     memset(p, 0, offsetof(gplan, in));
     p->c = *c;
     p->bound = -1;
     p->cost = 0;
     p->peak = 0;
+    p->host = p->hmove = 0;
     for (int l = 0; l < 6; l++) p->tap[l] = -1;
-    pctx x = {.p = p, .r = r, .pol = pol};
+    static thread_local pctx x;
+    memset(&x, 0, sizeof x);
+    x.p = p, x.r = r, x.pol = pol, x.dl = dl;
     memset(x.cur, -1, sizeof x.cur);
+    memset(x.lastit, -1, sizeof x.lastit);
     const int full = c->lev < 0, last = full ? REF_HEAD : ref_tap(r, c->lev), lo = full ? 0 : c->lev;
     /* the forward */
     for (int i = 0; i <= last; i++) {
         const refcv *cv = &r->cv[i];
+        x.it = i;
         if (cv->kind == RK_U) make(&x, GT_UU, cv->l);
         else if (i == REF_HEAD) {
             const int u = need(&x, GT_A, cv->src), o = newi(&x, GT_LOGIT, 0);
@@ -229,12 +257,34 @@ int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol)
             x.cur[GT_LOGIT][0] = o;
         } else make(&x, GT_A, i);
         drop(&x, 0);
+        x.it = -1;
+        /* GP_HOST tensors whose last forward reader was this conv go to the host now (training) */
+        for (int j = 0; j <= i && c->train && dl; j++) {
+            const refcv *q = &r->cv[j];
+            const int k = q->kind == RK_U ? GT_UU : GT_A, jj = q->kind == RK_U ? q->l : j, key = gplan_key(k, jj), d = x.cur[k][jj];
+            if (j == REF_HEAD || mode(&x, k, jj) != GP_HOST || d < 0 || x.hset[key] || dl[key] != i) continue;
+            emit(&x, GO_D2H, key, &d, 1, nullptr, 0);
+            x.hset[key] = 1, x.cur[k][jj] = -1;
+            p->hoff[key] = p->host;
+            p->host += p->in[d].bytes;
+        }
+    }
+    /* the first pass: when each GP_HOST tensor is last read by the forward */
+    for (int j = 0; j < REF_HEAD + 6 && dlo; j++) dlo[j] = -1;
+    for (int j = 0; j < REF_HEAD && dlo; j++) {
+        const refcv *q = &r->cv[j];
+        const int k = q->kind == RK_U ? GT_UU : GT_A, jj = q->kind == RK_U ? q->l : j, d = x.cur[k][jj];
+        if (d >= 0 && mode(&x, k, jj) == GP_HOST) dlo[gplan_key(k, jj)] = x.lastit[d];
     }
     /* the features kept readable after the forward (gnet_tap) */
     int rd[8], nr = 0;
     for (int l = 0; l < 6; l++) {
         const int t = ref_tap(r, l);
-        if (t <= last && (c->keep >> l & 1)) rd[nr++] = p->tap[l] = x.cur[GT_A][t];
+        const int want = c->keep >> l & 1 && (!c->train || mode(&x, GT_A, t) == GP_STORE || c->taps >> l & 1 || l == c->lev);
+        if (t <= last && want && x.cur[GT_A][t] < 0) {   /* a GP_HOST tap that already left: back for the caller */
+            if (x.hset[gplan_key(GT_A, t)]) make(&x, GT_A, t);
+        }
+        if (t <= last && want && x.cur[GT_A][t] >= 0) rd[nr++] = p->tap[l] = x.cur[GT_A][t];
     }
     if (!c->train) {
         if (full) {
@@ -244,6 +294,16 @@ int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol)
         }
         p->bound = emit(&x, GO_END, 0, rd, nr, nullptr, 0);
     } else {
+        /* GP_HOST tensors to the host: the forward is done with them */
+        for (int i = 0; i < REF_HEAD && i <= last; i++) {
+            const refcv *cv = &r->cv[i];
+            const int k = cv->kind == RK_U ? GT_UU : GT_A, j = cv->kind == RK_U ? cv->l : i, d = x.cur[k][j];
+            if (mode(&x, k, j) != GP_HOST || d < 0) continue;
+            emit(&x, GO_D2H, gplan_key(k, j), &d, 1, nullptr, 0);
+            x.hset[gplan_key(k, j)] = 1;
+            p->hoff[gplan_key(k, j)] = p->host;
+            p->host += p->in[d].bytes;
+        }
         int out[8], no = 0;
         if (full) {
             rd[nr++] = x.cur[GT_LOGIT][0];
@@ -259,6 +319,13 @@ int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol)
             const refcv *cv = &r->cv[i];
             int gy = i == REF_HEAD ? x.cur[GT_GZ][0] : i == last ? x.cur[GT_TG][lo] : x.cur[GT_G][i];
             if (gy < 0) { fprintf(stderr, "gplan: no gradient for conv %d\n", i); return -1; }
+            /* the host copies the next backward conv reads, fetched now so that the copy runs under this conv */
+            if (i > 0) {
+                int t[2][2];
+                for (int q = 0, nq = direct(r, i - 1, t); q < nq; q++)
+                    if (mode(&x, t[q][0], t[q][1]) == GP_HOST && x.cur[t[q][0]][t[q][1]] < 0 && x.hset[gplan_key(t[q][0], t[q][1])])
+                        make(&x, t[q][0], t[q][1]), x.pf[t[q][0]][t[q][1]] = 1;
+            }
             int u = -1, x1 = -1, res = -1;
             if (cv->src < 0) u = need(&x, GT_X, 0);
             else if (cv->kind == RK_EA) u = need(&x, GT_FOLD, cv->l);
@@ -280,6 +347,17 @@ int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol)
                     emit(&x, GO_BWD, i, bi, 4, &gi, 1);
                     emit(&x, GO_GUNF, i, &gi, 1, &gq, 1);
                     x.cur[GT_G][cv->src] = gq;
+                } else if (cv->kind == RK_DA && pol->split[cv->l]) {   /* the skip part first: e_lb's reader is done before the up part */
+                    const int gs = newi(&x, GT_GS, cv->l), b2[4] = {gy, -1, x1, -1};
+                    emit(&x, GO_BWD, i, b2, 4, &gs, 1);
+                    p->op[p->no - 1].sub = 2;
+                    const int gi = newi(&x, GT_GIN, i), b1[4] = {gy, u, -1, -1};
+                    emit(&x, GO_BWD, i, b1, 4, &gi, 1);
+                    p->op[p->no - 1].sub = 1;
+                    const int gq = newi(&x, GT_G, i - 1);
+                    emit(&x, GO_GUPF, i, &gi, 1, &gq, 1);
+                    x.cur[GT_GS][cv->l] = gs;
+                    x.cur[GT_G][i - 1] = gq;
                 } else if (cv->kind == RK_DA) {
                     const int go[2] = {newi(&x, GT_GIN, i), newi(&x, GT_GS, cv->l)}, gq = newi(&x, GT_G, i - 1);
                     emit(&x, GO_BWD, i, bi, 4, go, 2);
@@ -301,6 +379,19 @@ int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol)
     for (int k = p->bound + 1; k < p->no; k++)
         if (p->op[k].op == GO_FWD) p->cost += fwd_cost(r, p->op[k].i);
     place(p);
+    for (int k = 0; k < p->no; k++) {   /* the copies' synchronisation points */
+        gp_op *o = &p->op[k];
+        if (o->op == GO_D2H) {
+            const gp_inst *d = &p->in[o->in[0]];
+            for (int a = 0; a < p->ni; a++) {
+                const gp_inst *u = &p->in[a];
+                if (u->t0 > k && u->off < d->off + d->bytes && d->off < u->off + u->bytes && (o->aux < 0 || u->t0 < o->aux)) o->aux = u->t0;
+            }
+        } else if (o->op == GO_H2D) {
+            for (int q = k + 1; q < p->no && o->aux < 0; q++)
+                for (int a = 0; a < 8; a++) if (p->op[q].in[a] == o->out[0]) o->aux = q;
+        }
+    }
     p->live = 0;
     for (int t = 0; t < p->no; t++) {
         size_t b = 0;
@@ -310,54 +401,93 @@ int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol)
     return 0;
 }
 
-/* groups of tensors that are dropped together: per level l the first conv's output, the up part and the decoder's first conv
-   (ONCE: each is read by one backward conv), and the level's second outputs e_lb (EACH: read by d_la's and e_{l+1}a's backward,
-   far apart) and d_lb (ONCE) */
-enum { NGRP = 10 };
-static void group(gp_pol *p, int g)
+int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol)
 {
-    const int l = g / 2;
-    if (g % 2 == 0) {
-        p->a[2 * l] = GP_ONCE;
-        p->a[iu(l)] = GP_ONCE;
-        p->a[ida(l)] = GP_ONCE;
-    } else {
-        p->a[2 * l] = GP_EACH;
-        p->a[2 * l + 1] = GP_EACH;
-        p->a[ida(l) + 1] = GP_ONCE;
+    int host = 0;
+    for (int i = 0; i < REF_HEAD; i++) host |= pol->a[i] == GP_HOST;
+    if (!host || !c->train) return make1(p, r, c, pol, nullptr, nullptr);
+    static thread_local int dl[REF_HEAD + 6];
+    if (make1(p, r, c, pol, nullptr, dl)) return -1;
+    return make1(p, r, c, pol, dl, nullptr);
+}
+
+/* The ladder: the policies built from three choices, each plan's peak and modelled time, and of them the ones no other policy beats in
+   both (the Pareto front), by falling peak:
+     level 0:     store everything | e_0a, u_0 (unfolded), d_0a computed again once (the default) | that, with d_0a's
+                  backward-data split in two, u_0's output computed again for each reader and e_0b on the host
+     level 1:     store | e_1a, u_1, d_1a computed again once | every stored tensor of the level on the host
+     levels 2-4:  store | every stored tensor on the host
+   Policies with host copies beyond hmax are left out. */
+static void choose(gp_pol *p, int c0, int c1, int c2)
+{
+    memset(p, 0, sizeof *p);
+    if (c0 >= 1) p->a[0] = p->a[iu(0)] = p->a[ida(0)] = GP_ONCE;
+    if (c0 == 2) p->split[0] = 1, p->a[iu(0)] = GP_EACH, p->a[1] = GP_HOST;
+    for (int l = 1; l <= 4; l++) {
+        const int ch = l == 1 ? c1 : c2 ? 2 : 0;
+        if (ch == 1) p->a[2 * l] = p->a[iu(l)] = p->a[ida(l)] = GP_ONCE;
+        if (ch == 2) p->a[2 * l] = p->a[2 * l + 1] = p->a[iu(l)] = p->a[ida(l)] = p->a[ida(l) + 1] = GP_HOST;
     }
 }
-int gplan_ladder(const ref *r, const gp_call *c, const double *ms, gp_pol *rung, int maxr)
+/* the time an operation keeps the device busy (ns per call measured, else ns per voxel of the model): convs only, a backward-data
+   and a weight gradient as their measured (or the model's) multiples of the conv's forward */
+static double optime(const gplan *P, const ref *r, const gp_cost *m, int k)
+{
+    const gp_op *o = &P->op[k];
+    if (o->op != GO_FWD && o->op != GO_BWD && o->op != GO_WG) return 0;
+    const double f = m && m->conv ? m->conv[o->i] : fwd_cost(r, o->i) * GP_NS_MAC;
+    const double rbd = m && m->rbd > 0 ? m->rbd : GP_R_BD, rwg = m && m->rwg > 0 ? m->rwg : GP_R_WG;
+    return o->op == GO_FWD ? f : o->op == GO_BWD ? f * rbd * (o->sub ? 0.5 : 1) : f * rwg;
+}
+/* the time the policy adds: the forwards computed again in the backward, and of each host copy the part the operations between its
+   issue and its first waiter (aux; none: the rest of the call) do not cover (copies run on one stream: each starts when the
+   previous one ends, if that is later than its issue) */
+double gplan_time(const gplan *P, const ref *r, const gp_cost *m)
+{
+    const double V = (double)P->c.n[0] * P->c.n[1] * P->c.n[2];
+    static thread_local double at[GP_MAXO + 1];   /* the device time at the start of each operation */
+    at[0] = 0;
+    for (int k = 0; k < P->no; k++) at[k + 1] = at[k] + optime(P, r, m, k);
+    double t = 0, link = 0, late = 0;   /* link: when the copy stream is free; late: the waits the copies add */
+    for (int k = P->bound + 1; k < P->no; k++) if (P->op[k].op == GO_FWD) t += optime(P, r, m, k);
+    for (int k = 0; k < P->no; k++) {
+        const gp_op *o = &P->op[k];
+        if (o->op != GO_D2H && o->op != GO_H2D) continue;
+        const double b = (double)P->in[o->op == GO_D2H ? o->in[0] : o->out[0]].bytes;
+        const double d = m && m->conv ? b / m->bw : b / V * GP_NS_BYTE;
+        const double st = (at[k] + late > link ? at[k] + late : link), end = st + d, need = (o->aux < 0 ? at[P->no] : at[o->aux]) + late;
+        link = end;
+        if (end > need) late += end - need;
+    }
+    return t + late;
+}
+int gplan_ladder(const ref *r, const gp_call *c, const gp_cost *m, gp_pol *rung, int maxr)
 {
     static thread_local gplan P;
-    if (maxr > GP_RUNGS) maxr = GP_RUNGS;
-    memset(&rung[0], 0, sizeof rung[0]);
-    if (gplan_make(&P, r, c, &rung[0])) return 0;
-    size_t peak = P.peak;
-    double cost = 0;
-    int used = 0, nr = 1;
-    while (nr < maxr) {
+    enum { NC = 18 };
+    gp_pol pol[NC];
+    size_t pk[NC];
+    double tm[NC];
+    int ok[NC], n = 0;
+    const size_t hmax = m ? m->hmax : SIZE_MAX;
+    for (int c0 = 0; c0 < 3; c0++)
+        for (int c1 = 0; c1 < 3; c1++)
+            for (int c2 = 0; c2 < 2; c2++, n++) {
+                choose(&pol[n], c0, c1, c2);
+                ok[n] = !gplan_make(&P, r, c, &pol[n]) && P.host <= hmax;
+                pk[n] = P.peak, tm[n] = gplan_time(&P, r, m);
+            }
+    /* the front: no other policy as small and as fast with one of the two strictly better */
+    for (int a = 0; a < n; a++)
+        for (int b = 0; b < n && ok[a]; b++)
+            if (ok[b] && b != a && pk[b] <= pk[a] && tm[b] <= tm[a] && (pk[b] < pk[a] || tm[b] < tm[a] || b < a)) ok[a] = 0;
+    int nr = 0;
+    for (;;) {   /* by falling peak */
         int best = -1;
-        double bq = 0, bc = 0;
-        size_t bp = 0;
-        for (int g = 0; g < NGRP; g++) {
-            if (used >> g & 1) continue;
-            gp_pol t = rung[nr - 1];
-            group(&t, g);
-            if (gplan_make(&P, r, c, &t)) continue;
-            double cs = 0;
-            for (int k = P.bound + 1; k < P.no; k++)
-                if (P.op[k].op == GO_FWD) cs += ms ? ms[P.op[k].i] : fwd_cost(r, P.op[k].i);
-            if (P.peak >= peak) continue;
-            const double q = (double)(peak - P.peak) / (cs - cost > 0 ? cs - cost : 1e-9);
-            if (best < 0 || q > bq) best = g, bq = q, bp = P.peak, bc = cs;
-        }
-        if (best < 0) break;
-        rung[nr] = rung[nr - 1];
-        group(&rung[nr], best);
-        used |= 1 << best;
-        peak = bp, cost = bc;
-        nr++;
+        for (int a = 0; a < n; a++) if (ok[a] && (best < 0 || pk[a] > pk[best])) best = a;
+        if (best < 0 || nr == maxr) break;
+        rung[nr++] = pol[best];
+        ok[best] = 0;
     }
     return nr;
 }

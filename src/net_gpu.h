@@ -31,7 +31,9 @@
 
 /* GPU time classes (events; UP / DOWN: copies; PACK / WSB: standardise + pack and the gradient through it, on the device) */
 enum { NG_ELEM, NG_FWD, NG_LOSS, NG_WPREP, NG_WMM, NG_BWD, NG_UP, NG_DOWN, NG_PACK, NG_WSB, NG_N, NG_EV = 8192 };
-enum { NH_PACK, NH_WSB, NH_N };   /* host: standardise + pack the weights; the gradient through the standardisation (busy time, overlapped) */
+enum { NH_PACK, NH_WSB, NH_N };
+enum { GN_CP = 128 };   /* host copies in flight per call */
+struct gladder { gp_call c; gp_pol rung[GP_RUNGS]; int nr, pick, meas, rc, ok; };   /* the ladder of the last training call kind and its pick */   /* host: standardise + pack the weights; the gradient through the standardisation (busy time, overlapped) */
 typedef struct gnet {
     ref *r;
     int dev, n[3], train, wok;      /* layout of window n (train or inference); wok: the packed weights the device holds: 1 gnet_infer's, 2 the teacher's, 3 the device masters' (gnet_fwd, with the backward-data ones), 0 none */
@@ -67,8 +69,18 @@ typedef struct gnet {
     struct gplan *pl;               /* the plan of the current call (kept while the call kind, window and policy repeat) */
     gp_pol pol, plpol;              /* the recompute policy of training calls (gnet_pol_default); the plan's */
     int plok, keep;                 /* pl is valid; keep: levels whose features stay readable after an inference / teacher forward (0x3f) */
+    size_t budget;                  /* gnet_budget (0: the device memory free) */
+    int rc, rcset, rung, nrung;     /* gnet_recompute: the rung asked for (-1 auto), whether it was called; the rung in force of nrung */
+    struct gladder *lad;
+    double mt[NG_N];                /* ms per class of the last full training call on the device (the ladder's backward multiples) */
+    double cns[REF_NCONV], bw;      /* measured: each conv's forward, ns per voxel of the window; the host link, bytes per ns (0: not yet) */
+    uint8_t *hpin;                  /* pinned host memory of the GP_HOST copies */
+    size_t hcap;
+    void *cs, *cpe[GN_CP], *cpr[GN_CP];   /* the copy stream; per copy its done and ready events */
+    int ncp, cpw[GN_CP];            /* copies issued; the operation that must wait for each (-1 the call's end, -2 waited) */
+    size_t cpb[GN_CP];
     void *ev[NG_EV], *dn[REF_NCONV];  /* timing events; per conv: its G and gb are on the host */
-    int ph[NG_EV], ne;
+    int ph[NG_EV], pi[NG_EV], ne;   /* per event its class and the conv whose forward it ends (-1) */
     double ms[NG_N], hs[NH_N];      /* the last call: ms per GPU class, host ms per class */
     void (*tap)(void *ctx, int what, int i, const uint8_t *dev);   /* test hook, called after each stored gradient: what 6 the logits (after the forward; in training they sit in a gradient slot and are gone after the loss), 0 dL/da[i], 1 / 5 the up / skip part of gc[i], 2 gf[i], 3 gz, 4 a[i] (after its conv) */
     void *tctx;
@@ -80,9 +92,21 @@ size_t gnet_bytes(const ref *r, const int n[3], int train, int taps);   /* arena
    gnet_bwd; train 0, lev -1: gnet_infer; train 0, lev 0..5: gteacher_fwd. taps: gnet_taps's levels; keep: levels readable after an
    inference / teacher forward (training: taps and the stop level). An arena used by several call kinds needs the largest. With the
    default recompute policy */
+/* gnet_bytes_call under the training policy pol (nullptr: gnet_pol_default) */
+size_t gnet_bytes_pol(const ref *, const int n[3], int train, int lev, int taps, int keep, const gp_pol *pol);
 size_t gnet_bytes_call(const ref *r, const int n[3], int train, int lev, int taps, int keep);
 gp_pol gnet_pol_default(void);
-void gnet_keep(gnet *, int levels);   /* levels whose features gnet_tap reads after gnet_infer / gteacher_fwd (bits 0..5; default all) */   /* e_0a, u_0 (unfolded) and d_0a are computed again by the backward (NETSPEC 5) */
+void gnet_keep(gnet *, int levels);
+/* The recompute knob of training calls (cfg `recompute`): rung of the call's ladder (gplan_ladder: 0 stores everything, each rung
+   less memory and more time, the last the least memory), or -1: per call the fastest rung whose arena fits the device memory free
+   now (plus the arena held) and whose host copies fit the host RAM available beyond 16 GB. Without a call: gnet_pol_default */
+void gnet_recompute(gnet *, int rung);
+/* auto's budget: the bytes the arena of every training call may take (as gnet_bytes_call counts them), in place of the device memory
+   free at the call (0: that); a training call with no rung within it takes its least rung */
+void gnet_budget(gnet *, size_t bytes);
+/* the least arena of the call over its ladder (the deepest rung, host copies within the host RAM available now): what auto can reach;
+   gnet_bytes_call is the arena of gnet_pol_default, auto's choice lies between the two */
+size_t gnet_bytes_least(const ref *, const int n[3], int train, int lev, int taps, int keep);   /* levels whose features gnet_tap reads after gnet_infer / gteacher_fwd (bits 0..5; default all) */   /* e_0a, u_0 (unfolded) and d_0a are computed again by the backward (NETSPEC 5) */
 /* forward + loss + backward at parameters P (ref.h layout); gradient into r->g, r->bad. P nullptr: the device masters and gradient */
 double gnet_grad(gnet *, const float *P, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step);
 /* K planes round(255 p_k) at parameters P; packed once until gnet_stale (P is the EMA: net.c calls gnet_stale when it changes).

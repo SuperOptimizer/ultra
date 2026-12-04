@@ -124,9 +124,17 @@ Test `fp` checks the helpers on values the optimiser cannot follow, flush-to-zer
 
 ## 5. Windows, data, hardware
 
-- Training window 512x512x512, the only size; no crop simulation; full run on one RTX PRO 6000 (96 GB). Activations are
-  stored for the backward pass, except the outputs of `e_0a`, `u_0` and `d_0a`, which the device computes again there (the forward
-  convs round to nearest with no random draw, so the second run gives the same bytes; 51 bytes per voxel for about 6 % of a step). Tests on 16 GB cards run the same code at a smaller multiple of 32.
+- Training window 512x512x512, the only size; no crop simulation; full run on one RTX PRO 6000 (96 GB). The device arena of
+  every call is planned by liveness (`src/gplan.c`: an op list over tensor instances, first-fit placement). What the backward
+  needs is kept on the device, copied to pinned host memory after its last forward reader and back one backward conv ahead
+  (on a second stream), or computed again in the backward (the forward convs round to nearest with no random draw, so a
+  second run gives the same bytes). The policy is one knob, cfg `recompute` (`gnet_recompute`): a rung of the call's ladder,
+  the Pareto front of measured step time against arena bytes over level 0 (store / `e_0a`, `u_0`, `d_0a` again once / that,
+  with `d_0a`'s backward-data split in two and `e_0b` on the host), level 1 (store / again once / host) and levels 2-4
+  (store / host); -1 (default) is per call the fastest rung whose arena fits the device memory free (or `gnet_budget`) and
+  whose host copies fit the host RAM beyond 16 GB. Without the knob: `e_0a`, `u_0` and `d_0a` again once. Every rung gives
+  the same gradients up to the order of float sums (test `grecompute`). Tests on 16 GB cards run the same code at a smaller
+  multiple of 32.
 - First run trains on the two labelled fragments only (PHerc0343P, PHerc0500P2). ESRF BM18 2025-2026 scans only.
 - Inference window 2.5 mm per side: 288 voxels at 8.64 um; 264 at 9.362 um, zero-padded to 288 and cropped back.
   Stride and blending from the seam test (start: 0.75, tent). An all-zero crop outputs zero. Output `round(255·p_ink)`.

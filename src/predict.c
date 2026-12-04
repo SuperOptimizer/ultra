@@ -6,6 +6,7 @@
 #include "data.h"
 #include "feat.h"
 #include "net_gpu.h"
+#include <cuda_runtime_api.h>
 #include "fill.h"
 #include "zarr.h"
 #include <math.h>
@@ -190,7 +191,7 @@ static int cmd_predict(int argc, char **argv)
         else goto usage;
     }
     long long b[6];
-    if (!ctp || !ck || !out || !boxs || sscanf(boxs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6 || W < 128 || W % 32)
+    if (!ctp || !ck || !out || !boxs || sscanf(boxs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6 || (W && (W < 128 || W % 32)))
         goto usage;
     const int64_t lo[3] = {b[0], b[1], b[2]}, n[3] = {b[3], b[4], b[5]};
     if (n[0] < 1 || n[1] < 1 || n[2] < 1) { fprintf(stderr, "predict: box sides 1 ..\n"); return 2; }
@@ -199,6 +200,19 @@ static int cmd_predict(int argc, char **argv)
     net *m = feat_net(ck, 1, gpu, nullptr);
     if (!m) return 1;
     if (net_gnet(m)) gnet_keep(net_gnet(m), 0);   /* no feature is read after a window: its activations are freed as they are consumed */
+    if (!W) {   /* the largest window whose inference arena fits the device memory free now, no larger than the box needs */
+        int64_t mx = n[0] > n[1] ? n[0] : n[1];
+        mx = mx > n[2] ? mx : n[2];
+        const int cap = (int)((mx + 2 * PMARGIN + 31) / 32 * 32);
+        W = 128;
+        if (net_gnet(m)) {
+            size_t fr, tot;
+            GPU_CK(cudaMemGetInfo(&fr, &tot));
+            const ref *r = net_gnet(m)->r;
+            while (W + 32 <= cap && gnet_bytes_call(r, (const int[3]){W + 32, W + 32, W + 32}, 0, -1, 0, 0) + ((size_t)256 << 20) < fr) W += 32;
+            fprintf(stderr, "predict: --win 0: window %d^3 (arena %.2f GB of %.2f GB free)\n", W, gnet_bytes_call(r, (const int[3]){W, W, W}, 0, -1, 0, 0) * 1e-9, fr * 1e-9);
+        } else W = 256 < cap ? 256 : cap < 128 ? 128 : cap;
+    }
     const double t0 = pnow();
     const double ipi = ckpt_ink_prior(ck);
     if (!(ipi > 0 && ipi < 1)) fprintf(stderr, "predict: %s has no ink prior (ink_prior or class_weight line): p_ink is not prior-corrected\n", ck);
@@ -216,10 +230,10 @@ static int cmd_predict(int argc, char **argv)
     zarr_close(z);
     return bad;
 usage:
-    fprintf(stderr, "usage: ultra predict --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx --out ARRAY [--gpu G] [--win 256]\n");
+    fprintf(stderr, "usage: ultra predict --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx --out ARRAY [--gpu G] [--win 256 | 0: the largest that fits the GPU]\n");
     return 2;
 }
-ULTRA_CMD(predict, cmd_predict, "predict: --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx --out ARRAY [--gpu G] [--win 256]: p_ink of a checkpoint over a box, as a u8 zarr array");
+ULTRA_CMD(predict, cmd_predict, "predict: --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx --out ARRAY [--gpu G] [--win 256 | 0: the largest that fits the GPU]: p_ink of a checkpoint over a box, as a u8 zarr array");
 
 /* the tiles cover the box exactly once (disjoint kept ranges, union [0, n)), each kept range lies PMARGIN inside its window except at
    the box's ends; and a box that one window holds equals that window's own inference (random-init net on the CPU reference, a
