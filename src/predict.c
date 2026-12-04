@@ -567,18 +567,47 @@ static int cmd_vol(const char *ctp, const char *ck, const char *out, const long 
     return bad;
 }
 
+/* the checkpoint at path with "infer_win W" and "infer_stride S" as its first header lines (earlier ones of either key dropped, the
+   configuration text after "cfg" untouched), written back through a temporary file. 0, or -1 */
+static int ckpt_set_infer(const char *path, int W, int S)
+{
+    ckpt *k = ckpt_read(path);
+    if (!k) { fprintf(stderr, "seamtest: cannot read %s\n", path); return -1; }
+    const char *h = k->header ? k->header : "";
+    const size_t n = strlen(h);
+    char *o = malloc(n + 64);
+    if (!o) { ckpt_free(k); return -1; }
+    size_t on = (size_t)sprintf(o, "infer_win %d\ninfer_stride %d\n", W, S);
+    for (const char *p = h; *p;) {
+        if (!strncmp(p, "cfg\n", 4)) { memcpy(o + on, p, strlen(p)), on += strlen(p); break; }   /* the configuration: verbatim */
+        const char *e = strchr(p, '\n');
+        const size_t l = e ? (size_t)(e - p) + 1 : strlen(p);
+        if (strncmp(p, "infer_win ", 10) && strncmp(p, "infer_stride ", 13)) memcpy(o + on, p, l), on += l;
+        p += l;
+    }
+    o[on] = 0;
+    free(k->header);
+    k->header = o;
+    const int r = ckpt_write(k, path);
+    ckpt_free(k);
+    if (r) fprintf(stderr, "seamtest: cannot write %s\n", path);
+    return r;
+}
+
 /* ---------- seamtest: how far from a window's border its p_ink differs from a neighbour's ---------- */
 /* N pairs of windows W^3 in the box, the second shifted by W/2 along one axis (z, y, x in turn); over their overlap, the mean |p_ink A
    - p_ink B| (raw, unmasked voxels) against d, a voxel's distance to the nearer border of either window (0 .. W/4). The plateau is the
    mean over the deepest W/16; h the smallest d from which every deeper d stays within 10 % of it; suggested stride W - 2 h (the blend's
-   overlap covers the h nearest each border from both sides) */
+   overlap covers the h nearest each border from both sides, at least W/2 and at most an overlap of 128). --write records infer_win W and
+   that stride in the checkpoint measured: predict's defaults for it from then on (an unmeasured checkpoint: 3/4 W) */
 static int cmd_seam(int argc, char **argv)
 {
     const char *ctp = nullptr, *ck = nullptr, *boxs = nullptr;
-    int gpu = -1, cpu = 0, W = 0, N = 24;
+    int gpu = -1, cpu = 0, W = 0, N = 24, wr = 0, S = 0;
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
         if (!strcmp(k, "--cpu")) { cpu = 1; continue; }
+        if (!strcmp(k, "--write")) { wr = 1; continue; }
         if (!v) goto usage;
         i++;
         if (!strcmp(k, "--ct")) ctp = v;
@@ -655,17 +684,23 @@ static int cmd_seam(int argc, char **argv)
             printf("  d %3d: %.4f (%.0f voxels)\n", d, cnt[d] > 0 ? sum[d] / cnt[d] / 255 : 0, cnt[d]);
         int s = W - 2 * h;
         s = s < W / 2 ? W / 2 : s;
+        s = s < W - 128 ? W - 128 : s;
         printf("seamtest: plateau %.4f; within 10 %% of it from d = %d: stride %d (overlap %d) for window %d\n", pl / 255, h, s, W - s, W);
+        S = s;
     }
     free(ca), free(cb), free(pa), free(pb), free(sum), free(cnt);
     net_close(m);
     zarr_close(z);
+    if (!bad && wr) {
+        bad = ckpt_set_infer(ck, W, S) != 0;
+        if (!bad) printf("seamtest: %s now carries infer_win %d, infer_stride %d\n", ck, W, S);
+    }
     return bad;
 usage:
-    fprintf(stderr, "usage: ultra seamtest --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx (--gpu G | --cpu) [--win W] [--n 24]\n");
+    fprintf(stderr, "usage: ultra seamtest --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx (--gpu G | --cpu) [--win W] [--n 24] [--write]\n");
     return 2;
 }
-ULTRA_CMD(seamtest, cmd_seam, "seamtest: --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx (--gpu G | --cpu) [--win W] [--n 24]: the disagreement of overlapping windows against the distance to their borders, and the stride it suggests");
+ULTRA_CMD(seamtest, cmd_seam, "seamtest: --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx (--gpu G | --cpu) [--win W] [--n 24] [--write]: the disagreement of overlapping windows against the distance to their borders, and the stride it suggests (--write: recorded in the checkpoint as infer_win / infer_stride)");
 
 static int cmd_predict(int argc, char **argv)
 {
@@ -998,6 +1033,29 @@ static int pvol_run(int dev)
     chmod(p, 0777);
     printf("  pvol: chunk writes failing: rc %d after %d windows of the %d the rest needs, marker %d\n", r8, fl.nwin, full.nwin - 16, pv_has(o[3], PDONE));
     bad |= r7 || !r8 || fl.nwin >= full.nwin - 16 || pv_has(o[3], PDONE);
+    /* seamtest --write: the measured window and stride become the checkpoint's own (earlier lines replaced, the rest kept) */
+    {
+        ckpt *k0 = ckpt_read(ckp);
+        if (k0) {
+            char *h = malloc(strlen(k0->header) + 64);
+            sprintf(h, "infer_stride 7\n%scfg\ninfer_stride 9\n", k0->header);
+            free(k0->header), k0->header = h;
+            bad |= ckpt_write(k0, ckp) != 0;
+        }
+        char dv[16], sbox[96];
+        snprintf(dv, sizeof dv, "%d", dev);
+        snprintf(sbox, sizeof sbox, "%lld,%lld,%lld,96,96,96", (long long)lo[0] + 20, (long long)lo[1] + 20, (long long)lo[2] + 20);
+        const char *av[] = {"seamtest", "--ckpt", ckp, "--ct", d, "--box", sbox, "--win", "64", "--n", "3", "--write", dev >= 0 ? "--gpu" : "--cpu", dv};
+        const int rs = cmd_seam(dev >= 0 ? 14 : 13, (char **)av);
+        ckpt *k1 = ckpt_read(ckp);
+        const char *iw = k1 ? ckpt_key(k1, "infer_win") : nullptr, *is = k1 ? ckpt_key(k1, "infer_stride") : nullptr, *cf = k1 ? ckpt_cfg(k1) : nullptr;
+        const int sw = is ? atoi(is) : -1;
+        const int ok = !rs && iw && atoi(iw) == 64 && sw >= 32 && sw <= 64 && k1 && ckpt_key(k1, "ink_prior") && cf && !strcmp(cf, "infer_stride 9\n") &&
+                       !strstr(k1->header, "infer_stride 7") && k0 && k1->nt == k0->nt && k1->nt > 0 && !memcmp(k1->t[0].d, k0->t[0].d, k0->t[0].n * 4);
+        printf("  pvol: seamtest --write: rc %d, checkpoint infer_win %d infer_stride %d, prior, cfg text and weights kept: %s\n", rs, iw ? atoi(iw) : -1, sw, ok ? "yes" : "NO");
+        bad |= !ok;
+        ckpt_free(k0), ckpt_free(k1);
+    }
     for (int i = 0; i < 4; i++) nftw(o[i], prm, 16, FTW_DEPTH | FTW_PHYS);
     unlink(ckp);
     if (z) zarr_close(z);
