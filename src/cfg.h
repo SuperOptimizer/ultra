@@ -41,6 +41,8 @@ typedef struct cfg {
     int recompute;            /* GPU training memory vs time (net_gpu.h gnet_recompute): rung of the ladder, -1 (default) the fastest that fits (with w_sd / w_mgm: the default policy until ssl_train sets gnet_budget) */
     int slab;                 /* GPU training in z-slabs (gnet_grad_slab): 0 (default) never, S > 0 slabs of S planes, -1 when the window does not fit whole in its least recompute rung (gnet_slab_plan). The per-conv intro statistics are not taken on slab windows */
     char *watch;
+    int vic;            /* 1 (w_sd): the variance / correlation term on the taps d_5 and d_3 (ssl_aux.h): scale held where the run started, channels decorrelated */
+    int mgm_d1;         /* 1 (w_mgm): MGM from a 1x1 head on d_1 instead of the head's grey rows at d_0; the student stops at d_1 (ssl_aux.h) */
     int eval_raw;       /* 1: each eval also scores the raw weights (eval_raw.tsv): the inference EMA keeps a residue of the initial weights */
     char *init;         /* `init CKPT`: start from that checkpoint's net weights only (step 0, a fresh optimiser; heads, teacher and loader state
                            ignored; a head of another row count keeps the rows both have): fine-tuning from a self-distillation run */

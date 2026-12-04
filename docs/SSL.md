@@ -141,6 +141,11 @@ Student = the U-Net as is. Teacher = second copy, EMA of the student's fp32 mast
 - `w_sd=0, w_mgm=1`: safe base and warm start.
 - All 1: the main run.
 - `tgt_kinds=ink,surface,lasagna,fibre` to include each target source separately.
+- Pretraining health (ssl_aux.h, off by default; 2026-12-04): `vic 1` (w_sd) adds a scale-anchored variance term and a
+  decorrelation term on d_5 and d_3 (the DINO-family runs grew the backbone's activations 5-15x as its rank collapsed, and their
+  checkpoints did not fine-tune); `mgm_d1 1` (w_mgm) moves MGM from the head's grey rows at d_0 to a 1x1 head on d_1, so the
+  student stops at d_1 and pretraining leaves d_0 and the head untouched (MGM at d_0 had left ~95% of d_0a's ReLUs off). The
+  watch's act record and health's `activations` rule (docs/MONITOR.md) measure what they are for.
 
 ## 6. Pilot ladder
 

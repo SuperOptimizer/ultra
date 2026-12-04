@@ -103,7 +103,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     data *d = tgt ? data_open(c, n) : nullptr;
     if (!d && tgt) { ckpt_free(rk); FAIL_START("data_open failed"); return 1; }
     const double topen = now() - t00;
-    if (c->w_mgm && c->rows < REF_ROW_GREY + SSL_BINS) { fprintf(stderr, "train: w_mgm needs the grey row group: rows %d or more\n", REF_ROW_GREY + SSL_BINS); data_close(d); ckpt_free(rk), ckpt_free(ik); FAIL_START("w_mgm needs rows 19 or more"); return 1; }
+    if (c->w_mgm && !c->mgm_d1 && c->rows < REF_ROW_GREY + SSL_BINS) { fprintf(stderr, "train: w_mgm needs the grey row group: rows %d or more\n", REF_ROW_GREY + SSL_BINS); data_close(d); ckpt_free(rk), ckpt_free(ik); FAIL_START("w_mgm needs rows 19 or more"); return 1; }
     net *m = net_open_k(gpu, c->seed, c->rows);
     if (!m) { data_close(d); ckpt_free(rk), ckpt_free(ik); FAIL_START("net_open failed"); return 1; }
     if (c->spec_var && gpu < 0) { net_close(m); data_close(d); ckpt_free(rk), ckpt_free(ik); FAIL_START("spec_var needs the GPU net"); return 1; }
