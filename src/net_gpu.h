@@ -2,18 +2,18 @@
 /* The network of NETSPEC 2-4 on one GPU, behind net.c's net_* (gpu >= 0). The ref r (ref.h, FP4) holds the layout, the conv table,
    the thread count and the gradient: gnet_grad leaves dL/dP in r->g (and r->bad) exactly as ref_grad does; the masters, the
    optimiser and the EMA stay on the host (net.c). One arena (gpu.h) on the thread that opened the gnet, grown to the largest window
-   seen. Device layout of a call: packed forward / backward-data weights and
-   biases (wpack.h), the weight gradient G [27][ci][co] of one conv (the widest) and gb [co] of every conv, the tiles of the six grids, a[0..42]
-   (stored, pre-activation, as ref.h; u_l's is kept unfolded, uu[l], the up part of d_la's input, whose skip part is e_lb's output:
-   the concat is never built, conv.h), the logits (in training: in the second gradient slot until the loss), three gradient slots (dL/da, dL/dfold), a scratch (the fold that e_la reads,
-   rebuilt in the backward; the thermometer input x, expanded from the CT bytes each time e_0a reads it; u_l's output until it is
-   unfolded; d_0a's output), the wgrad workspace (one slab of planes of the widest conv, wgrad.h). Gradients that outlive a slot
-   sit in tensors the backward has consumed (dL/dlogits in the scratch, the two parts of dL/dconcat_l and its folded skip part
-   over decoder outputs), and at level 0 the outputs of e_0a, u_0 and d_0a are not kept but computed again in the backward
-   (layout()): after gnet_grad the stored activations are gone. The skip mask of the window (NETSPEC 5; a byte per cell of every
-   level, a byte per tile, the weight gradient's flags: about 1.2 bytes per voxel) is built from the CT on the device before the
-   forward, and 48 bytes of counts come back so that levels without a mask run the unmasked kernels. 144 bytes per voxel in all at
-   256^3, 127 at 544^3 (20.4 GB);
+   seen. Device layout of a call: fixed buffers (packed forward / backward-data weights and biases, wpack.h; the tiles of the six
+   grids; the CT; the skip masks; in training the targets, the weight gradient G [27][ci][co] of one conv (the widest) and gb [co] of
+   every conv), then the call's plan (gplan.h): the call as a list of operations on tensor instances (activations, stored
+   pre-activation as ref.h; u_l's output kept unfolded, the up part of d_la's input whose skip part is e_lb's output, so the concat is
+   never built, conv.h; the folds e_la reads and the thermometer input x, built where they are read; the logits; the gradients;
+   the wgrad workspace, wgrad.h), each instance at an offset free during its lifetime, so a tensor's bytes are reused as soon as
+   its last reader has run. Recompute: the training policy (gnet_pol_default) drops the outputs of e_0a, u_0 and d_0a after the
+   forward and the backward computes them again (the forward rounds to nearest: the same bytes). After gnet_grad the stored
+   activations are gone; after gnet_infer / gteacher_fwd the features of the levels in gnet_keep stay readable. The skip mask of
+   the window (NETSPEC 5; a byte per cell of every level, a byte per tile, the weight gradient's flags: about 1.2 bytes per voxel)
+   is built from the CT on the device before the forward, and 48 bytes of counts come back so that levels without a mask run the
+   unmasked kernels. Training 124 bytes per voxel at 256^3, 116 at 512^3 (15.6 GB); inference 59 (51 keeping no feature).
    docs/QUEUE.md item 11 has the table. Each conv's G and gb go to the host
    (pinned, asynchronous) as soon as its weight gradient exists, and the host maps them through the standardisation (wpack_grad)
    while the GPU runs the rest of the backward. Results are the same on devices of one SM count (wgrad.h; two 5060 Ti: bit-identical).
@@ -27,6 +27,7 @@
 #include "ref.h"
 #include "tiles.h"
 #include "gpack.h"
+#include "gplan.h"
 
 /* GPU time classes (events; UP / DOWN: copies; PACK / WSB: standardise + pack and the gradient through it, on the device) */
 enum { NG_ELEM, NG_FWD, NG_LOSS, NG_WPREP, NG_WMM, NG_BWD, NG_UP, NG_DOWN, NG_PACK, NG_WSB, NG_N, NG_EV = 8192 };
@@ -60,9 +61,12 @@ typedef struct gnet {
                                    with none runs the kernels without the mask */
     tile *tl[6];
     size_t nt[6];
-    uint8_t *ct, *set, *wt, *prob, *x, *a[REF_HEAD], *gz, *uu[5], *gs[5], *gf[5], *s[3], *in;
+    uint8_t *ct, *set, *wt, *prob, *x, *a[REF_HEAD], *gz, *pb;   /* a[i]: conv i's output as the forward wrote it (it may be gone by the
+                                   call's end); pb: the planned instances (gplan.h) */
     float *logit;
-    void *ws;
+    struct gplan *pl;               /* the plan of the current call (kept while the call kind, window and policy repeat) */
+    gp_pol pol, plpol;              /* the recompute policy of training calls (gnet_pol_default); the plan's */
+    int plok, keep;                 /* pl is valid; keep: levels whose features stay readable after an inference / teacher forward (0x3f) */
     void *ev[NG_EV], *dn[REF_NCONV];  /* timing events; per conv: its G and gb are on the host */
     int ph[NG_EV], ne;
     double ms[NG_N], hs[NH_N];      /* the last call: ms per GPU class, host ms per class */
@@ -72,6 +76,13 @@ typedef struct gnet {
 gnet *gnet_open(ref *r, int gpu);
 void gnet_close(gnet *);
 size_t gnet_bytes(const ref *r, const int n[3], int train, int taps);   /* arena bytes of a window; taps: gnet_taps's levels (training) */
+/* arena bytes of one call kind: train 1, lev -1: gnet_grad; train 1, lev 1..5: gnet_fwd stopped there (no head, no logits) and its
+   gnet_bwd; train 0, lev -1: gnet_infer; train 0, lev 0..5: gteacher_fwd. taps: gnet_taps's levels; keep: levels readable after an
+   inference / teacher forward (training: taps and the stop level). An arena used by several call kinds needs the largest. With the
+   default recompute policy */
+size_t gnet_bytes_call(const ref *r, const int n[3], int train, int lev, int taps, int keep);
+gp_pol gnet_pol_default(void);
+void gnet_keep(gnet *, int levels);   /* levels whose features gnet_tap reads after gnet_infer / gteacher_fwd (bits 0..5; default all) */   /* e_0a, u_0 (unfolded) and d_0a are computed again by the backward (NETSPEC 5) */
 /* forward + loss + backward at parameters P (ref.h layout); gradient into r->g, r->bad. P nullptr: the device masters and gradient */
 double gnet_grad(gnet *, const float *P, const uint8_t *ct, const uint8_t *set, const uint8_t *wt, const int n[3], uint64_t step);
 /* K planes round(255 p_k) at parameters P; packed once until gnet_stale (P is the EMA: net.c calls gnet_stale when it changes).

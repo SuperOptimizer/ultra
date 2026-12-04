@@ -5,6 +5,7 @@
    window (NETSPEC 5). Not the evaluation's tiling: eval scores 256^3 crops with no context beyond them (data_eval); this is for looking. */
 #include "data.h"
 #include "feat.h"
+#include "net_gpu.h"
 #include "fill.h"
 #include "zarr.h"
 #include <math.h>
@@ -123,6 +124,7 @@ static int cmd_predict(int argc, char **argv)
     if (!z) return 1;
     net *m = feat_net(ck, 1, gpu, nullptr);
     if (!m) return 1;
+    if (net_gnet(m)) gnet_keep(net_gnet(m), 0);   /* no feature is read after a window: its activations are freed as they are consumed */
     uint8_t *o = calloc((size_t)n[0] * n[1] * n[2], 1);
     const double t0 = pnow();
     const double ipi = ckpt_ink_prior(ck);

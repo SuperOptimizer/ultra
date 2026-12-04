@@ -20,11 +20,11 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static size_t al(size_t b) { return (b + 255) & ~(size_t)255; }
 static size_t vol(const int n[3]) { return (size_t)n[0] * n[1] * n[2]; }
 static void grid(const int n[3], int l, int m[3]) { for (int k = 0; k < 3; k++) m[k] = n[k] >> l; }
-static size_t mxb(int C, const int n[3], int l) { int m[3]; grid(n, l, m); return al((size_t)C / 32 * vol(m) * 17); }
-static size_t mx(size_t a, size_t b) { return a > b ? a : b; }
 
-/* the device layout of window n (net_gpu.h); base nullptr: the size only */
-static size_t layout(gnet *g, const int n[3], int train, char *base)
+/* the buffers of a call that are not in the plan (gplan.h): packed weights and biases first (the same offsets in every layout, so
+   packed weights survive a change of window), the tiles, the CT, the skip masks; in training the masks as the weight gradient reads
+   them, the targets, one conv's G and every conv's gb. base nullptr: the size only */
+static size_t fixed(gnet *g, const int n[3], int train, char *base)
 {
     const ref *r = g->r;
     size_t o = 0;
@@ -47,49 +47,9 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
         TAKE(g->tsk[l], g->nt[l]);
     }
     TAKE(g->mcnt, sizeof g->hm);
-    size_t in = 0, sl = 0, ws = 0, gm = 0;
-    for (int i = 0; i < REF_NCONV; i++) {
-        const refcv *c = &r->cv[i];
-        int m[3];
-        grid(n, c->lev, m);
-        /* u_l's output lives in the scratch only until it is unfolded into uu[l], the up part of d_la's input */
-        /* level 0 in training keeps three tensors fewer (17 bytes per voxel each) and runs three convs again in the backward:
-           the outputs of e_0a and u_0 (unfolded: uu[0]) are written to a gradient slot in the forward, dead by the loss, and
-           d_0a's goes to the scratch (dead once d_0b has read it). When the head's backward is done u_0 and d_0a are computed
-           again (uu[0] into the free slot, d_0a's output over d_0b's); e_0a's again before e_0b's backward, over the same
-           buffer, which held the skip part of dL/dconcat_0 in between */
-        if (c->kind == RK_U) {
-            in = mx(in, mxb(c->co, n, c->lev));
-            if (c->l) TAKE(g->uu[c->l], mxb(c->co / 8, n, c->l));
-            else g->uu[0] = g->a[0];
-        } else if (i < REF_HEAD && !(c->kind == RK_DA && !c->l) && (i || !train)) TAKE(g->a[i], mxb(c->co, n, c->lev));
-        if (i < REF_HEAD) sl = mx(sl, mxb(c->co, n, c->lev));
-        if (c->kind == RK_EA && c->l) in = mx(in, mxb(c->ci, n, c->lev));
-        if (c->src < 0) in = mx(in, mxb(c->ci, n, c->lev));
-        if (c->kind == RK_EA && c->l) sl = mx(sl, mxb(c->ci, n, c->lev));
-        if (c->kind == RK_DA) {   /* gradients in tensors the backward pass has consumed by the time it writes them */
-            g->gs[c->l] = g->a[i];       /* the skip part of dL/dconcat_l over d_la's output, the up part over d_lb's (i + 1) */
-            g->gf[c->l] = (uint8_t *)1;  /* the folded skip part over d_lb's output once the up part is folded away: set below */
-        }
-        ws = mx(ws, wgrad_ws(c->ci, c->co, m));
-        gm = mx(gm, 27 * (size_t)c->ci * c->co * 4);
-    }
-    TAKE(g->in, in);
-    for (int i = 0; i < REF_HEAD; i++) {
-        if (r->cv[i].kind == RK_U) g->a[i] = g->in;
-        if (r->cv[i].kind == RK_DA) g->gf[r->cv[i].l] = g->a[i + 1];
-        if (r->cv[i].kind == RK_DA && !r->cv[i].l) {   /* level 0: see above */
-            g->a[i] = g->in;
-            g->gs[0] = g->a[i + 1];
-            g->gf[0] = nullptr;   /* a slot, chosen when it is written */
-        }
-    }
-    g->x = g->in;   /* the thermometer input is expanded from ct where e_0a reads it (input()): no other use of the scratch is live then */
-    if (!train) {
-        TAKE(g->logit, REF_K * V * 4);
-        TAKE(g->prob, REF_K * V);
-        return o;
-    }
+    if (!train) return o;
+    size_t gm = 0;
+    for (int i = 0; i < REF_NCONV; i++) gm = gm > 27 * (size_t)r->cv[i].ci * r->cv[i].co * 4 ? gm : 27 * (size_t)r->cv[i].ci * r->cv[i].co * 4;
     for (int l = 0; l < 6; l++) {
         int m[3];
         grid(n, l, m);
@@ -99,34 +59,48 @@ static size_t layout(gnet *g, const int n[3], int train, char *base)
     TAKE(g->wt, V);
     TAKE(g->G, gm);
     TAKE(g->gb, wpack_boff(r, REF_NCONV) * 8);
-    g->gz = g->in;   /* dL/dlogits lives until the head's backward; the next fold / concat is built for d_0a */
-    TAKE(g->s[0], sl);
-    TAKE(g->s[1], sl);
-    g->a[0] = g->uu[0] = g->s[0];   /* level 0: see above */
-    /* the logits [K][V]: the second slot is free from the forward until the loss has read them (K = 3: 12 of its 17 bytes per voxel);
-       more rows than the slot holds get their own buffer */
-    if ((size_t)r->K * V * 4 <= sl) g->logit = (float *)g->s[1];
-    else TAKE(g->logit, (size_t)r->K * V * 4);
-    TAKE(g->s[2], mxb(192, n, 5));   /* the third slot only serves r_ka (dL/dm_{k-1} while dL/dm_k and dL/da are live) */
-    TAKE(g->ws, ws);
-    for (int l = 1; l < 6; l++) {   /* the tap gradients a caller may hand in (gnet_taps) */
-        g->tg[l] = nullptr;
-        if (g->tapm >> l & 1) TAKE(g->tg[l], mxb(r->cv[ref_tap(r, l)].co, n, l));
-    }
 #undef TAKE
     return o;
 }
 /* setloss's scratch (elem.cu) on top of the layout */
 static size_t slack(const int n[3]) { return 256 + al((vol(n) + 255) / 256 * 8) + 256; }
+/* the recompute policy of a gnet (gnet_policy): today's default drops e_0a, u_0's unfolded output and d_0a (NETSPEC 5) */
+gp_pol gnet_pol_default(void)
+{
+    gp_pol p = {};
+    p.a[0] = p.a[40] = p.a[41] = GP_ONCE;
+    return p;
+}
+/* the call of a training forward stopping at lev (-1: whole) or of an inference / teacher forward */
+static gp_call gcall(const gnet *g, const int n[3], int train, int lev)
+{
+    const int keep = train ? 0x3f : g->keep;   /* training: every feature the forward reached stays readable until gnet_bwd (the stored ones are alive then anyway) */
+    return (gp_call){{n[0], n[1], n[2]}, train, lev, train ? g->tapm : 0, keep, g->r->K};
+}
+size_t gnet_bytes_call(const ref *r, const int n[3], int train, int lev, int taps, int keep)
+{
+    static thread_local gplan P;
+    gnet g = {.r = (ref *)r};
+    const gp_call c = {{n[0], n[1], n[2]}, train, lev, train ? taps : 0, train ? 0x3f : keep, r->K};
+    const gp_pol pol = gnet_pol_default();
+    if (gplan_make(&P, r, &c, &pol)) abort();
+    return fixed(&g, n, train, nullptr) + P.peak + slack(n);
+}
 size_t gnet_bytes(const ref *r, const int n[3], int train, int taps)
 {
-    gnet g = {.r = (ref *)r, .tapm = train ? taps : 0};
-    return layout(&g, n, train, nullptr) + slack(n);
+    return gnet_bytes_call(r, n, train, -1, taps, train ? 0 : 0x3f);
 }
-/* the arena holds the layout of window n; the tiles of its six grids uploaded */
-static void setup(gnet *g, const int n[3], int train)
+/* the arena holds the plan of the call; the tiles of its six grids uploaded */
+static void setup(gnet *g, const int n[3], int train, int lev)
 {
-    const size_t need = layout(g, n, train, nullptr);
+    const gp_call c = gcall(g, n, train, lev);
+    if (!g->pl) g->pl = malloc(sizeof *g->pl);
+    if (!g->plok || memcmp(&c, &g->pl->c, sizeof c) || memcmp(&g->pol, &g->plpol, sizeof g->pol)) {
+        if (gplan_make(g->pl, g->r, &c, train ? &g->pol : &(gp_pol){})) abort();
+        g->plpol = g->pol;
+        g->plok = 1;
+    }
+    const size_t fx = fixed(g, n, train, nullptr), need = fx + g->pl->peak;
     if (need + slack(n) > g->cap) {
         if (g->cap) gpu_close();
         g->cap = need + slack(n);
@@ -134,10 +108,24 @@ static void setup(gnet *g, const int n[3], int train)
         g->wok = 0;
     }
     gpu_reset(0);
-    layout(g, n, train, gpu_alloc(need));
+    char *base = gpu_alloc(need);
+    fixed(g, n, train, base);
+    g->pb = (uint8_t *)base + fx;
     memcpy(g->n, n, sizeof g->n);
     g->train = train;
     g->used = need;
+    /* the instances the caller reaches between the calls of a step */
+    const gplan *P = g->pl;
+    g->logit = nullptr, g->gz = nullptr, g->prob = nullptr;
+    for (int l = 0; l < 6; l++) g->tg[l] = nullptr;
+    for (int k = 0; k < P->ni; k++) {
+        const gp_inst *t = &P->in[k];
+        uint8_t *q = g->pb + t->off;
+        if (t->k == GT_LOGIT) g->logit = (float *)q;
+        else if (t->k == GT_GZ) g->gz = q;
+        else if (t->k == GT_PROB) g->prob = q;
+        else if (t->k == GT_TG) g->tg[t->i] = q;
+    }
     for (int l = 0; l < 6; l++) {
         int m[3];
         grid(n, l, m);
@@ -155,6 +143,8 @@ gnet *gnet_open(ref *r, int gpu)
     gnet *g = calloc(1, sizeof *g);
     g->r = r;
     g->dev = gpu;
+    g->pol = gnet_pol_default();
+    g->keep = 0x3f;
     GPU_CK(cudaSetDevice(gpu));
     for (int i = 0; i < NG_EV; i++) GPU_CK(cudaEventCreate((cudaEvent_t *)&g->ev[i]));
     g->hw = malloc(2 * wpack_woff(r, REF_NCONV));
@@ -175,9 +165,11 @@ void gnet_close(gnet *g)
     GPU_CK(cudaFreeHost(g->hG));
     gnet_opt(g, -1, nullptr, nullptr);
     free(g->hw); free(g->hb);
+    free(g->pl);
     free(g);
 }
 void gnet_stale(gnet *g) { g->wok = 0; }
+void gnet_keep(gnet *g, int levels) { g->keep = levels & 0x3f; }
 
 /* ---- the device optimiser and the device side of wpack ---- */
 static size_t dbytes(const ref *r) { return al(r->np * 4) * 3 + al(wpack_boff(r, REF_NCONV) * 24); }
@@ -278,31 +270,6 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
         mzero_mx(y1, p.co - 32 * p.yh, 0, p.co - 32 * p.yh, mk, p.tl, p.nt, ts, p.n);
     } else mzero_mx(y, p.co, 0, p.co, mk, p.tl, p.nt, ts, p.n);
 }
-/* the stored input of conv i (pre-activation): x, a stored tensor, fold_l built into g->in, or concat_l in its two parts
-   (*x1 the skip part, *h the channels of the first) */
-static const uint8_t *input(gnet *g, int i, const uint8_t **x1, int *h)
-{
-    *x1 = nullptr;
-    *h = 0;
-    const refcv *c = &g->r->cv[i];
-    int m[3], f[3];
-    grid(g->n, c->lev, m);
-    if (c->src < 0) {
-        expand(g->ct, vol(g->n), g->x);
-        return g->x;
-    }
-    if (c->kind == RK_EA) {
-        grid(g->n, c->lev - 1, f);
-        fold(g->a[c->src], c->ci / 8, 0, c->ci / 8, f, g->in, c->ci, 0);
-        return g->in;
-    }
-    if (c->kind == RK_DA) {
-        *x1 = g->a[2 * c->l + 1];
-        *h = c->co;
-        return g->uu[c->l];
-    }
-    return g->a[c->src];
-}
 static void tap(gnet *g, int what, int i, const uint8_t *d);
 /* the mask of level l where the level has masked cells, else nullptr */
 static const uint8_t *lmask(const gnet *g, int l) { return g->hm[l][0] || g->hm[l][1] ? g->mk[l] : nullptr; }
@@ -324,29 +291,112 @@ static void gmask(gnet *g)
         if (g->train && (g->hm[l][0] || g->hm[l][1])) wgrad_mask(g->mk[l], m, g->wm[l]);
     }
 }
-/* convs 0 .. last */
-static void forward(gnet *g, int last)
+/* the instance's bytes */
+static uint8_t *ip(const gnet *g, int k) { return k < 0 ? nullptr : g->pb + g->pl->in[k].off; }
+/* operations from .. to - 1 of the plan (gplan.h) */
+static void run(gnet *g, int from, int to)
 {
-    for (int i = 0; i <= last; i++) {
-        const refcv *c = &g->r->cv[i];
-        const uint8_t *x1;
-        int h;
-        const uint8_t *u = input(g, i, &x1, &h);
-        tick(g, NG_ELEM);
-        cv(g, i, 0, u, c->kind == RK_RB ? g->a[g->r->cv[i - 1].src] : nullptr, nullptr, i < REF_HEAD ? (void *)g->a[i] : g->logit, 0, x1, h, nullptr);
-        tick(g, NG_FWD);
-        if (i < REF_HEAD) tap(g, 4, i, g->a[i]);
-        else tap(g, 6, 0, (const uint8_t *)g->logit);
-        if (c->kind == RK_U) {   /* the up part of concat_l */
-            int m[3];
-            grid(g->n, c->l, m);
-            unfold_m(g->a[i], c->co, 0, c->co / 8, m, g->uu[c->l], c->co / 8, 0, lmask(g, c->l));
+    const ref *r = g->r;
+    const gplan *P = g->pl;
+    const int *n = g->n, dv = !g->fP;
+    const uint64_t step = g->fstep;
+    for (int k = from; k < to; k++) {
+        const gp_op *o = &P->op[k];
+        const int i = o->i;
+        const refcv *c = i >= 0 && i < REF_NCONV ? &r->cv[i] : nullptr;
+        uint8_t *in0 = ip(g, o->in[0]), *in1 = ip(g, o->in[1]), *in2 = ip(g, o->in[2]), *in3 = ip(g, o->in[3]), *out = ip(g, o->out[0]);
+        const int fwd = k < P->bound;   /* the forward itself (taps, hooks) or the backward's recompute */
+        int m[3], f[3];
+        switch (o->op) {
+        case GO_X:
+            expand(g->ct, vol(n), out);
+            g->x = out;
+            tick(g, NG_ELEM);
+            break;
+        case GO_FOLD:   /* fold_l = fold(e_{l-1}b): the input of e_la (conv 2l) */
+            grid(n, i - 1, f);
+            fold(in0, r->cv[2 * i].ci / 8, 0, r->cv[2 * i].ci / 8, f, out, r->cv[2 * i].ci, 0);
+            tick(g, NG_ELEM);
+            break;
+        case GO_FWD: {
+            const int h = c->kind == RK_DA ? c->co : 0;
+            cv(g, i, 0, in0, in2, nullptr, out, 0, in1, h, nullptr);
+            tick(g, NG_FWD);
+            if (i < REF_HEAD) {
+                g->a[i] = out;
+                if (fwd) tap(g, 4, i, out);
+            } else tap(g, 6, 0, out);
+            break;
+        }
+        case GO_UNFOLD: {
+            const int u = 28 + 3 * (4 - i);
+            grid(n, i, m);
+            unfold_m(in0, r->cv[u].co, 0, r->cv[u].co / 8, m, out, r->cv[u].co / 8, 0, lmask(g, i));
+            tick(g, NG_ELEM);
+            break;
+        }
+        case GO_PROBS:
+            probs((const float *)in0, vol(n), out);
+            if (lmask(g, 0)) mzero8(out, g->mk[0], vol(n), REF_K);   /* masked voxels: 0 for every class */
+            tick(g, NG_LOSS);
+            break;
+        case GO_BOUND: case GO_END:
+            break;
+        case GO_WG:
+            grid(n, c->lev, m);
+            for (int s = 0, ns = wgrad_slabs(c->ci, c->co, m); s < ns; s++) {
+                wgrad_prep(in0, c->co, in1, in2, c->kind == RK_DA ? c->co : 0, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), out, s, wmask(g, c->lev));
+                tick(g, NG_WPREP);
+                wgrad_mm(c->co, c->ci, m, out, g->G, g->gb + wpack_boff(r, i), s, wmask(g, c->lev));
+                tick(g, NG_WMM);
+            }
+            if (dv) {   /* through the standardisation into the flat device gradient */
+                const gpack_cv pc = gnet_pcv(r, i);
+                gpack_grad(&pc, g->dP, g->wst + 3 * wpack_boff(r, i), g->G, g->gb + wpack_boff(r, i), g->dg);
+                tick(g, NG_WSB);
+            } else {   /* G and gb of conv i to the host as soon as they exist: the host maps them while the GPU goes on */
+                GPU_CK(cudaMemcpyAsync(g->hG + c->wo, g->G, 27 * (size_t)c->ci * c->co * 4, cudaMemcpyDeviceToHost, 0));
+                GPU_CK(cudaMemcpyAsync(g->hgb + wpack_boff(r, i), g->gb + wpack_boff(r, i), (size_t)c->co * 8, cudaMemcpyDeviceToHost, 0));
+                GPU_CK(cudaEventRecord((cudaEvent_t)g->dn[i], 0));
+                tick(g, NG_DOWN);
+            }
+            break;
+        case GO_BWD: {
+            /* res: the gradient that meets this one before its rounding (r_ka: dL/dm_k; e_la: the folded skip part; u_l: a tap
+               gradient, only when one was handed in) */
+            const uint8_t *res = in3;
+            if (c->kind == RK_U && !g->tgon[c->l + 1]) res = nullptr;
+            const int da = c->kind == RK_DA;
+            cv(g, i, 1, in0, res, in1, out, mx_seed(r->run, step, i, 1), in2, da ? c->co : 0, da ? ip(g, o->out[1]) : nullptr);
+            tick(g, NG_BWD);
+            if (c->kind == RK_EA) tap(g, 2, c->l, out);
+            else if (da) tap(g, 1, c->l, out), tap(g, 5, c->l, ip(g, o->out[1]));
+            else tap(g, 0, i - 1, out);
+            break;
+        }
+        case GO_GFOLD: {   /* the skip part of dL/dconcat_l folded: the residual of e_{l+1}a */
+            const int w = r->cv[2 * (i + 1)].ci / 8;
+            grid(n, i, f);
+            fold(in0, w, 0, w, f, out, r->cv[2 * (i + 1)].ci, 0);
+            tick(g, NG_ELEM);
+            break;
+        }
+        case GO_GUNF: {   /* dL/dfold_l -> dL/de_{l-1}b */
+            const int w = c->ci / 8;
+            grid(n, c->lev - 1, f);
+            unfold_m(in0, c->ci, 0, w, f, out, w, 0, lmask(g, c->lev - 1));
+            tick(g, NG_ELEM);
+            tap(g, 0, i - 1, out);
+            break;
+        }
+        case GO_GUPF:   /* dL/du_l: the fold of the up half of dL/dconcat_l */
+            grid(n, c->lev, m);
+            fold(in0, c->co, 0, c->co, m, out, 8 * c->co, 0);
+            tick(g, NG_ELEM);
+            tap(g, 0, i - 1, out);
+            break;
         }
     }
-}
-static uint8_t *pick(gnet *g, const uint8_t *a, const uint8_t *b)
-{
-    for (int k = 0;; k++) if (g->s[k] != a && g->s[k] != b) return g->s[k];
 }
 static void tap(gnet *g, int what, int i, const uint8_t *d) { if (g->tap) { gpu_sync(); g->tap(g->tctx, what, i, d); } }
 
@@ -391,7 +441,7 @@ void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, co
     memset(g->hs, 0, sizeof g->hs);
     const int dv = !P;   /* the device masters, gradient and optimiser (gnet_opt) */
     double t = now();
-    setup(g, n, 1);
+    setup(g, n, 1, lev);
     if (!dv) wpack(r, P, g->hw, g->hwb, g->hb), g->wok = 0;
     g->hs[NH_PACK] = 1e3 * (now() - t);
     g->ne = 0;
@@ -424,7 +474,7 @@ void gnet_fwd(gnet *g, const float *P, const uint8_t *ct, const uint8_t *set, co
     g->gzon = 0;
     g->fset = set && wt;
     memset(g->tgon, 0, sizeof g->tgon);
-    forward(g, g->last);
+    run(g, 0, g->pl->bound);
 }
 float *gnet_logits(gnet *g)
 {
@@ -450,9 +500,13 @@ void gnet_tap(gnet *g, int level, float *buf)
 {
     tapck(g, "gnet_tap", level, 0);
     const int i = ref_tap(g->r, level);
+    if (g->pl->tap[level] < 0) {
+        fprintf(stderr, "gnet_tap: the feature of level %d was not kept after the forward (training: gnet_taps; inference: gnet_keep)\n", level);
+        abort();
+    }
     int m[3];
     grid(g->n, level, m);
-    mxdec_f(g->a[i], g->r->cv[i].co, vol(m), buf);
+    mxdec_f(ip(g, g->pl->tap[level]), g->r->cv[i].co, vol(m), buf);
 }
 void gnet_tap_mask(gnet *g, int level, uint8_t *buf)
 {
@@ -477,101 +531,20 @@ double gnet_bwd(gnet *g)
 {
     ref *r = g->r;
     if (g->fst != 1) { fprintf(stderr, "gnet_bwd: no training forward is held (gnet_fwd first)\n"); abort(); }
-    const int *n = g->n, full = g->last == REF_HEAD, lo = g->flev;
-    const size_t V = vol(n);
+    const int full = g->last == REF_HEAD, lo = g->flev;
+    const size_t V = vol(g->n);
     const float *P = g->fP;
-    const uint64_t step = g->fstep;
     const int dv = !P;
     double loss = 0, t;
-    uint8_t *gy, *prev = nullptr;
+    int top = g->last;
     if (full) {
         if (!g->gzon && !g->fset) { fprintf(stderr, "gnet_bwd: a forward without set and weight needs the caller's loss (gnet_gz)\n"); abort(); }
-        if (!g->gzon) loss = setloss(g->logit, g->set, g->wt, V, mx_seed(r->run, step, REF_NCONV, 1), g->gz);
+        if (!g->gzon) loss = setloss(g->logit, g->set, g->wt, V, mx_seed(r->run, g->fstep, REF_NCONV, 1), g->gz);
         g->gzon = 0;
         tick(g, NG_LOSS);
         tap(g, 3, 0, g->gz);
-        gy = g->gz;
-    } else gy = g->tgon[lo] ? g->tg[lo] : nullptr;   /* a stopped forward: the tap gradient of its last tensor, or no gradient at all */
-    const int top = gy ? g->last : -1;
-    for (int i = top; i >= 0; i--) {
-        const refcv *c = &r->cv[i];
-        int m[3], f[3];
-        grid(n, c->lev, m);
-        grid(n, c->lev ? c->lev - 1 : 0, f);
-        const uint8_t *x1;
-        int h;
-        if (c->kind == RK_DB && !c->l) {   /* u_0's and d_0a's outputs again (the head's backward has consumed d_0b's and gz) */
-            int f0[3];
-            grid(n, 0, f0);
-            g->uu[0] = pick(g, gy, nullptr);
-            cv(g, i - 2, 0, input(g, i - 2, &x1, &h), nullptr, nullptr, g->a[i - 2], 0, nullptr, 0, nullptr);
-            tick(g, NG_FWD);
-            unfold_m(g->a[i - 2], r->cv[i - 2].co, 0, r->cv[i - 2].co / 8, f0, g->uu[0], r->cv[i - 2].co / 8, 0, lmask(g, 0));
-            tick(g, NG_ELEM);
-            const uint8_t *q = input(g, i - 1, &x1, &h);
-            g->a[i - 1] = g->a[i];
-            cv(g, i - 1, 0, q, nullptr, nullptr, g->a[i - 1], 0, x1, h, nullptr);
-            tick(g, NG_FWD);
-        }
-        if (i == 1) {   /* e_0a's output again, over the consumed dL/dfold_1 */
-            g->a[0] = g->gs[0];
-            const uint8_t *q = input(g, 0, &x1, &h);
-            tick(g, NG_ELEM);
-            cv(g, 0, 0, q, nullptr, nullptr, g->a[0], 0, x1, h, nullptr);
-            tick(g, NG_FWD);
-        }
-        const uint8_t *u = input(g, i, &x1, &h);
-        tick(g, NG_ELEM);
-        for (int s = 0, ns = wgrad_slabs(c->ci, c->co, m); s < ns; s++) {
-            wgrad_prep(gy, c->co, u, x1, h, c->ci, c->relu, m, mx_seed(r->run, step, i, 2), g->ws, s, wmask(g, c->lev));
-            tick(g, NG_WPREP);
-            wgrad_mm(c->co, c->ci, m, g->ws, g->G, g->gb + wpack_boff(r, i), s, wmask(g, c->lev));
-            tick(g, NG_WMM);
-        }
-        if (dv) {   /* through the standardisation into the flat device gradient */
-            const gpack_cv pc = gnet_pcv(r, i);
-            gpack_grad(&pc, g->dP, g->wst + 3 * wpack_boff(r, i), g->G, g->gb + wpack_boff(r, i), g->dg);
-            tick(g, NG_WSB);
-        } else {   /* G and gb of conv i to the host as soon as they exist: the host maps them while the GPU goes on */
-            GPU_CK(cudaMemcpyAsync(g->hG + c->wo, g->G, 27 * (size_t)c->ci * c->co * 4, cudaMemcpyDeviceToHost, 0));
-            GPU_CK(cudaMemcpyAsync(g->hgb + wpack_boff(r, i), g->gb + wpack_boff(r, i), (size_t)c->co * 8, cudaMemcpyDeviceToHost, 0));
-            GPU_CK(cudaEventRecord((cudaEvent_t)g->dn[i], 0));
-            tick(g, NG_DOWN);
-        }
-        if (!i) break;
-        /* e_la (l >= 1): w = w_{l-1}; the skip part of dL/dconcat_{l-1} exists when d_{l-1} was run (a stopped forward: l - 1 >= lo) */
-        const int ea = c->kind == RK_EA, w = c->ci / 8, sk = ea && c->l - 1 >= lo;
-        const uint8_t *res = c->kind == RK_RA ? prev : nullptr;
-        if (sk) {   /* the skip part of dL/dconcat_{l-1}, folded */
-            if (c->l == 1) g->gf[0] = pick(g, gy, nullptr);
-            res = g->gf[c->l - 1];
-            fold(g->gs[c->l - 1], w, 0, w, f, g->gf[c->l - 1], c->ci, 0);
-        }
-        /* a tap gradient: dL/dd_{l+1} of the losses outside the net, the residual of u_l's backward-data (which writes dL/dd_{l+1}) */
-        if (c->kind == RK_U && g->tgon[c->l + 1]) res = g->tg[c->l + 1];
-        tick(g, NG_ELEM);
-        const int da = c->kind == RK_DA;   /* dL/dconcat_l in its two parts: up over d_lb's output, skip in gs[l] */
-        /* level 0: d_0b's buffer holds the skip part; d_0b writes to the scratch (the free slot holds uu[0]); e_1a over the
-           skip part it has just folded (a stopped forward: that buffer, d_0b's output, is free) */
-        uint8_t *o = da && c->l ? g->a[i + 1] : c->kind == RK_DB && !c->l ? g->in : ea && c->l == 1 ? g->gs[0] : pick(g, gy, res), *ng = o;
-        cv(g, i, 1, gy, res, u, o, mx_seed(r->run, step, i, 1), x1, h, da ? g->gs[c->l] : nullptr);
-        tick(g, NG_BWD);
-        if (ea) {   /* dL/dfold_l -> dL/de_{l-1} */
-            tap(g, 2, c->l, o);
-            ng = gy;
-            unfold_m(o, c->ci, 0, w, f, ng, w, 0, lmask(g, c->lev - 1));
-        }
-        if (c->kind == RK_DA) {   /* dL/du_l: the fold of the up half of dL/dconcat_l */
-            tap(g, 1, c->l, o);
-            tap(g, 5, c->l, g->gs[c->l]);
-            ng = c->l ? pick(g, gy, nullptr) : g->in;   /* level 0: o is a slot, the scratch is free */
-            fold(o, c->co, 0, c->co, m, ng, 8 * c->co, 0);
-        }
-        tick(g, NG_ELEM);
-        tap(g, 0, i - 1, ng);
-        prev = gy;
-        gy = ng;
-    }
+    } else if (!g->tgon[lo]) top = -1;   /* a stopped forward without its tap gradient: no gradient at all */
+    if (top >= 0) run(g, g->pl->bound + 1, g->pl->no);
     g->fst = 0;
     memset(g->tgon, 0, sizeof g->tgon);
     r->bad = !fp_isfinite(loss);
@@ -645,7 +618,7 @@ void gteacher_fwd(gnet *g, const uint8_t *ct, const int n[3], int lev)
     if (lev < 0 || lev > 5) { fprintf(stderr, "gteacher_fwd: level %d (0..5)\n", lev); abort(); }
     memset(g->ms, 0, sizeof g->ms);
     memset(g->hs, 0, sizeof g->hs);
-    setup(g, n, 0);
+    setup(g, n, 0, lev);
     g->ne = 0;
     tick(g, NG_UP);
     if (g->wok != 2) {
@@ -659,7 +632,8 @@ void gteacher_fwd(gnet *g, const uint8_t *ct, const int n[3], int lev)
     tick(g, NG_ELEM);
     g->last = ref_tap(g->r, lev);
     g->fst = 2;
-    forward(g, g->last);
+    g->fP = nullptr;
+    run(g, 0, g->pl->no);
     tally(g);
 }
 
@@ -672,7 +646,7 @@ void gnet_infer(gnet *g, const float *P, const uint8_t *ct, const int n[3], uint
     if (i == V) { memset(prob, 0, V * REF_K); return; }
     memset(g->ms, 0, sizeof g->ms);
     memset(g->hs, 0, sizeof g->hs);
-    setup(g, n, 0);
+    setup(g, n, 0, -1);
     g->ne = 0;
     tick(g, NG_UP);
     if (g->wok != 1 && !P) {
@@ -692,10 +666,7 @@ void gnet_infer(gnet *g, const float *P, const uint8_t *ct, const int n[3], uint
     tick(g, NG_ELEM);
     g->last = REF_HEAD;
     g->fst = 2;   /* the taps of the inference weights can be read until the next call */
-    forward(g, REF_HEAD);
-    probs(g->logit, V, g->prob);
-    if (lmask(g, 0)) mzero8(g->prob, g->mk[0], V, REF_K);   /* masked voxels: 0 for every class */
-    tick(g, NG_LOSS);
+    run(g, 0, g->pl->no);
     gpu_down(prob, g->prob, V * REF_K);
     tick(g, NG_DOWN);
     tally(g);
