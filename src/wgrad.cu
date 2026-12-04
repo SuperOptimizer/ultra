@@ -175,7 +175,7 @@ enum { WG_SM = XSL * XROW + GSL * GROW, WG_T = 576 };
 static_assert(WG_SM <= 99 * 1024, "wg_k: more smem than a CTA may have on sm_120");
 template <bool SK>
 __global__ void __launch_bounds__(576, 1) wg_k(const uint8_t *__restrict__ gq, int Co, const uint8_t *__restrict__ xq, int C, int D, int H,
-                                               int np, int nch, int zo, int Dx, int ys_len, float *__restrict__ part, const uint8_t *__restrict__ bf)
+                                               int np, int nch, int zo, int Dx, int ys_len, float *__restrict__ part, const uint8_t *__restrict__ bf, int s2wl)
 {
     extern __shared__ __align__(16) uint8_t wsm[];
     uint8_t *xs = wsm, *gs = wsm + XSL * XROW;
@@ -186,6 +186,14 @@ __global__ void __launch_bounds__(576, 1) wg_k(const uint8_t *__restrict__ gq, i
     const uint8_t *xd = xq + (size_t)cbi * 1024, *xsc = xq + NB * C * 16 + cbi * 64;
     const size_t vst = NB * C * 17;   /* between the kx views */
     const int nzs = (D + LZ - 1) / LZ, nys = (H + ys_len - 1) / ys_len, nu = nzs * nys * np;
+    /* stride-2 e_la: the warp's live kx of its (dz, dy) for the input block's phase s (gpack.cu GPK_S2: per axis index 2 dead, index 0
+       live only with the sub-voxel bit) */
+    unsigned kxm = 7u;
+    if (s2wl) {
+        const int s = cbi / s2wl, d0 = dz + 1, d1 = dy + 1;
+        const bool ok = d0 != 2 && (d0 || (s >> 2 & 1)) && d1 != 2 && (d1 || (s >> 1 & 1));
+        kxm = ok ? (2u | (s & 1u)) : 0u;
+    }
     float acc[3][2][2][4];   /* kx, m, n-tile 2 nh + j */
 #pragma unroll
     for (int a = 0; a < 3; a++)
@@ -232,6 +240,7 @@ __global__ void __launch_bounds__(576, 1) wg_k(const uint8_t *__restrict__ gq, i
                 for (int i = 0; i < LZ && z0 + i < D; i++) skip = skip && bf[((size_t)(z0 + i) * H + y) * np + p];
                 if (skip) continue;
             }
+            if (!kxm) continue;   /* every tap of the warp dead (stride-2 e_la) */
             const uint8_t *xr = xs + ((y + dy + XSL) % XSL) * XROW + lane * 16, *gr = gs + (y % GSL) * GROW + lane * 16;
 #pragma unroll
             for (int i = 0; i < LZ; i++) {
@@ -243,6 +252,7 @@ __global__ void __launch_bounds__(576, 1) wg_k(const uint8_t *__restrict__ gq, i
                 const uint8_t *bp = xr + ((i + dz + 1) * 3) * BLK;
 #pragma unroll
                 for (int kx = 0; kx < 3; kx++) {
+                    if (!(kxm >> kx & 1)) continue;
                     const uint4 B = *(const uint4 *)(bp + kx * BLK + nh * 512);
                     const unsigned T0 = *(const unsigned *)(bp - lane * 16 + kx * BLK + 1024 + g * 4), T1 = *(const unsigned *)(bp - lane * 16 + kx * BLK + 1056 + g * 4);
                     const unsigned b[2][2] = {{B.x, B.y}, {B.z, B.w}};
@@ -377,7 +387,7 @@ ULTRA_C size_t wgrad_ws_g(int ci, int co, const int n[3], const wgrad_glob *gl)
 {
     const slabs q = plan(ci, co, n, gl);
     const size_t p = (size_t)(ci / 32) * (co / 32);
-    return q.NB * co * 17 + 3 * q.NB * ci * 17 + (q.rows + (q.rows + GBR - 1) / GBR) * co * 8 + (p > NCH ? p : NCH) * 27 * 4096 + 1024;
+    return q.NB * co * 17 + 3 * q.NB * ci * 17 + (q.rows + (q.rows + GBR - 1) / GBR) * co * 8 + (p > NCH ? p : NCH) * 27 * 4096 + 1024;   /* device-free bound (the planner): nchunk keeps p k <= max(p, NCH) */
 }
 ULTRA_C size_t wgrad_ws(int ci, int co, const int n[3]) { return wgrad_ws_g(ci, co, n, nullptr); }
 ULTRA_C void wgrad_prep_g(const uint8_t *gy, int co, const uint8_t *x, const uint8_t *x1, int xh, int ci, int relu, const int n[3], uint32_t seed,
@@ -420,8 +430,8 @@ ULTRA_C void wgrad_mm_g(int co, int ci, const int n[3], void *ws, float *G, doub
     const int np = (n[2] + 63) / 64, nzs = (Dg + LZ - 1) / LZ;
     int ys = H;
     while (ys > 8 && (long)nzs * np * ((H + ys - 1) / ys) < 4L * nch) ys = (ys + 1) / 2;
-    if (wm) wg_k<true><<<gr, WG_T, WG_SM>>>(w.gq, co, w.xq, ci, Dg, H, np, nch, zg - zx, Dx, ys, w.part, (const uint8_t *)wm + mseg(n) + (size_t)zg * H * np);
-    else wg_k<false><<<gr, WG_T, WG_SM>>>(w.gq, co, w.xq, ci, Dg, H, np, nch, zg - zx, Dx, ys, w.part, nullptr);
+    if (wm) wg_k<true><<<gr, WG_T, WG_SM>>>(w.gq, co, w.xq, ci, Dg, H, np, nch, zg - zx, Dx, ys, w.part, (const uint8_t *)wm + mseg(n) + (size_t)zg * H * np, gl ? gl->s2wl : 0);
+    else wg_k<false><<<gr, WG_T, WG_SM>>>(w.gq, co, w.xq, ci, Dg, H, np, nch, zg - zx, Dx, ys, w.part, nullptr, gl ? gl->s2wl : 0);
     wred_k<<<(unsigned)((27 * ci * co + 255) / 256), 256>>>(w.part, ci, co, nch, add, G);
     gbr_k<<<dim3((unsigned)nj, (unsigned)(co / 32)), 256>>>(w.gbp, co, rows, w.gbq);
     gbs_k<<<(unsigned)(co / 32), 32>>>(w.gbq, co, nj, add, gb);

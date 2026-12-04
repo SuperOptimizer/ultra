@@ -79,7 +79,7 @@ static double timed(int reps, void (*f)(void *), void *a)
     return gpu_ms() / reps;
 }
 static void run_conv(void *a) { conv((const conv_p *)a); }
-typedef struct { const uint8_t *gy, *x; int ci, co, relu, n[3]; void *ws; float *G; double *gb; int ns; } wjob;
+typedef struct { const uint8_t *gy, *x; int ci, co, relu, n[3]; void *ws; float *G; double *gb; int ns, s2wl; } wjob;
 static void run_prep(void *a)
 {
     const wjob *j = a;
@@ -88,7 +88,8 @@ static void run_prep(void *a)
 static void run_mm(void *a)
 {
     const wjob *j = a;
-    for (int s = 0; s < j->ns; s++) wgrad_mm(j->co, j->ci, j->n, j->ws, j->G, j->gb, s, nullptr);
+    const wgrad_glob gl = {.s2wl = j->s2wl};
+    for (int s = 0; s < j->ns; s++) wgrad_mm_g(j->co, j->ci, j->n, j->ws, j->G, j->gb, s, nullptr, &gl);
 }
 /* (prep and mm by slab: the GEMM of slab s needs its own pre-pass; timed as a pair, then the pre-pass alone) */
 static void run_wg(void *a)
@@ -96,7 +97,8 @@ static void run_wg(void *a)
     const wjob *j = a;
     for (int s = 0; s < j->ns; s++) {
         wgrad_prep(j->gy, j->co, j->x, nullptr, 0, j->ci, j->relu, j->n, 12345u, j->ws, s, nullptr);
-        wgrad_mm(j->co, j->ci, j->n, j->ws, j->G, j->gb, s, nullptr);
+        const wgrad_glob gl = {.s2wl = j->s2wl};
+        wgrad_mm_g(j->co, j->ci, j->n, j->ws, j->G, j->gb, s, nullptr, &gl);
     }
 }
 
@@ -104,13 +106,15 @@ static int kbench(int argc, char **argv)
 {
     int N = 256, dev = 0, reps = 3, occ = 0;
     const char *only = nullptr;
+    int s2 = 0;   /* --s2 1: stride-2 e_la (spec_var 2): conv_p / wgrad_glob s2wl */
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 < argc && !strcmp(argv[i], "--n")) N = atoi(argv[i + 1]);
         else if (i + 1 < argc && !strcmp(argv[i], "--gpu")) dev = atoi(argv[i + 1]);
         else if (i + 1 < argc && !strcmp(argv[i], "--reps")) reps = atoi(argv[i + 1]);
         else if (i + 1 < argc && !strcmp(argv[i], "--only")) only = argv[i + 1];
+        else if (i + 1 < argc && !strcmp(argv[i], "--s2")) s2 = atoi(argv[i + 1]);
         else if (i + 1 < argc && !strcmp(argv[i], "--occ")) occ = atoi(argv[i + 1]);
-        else { fprintf(stderr, "usage: ultra kbench [--n N (multiple of 32)] [--gpu G] [--reps R] [--only NAME[,NAME..]] [--occ 1: MMA rate by warps per scheduler]\n"); return 2; }
+        else { fprintf(stderr, "usage: ultra kbench [--n N (multiple of 32)] [--gpu G] [--reps R] [--only NAME[,NAME..]] [--occ 1: MMA rate by warps per scheduler] [--s2 1: e_la (l >= 1) as spec_var 2's stride-2 conv, dead taps skipped]\n"); return 2; }
     }
     if (N < 32 || N % 32) { fprintf(stderr, "kbench: N must be a multiple of 32\n"); return 2; }
     size_t bx = 0, bw = 0;
@@ -161,7 +165,9 @@ static int kbench(int argc, char **argv)
                     .relu = c->relu, .tl = tl, .nt = nt, .n = {g, g, g}};
         conv_p q = {.x = gy, .w = wb, .res = c->bres ? r : nullptr, .mask = m, .y = y, .ci = c->co, .co = c->ci, .seed = 12345, .tl = tl, .nt = nt,
                     .n = {g, g, g}};
-        wjob j = {gy, x, c->ci, c->co, c->relu, {g, g, g}, ws, G, dgb, wgrad_slabs(c->ci, c->co, n)};
+        const int s2wl = s2 && c->name[0] == 'e' && c->name[2] == 'a' && c->lev >= 1 ? c->ci / 8 / 32 : 0;
+        p.s2wl = q.s2wl = s2wl, q.s2bwd = 1;
+        wjob j = {gy, x, c->ci, c->co, c->relu, {g, g, g}, ws, G, dgb, wgrad_slabs(c->ci, c->co, n), s2wl};
         double ms[NCL], by[NCL];
         ms[0] = timed(reps, run_conv, &p);
         by[0] = bi + (head ? REF_K * 4.0 * V : bo) + (c->fres ? bo : 0);

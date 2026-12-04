@@ -31,6 +31,10 @@ typedef struct {
                                weights): the SR key's block; y, mask and res are this launch's own (0: the whole conv) */
     int z0;                 /* training slabs: the window is planes z0 .. of a larger one of Vg voxels, whose SR keys the output */
     size_t Vg;              /* takes: key ((cb0 + blk) Vg + z0 H W + v) 4 + word; Vg = 0: this window's own keys (z0 unused) */
+    int s2wl, s2bwd;        /* stride-2 e_la (spec_var 2, gpack.h GPK_S2): the fold's width in 32-channel blocks (0: a dense conv); the
+                               fold's block b is sub-voxel phase b / s2wl, whose dead taps are skipped (the weights there are zero):
+                               the input chunk's phase, or with s2bwd (backward-data) the output block's (cb0 + cb) */
+    unsigned short s2m[8];  /* set by conv(): per phase the live tap pairs (bit pp: taps 2 pp, 2 pp + 1 of the packed order) */
     const uint8_t *tskip;   /* the skip mask (NETSPEC 5) per tile, or nullptr. 1: every voxel of the tile is masked: zeros are written and
                                nothing is computed. Tiles with some masked voxels (2) are computed whole: the caller zeroes their
                                masked voxels afterwards (elem.h mzero_mx, mzero_f) */

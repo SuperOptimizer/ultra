@@ -13,7 +13,9 @@ extern "C" {
    keys are the larger window's; Dg = 0: n[0], z0 unused); only output planes zlo .. zhi - 1 of n count (zhi = 0: n[0]); they read
    x planes zlo - 1 .. zhi, so the window holds a plane of halo either side where the larger one does; acc: the first chunk adds
    into G and gb (a later training slab of the same conv) */
-typedef struct { int z0, Dg, zlo, zhi, acc; } wgrad_glob;
+/* s2wl: stride-2 e_la (spec_var 2, gpack.h GPK_S2): the fold's width in 32-channel blocks; the taps dead for an input block's
+   sub-voxel phase are not multiplied (G is 0 there; gpack_grad ignores them). 0: dense */
+typedef struct { int z0, Dg, zlo, zhi, acc, s2wl; } wgrad_glob;
 /* The window (its planes zlo .. zhi - 1) is done in wgrad_slabs chunks of output planes, s = 0 .. in order, each a wgrad_prep then
    a wgrad_mm: the workspace holds the operands of one chunk only */
 int wgrad_slabs(int ci, int co, const int n[3]);

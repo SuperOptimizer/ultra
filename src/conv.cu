@@ -117,9 +117,11 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
         const uint8_t *sx = sm + (c & 1) * BUF, *ss = sx + XS;
         const unsigned xa = smem_u32(sx), wa = smem_u32(sx + WOFF);
         const unsigned short *was = (const unsigned short *)(sx + WOFF + 14 * 1024);
+        const unsigned lm = p.s2wl ? p.s2m[(p.s2bwd ? cb + p.cb0 : c) / p.s2wl] : 0x3fffu;   /* live tap pairs (stride-2 e_la) */
         int oA = toff[0], oB = toff[1];
 #pragma unroll
         for (int pp = 0; pp < 14; pp++) {
+            if (!(lm >> pp & 1)) { oA = toff[2 * pp + 2]; oB = toff[2 * pp + 3]; continue; }
             const unsigned o = 16 * (isB ? oB : oA);
             unsigned b0[4], b1[4], b2[4], b3[4];
             ldsm_x4(b0, xa + R[0] + o); ldsm_x4(b1, xa + R[1] + o); ldsm_x4(b2, xa + R[2] + o); ldsm_x4(b3, xa + R[3] + o);
@@ -355,9 +357,11 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
                 const int *toff = (const int *)(sx + TOFF2);
                 const unsigned xa = smem_u32(sx), wa = smem_u32(sx + WOFF + hsel * CONV_WSEG);
                 const unsigned short *was = (const unsigned short *)(sx + WOFF + hsel * CONV_WSEG + 14 * 1024);
+                const unsigned lm = p.s2wl ? p.s2m[(p.s2bwd ? cb + p.cb0 : c) / p.s2wl] : 0x3fffu;   /* live tap pairs (stride-2 e_la) */
                 int oA = toff[0], oB = toff[1];
 #pragma unroll
                 for (int pp = 0; pp < 14; pp++) {
+                    if (!(lm >> pp & 1)) { oA = toff[2 * pp + 2]; oB = toff[2 * pp + 3]; continue; }
                     const unsigned o = 16 * (isB ? oB : oA);
                     /* both A fragments, then the B fragments two rows at a time (16 fragment registers live, not 20) */
                     unsigned a0[4], a1[4], bx[4], by[4];
@@ -497,8 +501,21 @@ template <int E> static void launch2(const conv_p *p)
     if (ng > nitems) ng = nitems;
     conv2_k<E><<<(unsigned)ng, 512, CONV2_SM>>>(*p, nitems);
 }
-ULTRA_C void conv(const conv_p *p)
+ULTRA_C void conv(const conv_p *pin)
 {
+    conv_p q = *pin;
+    const conv_p *p = &q;
+    if (q.s2wl)   /* stride-2 e_la: per phase s (bit a of s: the sub-voxel bit of axis a = z, y, x) the live taps as gpack.cu GPK_S2 */
+        for (int s = 0; s < 8; s++) {
+            unsigned m = 0;
+            for (int t = 0; t < 27; t++) {
+                const int ft = q.s2bwd ? 26 - t : t, d[3] = {ft / 9, ft / 3 % 3, ft % 3};
+                int ok = 1;
+                for (int a = 0; a < 3; a++) ok &= d[a] != 2 && (d[a] || (s >> (2 - a) & 1));
+                if (ok) m |= 1u << (t >> 1);
+            }
+            q.s2m[s] = (unsigned short)m;
+        }
     static void (*const l2[5])(const conv_p *) = {launch2<0>, launch2<1>, launch2<2>, launch2<3>, launch2<4>};
     /* conv2_k: whole pairs of output blocks, two or more input chunks, at least one item a SM; else conv_k (with one chunk two CTAs
        a SM overlap one's epilogue with the other's MMAs; on a few tiles its co / 32 CTAs spread wider than conv2_k's items) */

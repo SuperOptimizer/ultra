@@ -374,6 +374,12 @@ static void tally(gnet *g)
 /* conv i (bwd: its backward-data) */
 /* x1, xh: the input of the forward conv in two parts (input()); bwd: they are the mask's parts, and y1 the output's second */
 /* sub (backward-data of d_la only): 1 the up part of its output, 2 the skip part (mask: e_lb), as two convs (gplan.h split) */
+/* stride-2 e_la (spec_var 2, GPK_S2): the fold's width in 32-channel blocks (its input ci = 8 wl), else 0 */
+static int s2wl(const ref *r, int i)
+{
+    const refcv *c = &r->cv[i];
+    return (r->spec & 2) && c->kind == RK_EA && c->l >= 1 ? c->ci / 8 / 32 : 0;
+}
 static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *res, const uint8_t *mask, void *y, uint32_t seed,
                const uint8_t *x1, int xh, void *y1, int sub)
 {
@@ -383,6 +389,7 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
                 .relu = bwd ? 0 : c->relu, .seed = seed, .tskip = g->hm[c->lev][0] ? g->tsk[c->lev] : nullptr, .tl = g->tl[c->lev], .nt = g->nt[c->lev]};
     grid(g->n, c->lev, p.n);
     if (g->sD) p.z0 = g->sz0 >> c->lev, p.Vg = (size_t)(g->sD >> c->lev) * p.n[1] * p.n[2];   /* a slab: the window's SR keys */
+    p.s2wl = s2wl(g->r, i), p.s2bwd = bwd;
     if (bwd) { p.mask1 = x1; p.mh = xh / 32; p.y1 = y1; p.yh = y1 ? xh / 32 : 0; }
     else { p.x1 = x1; p.xh = xh / 32; }
     if (sub) {
@@ -497,8 +504,9 @@ static void run(gnet *g, int from, int to)
         case GO_WG: {
             grid(n, c->lev, m);
             /* a slab: the window's keys, its own output planes only, summed into the conv's sums (zeroed at the step's start) */
-            const wgrad_glob gl = {g->sz0 >> c->lev, g->sD >> c->lev, g->zlo >> c->lev, g->zhi >> c->lev, 1};
-            const wgrad_glob *gp = g->wz ? &gl : nullptr;
+            /* stride-2 e_la: the taps dead for a fold block's phase are not multiplied (s2wl, either way) */
+            const wgrad_glob gl = {g->sz0 >> c->lev, g->sD >> c->lev, g->zlo >> c->lev, g->zhi >> c->lev, 1, s2wl(r, i)}, g2 = {.s2wl = gl.s2wl};
+            const wgrad_glob *gp = g->wz ? &gl : g2.s2wl ? &g2 : nullptr;
             float *G = g->wz ? g->gacc[i] : g->G;
             double *gb = g->wz ? g->gbacc[i] : g->gb + wpack_boff(r, i);
             for (int s = 0, ns = wgrad_slabs_g(c->ci, c->co, m, gp); s < ns; s++) {
