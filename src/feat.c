@@ -9,6 +9,7 @@
 #include "norm.h"
 #include "fill.h"
 #include "fp.h"
+#include "ssl_ln.h"
 #include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,26 @@ net *feat_net(const char *ck, uint64_t seed, int gpu, int *opt)
     net_load(m, k);
     ckpt_free(k);
     return m;
+}
+
+int feat_headnorm(const char *ck)
+{
+    if (!ck) return 0;
+    ckpt *k = ckpt_read(ck);
+    if (!k) return 0;
+    const char *t = ckpt_cfg(k);
+    int on = 0;
+    for (const char *l = t; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : nullptr) {
+        while (*l == ' ' || *l == '\t') l++;
+        if (!strncmp(l, "ssl_headnorm", 12) && (l[12] == ' ' || l[12] == '\t')) on = atoi(l + 13) != 0;
+    }
+    ckpt_free(k);
+    return on;
+}
+void feat_headnorm_apply(float *const f[NET_FEATS], const int n[3])
+{
+    for (int k = 0; k < 2; k++)
+        if (f[k]) ssl_ln_host(f[k], f[k], feat_cells(k, n), net_feat_ch[k]);
 }
 
 int feat_write(const char *dir, int k, const int n[3], const float *f, int raw)
@@ -94,6 +115,7 @@ static int cmd_feat(int argc, char **argv)
     if (!m) return 1;
     for (int k = 0; k < NET_FEATS; k++) q[k] = malloc(feat_bytes(k, n));
     net_feat(m, ct, n, q);
+    if (feat_headnorm(ck)) feat_headnorm_apply(q, n);   /* what this net's heads read */
     mkdir(out, 0777);
     char p[4096];
     int bad = 0;

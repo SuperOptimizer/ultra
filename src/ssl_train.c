@@ -27,6 +27,8 @@ void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t 
 #include "ssl_views.h"
 #include "ssl_watch.h"
 #include "ssl_aux.h"
+#include "ssl_ln.h"
+#include "ssl_koleo.h"
 #include "mon.h"
 #include "zarr.h"
 #include "json.h"
@@ -119,6 +121,10 @@ struct ssl_train {
     int vn;
     float *hx, *hg, *hr, *hgr;
     uint8_t *hm;
+    float *x5, *x3;        /* cfg ssl_headnorm: the student's normalised taps the heads read (ssl_ln.h); d5 / d3 keep the stored taps */
+    sslk *kb;              /* cfg ssl_headnorm: KoLeo on the backbone's pooled global token (ssl_koleo.h), weight kw; the heads' KoLeo is off */
+    double kw;
+    int nkol;
 };
 
 static uint64_t fs_seed(uint64_t step, int i) { return (step + 1) * 0x9E3779B97F4A7C15ull ^ (uint64_t)(i + 1) * 0xD1B54A32D192ED03ull; }
@@ -130,7 +136,7 @@ static void *dnew(size_t b) { void *p; GPU_CK(cudaMalloc(&p, b ? b : 1)); return
    level-5 mask, the MGM target and mask */
 static double extra_bpv(void) { return 2.0 * 192 * 4 / 32768 + 2.0 * 128 * 4 / 512 + 1.0 / 32768 + 2; }
 /* cfg mgm_d1: the fp32 d_1 tap and its gradient (64 channels at 1/8 of the voxels); cfg vic: the level-3 mask and the vic gradient scratch */
-static double aux_bpv(const cfg *c) { return (c->mgm_d1 ? 2.0 * 64 * 4 / 8 : 0) + (c->vic ? 1.0 / 512 + 128 * 4 / 512.0 : 0); }
+static double aux_bpv(const cfg *c) { return (c->mgm_d1 ? 2.0 * 64 * 4 / 8 : 0) + (c->vic ? 1.0 / 512 + 128 * 4 / 512.0 : 0) + (c->ssl_headnorm ? 192 * 4 / 32768.0 + 128 * 4 / 512.0 : 0); }
 
 /* the device copy of the backbone's conv weights before a step and the reduction's scratch (the heads' derived step) */
 static void relbufs(ssl_train *t)
@@ -149,6 +155,7 @@ static void bufs(ssl_train *t)
     if (t->w && t->c.w_mgm) t->did = dnew(mv);
     if (t->w) t->tl = malloc(sizeof(double) * ((size_t)2 * ssl_defaults().max_row + 2 * (size_t)ssl_defaults().max_tok * MAXP + 16));
     if (t->c.mgm_d1) { t->d1 = dnew(mv / 8 * 64 * 4 + 4096); t->g1 = dnew(mv / 8 * 64 * 4 + 4096); }
+    if (t->c.ssl_headnorm && t->c.w_sd) { t->x5 = dnew(mv / 32768 * 192 * 4 + 4096); t->x3 = dnew(mv / 512 * 128 * 4 + 4096); }
     if (t->c.vic) {
         t->m3 = dnew(mv / 512 + 4096), t->dvg = dnew(mv / 512 * 128 * 4 + 4096);
         const size_t n3 = mv / 512 + 1;
@@ -167,6 +174,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     if (sgeo_unwired(K)) return nullptr;   /* rows 24-31 (geometry) are not wired here yet */
     if (c->mgm_d1 && !c->w_mgm) { fprintf(stderr, "ssl_train: mgm_d1 moves MGM to d_1: it needs w_mgm 1\n"); return nullptr; }
     if (c->vic && !c->w_sd) { fprintf(stderr, "ssl_train: vic acts on the taps the heads read: it needs w_sd 1\n"); return nullptr; }
+    if (c->ssl_headnorm && !c->w_sd) { fprintf(stderr, "ssl_train: ssl_headnorm changes what the heads read: it needs w_sd 1\n"); return nullptr; }
     if (c->w_mgm && !c->mgm_d1 && K < REF_ROW_GREY + SSL_BINS) {
         fprintf(stderr, "ssl_train: w_mgm needs the grey rows %d..%d of the head, which has %d rows (cfg rows %d or more)\n", REF_ROW_GREY,
                 REF_ROW_GREY + SSL_BINS - 1, K, REF_ROW_GREY + SSL_BINS);
@@ -202,6 +210,8 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     sc.gq = c->ssl_gq;
     sc.bal_fade = c->ssl_balfade;   /* the balancer's fade cap (off by default: judged in the pretraining-fix test) */
     sc.bal_step = 1;   /* a slot's calls of one step (globals and locals) share one scale: their sum has RMS 1 */
+    sc.ln = c->ssl_headnorm;
+    if (c->ssl_headnorm) t->kw = sc.w_koleo, sc.w_koleo = 0, t->kb = sslk_open(192, sc.queue);
     if (c->ssl_dq_from >= 0) sc.dq_from = c->ssl_dq_from;
     t->s = ssl_open(&sc, g->dev, c->seed);
     t->rel = sc.rel;
@@ -328,8 +338,9 @@ void ssl_train_close(ssl_train *t)
     if (t->S) ssld_close(t->S);
     sslw_close(t->w);
     ssl_close(t->s);
-    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk, t->did, t->dA, t->d1, t->g1, t->m3, t->dvg};
-    for (int i = 0; i < 13; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
+    sslk_close(t->kb);
+    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk, t->did, t->dA, t->d1, t->g1, t->m3, t->dvg, t->x5, t->x3};
+    for (int i = 0; i < 15; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
     ssl_mgm1_close(t->m1);
     ssl_vic_close(t->va[0]), ssl_vic_close(t->va[1]);
     free(t->hx), free(t->hg), free(t->hm), free(t->hr), free(t->hgr);
@@ -719,6 +730,51 @@ static int put_locals(ssl_train *t, const sprep *q, int a)
    gradient scaled by its balancer (EMA 0.99 of its mean square over the whole tensor, bias-corrected: RMS 1 like every loss) times
    ssl_vic_weight (sqrt(L / L0) once the term is below its reference loss) and added
    to the tap's gradient g (have 0: g holds nothing yet and becomes it). lev 0: the bottleneck, 1: d_3. Returns 1 when it gave one */
+/* cfg ssl_headnorm: KoLeo on the student's pooled global tokens of one arena, read from x5 = LN(relu(m)) (ssl_koleo.h) after
+   ssl_student_global wrote g5; adds its gradient to g5 (still in x5's space, before ssl_ln_bwd_dev), scaled as the heads' KoLeo
+   would be: the global slot's balancer scale of this call, the weight w_koleo per KoLeo token of the step. Returns the loss term */
+static double koleo_bb(ssl_train *t, const int n5[3], const ssl_tok *tok, int nt)
+{
+    const int C = 192;
+    const size_t V = vol3(n5);
+    float *x = malloc(V * C * 4), *gg = malloc(V * C * 4);
+    uint8_t *mk = malloc(V);
+    double *px = calloc((size_t)nt * C, 8), *dx = malloc((size_t)nt * C * 8);
+    int *cnt = calloc((size_t)nt, sizeof *cnt), ns = 0;
+    gpu_down(x, t->x5, V * C * 4);
+    gpu_down(mk, t->m5, V);
+    for (int i = 0; i < nt; i++) {
+        const int *b = tok[i].box;
+        for (int z = b[0]; z < b[0] + b[3]; z++)
+            for (int y = b[1]; y < b[1] + b[4]; y++)
+                for (int xx = b[2]; xx < b[2] + b[5]; xx++) {
+                    const size_t v = ((size_t)z * n5[1] + y) * n5[2] + xx;
+                    if (mk[v]) continue;
+                    for (int e = 0; e < C; e++) px[(size_t)i * C + e] += x[v * C + e];
+                    cnt[i]++;
+                }
+        if (cnt[i]) for (int e = 0; e < C; e++) px[(size_t)i * C + e] /= cnt[i];
+    }
+    const double w = t->kw / (t->nkol > 0 ? t->nkol : 1), f = t->s->bsc[t->s->slot_g];
+    const double L = sslk_call(t->kb, px, cnt, tok, nt, w * f, dx, &ns);
+    if (ns) {
+        gpu_down(gg, t->g5, V * C * 4);
+        for (int i = 0; i < nt; i++) {
+            const int *b = tok[i].box;
+            if (!cnt[i]) continue;
+            for (int z = b[0]; z < b[0] + b[3]; z++)
+                for (int y = b[1]; y < b[1] + b[4]; y++)
+                    for (int xx = b[2]; xx < b[2] + b[5]; xx++) {
+                        const size_t v = ((size_t)z * n5[1] + y) * n5[2] + xx;
+                        if (mk[v]) continue;
+                        for (int e = 0; e < C; e++) gg[v * C + e] += (float)(dx[(size_t)i * C + e] / cnt[i]);
+                    }
+        }
+        gpu_up(t->g5, gg, V * C * 4);
+    }
+    free(x), free(gg), free(mk), free(px), free(dx), free(cnt);
+    return w * L;
+}
 static int vic_add(ssl_train *t, int lev, const float *tap, const uint8_t *mask, size_t n, int C, float *g, int have)
 {
     gpu_down(t->hx, tap, n * C * 4);
@@ -771,6 +827,7 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
     const double mtot = q->mtot;
     *st = q->st;
     ssl_begin(t->s, step, c->w_sd ? 2 * P + 2 * nl : 1, c->w_sd ? ng : 1);
+    t->nkol = ng;
     if (t->sv) sviews_step(t->sv);   /* ssl_views gpu: each sample's region uploaded once, each global made once this step */
     /* 3. the teacher */
     if (c->w_sd) {
@@ -781,6 +838,7 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             gnet_tap(g, 5, t->d5);
             gnet_tap_mask(g, 5, t->m5);
             const int n5[3] = {gan[k][0] / 32, gan[k][1] / 32, gan[k][2] / 32};
+            if (c->ssl_headnorm) ssl_ln_dev(t->d5, t->d5, vol3(n5), 192);   /* the teacher's taps are read by the heads only */
             for (int i = 0; i < ng; i++) {
                 if (gc[i].c.arena != k) continue;
                 int box[1][6];
@@ -789,6 +847,7 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             }
             /* the rows whose teacher cell is in this arena: those of student view a whose other view 1 - a lies here */
             gnet_tap(g, 3, t->d3);
+            if (c->ssl_headnorm) ssl_ln_dev(t->d3, t->d3, vol3(gan[k]) / 512, 128);
             for (int p = 0; p < P; p++)
                 for (int a = 0; a < 2; a++) {
                     int here = 0;
@@ -834,8 +893,13 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
                 gbox(t, &gc[i], tok[nt++].box);
             }
             int have5 = 0;
+            if (c->ssl_headnorm) ssl_ln_dev(t->d5, t->x5, vol3(n5), 192);
             if (c->sd_terms & 1) {
-                st->dino += ssl_student_global(t->s, t->d5, t->m5, n5, tok, nt, t->g5);
+                st->dino += ssl_student_global(t->s, c->ssl_headnorm ? t->x5 : t->d5, t->m5, n5, tok, nt, t->g5);
+                if (c->ssl_headnorm) {
+                    st->dino += koleo_bb(t, n5, tok, nt);
+                    ssl_ln_bwd_dev(t->d5, t->g5, vol3(n5), 192);   /* back to the stored tap, before vic adds its own */
+                }
                 tokw(t, q->vsm, tok, nt);
                 have5 = 1;
             }
@@ -851,7 +915,9 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             }
             if (n3 && (c->sd_terms & 2)) {
                 spread3(t->d3, V / 512, q->acell, n3, st->sp_s);
-                st->ibot += ssl_student_dense(t->s, t->d3, V / 512, q->acell, q->arow, n3, t->g3);
+                if (c->ssl_headnorm) ssl_ln_dev(t->d3, t->x3, V / 512, 128);
+                st->ibot += ssl_student_dense(t->s, c->ssl_headnorm ? t->x3 : t->d3, V / 512, q->acell, q->arow, n3, t->g3);
+                if (c->ssl_headnorm) ssl_ln_bwd_dev(t->d3, t->g3, V / 512, 128);
                 if (t->w) {   /* per source: a row's place from the (place, view) row ranges */
                     const int nr = ssl_tok_losses(t->s, 1, t->tl);
                     src_dense(t->w, q->vsm, P, rbeg, q->arow, t->tl, nr < n3 ? nr : n3);
@@ -905,7 +971,9 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
         const int n5[3] = {lan[a][0] / 32, lan[a][1] / 32, lan[a][2] / 32};
         gnet_tap(g, 5, t->d5);
         gnet_tap_mask(g, 5, t->m5);
-        st->dino += ssl_student_global(t->s, t->d5, t->m5, n5, tok, nt, t->g5);
+        if (c->ssl_headnorm) ssl_ln_dev(t->d5, t->x5, vol3(n5), 192);
+        st->dino += ssl_student_global(t->s, c->ssl_headnorm ? t->x5 : t->d5, t->m5, n5, tok, nt, t->g5);
+        if (c->ssl_headnorm) ssl_ln_bwd_dev(t->d5, t->g5, vol3(n5), 192);
         gnet_tap_grad(g, 5, t->g5);
         tokw(t, q->vsm, tok, nt);
         gnet_bwd(g);
@@ -914,6 +982,7 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
         st->vox += (double)V;
         free(tok);
     }
+    if (t->kb) sslk_post(t->kb);   /* the step's backbone KoLeo units join its queue */
     return 0;
 }
 /* the step on P samples, built here (tests) */
@@ -1061,13 +1130,18 @@ static double rel(const float *a, const float *b, size_t n)   /* ||b - a|| / ||a
     for (size_t i = 0; i < n; i++) d += ((double)b[i] - a[i]) * ((double)b[i] - a[i]), w += (double)a[i] * a[i];
     return w > 0 ? sqrt(d / w) : NAN;
 }
-/* the backbone's relative update of the step, ||W_after - W_before|| / ||W_before||, median over the 44 convs (P0 before, P1 after) */
+/* the backbone's relative update of the step, ||W_after - W_before|| / ||W_before||, median over the convs the step moved (P0 before, P1
+   after). Not over all 44: without MGM the student stops at d_3 (w_sd alone) and the convs above it get no gradient, more than half of
+   them, so the median over all 44 was 0 and the first step aborted (found by ssltoy's base arm) */
 static double backbone_r(ssl_train *t)
 {
     double v[REF_NCONV];
+    int n = 0;
     ssl_relseg(t->dP0, t->g->dP, t->roff, t->rlen, REF_NCONV, t->dacc, v);
-    for (int i = 1; i < REF_NCONV; i++) for (int j = i; j > 0 && v[j - 1] > v[j]; j--) { const double x = v[j]; v[j] = v[j - 1]; v[j - 1] = x; }
-    return 0.5 * (v[REF_NCONV / 2 - 1] + v[REF_NCONV / 2]);
+    for (int i = 0; i < REF_NCONV; i++) if (v[i] > 0) v[n++] = v[i];
+    if (!n) return 0;
+    for (int i = 1; i < n; i++) for (int j = i; j > 0 && v[j - 1] > v[j]; j--) { const double x = v[j]; v[j] = v[j - 1]; v[j - 1] = x; }
+    return n & 1 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 static void upd_report(ssl_train *t, uint64_t step)
 {
@@ -1182,6 +1256,7 @@ static double drift_read(ssl_train *t)
         gnet_tap_mask(t->g, 5, t->m5);
         gpu_down(h, t->d5, V5 * C * 4);
         gpu_down(m, t->m5, V5);
+        if (t->s->c.ln) ssl_ln_host(h, h, V5, C);
         int c = 0;
         for (size_t v = 0; v < V5; v++) {
             if (m[v]) continue;
@@ -1365,6 +1440,64 @@ static ssl_train *stest_open(int dev, size_t maxvox, int sd, int mgm, float w_ko
     t->ms = mo;
     return t;
 }
+/* ssl_toy.c's hooks (ssl_train.h): the trainer as ssl_train_open sets it up (the heads at ssl_head's sizes, bal_step, the cfg's switches)
+   on a fresh net without the loader, the watch or files; and one whole step (accumulate, apply, the heads and the teacher) on samples
+   the caller made */
+ssl_train *ssl_train_toy_open(int dev, const cfg *c, net **m)
+{
+    *m = net_open_k(dev, c->seed, c->w_mgm && !c->mgm_d1 ? REF_ROW_SURF : REF_K);
+    ssl_train *t = calloc(1, sizeof *t);
+    t->c = *c;
+    t->c.text = nullptr;
+    t->g = net_gnet(*m);
+    gnet_recompute(t->g, t->c.recompute);
+    t->K = t->g->r->K;
+    t->taps = (c->w_sd ? 1 << 5 | 1 << 3 : 0) | (c->mgm_d1 ? 1 << 1 : 0);
+    gnet_taps(t->g, t->taps);
+    if (c->mgm_d1) t->m1 = ssl_mgm1_open(dev, c->seed);
+    ssl_cfg sc = ssl_defaults();
+    sc.max_slot = 2 * c->places, sc.max_tok = 8 * c->places, sc.bal_step = 1, sc.ln = c->ssl_headnorm;
+    if (c->ssl_headnorm) t->kw = sc.w_koleo, sc.w_koleo = 0, t->kb = sslk_open(192, sc.queue);
+    t->s = ssl_open(&sc, dev, c->seed);
+    if (c->w_sd) gteacher_update(t->g, 0.f);
+    t->maxvox = (size_t)1 << 24;
+    t->avail = 1e18;
+    bufs(t);
+    if (c->w_sd) relbufs(t);
+    t->rel = sc.rel;
+    return t;
+}
+int ssl_train_toy_step(ssl_train *t, ssld_sample *sm, int P, uint64_t step, ssl_stats *st)
+{
+    gnet_grad_accum(t->g, GA_BEGIN);
+    const int r = run(t, sm, P, step, 0, st);
+    gnet_grad_accum(t->g, GA_END);
+    ssl_train_snap(t);
+    const int ok = gnet_apply(t->g);
+    if (!ok) {   /* a non-finite backbone gradient: which convs, and the step's losses (the first step's head step would abort on r = 0) */
+        const ref *R = t->g->r;
+        float *h = malloc(R->np * 4);
+        gpu_down(h, t->g->dg, R->np * 4);
+        fprintf(stderr, "ssl_train_toy_step %llu: gradient refused; DINO %g iBOT %g MGM %g; non-finite gradient entries per conv:", (unsigned long long)step, st->dino, st->ibot, st->mgm);
+        for (int i = 0; i < REF_NCONV; i++) {
+            const size_t o = R->cv[i].w, n = (size_t)R->cv[i].co * 27 * R->cv[i].ci;
+            size_t nb = 0;
+            for (size_t j = 0; j < n; j++) nb += !fp_isfinite(h[o + j]);
+            if (nb) fprintf(stderr, " c%d:%zu", i, nb);
+        }
+        size_t tot = 0;
+        for (size_t j = 0; j < R->np; j++) tot += !fp_isfinite(h[j]);
+        fprintf(stderr, "; all params %zu of %zu\n", tot, R->np);
+        free(h);
+        t->snapped = 0;
+        return -1;
+    }
+    ssl_train_after(t);
+    return r;
+}
+struct gnet *ssl_train_gnet(ssl_train *t) { return t->g; }
+struct ssl *ssl_train_heads(ssl_train *t) { return t->s; }
+
 static int sstep(int dev, size_t maxvox, int mgm, ssl_stats *st, int *moved)
 {
     net *m;

@@ -100,6 +100,8 @@ typedef struct {
                               checkpoint between steps loses nothing; one taken inside a step would miss that step's sum, and the
                               trainer saves only between steps. ssl_mon rms then is the previous step's combined raw RMS, no longer the
                               last call's */
+    int ln;                /* 1: the trainer hands the heads LayerNorm(relu(tap)) per cell (cfg ssl_headnorm, ssl_ln.h), not the stored taps: readers
+                              that pool taps themselves (the watch, the drift crops) do the same. ssl_head itself does not look at it */
     int rel;               /* 1: the heads' step is derived from the backbone's (ssl_rel): each head tensor moves by r x its RMS (a bias
                               by r x its layer matrix's RMS) along the optimiser's direction, lr unused; 0: the optimiser at lr (tests) */
 } ssl_cfg;

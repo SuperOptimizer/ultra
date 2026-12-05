@@ -440,7 +440,7 @@ typedef struct { int z, y, x; } pt;
 typedef struct {
     zarr *zc, *zt;
     net *m;                      /* nullptr: raw arms only */
-    int win, margin, S, tenc, threads, pink, tvoid, opt, edge;
+    int win, margin, S, tenc, threads, pink, tvoid, opt, edge, hn;   /* hn: feat_headnorm of the checkpoint */
     double live;
     uint64_t seed;
     float *q[NET_FEATS];
@@ -500,6 +500,7 @@ static void forward(pctx *c, const uint8_t *ct)
     if (!c->m) return;
     const int n[3] = {c->win, c->win, c->win};
     net_feat(c->m, ct, n, c->q);
+    if (c->hn) feat_headnorm_apply(c->q, n);
     if (c->pink) net_infer(c->m, ct, n, c->prob);
 }
 void probe_row(const uint8_t *ct, int w, const float *const f[NET_FEATS], int z0, int y0, int x0, float *X)
@@ -646,6 +647,7 @@ static int probe_run(prun *o)
     if (!o->raw) {
         c.m = feat_net(o->ckpt, o->net_seed, o->gpu, &c.opt);
         if (!c.m) return 1;
+        c.hn = feat_headnorm(o->ckpt);
         for (int k = 0; k < NET_FEATS; k++) c.q[k] = malloc(feat_bytes(k, n3));
         c.prob = malloc(3 * V);
     }

@@ -45,6 +45,7 @@ typedef struct cfg {
     int ssl_balfade;    /* 1: the SSL balancer's fade cap (ssl_cfg.bal_fade); 0 (default): every slot balanced to RMS 1 */
     int dino_edge;      /* 1 (default): the global crops' DINO tokens (teacher and student) pool only cells at least the scoring edge (ssld_edge, whole
                            level-5 cells) from every face, as iBOT scores only such tokens; 0: every cell (before fix round 3). Locals pool every cell */
+    int ssl_headnorm;   /* 1 (w_sd): the heads read LayerNorm(relu(tap)) per cell, DINOv2's normalised tokens (ssl_ln.h); KoLeo on the backbone's pooled token (ssl_koleo.h); 0: the stored pre-activation taps */
     int mgm_d1;         /* 1 (w_mgm): MGM from a 1x1 head on d_1 instead of the head's grey rows at d_0; the student stops at d_1 (ssl_aux.h) */
     int eval_raw;       /* 1: each eval also scores the raw weights (eval_raw.tsv): the inference EMA averages the last ~1000 steps' weights */
     char *init;         /* `init CKPT`: start from that checkpoint's net weights only (step 0, a fresh optimiser; heads, teacher and loader state

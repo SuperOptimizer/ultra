@@ -44,3 +44,9 @@ int  ssl_train_best(ssl_train *, int *step, double *auc, double *auc137);   /* t
 void ssl_train_save(ssl_train *, ckpt *);   /* the heads (ssl_save) and the loader's next draw */
 void ssl_train_close(ssl_train *);
 size_t ssl_train_maxvox(const ssl_train *);   /* the arena budget in voxels */
+/* ssl_toy.c (tests): the trainer on a fresh net (seed c->seed) with no loader, watch or files; one whole step on the caller's samples
+   (GA_BEGIN .. GA_END, net_apply, ssl_train_after): 0 ok, 1 the step was skipped (non-finite), -1 failed; ssl_train_toy_step is declared
+   in ssl_toy.c (ssld_sample is ssl_data.h's) */
+ssl_train *ssl_train_toy_open(int dev, const cfg *, struct net **);
+struct gnet *ssl_train_gnet(ssl_train *);
+struct ssl *ssl_train_heads(ssl_train *);

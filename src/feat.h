@@ -8,6 +8,10 @@
 /* the net of a checkpoint (its EMA weights are what the taps read), or with ck nullptr a random-init net of that seed; nullptr on error */
 /* (the seed of a checkpoint's net is the checkpoint's) */
 net *feat_net(const char *ck, uint64_t seed, int gpu, int *opt);   /* *opt (if given): its optimiser kind (opt.h) */
+/* 1 when the checkpoint ck was trained with cfg ssl_headnorm 1 (its heads read LN(relu(tap)) per cell, ssl_ln.h): its features are read
+   the same way, feat_headnorm_apply on tensors 0 and 1 (the bottleneck and d_3; d_0 stays as stored). nullptr / unreadable: 0 */
+int feat_headnorm(const char *ck);
+void feat_headnorm_apply(float *const f[NET_FEATS], const int n[3]);
 /* bytes of tensor k of a window n (fp32 [cell][C_k]), and its cell count */
 static inline size_t feat_cells(int k, const int n[3]) { return ((size_t)n[0] * n[1] * n[2]) >> 3 * net_feat_lev[k]; }
 static inline size_t feat_bytes(int k, const int n[3]) { return (size_t)net_feat_ch[k] * feat_cells(k, n) * 4; }

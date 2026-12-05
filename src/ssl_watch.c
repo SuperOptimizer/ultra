@@ -12,6 +12,7 @@
 #include "gpu.h"
 #include "mon.h"
 #include "actstat.h"
+#include "ssl_ln.h"
 #include "intro.h"
 #include "fp.h"
 #include "ultra.h"
@@ -344,6 +345,7 @@ static void taps(sslw *w, const uint8_t *ct, int side, int nk, const int (*pt)[3
         gpu_up(w->dcell, cell, sizeof *cell * (size_t)np);
         sslw_gather(w->g->a[cv], C, (size_t)m * m * m, w->dcell, np, w->dfeat);
         gpu_down(w->hfeat, w->dfeat, sizeof(float) * (size_t)np * C);
+        if (k < 2 && w->s && w->s->c.ln) ssl_ln_host(w->hfeat, w->hfeat, (size_t)np, C);   /* cfg ssl_headnorm: per cell, as feat_headnorm_apply */
         for (int i = 0; i < np; i++) memcpy(F + (size_t)i * FEATW + col, w->hfeat + (size_t)i * C, sizeof(float) * C);
         col += C;
     }
@@ -844,6 +846,7 @@ static void qrec(sslw *w, int step, int emit)
         gnet_tap_mask(w->g, 5, w->dmk);
         gpu_down(w->htap, w->dtap, vol(m5) * C5 * 4);
         gpu_down(w->hmk, w->dmk, vol(m5));
+        if (c->ln) ssl_ln_host(w->htap, w->htap, vol(m5), C5);   /* cfg ssl_headnorm: what the heads read (ssl_ln.h) */
         double acc[512] = {0};
         int cnt = 0;
         for (size_t v = 0; v < vol(m5); v++) {
@@ -855,6 +858,7 @@ static void qrec(sslw *w, int step, int emit)
         gnet_tap(w->g, 3, w->dtap);
         gnet_tap_mask(w->g, 3, w->dmk);
         gpu_down(w->htap3, w->dtap, vol(m3) * C3 * 4);
+        if (c->ln) ssl_ln_host(w->htap3, w->htap3, vol(m3), C3);
         gpu_down(w->hmk, w->dmk, vol(m3));
         /* fixed cells at least 4 cells (32 voxels, SSLD_EDGE) from the faces, not masked */
         uint64_t h = mix(0x5eedull + (uint64_t)i);
