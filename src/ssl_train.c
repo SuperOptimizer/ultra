@@ -112,7 +112,8 @@ struct ssl_train {
     ssl_mgm1 *m1;
     float *d1, *g1, *dvg;
     uint8_t *m3;
-    double vgam[2], vema[2][2], vsum;
+    ssl_vic *va[2];
+    double vema[2][2], vsum;
     int vn;
     float *hx, *hg, *hr, *hgr;
     uint8_t *hm;
@@ -183,10 +184,11 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         t->m1 = ssl_mgm1_open(g->dev, c->seed);
         if (resume && !ssl_mgm1_load(t->m1, resume)) fprintf(stderr, "ssl_train: the d_1 grey head from the checkpoint\n");
     }
-    t->vgam[0] = t->vgam[1] = 0;
-    if (resume && c->vic) {
-        const ckpt_t *vg = ckpt_get(resume, "aux_vic");
-        if (vg && vg->n == 2) t->vgam[0] = vg->d[0], t->vgam[1] = vg->d[1];
+    if (c->vic) {
+        t->va[0] = ssl_vic_open(192), t->va[1] = ssl_vic_open(128);
+        const ckpt_t *vg = resume ? ckpt_get(resume, "aux_vic2") : nullptr;
+        if (vg && vg->n == ssl_vic_nsave(192) + ssl_vic_nsave(128)) ssl_vic_load(t->va[0], vg->d), ssl_vic_load(t->va[1], vg->d + ssl_vic_nsave(192));
+        else if (resume && ckpt_get(resume, "aux_vic")) fprintf(stderr, "ssl_train: the checkpoint's vic anchors are the old single-scale kind: measured afresh per channel\n");
     }
     ssl_cfg sc = ssl_defaults();
     sc.max_slot = 2 * c->places;
@@ -323,6 +325,7 @@ void ssl_train_close(ssl_train *t)
     void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk, t->did, t->dA, t->d1, t->g1, t->m3, t->dvg};
     for (int i = 0; i < 13; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
     ssl_mgm1_close(t->m1);
+    ssl_vic_close(t->va[0]), ssl_vic_close(t->va[1]);
     free(t->hx), free(t->hg), free(t->hm), free(t->hr), free(t->hgr);
     sviews_close(t->sv);
     free(t->tl);
@@ -707,7 +710,8 @@ static int put_locals(ssl_train *t, const sprep *q, int a)
 }
 /* the device part of a step built by prep_build */
 /* cfg vic (ssl_aux.h) on one tap of an arena: the live cells (mask 0) downloaded, at most VIC_CELLS of them drawn evenly, the term's
-   gradient scaled by its balancer (EMA 0.99 of its mean square over the whole tensor, bias-corrected: RMS 1 like every loss) and added
+   gradient scaled by its balancer (EMA 0.99 of its mean square over the whole tensor, bias-corrected: RMS 1 like every loss) times
+   ssl_vic_weight (sqrt(L / L0) once the term is below its reference loss) and added
    to the tap's gradient g (have 0: g holds nothing yet and becomes it). lev 0: the bottleneck, 1: d_3. Returns 1 when it gave one */
 static int vic_add(ssl_train *t, int lev, const float *tap, const uint8_t *mask, size_t n, int C, float *g, int have)
 {
@@ -723,13 +727,15 @@ static int vic_add(ssl_train *t, int lev, const float *tap, const uint8_t *mask,
         if (t->hm[v]) continue;
         if (k++ % step == 0 && m < VIC_CELLS) memcpy(t->hr + (size_t)m * C, t->hx + v * C, (size_t)C * 4), at[m++] = v;
     }
-    const double L = ssl_aux_vic(t->hr, m, C, &t->vgam[lev], t->hgr);
+    const int warm = !ssl_vic_ready(t->va[lev]);
+    const double L = ssl_aux_vic(t->hr, m, t->va[lev], t->hgr);
+    if (warm) { free(at); return 0; }   /* the call measured the anchors: no gradient */
     double ss = 0;
     for (size_t i = 0; i < (size_t)m * C; i++) ss += (double)t->hgr[i] * t->hgr[i];
     const double ms = ss / ((double)n * C);
     if (!(ms > 0) || !fp_isfinite(ms)) { free(at); return 0; }
     t->vema[lev][0] = 0.99 * t->vema[lev][0] + 0.01 * ms, t->vema[lev][1] = 0.99 * t->vema[lev][1] + 0.01;
-    const float sc = (float)(1 / sqrt(t->vema[lev][0] / t->vema[lev][1]));
+    const float sc = (float)(ssl_vic_weight(t->va[lev], L) / sqrt(t->vema[lev][0] / t->vema[lev][1]));
     memset(t->hg, 0, n * C * 4);
     for (int r = 0; r < m; r++) for (int c = 0; c < C; c++) t->hg[at[r] * C + c] = t->hgr[(size_t)r * C + c] * sc;
     free(at);
@@ -1262,7 +1268,13 @@ void ssl_train_save(ssl_train *t, ckpt *k)
     memcpy(f, &t->best_auc, 8);   /* the best probe's AUC so far (a double in two floats' bytes) */
     ckpt_add(k, "ssl_best", (int[]){2}, 1, f);
     if (t->m1) ssl_mgm1_save(t->m1, k);
-    if (t->c.vic) { f[0] = (float)t->vgam[0], f[1] = (float)t->vgam[1]; ckpt_add(k, "aux_vic", (int[]){2}, 1, f); }
+    if (t->c.vic) {
+        const int nv = (int)(ssl_vic_nsave(192) + ssl_vic_nsave(128));
+        float *fv = malloc((size_t)nv * 4);
+        ssl_vic_save(t->va[0], fv), ssl_vic_save(t->va[1], fv + ssl_vic_nsave(192));
+        ckpt_add(k, "aux_vic2", (int[]){nv}, 1, fv);
+        free(fv);
+    }
 }
 
 /* ---------------- ssltrain: the step's composition on synthetic draws ----------------
@@ -1393,6 +1405,13 @@ static int test_gsslaux(void)
     uint64_t z = 99;
     for (int p = 0; p < 2; p++) synth(&sm[p], p, &z);
     ssl_stats st = {};
+    int warm = 0;   /* the vic anchors are measured over its first VIC_WARM calls per level (no gradient): steps run, not applied, until set */
+    for (; warm < 4 * VIC_WARM && !(ssl_vic_ready(t->va[0]) && ssl_vic_ready(t->va[1])); warm++) {
+        gnet_grad_accum(t->g, GA_BEGIN);
+        if (run(t, sm, 2, 3, 0, &st)) break;
+        gnet_grad_accum(t->g, GA_END);
+    }
+    t->vn = 0, t->vsum = 0, st = (ssl_stats){};
     gnet_grad_accum(t->g, GA_BEGIN);
     const int r = run(t, sm, 2, 3, 0, &st);
     gnet_grad_accum(t->g, GA_END);
@@ -1413,8 +1432,8 @@ static int test_gsslaux(void)
     ckpt *k2 = ckpt_new();
     ssl_mgm1_save(t->m1, k2);
     const int hmoved = memcmp(W0, ckpt_get(k2, "mgm1")->d, sizeof W0) != 0;
-    printf("  vic + mgm_d1: rc %d; DINO %.5f, iBOT %.5f, MGM(d_1) %.5f, vic %.5f over %d calls (anchors %.3g, %.3g); |grad| encoder %.3e, d_0a..head %.3e; d_1 head moved %d\n",
-           r, st.dino, st.ibot, st.mgm, t->vn ? t->vsum / t->vn : NAN, t->vn, t->vgam[0], t->vgam[1], sqrt(gbb), sqrt(gd0), hmoved);
+    printf("  vic + mgm_d1: rc %d; DINO %.5f, iBOT %.5f, MGM(d_1) %.5f, vic %.5f over %d calls (anchors set %d, %d after %d steps); |grad| encoder %.3e, d_0a..head %.3e; d_1 head moved %d\n",
+           r, st.dino, st.ibot, st.mgm, t->vn ? t->vsum / t->vn : NAN, t->vn, ssl_vic_ready(t->va[0]), ssl_vic_ready(t->va[1]), warm, sqrt(gbb), sqrt(gd0), hmoved);
     const int bad = r || !fp_lt(0, st.dino) || !fp_lt(0, st.ibot) || !fp_lt(0, st.mgm) || !(t->vn > 0) || !fp_isfinite(t->vsum) || !(gbb > 0) || gd0 != 0 || !hmoved;
     ckpt_free(k), ckpt_free(k2);
     free(g);

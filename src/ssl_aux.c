@@ -8,19 +8,55 @@
 #include <string.h>
 
 /* ---- vic ---- */
-double ssl_aux_vic(const float *x, int n, int C, double *gamma, float *g)
+ssl_vic *ssl_vic_open(int C)
 {
+    ssl_vic *v = calloc(1, sizeof *v);
+    v->C = C, v->sig = calloc((size_t)C, 8), v->mu0 = calloc((size_t)C, 8);
+    return v;
+}
+void ssl_vic_close(ssl_vic *v)
+{
+    if (v) free(v->sig), free(v->mu0), free(v);
+}
+int ssl_vic_ready(const ssl_vic *v) { return v->k >= VIC_WARM; }
+double ssl_vic_weight(const ssl_vic *v, double L)
+{
+    if (v->k < 2 * VIC_WARM) return v->k < VIC_WARM ? 0 : 1;
+    return v->L0 > 0 && L < v->L0 ? sqrt(fmax(L, 0) / v->L0) : 1;
+}
+/* the layout of a level's state in a checkpoint: k, L0, sig[C], mu0[C] */
+size_t ssl_vic_nsave(int C) { return 2 + 2 * (size_t)C; }
+void ssl_vic_save(const ssl_vic *v, float *f)
+{
+    f[0] = (float)v->k, f[1] = (float)v->L0;
+    for (int c = 0; c < v->C; c++) f[2 + c] = (float)v->sig[c], f[2 + v->C + c] = (float)v->mu0[c];
+}
+void ssl_vic_load(ssl_vic *v, const float *f)
+{
+    v->k = (int)f[0], v->L0 = f[1];
+    for (int c = 0; c < v->C; c++) v->sig[c] = f[2 + c], v->mu0[c] = f[2 + v->C + c];
+}
+
+double ssl_aux_vic(const float *x, int n, ssl_vic *A, float *g)
+{
+    const int C = A->C;
     memset(g, 0, (size_t)n * C * 4);
     if (n < 2 || C < 2) return 0;
     double *mu = calloc((size_t)C, 8), *s = calloc((size_t)C, 8), *R = calloc((size_t)C * C, 8), *G = calloc((size_t)n * C, 8);
     for (int v = 0; v < n; v++) for (int c = 0; c < C; c++) mu[c] += x[(size_t)v * C + c];
     for (int c = 0; c < C; c++) mu[c] /= n;
-    double sm = 0;
     for (int v = 0; v < n; v++) for (int c = 0; c < C; c++) { const double y = x[(size_t)v * C + c] - mu[c]; s[c] += y * y; }
-    for (int c = 0; c < C; c++) sm += sqrt(s[c] / n);
-    if (!(*gamma > 0)) *gamma = sm / C > 0 ? sm / C : 1;
-    const double ga = *gamma, eps = 1e-4 * ga * ga;
-    for (int c = 0; c < C; c++) s[c] = sqrt(s[c] / n + eps);
+    if (A->k < VIC_WARM) {   /* the anchors: each channel's std and mean averaged over the first VIC_WARM calls (crops); no gradient yet */
+        for (int c = 0; c < C; c++) A->sig[c] += sqrt(s[c] / n) / VIC_WARM, A->mu0[c] += mu[c] / VIC_WARM;
+        if (++A->k == VIC_WARM) {   /* a channel silent at the start is held at a thousandth of the level's mean std, not at 0 */
+            double ms = 0;
+            for (int c = 0; c < C; c++) ms += A->sig[c] / C;
+            for (int c = 0; c < C; c++) A->sig[c] = fmax(A->sig[c], 1e-3 * ms);
+        }
+        free(mu), free(s), free(R), free(G);
+        return 0;
+    }
+    for (int c = 0; c < C; c++) s[c] = sqrt(s[c] / n + 1e-4 * A->sig[c] * A->sig[c]);
     /* z = y / s; R = z^T z / n */
     double *z = malloc((size_t)n * C * 8);
     for (int v = 0; v < n; v++) for (int c = 0; c < C; c++) z[(size_t)v * C + c] = (x[(size_t)v * C + c] - mu[c]) / s[c];
@@ -29,9 +65,9 @@ double ssl_aux_vic(const float *x, int n, int C, double *gamma, float *g)
         for (int a = 0; a < C; a++) for (int b = a; b < C; b++) R[(size_t)a * C + b] += zv[a] * zv[b];
     }
     for (int a = 0; a < C; a++) for (int b = a; b < C; b++) R[(size_t)a * C + b] /= n, R[(size_t)b * C + a] = R[(size_t)a * C + b];
-    double Lv = 0, Lc = 0;
-    for (int c = 0; c < C; c++) { const double l = log(s[c] / ga); Lv += l * l; }
-    Lv /= C;
+    double Lv = 0, Lm = 0, Lc = 0;
+    for (int c = 0; c < C; c++) { const double l = log(s[c] / A->sig[c]), m = (mu[c] - A->mu0[c]) / A->sig[c]; Lv += l * l, Lm += m * m; }
+    Lv /= C, Lm /= C;
     const double k = 1.0 / ((double)C * (C - 1));
     for (int a = 0; a < C; a++) for (int b = 0; b < C; b++) if (a != b) Lc += R[(size_t)a * C + b] * R[(size_t)a * C + b];
     Lc *= k;
@@ -48,7 +84,8 @@ double ssl_aux_vic(const float *x, int n, int C, double *gamma, float *g)
         double gz = 0;
         for (int v = 0; v < n; v++) gz += G[(size_t)v * C + a] * z[(size_t)v * C + a];
         gz /= n;
-        const double lv = 2.0 / C * log(s[a] / ga);   /* dLv/ds_a = lv / s_a; ds_a/dy_va = z_va / (n) */
+        const double lv = 2.0 / C * log(s[a] / A->sig[a]);   /* dLv/ds_a = lv / s_a; ds_a/dy_va = z_va / n */
+        const double lm = 2.0 / C * (mu[a] - A->mu0[a]) / (A->sig[a] * A->sig[a]) / n;   /* dLm/dx_va: not shift-invariant */
         double gm = 0;
         for (int v = 0; v < n; v++) {
             const size_t i = (size_t)v * C + a;
@@ -56,10 +93,15 @@ double ssl_aux_vic(const float *x, int n, int C, double *gamma, float *g)
             G[i] = dy, gm += dy;
         }
         gm /= n;
-        for (int v = 0; v < n; v++) g[(size_t)v * C + a] = (float)(G[(size_t)v * C + a] - gm);
+        for (int v = 0; v < n; v++) {
+            const size_t i = (size_t)v * C + a;
+            g[i] = (float)(G[i] - gm + lm);
+        }
     }
     free(mu), free(s), free(R), free(G), free(z);
-    return Lv + Lc;
+    const double L = Lv + Lm + Lc;
+    if (A->k < 2 * VIC_WARM) A->L0 += L / VIC_WARM, A->k++;   /* the reference loss: the mean over the next VIC_WARM calls, at full weight */
+    return L;
 }
 
 /* ---- the d_1 grey head ---- */
@@ -194,40 +236,60 @@ int ssl_mgm1_load(ssl_mgm1 *h, const ckpt *k)
 }
 
 /* ---- tests ---- */
-/* vic: the gradient against central differences (double-precision loss), the anchor taken from the first call, a correlated sample's
-   correlation term well above an independent one's, and the loss 0 at the anchor scale with independent channels (up to sampling) */
+/* vic: no gradient while the anchors are measured (VIC_WARM calls), then the gradient against central differences (double-precision
+   loss); the loss 0 up to sampling at the anchors with independent channels and well above it with correlated ones; a channel's mean
+   moved by 1 costs 1 / (C sig_0^2) (the mean term: the old std-only term was blind to it) though its std is unchanged; ssl_vic_weight sqrt(L / L0)
+   below the reference loss and 1 above; the state's checkpoint round trip */
 static int test_sslvic(void)
 {
     enum { N = 200, C = 6 };
-    float x[N * C], g[N * C], g0[N * C];
+    float x[N * C], y[N * C], g[N * C], g0[N * C];
     uint64_t s = 3;
     for (int v = 0; v < N; v++) {
         const double c = gauss(&s);
         for (int k = 0; k < C; k++) x[v * C + k] = (float)(2.0 + 1.5 * (k < 3 ? c + 0.5 * gauss(&s) : gauss(&s)) * (1 + 0.2 * k));
     }
-    double gam = 0;
-    const double L0 = ssl_aux_vic(x, N, C, &gam, g0);
+    for (int i = 0; i < N * C; i++) y[i] = (float)(5 + gauss(&s));
+    int bad = 0;
+    /* independent channels: anchors from y itself, then y again: only sampling noise */
+    ssl_vic *I = ssl_vic_open(C);
+    double Lw = 0, gw = 0;
+    for (int k = 0; k < VIC_WARM; k++) {
+        Lw += fabs(ssl_aux_vic(y, N, I, g));
+        for (int i = 0; i < N * C; i++) gw += fabs(g[i]);
+    }
+    const double Li = ssl_aux_vic(y, N, I, g);
+    /* correlated channels against the independent sample's anchors (state copied through a checkpoint round trip) */
+    float f[64];
+    ssl_vic_save(I, f);
+    ssl_vic *A = ssl_vic_open(C);
+    ssl_vic_load(A, f);
+    for (int k = 0; k < 2 * VIC_WARM; k++) ssl_aux_vic(x, N, A, g);   /* through the L0 calls: the state is fixed from here */
+    const double L0 = ssl_aux_vic(x, N, A, g0);
     double err = 0, mag = 0;
     for (int i = 0; i < N * C; i += 7) {
         const float o = x[i];
         const double h = 1e-2;
-        double g1 = gam, g2 = gam;
         x[i] = (float)(o + h);
-        const double Lp = ssl_aux_vic(x, N, C, &g1, g);
+        const double Lp = ssl_aux_vic(x, N, A, g);
         x[i] = (float)(o - h);
-        const double Lm = ssl_aux_vic(x, N, C, &g2, g);
+        const double Lm = ssl_aux_vic(x, N, A, g);
         x[i] = o;
         const double fd = (Lp - Lm) / (2 * h);
         err = fmax(err, fabs(fd - g0[i])), mag = fmax(mag, fabs(g0[i]));
     }
-    /* independent channels at the anchor scale: only sampling noise remains */
-    float y[N * C];
-    for (int i = 0; i < N * C; i++) y[i] = (float)(5 + gauss(&s));
-    double ga = 1.0;
-    const double Li = ssl_aux_vic(y, N, C, &ga, g);
-    printf("  vic: anchor %.3f (the first call's mean channel std), loss %.4f; gradient vs central differences max |err| %.2e of max |g| %.2e; independent channels at the anchor: loss %.4f\n",
-           gam, L0, err, mag, Li);
-    return !(gam > 0) || !(err < 0.02 * mag) || !(Li < 0.05) || !(L0 > 5 * Li);
+    /* the mean shift: y's channel 0 moved by one std, against y's own anchors (I after its warm-up) */
+    for (int k = I->k; k < 2 * VIC_WARM; k++) ssl_aux_vic(y, N, I, g);
+    const double Ly = ssl_aux_vic(y, N, I, g);
+    for (int v = 0; v < N; v++) y[v * C] -= 1.0f;
+    const double Ls = ssl_aux_vic(y, N, I, g);
+    const double w4 = ssl_vic_weight(A, A->L0 / 4), w2 = ssl_vic_weight(A, 2 * A->L0);
+    printf("  vic: warm-up %d calls with loss %.1e, |g| %.1e; independent at their anchors: loss %.4f (%.4f after the reference calls); correlated: %.4f,"
+           " gradient vs central differences max |err| %.2e of max |g| %.2e; channel 0's mean moved by one std: %.4f; weight at L0/4 %.3f, at 2 L0 %.3f\n",
+           VIC_WARM, Lw, gw, Li, Ly, L0, err, mag, Ls, w4, w2);
+    bad |= Lw != 0 || gw != 0 || !(Li < 0.05) || !(L0 > 5 * Li) || !(err < 0.02 * mag) || !(fabs(Ls - Ly - 1.0 / (C * I->sig[0] * I->sig[0])) < 0.01) || fabs(w4 - 0.5) > 1e-9 || w2 != 1;
+    ssl_vic_close(I), ssl_vic_close(A);
+    return bad;
 }
 ULTRA_TEST(sslvic);
 
