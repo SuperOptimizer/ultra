@@ -164,6 +164,7 @@ static void bufs(ssl_train *t)
     if (t->c.ssl_headnorm && t->c.w_sd) { t->x5 = dnew(mv / 32768 * 192 * 4 + 4096); t->x3 = dnew(mv / 512 * 128 * 4 + 4096); }
     if (t->alev) { t->ax = dnew(mv / 8 * 64 * 4 + 4096); t->ag = dnew(mv / 8 * 64 * 4 + 4096); t->amk = dnew(mv / 8 + 4096); t->ad2 = dnew((2 * SSL_ANCHOR_CMAX + 1) * 8); }
     if (t->c.vic) {
+        if (!t->va[0]) t->va[0] = ssl_vic_open(192), t->va[1] = ssl_vic_open(128);   /* the anchors, unless ssl_train_open loaded them (stest_open and the toy opened none: gsslaux segfaulted) */
         t->m3 = dnew(mv / 512 + 4096), t->dvg = dnew(mv / 512 * 128 * 4 + 4096);
         const size_t n3 = mv / 512 + 1;
         t->hx = malloc(n3 * 128 * 4), t->hg = malloc(n3 * 128 * 4), t->hm = malloc(n3), t->hr = malloc((size_t)VIC_CELLS * 192 * 4), t->hgr = malloc((size_t)VIC_CELLS * 192 * 4);
