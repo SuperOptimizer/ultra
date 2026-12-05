@@ -970,16 +970,34 @@ static void r_shortcuts(const mrun *r, hcheck *c)
             } else ev(c, "q.edge_auc %.3f (se %.3f): no measured control logged, evidence only; ", acc, se);
         }
     }
+    /* Effective rank (RankMe) of the held set's embeddings (review ssl 12). Two tests, the worse verdict counts:
+       - against what it can reach, q.erank_*_max = min(n, d): below 0.08 of it warns, below 0.05 fails. Measured: the desk run that
+         tripped the collapse monitor at step 100 read 4.0 of 128 (0.031) on the global head; healthy runs read down to 0.167 (fix2's
+         pooled bottleneck, 21.5 of 128 at steps 6100-9000; its global head 0.18-0.26, dense 0.64-0.66; glob160 0.43-0.46; the desk
+         samples 0.38-0.76). The warn line sits near the geometric middle of 0.031 and 0.167, a factor 2 below the lowest healthy
+         read. This also flags a run that had collapsed before its first q record;
+       - against its best read so far (not the first: a rank that first rises, then falls is a fall): below half warns, below a quarter
+         fails */
     const char *er[] = {"q.erank_global", "q.erank_dense", "q.erank_bb"};
     for (int i = 0; i < 3; i++) {
         const mseries *a = on(r, er[i]);
+        char mk[64];
+        snprintf(mk, sizeof mk, "%s_max", er[i]);
+        const mseries *mx = on(r, mk);
         static double v[FCAP];
         static int st[FCAP];
         const int n = a ? fin(a, v, st) : 0;
-        if (n < 2) continue;
+        if (n < 1) continue;
         if (c->v == H_NA) c->v = H_OK, snprintf(c->msg, sizeof c->msg, "no shortcut or rank collapse sign");
-        ev(c, "%s %.1f (first %.1f); ", er[i], v[n - 1], v[0]);
-        if (v[n - 1] < 0.5 * v[0]) set(c, H_WARN, st[n - 1], "the embeddings' spectrum: dimensional collapse", "%s fell to %.1f from %.1f", er[i] + 2, v[n - 1], v[0]);
+        double best = v[0];
+        int bs = st[0];
+        for (int k = 1; k < n; k++) if (v[k] > best) best = v[k], bs = st[k];
+        const double cap = mx ? hs_last(mx, nullptr) : NAN, ratio = cap > 0 ? v[n - 1] / cap : NAN;
+        ev(c, "%s %.1f of %.0f (best %.1f at step %d); ", er[i], v[n - 1], cap, best, bs);
+        if (fp_isfinite(ratio) && ratio < 0.05) set(c, H_FAIL, st[n - 1], "the embeddings' spectrum: dimensional collapse", "%s %.1f is %.3f of its reach %.0f", er[i] + 2, v[n - 1], ratio, cap);
+        else if (fp_isfinite(ratio) && ratio < 0.08) set(c, H_WARN, st[n - 1], "the embeddings' spectrum: dimensional collapse", "%s %.1f is %.3f of its reach %.0f", er[i] + 2, v[n - 1], ratio, cap);
+        if (n >= 2 && v[n - 1] < 0.25 * best) set(c, H_FAIL, st[n - 1], "the embeddings' spectrum: dimensional collapse", "%s fell to %.1f from its best %.1f", er[i] + 2, v[n - 1], best);
+        else if (n >= 2 && v[n - 1] < 0.5 * best) set(c, H_WARN, st[n - 1], "the embeddings' spectrum: dimensional collapse", "%s fell to %.1f from its best %.1f", er[i] + 2, v[n - 1], best);
     }
 }
 
@@ -1290,8 +1308,8 @@ static void synth_run(const char *dir, const synth *x)
     char *argv[] = {(char *)"ultra", (char *)"train", nullptr};
     mon *m = mon_open(dir, &c, 0, nullptr, x->gpu, 2, argv);
     mon_def_train(m, x->w_sd ? 3 : 0, x->w_mgm, x->w_tgt, x->gpu);
-    static const char *const q[] = {"scroll_id_acc", "scroll_id_chance", "scroll_id_se", "erank_global"};
-    mon_defn(m, "q", "q.", q, 4, "1", "ssl-d's probes (test)", nullptr);
+    static const char *const q[] = {"scroll_id_acc", "scroll_id_chance", "scroll_id_se", "erank_global", "erank_global_max"};
+    mon_defn(m, "q", "q.", q, 5, "1", "ssl-d's probes (test)", nullptr);
     static const char *const qe[] = {"edge_auc", "edge_auc_se", "edge_ctrl", "edge_ctrl_se", "edge_margin"};
     if (x->edge) mon_defn(m, "q", "q.", qe, x->edge == 1 ? 2 : 5, "1", "the edge probe (test)", nullptr);
     static const char *const ak[] = {"rms_x_max", "d0a_pos", "erank_bb_x", "erank_d3_x"};
@@ -1415,7 +1433,10 @@ static void synth_run(const char *dir, const synth *x)
             }
             if (x->sid_z > 0 || x->erank) {
                 mon_put(m, "q", "q.scroll_id_acc", 0.30 + (u - 0.1) / 0.9 * (x->sid_z > 0 ? x->sid_z : 0.5) * 0.02 * sqrt(2.0)), mon_put(m, "q", "q.scroll_id_chance", 0.25), mon_put(m, "q", "q.scroll_id_se", 0.02);
-                mon_put(m, "q", "q.erank_global", x->erank ? 100 - 60 * u : 100 + hn(&z));
+                /* erank 1: 100 -> 40 of 256 (a fall to 0.4 of its best: warn); 2: 6 of 256 from the first record on (0.023: fail); 3: a rise
+                   to 120, then a fall to 20 (a sixth of its best: fail) */
+                mon_put(m, "q", "q.erank_global", x->erank == 1 ? 100 - 60 * u : x->erank == 2 ? 6 + 0.1 * hn(&z) : x->erank == 3 ? (u < 0.5 ? 100 + 40 * u : 140 - 240 * (u - 0.5)) : 100 + hn(&z));
+                mon_put(m, "q", "q.erank_global_max", 256);
                 /* edge: 1 glob160b's rise near the box edge (0.868 -> 0.885, se 0.002) with no control logged: evidence only; 2 at margin 88
                    with the untrained control 0.622 +- 0.019 (ssl-e-2) and the probe at 0.80: a leak; 3 the same probe at 0.63: no leak */
                 if (x->edge == 1) mon_put(m, "q", "q.edge_auc", 0.868 + 0.017 * u), mon_put(m, "q", "q.edge_auc_se", 0.002);
@@ -1542,7 +1563,7 @@ static int test_health(void)
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
         {"fp4upd", "fp4_levels", H_WARN, -1, ok}, {"fp4frozen", "fp4_levels", H_FAIL, -1, ok}, {"evalfall", "eval", H_WARN, -1, ok}, {"evalnone", "eval", H_WARN, -1, ok},
         {"evalnan", "eval", H_FAIL, -1, ok}, {"evalnotest", "eval", H_NA, -1, ok},
-        {"sidwarn", "shortcuts", H_WARN, -1, ok}, {"sidfail", "shortcuts", H_FAIL, -1, ok}, {"erank", "shortcuts", H_WARN, -1, ok},
+        {"sidwarn", "shortcuts", H_WARN, -1, ok}, {"sidfail", "shortcuts", H_FAIL, -1, ok}, {"erank", "shortcuts", H_WARN, -1, ok}, {"erankflat", "shortcuts", H_FAIL, -1, ok}, {"erankrise", "shortcuts", H_FAIL, -1, ok},
         {"actok", "activations", H_OK, -1, ok}, {"actrms", "activations", H_FAIL, -1, ok}, {"actrank", "activations", H_WARN, -1, ok}, {"actd0", "activations", H_FAIL, -1, ok},
     };
     enum { NC = sizeof cs / sizeof *cs };
@@ -1623,6 +1644,8 @@ static int test_health(void)
     CS("sidwarn").sid_z = 4;
     CS("sidfail").sid_z = 6;
     CS("erank").erank = 1;
+    CS("erankflat").erank = 2;
+    CS("erankrise").erank = 3;
     CS("actok").act = 1, CS("actrms").act = 2, CS("actrank").act = 3, CS("actd0").act = 4;
     int fired = 0;
     for (int i = 0; i < NC; i++) {

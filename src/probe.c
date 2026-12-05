@@ -173,8 +173,13 @@ static void m_jack(const mblk *b, int G, mres *est, double se[NMET], double *loo
     for (int g = 0; g < G; g++) Uw += W[g], PNw += Pg[g] * Ng[g];
     est->aucw = PNw > 0 ? Uw / PNw : NAN;
     double *v = malloc(sizeof(double) * NMET * (size_t)(G > 0 ? G : 1));
+    /* a block with no voxels (a test box carried off a crop scan) is left out of the jackknife: its delete-one value would be the estimate
+       itself, a zero deviation that shrinks the SE; its loo values are NaN. Ge: the blocks with voxels */
+    int Ge = 0;
+    for (int g = 0; g < G; g++) Ge += b[g].n > 0;
     for (int g = 0; g < G; g++) {
         const double p = (double)P - Pg[g], q = (double)N - Ng[g], m = (double)n - b[g].n, pn = PNw - Pg[g] * Ng[g];
+        if (!b[g].n) { for (int k = 0; k < NMET; k++) v[(size_t)k * G + g] = NAN; continue; }
         v[(size_t)M_AUC * G + g] = p > 0 && q > 0 ? (U - A[g] - B[g] + W[g]) / (p * q) : NAN;
         v[(size_t)M_CE * G + g] = m > 0 ? (CE - b[g].ce) / m : NAN;
         v[(size_t)M_PREC * G + g] = prec_top(rw, n, g, p);
@@ -182,11 +187,11 @@ static void m_jack(const mblk *b, int G, mres *est, double se[NMET], double *loo
     }
     for (int k = 0; k < NMET; k++) {
         double m = 0, s = 0;
-        int ok = G > 1;
-        for (int g = 0; g < G; g++) ok = ok && fp_isfinite(v[(size_t)k * G + g]);
-        for (int g = 0; ok && g < G; g++) m += v[(size_t)k * G + g] / G;
-        for (int g = 0; ok && g < G; g++) s += (v[(size_t)k * G + g] - m) * (v[(size_t)k * G + g] - m);
-        se[k] = ok ? sqrt((G - 1.0) / G * s) : NAN;
+        int ok = Ge > 1;
+        for (int g = 0; g < G; g++) ok = ok && (!b[g].n || fp_isfinite(v[(size_t)k * G + g]));
+        for (int g = 0; ok && g < G; g++) if (b[g].n) m += v[(size_t)k * G + g] / Ge;
+        for (int g = 0; ok && g < G; g++) if (b[g].n) s += (v[(size_t)k * G + g] - m) * (v[(size_t)k * G + g] - m);
+        se[k] = ok ? sqrt((Ge - 1.0) / Ge * s) : NAN;
     }
     if (loo) memcpy(loo, v, sizeof(double) * NMET * (size_t)G);
     free(v); free(ps); free(ns); free(rw); free(A); free(B); free(W); free(Pg); free(Ng);
@@ -1151,6 +1156,16 @@ static int test_probe_jack(void)
         for (int g = 0; g < G; g++) if (g != h) for (size_t i = 0; i < b[g].n; i++) nn += b[g].t[i] < 0.5f;
         const double want = u / (np * nn), got = h < 0 ? est.auc : loo[(size_t)M_AUC * G + h];
         worst = fmax(worst, fabs(got - want));
+    }
+    {   /* empty blocks (boxes off a crop scan) change neither the estimate nor its SE */
+        mres e2;
+        double se2[NMET];
+        mblk *b2 = calloc((size_t)G + 3, sizeof *b2);
+        for (int g = 0; g < G; g++) b2[g + (g >= G / 2 ? 3 : 0)] = b[g];
+        m_jack(b2, G + 3, &e2, se2, nullptr);
+        printf("  probe_jack: 3 empty blocks among %d: AUC %.6f / %.6f, se %.6f / %.6f\n", G, est.auc, e2.auc, se[M_AUC], se2[M_AUC]);
+        bad |= !fp_le(fabs(e2.auc - est.auc), 1e-12) || !fp_le(fabs(se2[M_AUC] - se[M_AUC]), 1e-12) || !fp_le(fabs(se2[M_CE] - se[M_CE]), 1e-12);
+        free(b2);
     }
     printf("  probe_jack: scores within 1e-4: AUC %.4f, largest difference from brute force over the estimate and %d delete-one values %.1e\n", est.auc, G, worst);
     bad |= !fp_le(worst, 1e-12) || !fp_lt(0.6, est.auc);

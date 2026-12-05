@@ -228,7 +228,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     if (!t->S) { ssl_close(t->s); free(t); return nullptr; }
     /* the learning-quality records before the budget: their device buffers are allocated here */
     if (c->watch_every) {
-        t->w = sslw_open(c->watch_every, c->watch_draws, c->watch, c->w_sd, g, t->s, t->S, mon, resume && ckpt_key(resume, "step") ? atoi(ckpt_key(resume, "step")) : 0);
+        t->w = sslw_open(c->watch_every, c->watch_draws, c->watch, c->ssl_eq, c->w_sd, g, t->s, t->S, mon, resume && ckpt_key(resume, "step") ? atoi(ckpt_key(resume, "step")) : 0);
         if (!t->w) { ssl_train_close(t); return nullptr; }
     }
     if (c->vic && mon) mon_def(mon, "mon", "mon.loss.vic", "1", "the vic term (ssl_aux.h): mean over the read's calls of ln-scale and correlation losses at d_5 and d_3", nullptr);
@@ -1833,7 +1833,7 @@ static int test_sslwsrc(void)
     int bad = !S;
     cfg *c = cfg_parse("seed 1\nw_sd 0\nw_mgm 1\nw_tgt 0\n");
     mon *m = S && c ? mon_open(run, c, 0, nullptr, -1, 0, nullptr) : nullptr;
-    sslw *w = m ? sslw_open(100, 4, nullptr, 0, nullptr, nullptr, S, m, 0) : nullptr;
+    sslw *w = m ? sslw_open(100, 4, nullptr, nullptr, 0, nullptr, nullptr, S, m, 0) : nullptr;
     bad |= !w;
     /* the volumes' order in the loader decides which index is which scroll */
     int va = -1;
@@ -2056,7 +2056,7 @@ static int test_gsslwq(void)
         s = ssl_open(&sc, dev, 5);
     }
     mon *m = s && c ? mon_open(run, c, 0, nullptr, dev, 0, nullptr) : nullptr;
-    sslw *w = m ? sslw_open(100, 8, nullptr, 1, g, s, S, m, 0) : nullptr;
+    sslw *w = m ? sslw_open(100, 8, nullptr, nullptr, 1, g, s, S, m, 0) : nullptr;
     bad |= !w;
     if (w) {
         sslw_monitor(w, 100);
