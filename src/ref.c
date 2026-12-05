@@ -263,6 +263,10 @@ ref *ref_open_k(int mode, uint64_t seed, int threads, int K)
             for (int k = 1; k < 8; k++) memcpy(w + k * rows * N, w, rows * N * 4);
         for (int k = 0; k < c->rows; k++) r->p[c->g + k] = 1.f;
     }
+    /* the residual scales start at 1/sqrt(8) (user, 2026-12-04; NETSPEC 3): each block adds s^2 of its input's variance (a He-initialised
+       branch keeps its input's size), so the 8 blocks together add about the input's own variance. At 0 they stayed near 0 in every run
+       (|s| < 0.08: the 8 blocks' 16M weights barely trained) */
+    for (int k = 0; k < 8; k++) r->p[r->soff + k] = (float)(1.0 / sqrt(8.0));
     const size_t eb = mode == REF_F64 ? 8 : 4;
     r->weff = zalloc(r->nw * eb);
     r->w = zalloc(r->nwq * eb);

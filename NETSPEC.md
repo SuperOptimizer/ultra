@@ -23,7 +23,13 @@ logit = conv(d_0; 32 -> 32)[:K]             fp32; rows >= K are zero
 ```
 
 - `conv` is always: 3x3x3, stride 1, zero padding, tap `t = (kz·3 + ky)·3 + kx`, offsets `k − 1`, plus a bias.
-- `B(x; a -> b) = conv(conv(x; a -> b); b -> b)`. `R(x) = x + s·(conv(conv(x)))`, `s` a learned scalar, initial 0.
+- `B(x; a -> b) = conv(conv(x; a -> b); b -> b)`. `R(x) = x + s·(conv(conv(x)))`, `s` a learned scalar, initial `1/√8` (user decision,
+  2026-12-04; before, 0). Reason: started at 0, the 8 scales stayed near 0 in every run, supervised included (ssl-audit F4; ft/run-rand
+  −0.028 … 0.078, the step-600 checkpoints below 0.04), so the bottleneck's ~16M weights barely trained. Derived: a He-initialised branch
+  keeps its input's size, so each block adds `s²` of its input's variance and the 8 blocks together about the input's own (`8·s² = 1`);
+  measured at init on a CPU net, the tower's output RMS is 1.22x its input's (test `resinit`; 1.15x with the former MX4 stream). Only a fresh random init changes:
+  checkpoints keep their stored `s`, `init_restd`'s reference (this run's own random init) has the new start, `ckmix` re-initialises
+  convs and leaves `s` as stored.
 - **Stored tensors are pre-activation.** The activation is ReLU, applied by the reader (on MX4: clear the nibbles
   whose sign bit is set, exact). `fold`, `unfold` and `concat` therefore commute with it.
 - `fold`: sub-voxel `s = (z&1)·4 + (y&1)·2 + (x&1)`, folded channel `s·w + c`; a copy of whole MX blocks.
@@ -392,7 +398,7 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 - Flat parameters: `W_0 .. W_43`, then per conv `b[rows]`, `g[rows]` (head: K each), then `s[8]`. Optimiser segments: 44 matrices
   and one run of all biases, gains and scales. Checkpoint tensors `p`, `ema`, `opt` (opt_state bytes), `seed` (8 bytes).
 - Standardisation: `std` is the population standard deviation, no epsilon; double internally, one rounding to fp32. `s` is folded
-  into the second conv of a residual block: `W'' = s·W'`, `b'' = s·b`, so that conv's output is `(b'' + m_{k−1}) + conv` (identity at s = 0).
+  into the second conv of a residual block: `W'' = s·W'`, `b'' = s·b`, so that conv's output is `(b'' + m_{k−1}) + conv` (identity at s = 0; the init is 1/√8, section 2).
 - Initialisation: splitmix64 from the seed (state = seed), Box-Muller pairs `(r cos, r sin)` filling each conv's rows in order;
   `u_l` draws `w_l` rows and copies them to sub-voxel rows `s·w_l + c`.
 - SR seeds: `run = (u32)(seed ^ seed >> 32)`. Role 1, index i: the gradient written by conv i's backward-data (the gradient of conv i's

@@ -672,8 +672,10 @@ static int test_ref32(void)
 }
 ULTRA_TEST(ref32);
 
-/* at initialisation (fp32 and fp4): every residual block is the identity, every up conv nearest-neighbour (all 8 sub-voxels of a
-   channel equal), the residual convs' W, b, g get zero gradient and the scales s do not */
+/* fp32 and fp4. With the residual scales s held at 0: every residual block is the identity, every up conv nearest-neighbour (all 8
+   sub-voxels of a channel equal), the residual convs' W, b, g get zero gradient and the scales s do not. At the initialisation itself
+   (s = 1/sqrt(8), NETSPEC 2): every s is that value, no block is the identity (fp4 too: the bf16 stream keeps
+   every addition, where the former MX4 stream left 2 of 8 blocks unchanged) and every block's convs get gradient */
 static int test_refinit(void)
 {
     const int n[3] = {32, 32, 64};
@@ -681,33 +683,43 @@ static int test_refinit(void)
     static uint8_t ct[V], set[V], wt[V];
     rnd_data(ct, set, wt, V, 8);
     int bad = 0;
-    for (int m = REF_F32; m <= REF_FP4; m++) {
-        ref *r = ref_open(m, 5, 0);
-        ref_grad(r, ct, set, wt, n, 1);
-        int id = 0, nn = 0, zg = 0, sg = 0;
-        for (int k = 1; k <= 8; k++) {
-            const ref_t *y = &r->a[11 + 2 * k], *x = &r->a[r->cv[10 + 2 * k].src];
-            int d = 0;   /* by value: a stored -0 comes back +0 ((0 + res) + 0, as the device). FP4: the stream as carried (bf16, NETSPEC 3;
-                            m_1's MX4 is that of bf16(m_0), not of m_0's fp32 value) */
-            const float *yf = m == REF_FP4 ? r->mb[k] : (const float *)y->f, *xf = m == REF_FP4 ? r->mb[k - 1] : (const float *)x->f;
-            for (size_t i = 0; i < y->V * y->C; i++) d += yf[i] != xf[i];
-            id += d != 0;
-            const refcv *ca = &r->cv[10 + 2 * k], *cb = &r->cv[11 + 2 * k];
-            for (size_t i = ca->w; i < cb->w + (size_t)cb->co * 27 * cb->ci; i++) zg += r->g[i] != 0;
-            for (int o = 0; o < 192; o++) zg += (r->g[ca->b + o] != 0) + (r->g[ca->g + o] != 0) + (r->g[cb->b + o] != 0) + (r->g[cb->g + o] != 0);
-            sg += !(r->g[r->soff + k - 1] != 0 && fp_isfinite(r->g[r->soff + k - 1]));
+    for (int m = REF_F32; m <= REF_FP4; m++)
+        for (int z = 1; z >= 0; z--) {   /* z: the scales zeroed */
+            ref *r = ref_open(m, 5, 0);
+            int sv = 0;
+            for (int k = 0; k < 8; k++) {
+                sv += r->p[r->soff + k] != (float)(1.0 / sqrt(8.0));
+                if (z) r->p[r->soff + k] = 0;
+            }
+            ref_grad(r, ct, set, wt, n, 1);
+            int id = 0, nn = 0, zg = 0, sg = 0, ng = 0;
+            for (int k = 1; k <= 8; k++) {
+                const ref_t *y = &r->a[11 + 2 * k], *x = &r->a[r->cv[10 + 2 * k].src];
+                int d = 0;   /* by value: a stored -0 comes back +0 ((0 + res) + 0, as the device). FP4: the stream as carried (bf16, NETSPEC 3;
+                                m_1's MX4 is that of bf16(m_0), not of m_0's fp32 value) */
+                const float *yf = m == REF_FP4 ? r->mb[k] : (const float *)y->f, *xf = m == REF_FP4 ? r->mb[k - 1] : (const float *)x->f;
+                for (size_t i = 0; i < y->V * y->C; i++) d += yf[i] != xf[i];
+                id += d == 0;
+                const refcv *ca = &r->cv[10 + 2 * k], *cb = &r->cv[11 + 2 * k];
+                int gk = 0;
+                for (size_t i = ca->w; i < cb->w + (size_t)cb->co * 27 * cb->ci; i++) gk += r->g[i] != 0;
+                for (int o = 0; o < 192; o++) gk += (r->g[ca->b + o] != 0) + (r->g[ca->g + o] != 0) + (r->g[cb->b + o] != 0) + (r->g[cb->g + o] != 0);
+                zg += gk;
+                ng += gk == 0;
+                sg += !(r->g[r->soff + k - 1] != 0 && fp_isfinite(r->g[r->soff + k - 1]));
+            }
+            for (int l = 0; l < 5; l++) {
+                const ref_t *u = &r->a[28 + 3 * (4 - l)];
+                const int w = u->C / 8;
+                for (size_t v = 0; v < u->V; v++)
+                    for (int s = 1; s < 8; s++) nn += memcmp((const float *)u->f + v * u->C + s * w, (const float *)u->f + v * u->C, w * 4) != 0;
+            }
+            printf("  refinit %s, s %s: s not 1/sqrt(8) at open %d of 8; residual blocks the identity %d of 8, up-conv voxels not "
+                   "nearest-neighbour %d, nonzero residual W/b/g gradients %d (blocks without any %d), zero s gradients %d\n",
+                   m == REF_F32 ? "fp32" : "fp4", z ? "zeroed" : "at init", sv, id, nn, zg, ng, sg);
+            bad += sv + nn + sg + (z ? (8 - id) + zg : id + ng);
+            ref_close(r);
         }
-        for (int l = 0; l < 5; l++) {
-            const ref_t *u = &r->a[28 + 3 * (4 - l)];
-            const int w = u->C / 8;
-            for (size_t v = 0; v < u->V; v++)
-                for (int s = 1; s < 8; s++) nn += memcmp((const float *)u->f + v * u->C + s * w, (const float *)u->f + v * u->C, w * 4) != 0;
-        }
-        printf("  refinit %s: residual blocks not the identity %d of 8, up-conv voxels not nearest-neighbour %d, nonzero residual "
-               "W/b/g gradients %d, zero s gradients %d\n", m == REF_F32 ? "fp32" : "fp4", id, nn, zg, sg);
-        bad += id + nn + zg + sg;
-        ref_close(r);
-    }
     return bad;
 }
 ULTRA_TEST(refinit);

@@ -569,6 +569,42 @@ static int test_restd(void)
 }
 ULTRA_TEST(restd);
 
+/* resinit: a fresh net's residual scales are 1/sqrt(8), and at init the bottleneck (r8b's output against e5b's, the tower's input) keeps
+   the signal's size: RMS ratio in [1.05, 2] (8 blocks each adding s^2 = 1/8 of their input's variance: at most about sqrt 2; at s = 0 the
+   tower is the identity, ratio 1; measured 1.216 on seed 11 with the bf16 stream, 1.147 with the former MX4 one, 2026-12-04). CPU, two 96^3 windows of smooth random CT */
+static int test_resinit(void)
+{
+    net *n = net_open(-1, 11);
+    if (!n) return 1;
+    int bad = 0;
+    for (int k = 0; k < 8; k++) bad |= n->r->p[n->r->soff + k] != (float)(1.0 / sqrt(8.0));
+    enum { W = 96, NW = 2 };
+    uint8_t *ct[NW];
+    int s[NW][3];
+    uint64_t z = 5;
+    for (int w = 0; w < NW; w++) {
+        ct[w] = malloc((size_t)W * W * W);
+        s[w][0] = s[w][1] = s[w][2] = W;
+        for (size_t v = 0; v < (size_t)W * W * W; v++) {
+            const int x = (int)(v % W), y = (int)(v / W % W), q = (int)(v / W / W);
+            z = z * 6364136223846793005ull + 1442695040888963407ull;
+            const double u = (double)(z >> 11) * 0x1p-53;
+            ct[w][v] = (uint8_t)(90 + 50 * sin(0.21 * x + w) * cos(0.17 * y) + 30 * sin(0.13 * q) + 20 * u);
+        }
+    }
+    double rms[REF_HEAD], r0[REF_HEAD];
+    net_actrms(n, (const uint8_t *const *)ct, (const int (*)[3])s, NW, rms);
+    for (int k = 0; k < 8; k++) n->r->p[n->r->soff + k] = 0;   /* the old start, for the record */
+    net_actrms(n, (const uint8_t *const *)ct, (const int (*)[3])s, NW, r0);
+    const double q = rms[27] / rms[11], q0 = r0[27] / r0[11];
+    printf("  resinit: s = %.6f; bottleneck RMS r8b / e5b at init %.3f (at s = 0: %.3f); e5b %.3g, r8b %.3g\n", (double)(float)(1.0 / sqrt(8.0)), q, q0, rms[11], rms[27]);
+    bad |= !fp_isfinite(q) || q < 1.05 || q > 2;   /* the blocks act (not the identity) and the size stays within 2x */
+    for (int w = 0; w < NW; w++) free(ct[w]);
+    net_close(n);
+    return bad;
+}
+ULTRA_TEST(resinit);
+
 /* head_warm on the CPU net: a step with the hold moves the head's weights, biases and gains and nothing else (masters and EMA) */
 static int test_headonly(void)
 {
