@@ -268,16 +268,38 @@ static int eq_box(zarr *zc, const eq_filter *e, int R, const int64_t lo[3], int 
     free(in), free(sub), free(fo);
     return rc;
 }
+/* one box of side w at lo as the probe reads it: CT zfilled and, with has_eq, equalised (eq_box); the target if zt; both zero for a box
+   that does not lie wholly in the array (1). 0 ok, -1 a read error */
+static int box_read(zarr *zc, zarr *zt, int has_eq, const eq_filter *eq, int R, const int64_t lo[3], int w, uint8_t *ct, uint8_t *tg)
+{
+    const size_t V = (size_t)w * w * w;
+    const int n3[3] = {w, w, w};
+    const int64_t nn[3] = {w, w, w}, *sh = zarr_shape(zc);
+    memset(ct, 0, V);
+    if (tg) memset(tg, 0, V);
+    for (int a = 0; a < 3; a++)
+        if (lo[a] < 0 || lo[a] + w > sh[a]) return 1;
+    if (zarr_read(zc, lo, nn, ct) || (zt && tg && zarr_read(zt, lo, nn, tg))) return -1;
+    zfill(ct, n3);
+    if (has_eq && eq_box(zc, eq, R, lo, w, ct)) return -1;
+    return 0;
+}
+/* the training equalisation of the scan at ctp, if the table eq_json has it (*name: the table's name for the scan); 1 found */
+static int scan_eq(const char *ctp, const char *eq_json, eq_filter *eq, char *name, size_t n)
+{
+    *eq = EQ_IDENTITY;
+    name[0] = 0;
+    return eq_json && !scan_name(ctp, name, n) && !eq_load(eq_json, name, eq);
+}
 /* the boxes of a set read once, and their voxels drawn once: per_box material voxels (ct >= tvoid) at least margin from the faces,
    by a hash of the box origin and seed */
 static int pset_open(pset *p, const char *ctp, const char *tgp, const char *boxes, int tvoid, int per_box, int margin, uint64_t seed, const char *eq_json)
 {
     /* the training equalisation of this scan, if the table has it; the material threshold moves with the level map */
-    eq_filter eq = EQ_IDENTITY;
-    int has_eq = 0;
-    char name[512] = "";
-    if (eq_json && !scan_name(ctp, name, sizeof name) && !eq_load(eq_json, name, &eq)) {
-        has_eq = 1;
+    eq_filter eq;
+    char name[512];
+    const int has_eq = scan_eq(ctp, eq_json, &eq, name, sizeof name);
+    if (has_eq) {
         tvoid = (int)lrint(eq.g * tvoid + eq.o);
         fprintf(stderr, "sslw: %s: equalised as in training (%s: g %.3f o %.2f sb %.2f c %.2f su %.2f), material threshold %d\n", ctp, name, eq.g, eq.o, eq.sb, eq.c, eq.su, tvoid);
     } else if (eq_json) fprintf(stderr, "sslw: %s: no equalisation entry %s in %s: raw, as training reads it\n", ctp, name[0] ? name : "(no scan name)", eq_json);
@@ -289,8 +311,7 @@ static int pset_open(pset *p, const char *ctp, const char *tgp, const char *boxe
     p->margin = margin, p->pb = per_box, p->ntap = NET_FEATS;
     zarr *zc = zarr_open(ctp, nullptr, 0), *zt = tgp ? zarr_open(tgp, nullptr, 0) : nullptr;   /* tgp nullptr: no target (the edge sets) */
     if (!zc || (tgp && !zt)) { fprintf(stderr, "sslw: cannot open %s or %s\n", ctp, tgp ? tgp : "-"); if (zc) zarr_close(zc); if (zt) zarr_close(zt); return -1; }
-    const int w = p->side, n3[3] = {w, w, w};
-    const int64_t nn[3] = {w, w, w};
+    const int w = p->side;
     const size_t V = (size_t)w * w * w;
     p->ct = calloc((size_t)p->nb, sizeof *p->ct), p->tg = calloc((size_t)p->nb, sizeof *p->tg), p->np = calloc((size_t)p->nb, sizeof *p->np);
     p->pt = malloc(sizeof *p->pt * (size_t)p->nb * per_box);
@@ -301,13 +322,9 @@ static int pset_open(pset *p, const char *ctp, const char *tgp, const char *boxe
     int bad = 0;
     for (int b = 0; b < p->nb && !bad; b++) {
         p->ct[b] = calloc(V, 1), p->tg[b] = calloc(V, 1);
-        const int64_t *sh = zarr_shape(zc);
-        int inside = 1;
-        for (int a = 0; a < 3; a++) inside &= p->lo[b][a] >= 0 && p->lo[b][a] + w <= sh[a];
-        if (!inside) continue;   /* a box carried off the crop scan: no voxels (its jackknife block stays empty) */
-        if (zarr_read(zc, p->lo[b], nn, p->ct[b]) || (zt && zarr_read(zt, p->lo[b], nn, p->tg[b]))) { fprintf(stderr, "sslw: read error in %s box %d\n", ctp, b); bad = 1; break; }
-        zfill(p->ct[b], n3);
-        if (has_eq && eq_box(zc, &eq, R, p->lo[b], w, p->ct[b])) { fprintf(stderr, "sslw: equalisation of %s box %d failed\n", ctp, b); bad = 1; break; }
+        const int rc = box_read(zc, zt, has_eq, &eq, R, p->lo[b], w, p->ct[b], p->tg[b]);
+        if (rc < 0) { fprintf(stderr, "sslw: read error in %s box %d\n", ctp, b); bad = 1; break; }
+        if (rc) continue;   /* a box carried off the crop scan: no voxels (its jackknife block stays empty) */
         uint64_t h = mix(mix(mix(mix(seed + 77) ^ (uint64_t)p->lo[b][0]) ^ (uint64_t)p->lo[b][1]) ^ (uint64_t)p->lo[b][2]);
         const int span = w - 2 * margin;
         for (int tries = 0; p->np[b] < per_box && tries < 16 * per_box; tries++) {
@@ -323,6 +340,35 @@ static int pset_open(pset *p, const char *ctp, const char *tgp, const char *boxe
     zarr_close(zc);
     if (zt) zarr_close(zt);
     return bad ? -1 : 0;
+}
+int sslw_read_box(const char *spec, const char *set, int b, const char *eq_json, uint8_t *ct, uint8_t *tg, int64_t lo[3], int *side)
+{
+    /* the set's arrays: fit78 / test78 the 78 keV CT and target, test137 the 137 keV ones, edge_fit / edge_test edge_ct (default ct78) */
+    const int edge = !strncmp(set, "edge_", 5), x137 = !strcmp(set, "test137");
+    char ctp[1024], tgp[1024] = "", bx[1024];
+    int miss = kv(spec, set, bx, sizeof bx) != 0;
+    if (!miss && kv(spec, x137 ? "ct137" : edge ? "edge_ct" : "ct78", ctp, sizeof ctp)) miss = !edge || kv(spec, "ct78", ctp, sizeof ctp) != 0;
+    if (miss) { fprintf(stderr, "sslw_read_box: %s has no %s or its CT\n", spec, set); return -1; }
+    if (!edge && kv(spec, x137 ? "tg137" : "tg78", tgp, sizeof tgp)) tgp[0] = 0;
+    int64_t (*all)[3] = malloc(sizeof *all * MAXB);
+    int w = 0;
+    const int nb = read_boxes(bx, all, MAXB, &w);
+    if (nb <= 0 || b < 0 || b >= nb || w < 1) { fprintf(stderr, "sslw_read_box: %s: box %d of %d\n", bx, b, nb); free(all); return -1; }
+    memcpy(lo, all[b], sizeof all[b]);
+    free(all);
+    *side = w;
+    if (!ct) return 0;   /* the side only */
+    eq_filter eq;
+    char name[512];
+    const int has_eq = scan_eq(ctp, eq_json, &eq, name, sizeof name);
+    zarr *zc = zarr_open(ctp, nullptr, 0), *zt = tgp[0] && tg ? zarr_open(tgp, nullptr, 0) : nullptr;
+    int rc = -1;
+    if (zc && (!tgp[0] || !tg || zt)) rc = box_read(zc, zt, has_eq, &eq, has_eq ? eq_radius(&eq) : 0, lo, w, ct, zt ? tg : nullptr);
+    else fprintf(stderr, "sslw_read_box: cannot open %s or %s\n", ctp, tgp);
+    if (tg && !zt) memset(tg, 0, (size_t)w * w * w);
+    if (zc) zarr_close(zc);
+    if (zt) zarr_close(zt);
+    return rc;
 }
 static void pset_close(pset *p)
 {
@@ -1229,6 +1275,63 @@ static int test_sslweq(void)
     return bad;
 }
 ULTRA_TEST(sslweq);
+
+/* sslwbox: sslw_read_box returns, box by box, what pset_open (the watch's own reader) holds: CT and target, with and without the
+   equalisation table, the side and origin, and zeros with rc 1 for a box off the array */
+static int test_sslwbox(void)
+{
+    enum { S = 160, B = 64 };
+    char d[96], g[300], p0[320], tg[320], bx[200], js[200], sp[200], nm[256];
+    snprintf(d, sizeof d, "/tmp/ultra_sslwbox_%d", (int)getpid());
+    mkdir(d, 0700);
+    snprintf(g, sizeof g, "%s/PHercTESTB", d), mkdir(g, 0700);
+    snprintf(g, sizeof g, "%s/PHercTESTB/volumes", d), mkdir(g, 0700);
+    snprintf(g, sizeof g, "%s/PHercTESTB/volumes/20250303000000-9.000um-masked.zarr", d);
+    zarr_group_create(g, 0, nullptr);
+    snprintf(p0, sizeof p0, "%s/0", g), snprintf(tg, sizeof tg, "%s/tg.zarr", d), snprintf(bx, sizeof bx, "%s/boxes.txt", d);
+    snprintf(js, sizeof js, "%s/eq.json", d), snprintf(sp, sizeof sp, "%s/w.spec", d);
+    const int64_t sh[3] = {S, S, S};
+    uint8_t *v = malloc((size_t)S * S * S), *t = malloc((size_t)S * S * S);
+    uint64_t z = 7;
+    for (int i = 0; i < S * S * S; i++) {
+        const int zz = i / (S * S), y = i / S % S;
+        v[i] = (uint8_t)(50 + 90 * (((zz + y / 3) / 7) & 1) + (mix(z += 0x9e3779b97f4a7c15ull) >> 60));
+        t[i] = (uint8_t)(mix(z += 0x9e3779b97f4a7c15ull) >> 56);
+    }
+    zarr *zc = zarr_create(p0, 0, sh, (const int[3]){64, 64, 64}, 0, 9, nullptr), *zt = zarr_create(tg, 0, sh, (const int[3]){64, 64, 64}, 0, 9, nullptr);
+    int bad = !zc || !zt || zarr_write(zc, (int64_t[3]){0, 0, 0}, sh, v) || zarr_write(zt, (int64_t[3]){0, 0, 0}, sh, t);
+    if (zc) zarr_close(zc);
+    if (zt) zarr_close(zt);
+    FILE *f = fopen(bx, "w");
+    if (f) fprintf(f, "# test boxes: side %d\n48 40 56\n0 0 0\n120 10 20\n", B), fclose(f);   /* the third box runs off the array */
+    bad |= scan_name(p0, nm, sizeof nm);
+    f = fopen(js, "w");
+    if (f) fprintf(f, "{\"scans\": [{\"name\": \"%s\", \"g\": 0.9, \"o\": 5, \"sb\": 0.8, \"c\": 0.4, \"su\": 1.5}]}\n", nm), fclose(f);
+    f = fopen(sp, "w");
+    if (f) fprintf(f, "ct78 %s\ntg78 %s\ntest78 %s\n", p0, tg, bx), fclose(f);
+    const size_t V = (size_t)B * B * B;
+    uint8_t *c1 = malloc(V), *t1 = malloc(V);
+    int nd = 0, nrc = 0;
+    for (int e = 0; e < 2 && !bad; e++) {
+        const char *eq = e ? js : nullptr;
+        pset ps;
+        if (pset_open(&ps, p0, tg, bx, 1, 16, 8, 1, eq)) { bad = 1; break; }
+        for (int b = 0; b < ps.nb; b++) {
+            int64_t lo[3];
+            int side = 0;
+            const int rc = sslw_read_box(sp, "test78", b, eq, c1, t1, lo, &side);
+            nrc += rc == 1;
+            nd += side != B || memcmp(lo, ps.lo[b], sizeof lo) || memcmp(c1, ps.ct[b], V) || memcmp(t1, ps.tg[b], V) || rc != (b == 2);
+        }
+        pset_close(&ps);
+    }
+    printf("  sslwbox: 3 boxes x (raw, equalised): %d differ from the watch's own read; %d off-array boxes returned 1\n", nd, nrc);
+    bad |= nd != 0 || nrc != 2;
+    free(v), free(t), free(c1), free(t1);
+    nftw(d, rmcb_w, 8, FTW_DEPTH | FTW_PHYS);
+    return bad;
+}
+ULTRA_TEST(sslwbox);
 
 /* sslwcache: the held-set cache serves a second start; a cache whose first draw no longer matches what the loader makes (a voxel changed)
    or written under other loader settings (another seed) is rebuilt, with the voxels a fresh read gives */

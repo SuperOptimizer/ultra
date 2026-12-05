@@ -60,6 +60,13 @@ int  sslw_probe_last(const sslw *, double *auc, double *auc137);
 /* losses of the step, per source volume (ssld_sample.vol): kind 0 DINO, 1 KoLeo, 2 iBOT, 3 MGM; sum of the losses and their count */
 enum { SSLW_DINO, SSLW_KOLEO, SSLW_IBOT, SSLW_MGM, SSLW_NK };
 void sslw_add(sslw *, int kind, int vol, double sum, double n);
+/* the host reader of a probe spec's boxes (for tools outside the watch, e.g. ultra viewshare): box b (0-based, in file order) of the
+   spec's box list `set` (fit78, test78, test137, edge_fit, edge_test), read exactly as the watch reads it: CT zfilled and, when eq_json
+   has an entry for the scan, equalised as training does it; the target (fit78 / test78: tg78, test137: tg137; uint8, p = byte / 255,
+   0 = p 0) into tg if tg is given and the spec names one (else tg is zeroed). ct, tg: side^3 bytes each, z y x. *side and lo[3] (the
+   origin on the array's grid) are set first; with ct nullptr only they are. 0 ok, 1 the box does not lie wholly in the array (ct, tg
+   zero), -1 an error (message on stderr) */
+int sslw_read_box(const char *spec, const char *set, int b, const char *eq_json, uint8_t *ct, uint8_t *tg, int64_t lo[3], int *side);
 /* RankMe of n rows of dimension d (row-major) */
 double sslw_rankme(const float *z, int n, int d);
 /* nearest-class-mean accuracy, leave-one-group-out: n rows x [d], class cls[i], group grp[i] (rows of one group leave together);
