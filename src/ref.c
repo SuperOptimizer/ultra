@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <math.h>
 #include "fp.h"
+#include "bf16.h"
 
 /* ---- a persistent pool: par(threads, n, fn, ctx) runs fn(ctx, 0 .. n - 1) on up to threads threads ---- */
 static struct {
@@ -298,6 +299,7 @@ static void bufs_free(ref *r)
     for (int l = 1; l < 6; l++) t_free(&r->gf[l]);
     free(r->logit); free(r->sc); free(r->wm);
     for (int l = 0; l < 6; l++) free(r->mk[l]);
+    for (int k = 0; k < 9; k++) free(r->mb[k]), r->mb[k] = nullptr;
     r->n[0] = 0;
 }
 void ref_close(ref *r)
@@ -347,6 +349,7 @@ static void bufs(ref *r, const int n[3])
         const size_t gp = (size_t)nl[c->lev][0] * 27 * c->ci * c->co;
         mg = gp > mg ? gp : mg;
     }
+    if (q) for (int k = 0; k < 9; k++) r->mb[k] = zalloc((size_t)nl[5][0] * nl[5][1] * nl[5][2] * 192 * 4);
     for (int l = 0; l < 5; l++) t_alloc(&r->gc[l], 2 * WL[l], nl[l], es, q);
     for (int l = 1; l < 6; l++) t_alloc(&r->gf[l], 8 * WL[l - 1], nl[l], es, q);
     r->logit = zalloc((size_t)r->K * r->x.V * 4);
@@ -451,7 +454,10 @@ void ref_conv(const ref_conv_p *p, int threads)
     float *bias = zalloc(cout * 4), *zero = zalloc(cin * 4 + 64);
     ref_mxdec(p->x, cin, V, x);
     if (p->relu) for (size_t i = 0; i < V * cin; i++) x[i] = x[i] > 0 ? x[i] : 0.f;
-    if (p->res) { res = zalloc(V * cout * 4); ref_mxdec(p->res, cout, V, res); }
+    if (p->resb) {
+        res = zalloc(V * cout * 4);
+        for (int c = 0; c < cout; c++) for (size_t v = 0; v < V; v++) res[v * cout + c] = bf16_to_f32(p->resb[(size_t)c * V + v]);
+    } else if (p->res) { res = zalloc(V * cout * 4); ref_mxdec(p->res, cout, V, res); }
     if (p->mask) { mask = zalloc(V * cout * 4); ref_mxdec(p->mask, cout, V, mask); }
     if (p->bias && !p->bwd) memcpy(bias, p->bias, p->rows * 4);
     pack_f(threads, p->W, p->ci, p->co, p->rows, 1, p->bwd ? nullptr : w, p->bwd ? w : nullptr);
@@ -459,7 +465,8 @@ void ref_conv(const ref_conv_p *p, int threads)
     if (p->K)
         for (int k = 0; k < p->K; k++)
             for (size_t v = 0; v < V; v++) ((float *)p->y)[k * V + v] = y[v * cout + k];
-    else ref_mxenc(y, cout, V, p->seed, p->y);
+    else ref_mxenc(y, cout, V, p->seed, p->y);   /* (ref_mxenc encodes a copy: y keeps its fp32 values) */
+    if (p->yb) for (int c = 0; c < cout; c++) for (size_t v = 0; v < V; v++) p->yb[(size_t)c * V + v] = bf16_from_f32(y[v * cout + c]);
     free(x); free(y); free(w); free(res); free(mask); free(bias); free(zero);
 }
 void ref_wgrad(const uint8_t *gy, int co, const uint8_t *x, int ci, int relu, const int n[3], uint32_t seed, float *G, double *gb, int threads)
@@ -806,11 +813,16 @@ static double F(run)(ref *r, const uint8_t *ct, const uint8_t *set, const uint8_
         for (int k = 0; k < c->co; k++) bias[k] = k < c->rows ? (T)(s * (double)P[c->b + k]) : (T)0;
         const int *nl = i < REF_HEAD ? r->a[i].n : r->x.n;
         T *y = i < REF_HEAD ? r->a[i].f : tmp;
-        F(conv)(th, u, c->ci, y, c->co, nl, (const T *)r->w + c->wo, bias, c->kind == RK_RB ? (const T *)r->a[r->cv[i - 1].src].f : nullptr, nullptr, zero);
+        /* r_kb's residual: m_{k-1}, in FP4 the stream as carried (bf16), not the MX4 the convs read (NETSPEC 3) */
+        const int sk = sizeof(T) == 4 && q4 ? ref_stream(r, i) : -1;
+        const T *res = c->kind == RK_RB ? (sk > 0 ? (const T *)r->mb[sk - 1] : (const T *)r->a[r->cv[i - 1].src].f) : nullptr;
+        F(conv)(th, u, c->ci, y, c->co, nl, (const T *)r->w + c->wo, bias, res, nullptr, zero);
+        if (sk >= 0) for (size_t j = 0; j < r->a[i].V * c->co; j++) r->mb[sk][j] = bf16_round((float)y[j]);
         if (i < REF_HEAD && sizeof(T) == 4 && q4) t_quant(th, &r->a[i], 0);
         /* every stored tensor is zero at the masked cells of its level (bias, residual and all); the head's logits too */
         const ref_t tl = t_view(32, r->x.n, sizeof(T), tmp, nullptr);
         t_mzero(i < REF_HEAD ? &r->a[i] : &tl, r->mk[c->lev]);
+        if (sk >= 0) { const ref_t tb = t_view(c->co, r->a[i].n, 4, r->mb[sk], nullptr); t_mzero(&tb, r->mk[c->lev]); }
     }
     if (sizeof(T) == 4 && q4)   /* the device keeps the logits as fp16 planes (lg16.h): the FP4 reference rounds them the same way */
         for (int k = 0; k < r->K; k++)

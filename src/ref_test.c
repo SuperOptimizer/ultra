@@ -2,6 +2,7 @@
 #include "lg16.h"
 #include "ultra.h"
 #include "ref.h"
+#include "bf16.h"
 #include "mx.h"
 #include "ws.h"
 #include <stdio.h>
@@ -269,7 +270,7 @@ static int test_reffp4(void)
     const uint64_t step = 7;
     ref_grad(r, ct, set, wt, n, step);
     uint64_t rs = 5;
-    int bad = 0, fd = 0, fn = 0, bd = 0, bn = 0;
+    int bad = 0, fd = 0, fn = 0, bd = 0, bn = 0, sd = 0, sn = 0;
     double lerr = 0, werr = 0;
     for (int i = 0; i < REF_NCONV; i++) {
         const refcv *c = &r->cv[i];
@@ -295,8 +296,14 @@ static int test_reffp4(void)
                     for (int t = 0; t < 27; t++)
                         for (int k = 0; k < c->ci; k++)
                             s += (double)wq[((size_t)o * c->ci + k) * 27 + t] * nin(r, ct, i, z + t / 9 - 1, y + t / 3 % 3 - 1, x + t % 3 - 1, k);
-                    const float res = c->kind == RK_RB ? ((const float *)r->a[r->cv[i - 1].src].f)[v * c->co + o] : 0.f;
+                    /* r_kb adds m_{k-1} as carried: bf16 (NETSPEC 3) */
+                    const float res = c->kind == RK_RB ? r->mb[c->l - 1][v * c->co + o] : 0.f;
                     blk[o - o0] = (float)(s + (o < c->rows ? be[o] : 0) + res);
+                    if (ref_stream(r, i) >= 0) {   /* the carried m_k: bf16 of the same sum, within one bf16 step (sum order) */
+                        const float want = bf16_round(blk[o - o0]), got = r->mb[ref_stream(r, i)][v * c->co + o];
+                        sn++;
+                        sd += got != want && !fp_le(fabs(got - want), 0x1p-7 * fabs(want) + 1e-6);
+                    }
                 }
                 if (i == REF_HEAD) {
                     for (int k = 0; k < REF_K; k++)   /* the reference's logits are fp16 (lg16.h): the naive sum rounded the same way */
@@ -406,10 +413,10 @@ static int test_reffp4(void)
         if (!fp_lt(we, 1e-4)) { fprintf(stderr, "  conv %d row %d: parameter gradient relative error %.2e (|g| %.3g)\n", i, co, we, sqrt(n2)); bad++; }
         free(G); free(gq); free(uq); free(We); free(be); free(wq);
     }
-    printf("  reffp4 vs naive: forward %d of %d stored values differ, logits %.1e rel, backward-data %d of %d differ, "
-           "parameter-gradient rows worst %.2e\n", fd, fn, lerr, bd, bn, werr);
+    printf("  reffp4 vs naive: forward %d of %d stored values differ, bf16 stream %d of %d beyond one step, logits %.1e rel, backward-data %d of %d differ, "
+           "parameter-gradient rows worst %.2e\n", fd, fn, sd, sn, lerr, bd, bn, werr);
     ref_close(r);
-    return bad + (fd > fn / 200) + (bd > bn / 200) + !fp_lt(lerr, 1e-4);
+    return bad + (fd > fn / 200) + (sd != 0) + (bd > bn / 200) + !fp_lt(lerr, 1e-4);
 }
 ULTRA_TEST(reffp4);
 
@@ -449,9 +456,22 @@ static int test_refprim(void)
         float bias[1280];
         const float s = c->kind == RK_RB ? r->p[r->soff + c->l - 1] : 1.f;
         for (int k = 0; k < c->rows; k++) bias[k] = (float)((double)s * r->p[c->b + k]);
-        ref_conv_p p = {x, c->kind == RK_RB ? r->a[r->cv[i - 1].src].q : nullptr, nullptr, (const float *)r->weff + c->w, bias, y,
-                        c->ci, c->co, c->rows, 0, c->src >= 0, i == REF_HEAD ? REF_K : 0, 0, {nl[0], nl[1], nl[2]}};
+        /* the tower's stream (NETSPEC 3): r_kb adds m_{k-1} as carried (bf16), e5b and r_kb write m_k's bf16 planes too */
+        const int sk = ref_stream(r, i);
+        uint16_t *rb = nullptr, *yb = sk >= 0 ? malloc((size_t)c->co * Vl * 2) : nullptr;
+        if (c->kind == RK_RB) {
+            rb = malloc((size_t)c->co * Vl * 2);
+            for (int k = 0; k < c->co; k++) for (size_t v = 0; v < Vl; v++) rb[(size_t)k * Vl + v] = bf16_from_f32(r->mb[sk - 1][v * c->co + k]);
+        }
+        ref_conv_p p = {x, nullptr, nullptr, (const float *)r->weff + c->w, bias, y, c->ci, c->co, c->rows, 0, c->src >= 0, i == REF_HEAD ? REF_K : 0, 0,
+                        {nl[0], nl[1], nl[2]}, rb, yb};
         ref_conv(&p, 0);
+        if (sk >= 0) {
+            size_t nd = 0;
+            for (int k = 0; k < c->co; k++) for (size_t v = 0; v < Vl; v++) nd += yb[(size_t)k * Vl + v] != bf16_from_f32(r->mb[sk][v * c->co + k]);
+            if (nd) { fprintf(stderr, "  conv %d forward: %zu values of the bf16 stream m_%d\n", i, nd, sk); bad++; }
+        }
+        free(rb); free(yb);
         if (i == REF_HEAD)   /* the net keeps the logits as fp16 planes (lg16.h) */
             for (size_t k = 0; k < (size_t)REF_K * V; k++) ((float *)y)[k] = lg16_to_f32(lg16_from_f32(((float *)y)[k]));
         if (i == REF_HEAD ? memcmp(y, r->logit, (size_t)REF_K * V * 4) : memcmp(y, r->a[i].q, ref_mxbytes(c->co, Vl))) {
@@ -667,8 +687,10 @@ static int test_refinit(void)
         int id = 0, nn = 0, zg = 0, sg = 0;
         for (int k = 1; k <= 8; k++) {
             const ref_t *y = &r->a[11 + 2 * k], *x = &r->a[r->cv[10 + 2 * k].src];
-            int d = 0;   /* by value: a stored -0 comes back +0 ((0 + res) + 0, as the device) */
-            for (size_t i = 0; i < y->V * y->C; i++) d += ((const float *)y->f)[i] != ((const float *)x->f)[i];
+            int d = 0;   /* by value: a stored -0 comes back +0 ((0 + res) + 0, as the device). FP4: the stream as carried (bf16, NETSPEC 3;
+                            m_1's MX4 is that of bf16(m_0), not of m_0's fp32 value) */
+            const float *yf = m == REF_FP4 ? r->mb[k] : (const float *)y->f, *xf = m == REF_FP4 ? r->mb[k - 1] : (const float *)x->f;
+            for (size_t i = 0; i < y->V * y->C; i++) d += yf[i] != xf[i];
             id += d != 0;
             const refcv *ca = &r->cv[10 + 2 * k], *cb = &r->cv[11 + 2 * k];
             for (size_t i = ca->w; i < cb->w + (size_t)cb->co * 27 * cb->ci; i++) zg += r->g[i] != 0;
@@ -872,3 +894,84 @@ static int refplant(int argc, char **argv)
     return 0;
 }
 ULTRA_CMD(refplant, refplant, "CPU reference on planted ink, fp32 vs fp4: --size 32 --steps 300 --seeds 3 --fixed 0|1 --opt 0 --lr 1e-3 --every 25");
+
+/* the tower's residual stream carried in bf16 (NETSPEC 3, user 2026-12-04). Every block's residual scale set so that its addition
+   add_k = s (conv(relu(m_{k-1})) + b) has 2 % of the stream's RMS (64^3, no mask). Kept = <stored m_k - m_{k-1}, add_k> / |add_k|^2,
+   per block and over the tower (m_8 - m_0 against the sum of the additions):
+     bf16  the reference as it runs (ref.mb): must keep > 0.95 of every addition and of their sum;
+     MX4   the same additions under the former storage, m_k = MX4(MX4(m_{k-1}) + add_k) (additions below an e2m1 step, 33-50 % of a
+           value, round away): must lose a visible part of them (kept < 0.9 over the tower);
+     SR    the gradient path's rounding (MX4 exact SR, unchanged): MX4 SR(MX4(m_{k-1}) + add_k) keeps each addition on average over
+           256 draws (unbiased; |kept - 1| < 0.1) */
+static double dotf(const float *a, const float *b, size_t n) { double s = 0; for (size_t i = 0; i < n; i++) s += (double)a[i] * b[i]; return s; }
+static int test_resbf16(void)
+{
+    const int n[3] = {64, 64, 64}, C = 192;
+    enum { V = 64 * 64 * 64, V5 = 8, NV = V5 * 192, ND = 256 };
+    static uint8_t ct[V], set[V], wt[V], prob[REF_K * V];
+    rnd_data(ct, set, wt, V, 51);
+    ref *r = ref_open(REF_FP4, 53, 0);
+    perturb(r, 54);
+    float *add = malloc((size_t)8 * NV * 4), *pl = malloc(NV * 4), *x = malloc(NV * 4), *y = malloc(NV * 4), *m0 = malloc(NV * 4);
+    double kb[8], km[8], ks[8], ratio[8];
+    int bad = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        ref_infer(r, ct, n, prob);
+        for (int k = 1; k <= 8; k++) {
+            const int i = 11 + 2 * k, ia = i - 1;
+            const refcv *c = &r->cv[i];
+            const float s = r->p[r->soff + k - 1];
+            float bias[192];
+            for (int o = 0; o < C; o++) bias[o] = (float)((double)s * r->p[c->b + o]);
+            /* the addition as the forward computed it: the conv of relu(MX4 r_ka's output) with the effective weights (s folded), plus s b */
+            ref_conv(&(ref_conv_p){r->a[ia].q, nullptr, nullptr, (const float *)r->weff + c->w, bias, pl, C, C, C, 0, 1, C, 0, {2, 2, 2}}, 1);
+            float *a = add + (size_t)(k - 1) * NV;
+            for (int o = 0; o < C; o++) for (size_t v = 0; v < V5; v++) a[v * C + o] = pl[(size_t)o * V5 + v];
+            const double aa = dotf(a, a, NV), mm = dotf(r->mb[k - 1], r->mb[k - 1], NV);
+            ratio[k - 1] = sqrt(aa / mm);
+            if (!pass) { r->p[r->soff + k - 1] = (float)(s * 0.02 / ratio[k - 1]); continue; }
+            for (size_t j = 0; j < NV; j++) y[j] = r->mb[k][j] - r->mb[k - 1][j];
+            kb[k - 1] = dotf(y, a, NV) / aa;
+            memcpy(x, r->mb[k - 1], NV * 4);
+            for (size_t j = 0; j < NV; j += 32) mx4_qdq(x + j, 0, 0, 1);   /* MX4(m_{k-1}), RN */
+            for (size_t j = 0; j < NV; j++) y[j] = x[j] + a[j];
+            for (size_t j = 0; j < NV; j += 32) mx4_qdq(y + j, 0, 0, 1);
+            for (size_t j = 0; j < NV; j++) y[j] -= x[j];
+            km[k - 1] = dotf(y, a, NV) / aa;
+            double sk = 0;
+            for (int d = 0; d < ND; d++) {
+                for (size_t j = 0; j < NV; j++) y[j] = x[j] + a[j];
+                for (size_t j = 0; j < NV; j += 32) mx4_qdq(y + j, mx_seed(r->run, (uint64_t)d, i, 1), j / 32 * 4, 1);
+                for (size_t j = 0; j < NV; j++) y[j] -= x[j];
+                sk += dotf(y, a, NV) / aa;
+            }
+            ks[k - 1] = sk / ND;
+        }
+    }
+    /* over the tower: bf16 as run; MX4 the chain of the same additions */
+    float *sa = calloc(NV, 4);
+    for (int k = 0; k < 8; k++) for (size_t j = 0; j < NV; j++) sa[j] += add[(size_t)k * NV + j];
+    const double ss = dotf(sa, sa, NV);
+    for (size_t j = 0; j < NV; j++) y[j] = r->mb[8][j] - r->mb[0][j];
+    const double tb = dotf(y, sa, NV) / ss;
+    memcpy(m0, r->mb[0], NV * 4);
+    for (size_t j = 0; j < NV; j += 32) mx4_qdq(m0 + j, 0, 0, 1);
+    memcpy(x, m0, NV * 4);
+    for (int k = 0; k < 8; k++) {
+        for (size_t j = 0; j < NV; j++) x[j] += add[(size_t)k * NV + j];
+        for (size_t j = 0; j < NV; j += 32) mx4_qdq(x + j, 0, 0, 1);
+    }
+    for (size_t j = 0; j < NV; j++) y[j] = x[j] - m0[j];
+    const double tm = dotf(y, sa, NV) / ss;
+    printf("  resbf16 64^3: per block |add| / |m|, then kept by the bf16 stream / by MX4 storage / by the gradient's SR (mean of %d draws)\n", ND);
+    for (int k = 0; k < 8; k++) {
+        printf("    r%db  %.4f   bf16 %.4f   mx4 %.4f   sr %.4f\n", k + 1, ratio[k], kb[k], km[k], ks[k]);
+        bad += !fp_lt(0.95, kb[k]) || !fp_lt(fabs(ks[k] - 1), 0.1) || !fp_lt(ratio[k], 0.04) || !fp_lt(0.01, ratio[k]);
+    }
+    printf("    tower: bf16 keeps %.4f of the summed additions, MX4 storage %.4f\n", tb, tm);
+    bad += !fp_lt(0.95, tb) || !fp_lt(tm, 0.9);
+    free(add); free(pl); free(x); free(y); free(m0); free(sa);
+    ref_close(r);
+    return bad;
+}
+ULTRA_TEST(resbf16);

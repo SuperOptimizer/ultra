@@ -166,6 +166,12 @@ static int kbench(int argc, char **argv)
                     .relu = c->relu, .tl = tl, .nt = nt, .n = {g, g, g}};
         conv_p q = {.x = gy, .w = wb, .res = c->bres ? r : nullptr, .mask = m, .y = y, .ci = c->co, .co = c->ci, .seed = 12345, .tl = tl, .nt = nt,
                     .n = {g, g, g}};
+        if (!strcmp(c->name, "e5b") || !strcmp(c->name, "r_b")) {   /* the tower's bf16 stream (NETSPEC 3): written, and r_b's residual */
+            p.yb = gpu_alloc((size_t)c->co * V * 2);
+            if (c->fres) p.resb = gpu_alloc((size_t)c->co * V * 2), p.res = nullptr;
+            GPU_CK(cudaMemset(p.yb, 0, (size_t)c->co * V * 2));
+            if (p.resb) GPU_CK(cudaMemset((void *)p.resb, 0, (size_t)c->co * V * 2));
+        }
         const int s2wl = s2 && c->name[0] == 'e' && c->name[2] == 'a' && c->lev >= 1 ? c->ci / 8 / 32 : 0;
         p.s2wl = q.s2wl = s2wl, q.s2bwd = 1;
         wjob j = {gy, x, c->ci, c->co, c->relu, {g, g, g}, ws, G, dgb, wgrad_slabs(c->ci, c->co, n), s2wl};

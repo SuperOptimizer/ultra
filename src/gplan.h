@@ -22,7 +22,8 @@ enum { GP_STORE, GP_ONCE, GP_EACH, GP_HOST };
    for the others */
 enum {
     GT_X,       /* expand(ct), 32 channels, level 0 */
-    GT_A,       /* output of conv i (pre-activation; u_l's: 8 w_l channels on level l + 1, alive only until unfolded) */
+    GT_A,       /* output of conv i (pre-activation; u_l's: 8 w_l channels on level l + 1, alive only until unfolded). The tower's
+                   stream m_0 .. m_8 (e5b, r_kb: ref_stream) carries its bf16 planes [co][V] right after the MX4 bytes (gplan_mxb) */
     GT_UU,      /* u_l's output unfolded: the up part of concat_l (w_l channels, level l) */
     GT_FOLD,    /* fold_l = fold(e_{l-1}b), the input of e_la (8 w_{l-1} channels, level l) */
     GT_LOGIT,   /* fp16 [K][V] (lg16.h) */
@@ -88,6 +89,7 @@ typedef struct gplan {
 int gplan_make(gplan *p, const ref *r, const gp_call *c, const gp_pol *pol);
 /* bytes of an MX4 tensor of C channels on level l of window n (256-aligned), and of every instance kind */
 size_t gplan_mxb(int C, const int n[3], int l);
+size_t gplan_sbb(int C, const int n[3], int l);   /* bf16 planes of C channels (the tower's stream, NETSPEC 3), 256-aligned */
 size_t gplan_bytes(const ref *r, const gp_call *c, int k, int i);
 /* the time model of the ladder: per conv its forward time (ns, measured) and the host link's bytes per ns; nullptr conv: multiply-adds
    at GP_NS_MAC ns per multiply-add per voxel and GP_NS_BYTE ns per byte per voxel (the 5060 Ti at 480^3: forward convs 525 ms for

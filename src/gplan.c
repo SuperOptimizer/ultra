@@ -9,6 +9,7 @@ static size_t al(size_t b) { return (b + 255) & ~(size_t)255; }
 static size_t vol(const int n[3]) { return (size_t)n[0] * n[1] * n[2]; }
 static void grid(const int n[3], int l, int m[3]) { for (int k = 0; k < 3; k++) m[k] = n[k] >> l; }
 size_t gplan_mxb(int C, const int n[3], int l) { int m[3]; grid(n, l, m); return al((size_t)C / 32 * vol(m) * 17); }
+size_t gplan_sbb(int C, const int n[3], int l) { int m[3]; grid(n, l, m); return al((size_t)C * vol(m) * 2); }
 /* conv indices (NETSPEC "CPU reference"): e_la 2l, e_lb 2l + 1, u_l / d_la / d_lb 28 + 3 (4 - l) + 0 / 1 / 2 */
 static int iu(int l) { return 28 + 3 * (4 - l); }
 static int ida(int l) { return iu(l) + 1; }
@@ -19,7 +20,8 @@ size_t gplan_bytes(const ref *r, const gp_call *c, int k, int i)
     const refcv *cv = r->cv;
     switch (k) {
     case GT_X: case GT_GZ: return gplan_mxb(32, n, 0);
-    case GT_A: case GT_G: return gplan_mxb(cv[i].co, n, cv[i].lev);
+    case GT_A: return gplan_mxb(cv[i].co, n, cv[i].lev) + (ref_stream(r, i) >= 0 ? gplan_sbb(cv[i].co, n, cv[i].lev) : 0);
+    case GT_G: return gplan_mxb(cv[i].co, n, cv[i].lev);
     case GT_UU: return gplan_mxb(cv[iu(i)].co / 8, n, i);
     case GT_FOLD: return gplan_mxb(cv[2 * i].ci, n, i);
     case GT_LOGIT: return al((size_t)(c->train ? c->K : REF_K) * vol(n) * 2);   /* fp16 planes (lg16.h) */

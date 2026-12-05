@@ -41,9 +41,15 @@ typedef struct {
     const tile *tl;         /* device tiles of n */
     size_t nt;
     int n[3];
+    /* the tower's residual stream (NETSPEC 3: m_0 .. m_8 in bf16, bf16.h), forward only, K = 0, cb0 = 0, no slab keys: yb, bf16 planes
+       [co][V], also gets the fp32 result rounded to nearest (the MX4 y as ever, for the next conv's input); resb, bf16 planes [co][V]
+       or nullptr, is the residual in place of res (needs yb; res is then ignored) */
+    const uint16_t *resb;
+    uint16_t *yb;
 } conv_p;
 /* MX4 out: q = round((bias + res) + conv) or round(res + (mask > 0) conv); fp32 out: bias + conv, rows < K. Windows of
-   < 2^31 voxels. Any ci, co multiples of 32: a block walks the ci / 32 input blocks in order for one 32-output block */
+   < 2^31 voxels. Any ci, co multiples of 32: a block walks the ci / 32 input blocks in order for one 32-output block.
+   With yb: v = (bias + resb) + conv, q = round(v) and yb = bf16(v) */
 void conv(const conv_p *);
 #ifdef __cplusplus
 }

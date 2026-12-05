@@ -1,5 +1,6 @@
 /* GPU conv and element kernels against ref.c's primitives (tests), and `ultra bench` (timing of every conv of NETSPEC 2) */
 #include "lg16.h"
+#include "bf16.h"
 #include "ultra.h"
 #include "conv.h"
 #include "elem.h"
@@ -79,20 +80,21 @@ static float *b_rand(int co, int rows, int exact, uint64_t s)
 }
 
 /* one conv on the GPU, arguments as ref_conv_p (W the effective weights of the forward conv) */
-static void gconv(const ref_conv_p *r, const uint8_t *dx, const uint8_t *dres, const uint8_t *dmask, void *dy)
+static void gconv_sb(const ref_conv_p *r, const uint8_t *dx, const uint8_t *dres, const uint8_t *dmask, void *dy, const uint16_t *dresb, uint16_t *dyb)
 {
     const size_t mark = gpu_mark(), wb = conv_wbytes(r->ci, r->co);
     uint8_t *w = malloc(wb);
     conv_wpack(r->W, r->ci, r->co, r->rows, r->bwd, w);
     conv_p p = {.x = dx, .w = up(w, wb), .bias = r->bias ? (const float *)up(r->bias, r->co * 4) : nullptr, .res = dres, .mask = dmask,
                 .y = dy, .ci = r->bwd ? r->co : r->ci, .co = r->bwd ? r->ci : r->co, .K = r->K, .relu = r->relu, .seed = r->seed,
-                .n = {r->n[0], r->n[1], r->n[2]}};
+                .n = {r->n[0], r->n[1], r->n[2]}, .resb = dresb, .yb = dyb};
     p.tl = tl_up(r->n, &p.nt);
     conv(&p);
     gpu_sync();
     free(w);
     gpu_reset(mark);
 }
+static void gconv(const ref_conv_p *r, const uint8_t *dx, const uint8_t *dres, const uint8_t *dmask, void *dy) { gconv_sb(r, dx, dres, dmask, dy, nullptr, nullptr); }
 /* GPU MX4 tensor dev vs ref bytes: values that differ after decoding (NaN = NaN). exact: any differing byte fails. Otherwise fails
    on more than 1e-3 of the values or on a difference beyond one e2m1 step at the block scale (2 / 6 of the block's amax) */
 static int cmpx(const char *what, const uint8_t *dev, const uint8_t *want, int C, size_t V, int exact)
@@ -291,6 +293,41 @@ static int conv_case(const shape *c, const int n[3], int exact, uint64_t s)
     free(W); free(bias); free(x); free(res); free(gy); free(gres);
     return bad;
 }
+/* the tower's bf16 stream (NETSPEC 3; conv.h yb / resb): e5b (resid 0: yb written) and r_kb (resid 1: the residual from bf16 planes),
+   forward RN. The MX4 output as cmpx; the bf16 planes: exact data bit for bit, else within one bf16 step of the reference on all
+   but 1e-3 of the values (a sum ordered otherwise lands on the other side of a rounding boundary) */
+static int stream_case(int resid, const int n[3], int exact, uint64_t s)
+{
+    const int C = 192;
+    const size_t V = vol(n), bo = ref_mxbytes(C, V);
+    const size_t mark = gpu_mark();
+    float *W = w_rand(C, C, exact, s), *bias = b_rand(C, C, exact, s + 1);
+    uint8_t *x = mx_rand(C, V, exact, 1, s + 2);
+    uint16_t *rb = malloc(V * C * 2), *wantb = malloc(V * C * 2);
+    uint64_t z = s + 3;
+    for (size_t k = 0; k < V * C; k++)
+        rb[k] = bf16_from_f32(exact ? (float)((int)(rng(&z) % 512) - 256) / 64 : (float)(exp2((double)(rng(&z) % 9) - 4) * gauss(&z)));
+    uint8_t *want = malloc(bo), *dx = up(x, ref_mxbytes(C, V)), *dy = gpu_alloc(bo);
+    uint16_t *drb = (uint16_t *)up(rb, V * C * 2), *dyb = gpu_alloc(V * C * 2);
+    ref_conv_p p = {x, nullptr, nullptr, W, bias, want, C, C, C, 0, 1, 0, 0, {n[0], n[1], n[2]}, resid ? rb : nullptr, wantb};
+    ref_conv(&p, 16);
+    gconv_sb(&p, dx, nullptr, nullptr, dy, resid ? drb : nullptr, dyb);
+    char what[96];
+    snprintf(what, sizeof what, "%s 192 -> 192 fwd RN, bf16 stream%s (%dx%dx%d)", resid ? "r_b " : "e5b ", resid ? " + res" : "", n[0], n[1], n[2]);
+    int bad = cmpx(what, dy, want, C, V, exact);
+    uint16_t *got = (uint16_t *)down(dyb, V * C * 2);
+    size_t ne = 0, nb = 0;
+    for (size_t k = 0; k < V * C; k++) {
+        ne += got[k] != wantb[k];
+        const double a = bf16_to_f32(got[k]), b = bf16_to_f32(wantb[k]);
+        nb += !fp_le(fabs(a - b), 0x1p-7 * fabs(b) + 1e-30);   /* one bf16 step is 2^-8 .. 2^-7 of the value */
+    }
+    printf("  %-34s bf16 planes: %zu of %zu not identical, %zu beyond one bf16 step\n", "", ne, V * C, nb);
+    bad += exact ? ne != 0 : nb * 1000 > V * C;
+    gpu_reset(mark);
+    free(W); free(bias); free(x); free(rb); free(wantb); free(want); free(got);
+    return bad;
+}
 /* every shape; 32-channel shapes on a larger window (several tiles), the wide ones on a small non-cubic window */
 static int conv_all(int exact)
 {
@@ -303,6 +340,8 @@ static int conv_all(int exact)
     gpu_open(dev, (size_t)1 << 30);
     int bad = 0;
     for (int i = 0; i < NSH; i++) bad += conv_case(&SH[i], SH[i].ci == 32 && SH[i].co == 32 ? big : small, exact, 100 + 10 * (uint64_t)i);
+    const int wide[3] = {16, 32, 64};   /* enough tiles for conv2_k (one item a SM), as the small window runs conv_k */
+    for (int k = 0; k < 4; k++) bad += stream_case(k & 1, k < 2 ? small : wide, exact, 900 + 10 * (uint64_t)k);
     gpu_close();
     return bad;
 }

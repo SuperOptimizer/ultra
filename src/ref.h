@@ -63,7 +63,12 @@ typedef struct ref {
     const float *tg[6];
     void *sc;                   /* scratch: 6 scn + 4 scg values */
     size_t scn, scg;
+    /* FP4: the tower's residual stream m_0 .. m_8 (NETSPEC 3) as carried, bf16 values in fp32 [V][192] on level 5 (m_0 = a[11], m_k =
+       a[11 + 2 k], ref_stream): r_kb adds mb[k - 1], not a[10 + 2 k].f (that tensor's MX4, which the convs read) */
+    float *mb[9];
 } ref;
+/* the residual-stream index k of conv i's output (m_k: e5b 0, r_kb k), -1 for every other conv */
+static inline int ref_stream(const ref *r, int i) { return i == 11 ? 0 : r->cv[i].kind == RK_RB ? r->cv[i].l : -1; }
 
 ref *ref_open(int mode, uint64_t seed, int threads);    /* threads <= 0: every core; parameters initialised per NETSPEC 2; K = 3 */
 ref *ref_open_k(int mode, uint64_t seed, int threads, int K);   /* K head rows (ref_rows_ok; else a message and exit) */
@@ -104,6 +109,10 @@ typedef struct {
     int ci, co, rows, bwd, relu, K;
     uint32_t seed;
     int n[3];
+    /* the tower's bf16 stream (forward, K = 0; conv.h): yb, bf16 planes [co][V], gets y's fp32 value rounded (bf16.h); resb, bf16 planes
+       [co][V] or nullptr, is the residual in place of res */
+    const uint16_t *resb;
+    uint16_t *yb;
 } ref_conv_p;
 void ref_conv(const ref_conv_p *, int threads);
 /* weight gradient of one conv: G[t][ci][co] = sum_v gyq[v][co] uq_t[v][ci], gyq the gy operand (SR with seed), uq the x operand

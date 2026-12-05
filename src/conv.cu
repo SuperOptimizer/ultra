@@ -7,6 +7,8 @@
 #include "mx.cuh"
 #include "lg16.cuh"
 #include <cuda_runtime_api.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 enum { NI = (TILE_H + 255) / 256, XS = TILE_H * 16, WOFF = TILE_H * 17, BUF = WOFF + CONV_WSEG };
 
@@ -19,7 +21,16 @@ __device__ __forceinline__ int hbase(int p, int P, int bx, int bxy, float ibx, f
     return p < P ? (pz * hy + py) * hx + r - py * bx : 0;
 }
 
-/* MC: more than one 32-channel input chunk. E: epilogue, bit 0 residual, bit 1 mask (backward-data), 4 fp32 head */
+/* the tower's bf16 stream (conv.h yb / resb; bf16.h, bit for bit): round to nearest even, a NaN kept one */
+__device__ __forceinline__ unsigned short bf16_st(float x)
+{
+    const unsigned u = __float_as_uint(x);
+    return (unsigned short)((u & 0x7fffffffu) > 0x7f800000u ? u >> 16 | 0x40u : (u + 0x7fffu + (u >> 16 & 1u)) >> 16);
+}
+__device__ __forceinline__ float bf16_ld(const uint16_t *p, size_t i) { return __uint_as_float((unsigned)__ldg(p + i) << 16); }
+
+/* MC: more than one 32-channel input chunk. E: epilogue, bit 0 residual, bit 1 mask (backward-data), 4 fp32 head, bit 3 the bf16
+   stream (yb written; with bit 0 the residual is resb's) */
 template <bool MC, int E>
 __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
 {
@@ -42,6 +53,8 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
             } else {
                 *(uint4 *)(yq + v * 16) = make_uint4(0u, 0u, 0u, 0u);
                 ys[v] = (uint8_t)(mx_exp(0.f) + 127);
+                if constexpr ((E & 8) != 0)
+                    for (int k = cb * 32; k < cb * 32 + 32; k++) p.yb[(size_t)k * V + v] = 0;
             }
         }
         return;
@@ -164,7 +177,7 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
         const size_t row = (size_t)cb * V + vv[r];
         rq[r] = mq[r] = make_uint2(0u, 0u);
         rs[r] = 0u;
-        if (vv[r] >= 0 && (E & 1)) { rq[r] = __ldg((const uint2 *)(p.res + row * 16) + qd); rs[r] = __ldg(p.res + (size_t)nbo * V * 16 + row); }
+        if (vv[r] >= 0 && (E & 9) == 1) { rq[r] = __ldg((const uint2 *)(p.res + row * 16) + qd); rs[r] = __ldg(p.res + (size_t)nbo * V * 16 + row); }
         if (vv[r] >= 0 && (E & 2)) mq[r] = __ldg((const uint2 *)(mk + (size_t)vv[r] * 16) + qd);
     }
 #pragma unroll
@@ -198,10 +211,20 @@ __global__ void __launch_bounds__(256, 2) conv_k(conv_p p)
                 rv[j] = E & 1 ? rv[j] * s : 0.f;
                 rv[j + 1] = E & 1 ? rv[j + 1] * s : 0.f;
             }
+            if constexpr ((E & 9) == 9) {   /* the stream's residual: bf16 planes */
+#pragma unroll
+                for (int j = 0; j < 16; j++) rv[j] = ok ? bf16_ld(p.resb, (size_t)(c0 + j) * V + vv[r]) : 0.f;
+            }
 #pragma unroll
             for (int j = 0; j < 16; j++) {
                 const unsigned n = (j < 8 ? mq[r].x : mq[r].y) >> (4 * (j & 7)) & 15u;
                 v[j] = E & 2 ? rv[j] + (n - 1u < 7u ? v[j] : 0.f) : (bias[j] + rv[j]) + v[j];
+            }
+            if constexpr ((E & 8) != 0) {
+                if (ok) {
+#pragma unroll
+                    for (int j = 0; j < 16; j++) p.yb[(size_t)(c0 + j) * V + vv[r]] = bf16_st(v[j]);
+                }
             }
             unsigned am = 0;
 #pragma unroll
@@ -257,6 +280,8 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
                     uint8_t *yt = (uint8_t *)(cb < yh ? p.y : p.y1), *yq = yt + (size_t)ycb * V * 16, *ys = yt + (size_t)(cb < yh ? yh : nbo - yh) * V * 16 + (size_t)ycb * V;
                     *(uint4 *)(yq + v * 16) = make_uint4(0u, 0u, 0u, 0u);
                     ys[v] = (uint8_t)(mx_exp(0.f) + 127);
+                    if constexpr ((E & 8) != 0)
+                        for (int k = cb * 32; k < cb * 32 + 32; k++) p.yb[(size_t)k * V + v] = 0;
                 }
             }
         }
@@ -413,7 +438,7 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
                     const bool ok = vr >= 0;
                     const size_t row = (size_t)cb * V + (ok ? vr : 0);
                     unsigned rq = 0u, mq = 0u, rs = 0u;
-                    if (ok && (E & 1)) { rq = __ldg((const unsigned *)(p.res + row * 16) + cq); rs = __ldg(p.res + (size_t)nbo * V * 16 + row); }
+                    if (ok && (E & 9) == 1) { rq = __ldg((const unsigned *)(p.res + row * 16) + cq); rs = __ldg(p.res + (size_t)nbo * V * 16 + row); }
                     if (ok && (E & 2)) mq = __ldg((const unsigned *)(mk + (size_t)vr * 16) + cq);
 #pragma unroll
                     for (int m = 0; m < 2; m++)
@@ -439,9 +464,19 @@ __global__ void __launch_bounds__(512, 1) conv2_k(conv_p p, int nitems)
                             e2m1_dec2(rq >> (4 * j), r0, r1);
                             r0 = E & 1 ? r0 * sc : 0.f;
                             r1 = E & 1 ? r1 * sc : 0.f;
+                            if constexpr ((E & 9) == 9) {   /* the stream's residual: bf16 planes */
+                                r0 = ok ? bf16_ld(p.resb, (size_t)(c0 + j) * V + vr) : 0.f;
+                                r1 = ok ? bf16_ld(p.resb, (size_t)(c0 + j + 1) * V + vr) : 0.f;
+                            }
                             const unsigned n0 = mq >> (4 * j) & 15u, n1 = mq >> (4 * j + 4) & 15u;
                             v[j] = E & 2 ? r0 + (n0 - 1u < 7u ? v[j] : 0.f) : (bias[j] + r0) + v[j];
                             v[j + 1] = E & 2 ? r1 + (n1 - 1u < 7u ? v[j + 1] : 0.f) : (bias[j + 1] + r1) + v[j + 1];
+                        }
+                        if constexpr ((E & 8) != 0) {
+                            if (ok) {
+#pragma unroll
+                                for (int j = 0; j < 8; j++) p.yb[(size_t)(c0 + j) * V + vr] = bf16_st(v[j]);
+                            }
                         }
                         unsigned am = 0;
 #pragma unroll
@@ -516,14 +551,20 @@ ULTRA_C void conv(const conv_p *pin)
             }
             q.s2m[s] = (unsigned short)m;
         }
-    static void (*const l2[5])(const conv_p *) = {launch2<0>, launch2<1>, launch2<2>, launch2<3>, launch2<4>};
+    if (q.yb && (q.K || q.mask || q.cb0 || q.Vg)) { fprintf(stderr, "conv: the bf16 stream (yb) is a whole forward conv's\n"); abort(); }
+    if (q.resb && !q.yb) { fprintf(stderr, "conv: a bf16 residual (resb) needs the bf16 output (yb)\n"); abort(); }
+    /* epilogue: 4 the head; else bit 1 mask, bit 0 residual, bit 3 the bf16 stream (8: e5b, 9: r_kb) */
+    const int e = p->K ? 4 : p->yb ? 8 | (p->resb ? 1 : 0) : (p->mask ? 2 : 0) | (p->res ? 1 : 0);
+    static void (*const l2[10])(const conv_p *) = {launch2<0>, launch2<1>, launch2<2>, launch2<3>, launch2<4>, nullptr, nullptr, nullptr, launch2<8>, launch2<9>};
     /* conv2_k: whole pairs of output blocks, two or more input chunks, at least one item a SM; else conv_k (with one chunk two CTAs
        a SM overlap one's epilogue with the other's MMAs; on a few tiles its co / 32 CTAs spread wider than conv2_k's items) */
     if (p->co % 64 == 0 && p->ci >= 64 && p->nt * (size_t)(p->co / 64) >= (size_t)sms()) {
-        l2[p->K ? 4 : (p->mask ? 2 : 0) | (p->res ? 1 : 0)](p);
+        l2[e](p);
         return;
     }
-    static void (*const l[2][5])(const conv_p *) = {{launch<false, 0>, launch<false, 1>, launch<false, 2>, launch<false, 3>, launch<false, 4>},
-                                                     {launch<true, 0>, launch<true, 1>, launch<true, 2>, launch<true, 3>, launch<true, 4>}};
-    l[p->ci > 32][p->K ? 4 : (p->mask ? 2 : 0) | (p->res ? 1 : 0)](p);
+    static void (*const l[2][10])(const conv_p *) = {{launch<false, 0>, launch<false, 1>, launch<false, 2>, launch<false, 3>, launch<false, 4>,
+                                                      nullptr, nullptr, nullptr, launch<false, 8>, launch<false, 9>},
+                                                     {launch<true, 0>, launch<true, 1>, launch<true, 2>, launch<true, 3>, launch<true, 4>,
+                                                      nullptr, nullptr, nullptr, launch<true, 8>, launch<true, 9>}};
+    l[p->ci > 32][e](p);
 }

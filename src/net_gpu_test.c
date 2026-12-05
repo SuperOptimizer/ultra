@@ -2,6 +2,8 @@
    on the GPU's own inputs; GPU 0 against GPU 1; the net.c interface on the GPU; step / inference timing and memory (gbench); training
    on a planted synthetic window (goverfit). */
 #include "lg16.h"
+#include "bf16.h"
+#include "gplan.h"
 #include "net_gpu.h"
 #include "gopt.h"
 #include "wpack.h"
@@ -73,7 +75,25 @@ static double relerr(const double *a, const double *b, size_t n)   /* |a - b| / 
 }
 
 /* captured gradient tensors of one gnet_grad (tap): [0][i] dL/da[i], [1][l] gc[l], [2][l] gf[l], [3][0] gz */
-typedef struct { const ref *r; int n[3]; uint8_t *t[5][REF_HEAD]; float *lg; } capt;
+/* sb[i]: the bf16 planes [co][V] of the tower's stream (NETSPEC 3) that conv i's forward wrote (ref_stream(i) >= 0) */
+typedef struct { const ref *r; int n[3]; uint8_t *t[5][REF_HEAD]; float *lg; uint16_t *sb[REF_HEAD]; } capt;
+/* bf16 planes [C][V] against values [V][C] (-0 = +0, NaN = NaN): the values that differ, and the worst |diff| over max(|want|, the
+   tensor's RMS / 16) (a value far below the tensor's scale may come out of a sum the tensor cores order otherwise) */
+static cmpr cmpbf(const uint16_t *got, const float *want, int C, size_t V)
+{
+    cmpr r = {V * C, 0, 0};
+    double ss = 0;
+    for (size_t k = 0; k < V * C; k++) ss += (double)want[k] * want[k];
+    const double fl = sqrt(ss / (double)(V * C + 1)) / 16;
+    for (int c = 0; c < C; c++)
+        for (size_t v = 0; v < V; v++) {
+            const float a = bf16_to_f32(got[(size_t)c * V + v]), b = want[v * C + c];
+            if (fp_isnan(a) || fp_isnan(b) ? fp_isnan(a) && fp_isnan(b) : a == b) continue;
+            r.nd++;
+            r.worst = fmax(r.worst, fabs((double)a - b) / fmax(fabs((double)b), fl));
+        }
+    return r;
+}
 /* the logits of a training call: they live in a gradient slot until the loss (tap what 6); the device keeps them as fp16 planes
    (lg16.h), widened to fp32 here (bytes: the fp32 copy's) */
 typedef struct { float *lg; size_t bytes; } lgc;
@@ -110,6 +130,10 @@ static void cap(void *c_, int what, int i, const uint8_t *dev)
     }
     free(c->t[what][i]);
     c->t[what][i] = down(dev, ref_mxbytes(C, vol(m)));
+    if (what == 4 && ref_stream(c->r, i) >= 0) {   /* the stream's bf16 planes after the MX4 bytes (gplan.h GT_A) */
+        free(c->sb[i]);
+        c->sb[i] = (uint16_t *)down(dev + gplan_mxb(C, c->n, cv->lev), (size_t)C * vol(m) * 2);
+    }
 }
 /* the stored input of conv i built on the host from the GPU's tensors (a: GPU's a[], x) */
 static uint8_t *hinput(const ref *r, int i, const int n[3], uint8_t *const *a, const uint8_t *x, const uint8_t *mk)
@@ -150,7 +174,7 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
     const double lr = ref_grad(R, ct, set, wt, n, step);
     const double tr = now() - t;
     gnet *g = gnet_open(Q, gpu);
-    capt C = {Q, {n[0], n[1], n[2]}, {{0}}, nullptr};
+    capt C = {Q, {n[0], n[1], n[2]}, {{0}}, nullptr, {0}};
     g->tap = cap;
     g->tctx = &C;
     t = now();
@@ -172,6 +196,7 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
     printf("  conv  ci->co  lev | a: e2e diff  local diff | dL/d(input): e2e diff  local diff | G local rel   gb local rel | dL/dW e2e rel\n");
     size_t tot[4] = {0}, nval[2] = {0};
     double worst[4] = {0}, gwl = 0, gbl = 0;
+    int sbad = 0;
     for (int i = 0; i < REF_NCONV; i++) {
         const refcv *c = &Q->cv[i];
         int m[3], f[3];
@@ -186,11 +211,22 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
         char fs[64];
         if (i < REF_HEAD) {
             uint8_t *y = malloc(ref_mxbytes(c->co, Vl));
-            ref_conv(&(ref_conv_p){u, c->kind == RK_RB ? a[Q->cv[i - 1].src] : nullptr, nullptr, W, bias, y, c->ci, c->co, c->rows, 0, c->relu, 0, 0,
-                                   {m[0], m[1], m[2]}}, 0);
+            const int sk = ref_stream(Q, i);   /* the tower's stream: r_kb's residual is m_{k-1}'s bf16 planes; e5b and r_kb write m_k's */
+            uint16_t *yb = sk >= 0 ? malloc((size_t)c->co * Vl * 2) : nullptr;
+            ref_conv(&(ref_conv_p){u, nullptr, nullptr, W, bias, y, c->ci, c->co, c->rows, 0, c->relu, 0, 0, {m[0], m[1], m[2]},
+                                   c->kind == RK_RB ? C.sb[Q->cv[i - 1].src] : nullptr, yb}, 0);
             ref_mzero(y, c->co, Vl, msk);
             fe = cmpmx(a[i], R->a[i].q, c->co, Vl);
             fl = cmpmx(a[i], y, c->co, Vl);
+            if (sk >= 0) {   /* bf16: local against ref_conv from the device's own m_{k-1}; end to end against the reference's carried m_k */
+                float *lv = malloc((size_t)c->co * Vl * 4);
+                for (int k = 0; k < c->co; k++)
+                    for (size_t v = 0; v < Vl; v++) lv[v * c->co + k] = msk[v] ? 0.f : bf16_to_f32(yb[(size_t)k * Vl + v]);
+                const cmpr sl = cmpbf(C.sb[i], lv, c->co, Vl), se = cmpbf(C.sb[i], R->mb[sk], c->co, Vl);
+                printf("  stream m_%d bf16: local %zu of %zu differ (worst rel %.2g), e2e %zu (worst rel %.2g)\n", sk, sl.nd, sl.n, sl.worst, se.nd, se.worst);
+                sbad |= sl.nd > 4 + sl.n / 100000 || sl.worst > 0x1p-6;   /* a sum ordered otherwise: one or two bf16 steps, rarely */
+                free(lv); free(yb);
+            }
             free(y);
             snprintf(fs, sizeof fs, "%7zu %5.3f %4zu %5.3f", fe.nd, fe.worst, fl.nd, fl.worst);
             nval[0] += fe.n;
@@ -261,12 +297,13 @@ static int parity(const int n[3], int gpu, uint64_t seed, uint64_t step, int mix
        End to end, such a move changes the SR rounding of everything downstream in the backward: the gradient may then differ from the
        reference's by no more than two draws of the reference's own SR differ */
     bad |= tot[1] > 4 + nval[0] / 100000 || worst[1] > 0.34 || tot[3] > 4 + nval[1] / 100000 || worst[3] > 0.34 || gwl > 1e-5 || gbl > 1e-6;   /* gb: fp32 sums per 64 x (measured up to 7.8e-9) */
-    bad |= fabs(lg - lr) > 1e-7 * fabs(lr) || gall > noise || !gzs || R->bad || Q->bad;
+    bad |= fabs(lg - lr) > 1e-7 * fabs(lr) || gall > noise || !gzs || R->bad || Q->bad || sbad;
     *loss_out = lg;
     *g_out = malloc(Q->np * 8);
     memcpy(*g_out, Q->g, Q->np * 8);
     *logit_out = lgt;
     for (int k = 0; k < 5; k++) for (int i = 0; i < REF_HEAD; i++) free(C.t[k][i]);
+    for (int i = 0; i < REF_HEAD; i++) free(C.sb[i]);
     free(x); free(ct); free(set); free(wt);
     gnet_close(g);
     ref_close(R); ref_close(Q);

@@ -392,6 +392,11 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
     p.s2wl = s2wl(g->r, i), p.s2bwd = bwd;
     if (bwd) { p.mask1 = x1; p.mh = xh / 32; p.y1 = y1; p.yh = y1 ? xh / 32 : 0; }
     else { p.x1 = x1; p.xh = xh / 32; }
+    if (!bwd && ref_stream(g->r, i) >= 0) {   /* the tower's stream (NETSPEC 3): bf16 planes after the MX4 bytes of A[i] (gplan.h) */
+        const size_t mb = gplan_mxb(c->co, g->n, c->lev);
+        p.yb = (uint16_t *)((uint8_t *)y + mb);
+        if (c->kind == RK_RB) p.resb = (const uint16_t *)(res + mb), p.res = nullptr;   /* m_{k-1} as carried */
+    }
     if (sub) {
         p.mask1 = nullptr, p.y1 = nullptr, p.mh = p.yh = 0;
         p.co = sub == 1 ? c->co : c->ci - c->co;
@@ -401,6 +406,7 @@ static void cv(const gnet *g, int i, int bwd, const uint8_t *x, const uint8_t *r
     /* the masked voxels of the tiles the conv computed (NETSPEC 5: every stored tensor is zero in the mask) */
     const uint8_t *mk = g->mk[c->lev], *ts = g->tsk[c->lev];
     if (!g->hm[c->lev][1]) return;   /* no tile of this level is partly masked */
+    if (p.yb) mzero_f(p.yb, p.co, mk, p.tl, p.nt, ts, p.n);   /* the stream's bf16 planes, as the head's fp16 ones */
     if (p.K) mzero_f((uint16_t *)y, p.K, mk, p.tl, p.nt, ts, p.n);
     else if (p.yh) {
         mzero_mx(y, 32 * p.yh, 0, 32 * p.yh, mk, p.tl, p.nt, ts, p.n);

@@ -44,6 +44,7 @@ for all 8 sub-voxel rows of a channel (nearest-neighbour upsampling at step 0). 
 | Tensor | Format | Rounding |
 |---|---|---|
 | Stored activations | MX4 | round to nearest, in training and inference |
+| The tower's residual stream `m_0 .. m_8` (e5b, r_kb outputs) | bf16, beside its MX4 copy | round to nearest even |
 | Activation gradients | MX4 | exact stochastic rounding (SR), always |
 | Conv weights on device | e2m1 + one ue8m0 scale per (tap, co, 32-ci block) | RN from the standardised fp32 weights, every step |
 | Weight-gradient operands | e2m1 + one scale per (channel, 32 x-consecutive voxels) | `relu(x)`: RN; `gy`: exact SR |
@@ -51,6 +52,18 @@ for all 8 sub-voxel rows of a channel (nearest-neighbour upsampling at step 0). 
 | Logits | fp32 `[K][V]` | – |
 
 fp4 activations are the user's decision (2026-12-01), not conditional on a test.
+
+**The tower's residual stream is carried in bf16; the convs read its MX4 quantisation (user 2026-12-04).** e5b and every
+r_kb compute `v = (bias + res) + conv` in fp32 and store it twice: bf16 (RN, `src/bf16.h`) as the stream, and MX4 (RN) as the
+input of the next conv (r_(k+1)a, u_4) and of the taps; r_kb's `res` is `m_{k-1}`'s bf16, not its MX4. Reason (ssl-a-2,
+`ultra resq`, f4): with MX4 storage trained checkpoints kept only 0.01-0.70 of each block's addition, since an addition
+below ~5 % of the stream rounds away (e2m1 steps are 33-50 % of a value); bf16 keeps ~1.00, fp8 loses 1-2 %. `ultra test
+resbf16` (2 % additions, 64^3): bf16 keeps 0.996-1.003 per block, MX4 storage 0.18-0.80 and 0.12 over the tower. Cost: 192
+channels at 1/32 resolution (14 MB at 512^3) and the tower is ~0.25 % of the FLOPs. The gradient `dL/dm_k` stays MX4 with
+exact SR: unbiased (same test: SR keeps a 2 % addition at 0.99-1.00 on average over draws), so nothing rounds away in
+expectation. Device: the bf16 planes `[192][V5]` follow the MX4 bytes of the same arena instance (`gplan.h` GT_A), so every
+recompute / host-copy policy carries them; conv_p `yb` / `resb` (`conv.h`). The CPU path stores them in `ref.mb`.
+Checkpoints do not change (activations only).
 
 **MX4 tensor** (ufsm's layout, `lp_common.cuh:101-107`, N = 1):
 - `q[blk][v][16]` bytes: channel `c` of the block is nibble `c & 1` (low first) of byte `c >> 1`.
