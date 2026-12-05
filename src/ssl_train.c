@@ -278,7 +278,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         t->w = sslw_open(c->watch_every, c->watch_draws, c->watch, c->ssl_eq, c->w_sd, g, t->s, t->S, mon, resume && ckpt_key(resume, "step") ? atoi(ckpt_key(resume, "step")) : 0);
         if (!t->w) { ssl_train_close(t); return nullptr; }
     }
-    if (c->vic && mon) mon_def(mon, "mon", "mon.loss.vic", "1", "the vic term (ssl_aux.h): mean over the read's calls of ln-scale and correlation losses at d_5 and d_3", nullptr);
+    if (c->vic && mon) mon_def(mon, "mon", "mon.loss.vic", "1", "the vic term (ssl_aux.h): mean over the read's calls of ln-scale and correlation losses at d_5 and d_3; 0 while its anchors are measured (no term applied)", nullptr);
     /* 0 (the cfg default): 2, measured: the loader wait is about 0 at 2 loaders with GPU views (g256p10); more only add host memory. A cfg's
        value (the key data.c's loader shares, where 12-16 is the measured best) at most ULTRA_LOADERS_MAX, and lowered until the th + 2 samples
        in flight and the threads' scratch fit the host RAM this process may take (data_host_room: 16 GB stay for the machine) */
@@ -1394,7 +1394,8 @@ int ssl_train_monitor(ssl_train *t, int step)
     mon_put(mo, "mon", "grad.after.global", m.rms_after[SSL_GLOBAL]), mon_put(mo, "mon", "grad.after.dense", m.rms_after[SSL_DENSE]), mon_put(mo, "mon", "grad.after.mgm", m.rms_after[SSL_MGM]);
     mon_put(mo, "mon", "mon.loss.dino", t->mn ? t->md / t->mn : NAN), mon_put(mo, "mon", "mon.loss.koleo", m.loss[1]);
     mon_put(mo, "mon", "mon.loss.ibot", t->mni ? t->mi / t->mni : NAN), mon_put(mo, "mon", "mon.loss.mgm", t->mnm ? t->mm / t->mnm : NAN);
-    if (t->c.vic) mon_put(mo, "mon", "mon.loss.vic", t->vn ? t->vsum / t->vn : NAN), t->vsum = 0, t->vn = 0;
+    if (t->c.vic) mon_put(mo, "mon", "mon.loss.vic", t->vn ? t->vsum / t->vn : 0);   /* 0 while the anchors are measured (VIC_WARM calls a level: no vic term applied yet); NaN there stopped a smoke run with mon_every 10 at step 10 (health nonfinite) */
+    t->vsum = 0, t->vn = 0;
     mon_put(mo, "mon", "mon.r_backbone", t->rn ? t->rsum / t->rn : NAN);
     mon_put(mo, "mon", "mon.trip", trip), mon_put(mo, "mon", "mon.trip_raw", raw);
     mon_row(mo, "mon", step);
