@@ -1392,11 +1392,15 @@ int ssl_train_monitor(ssl_train *t, int step)
     mon_put(mo, "mon", "grad.raw.global", m.rms[SSL_GLOBAL]), mon_put(mo, "mon", "grad.raw.dense", m.rms[SSL_DENSE]), mon_put(mo, "mon", "grad.raw.mgm", m.rms[SSL_MGM]);
     mon_put(mo, "mon", "grad.scale.global", m.scale[SSL_GLOBAL]), mon_put(mo, "mon", "grad.scale.dense", m.scale[SSL_DENSE]), mon_put(mo, "mon", "grad.scale.mgm", m.scale[SSL_MGM]);
     mon_put(mo, "mon", "grad.after.global", m.rms_after[SSL_GLOBAL]), mon_put(mo, "mon", "grad.after.dense", m.rms_after[SSL_DENSE]), mon_put(mo, "mon", "grad.after.mgm", m.rms_after[SSL_MGM]);
-    mon_put(mo, "mon", "mon.loss.dino", t->mn ? t->md / t->mn : NAN), mon_put(mo, "mon", "mon.loss.koleo", m.loss[1]);
-    mon_put(mo, "mon", "mon.loss.ibot", t->mni ? t->mi / t->mni : NAN), mon_put(mo, "mon", "mon.loss.mgm", t->mnm ? t->mm / t->mnm : NAN);
+    /* a loss with no call since the last read (a step without iBOT rows, read with mon_every 1) has no value: a gap (health: gaps, warn),
+       not NaN (health: nonfinite, which stopped a smoke run at step 3) */
+    if (t->mn) mon_put(mo, "mon", "mon.loss.dino", t->md / t->mn);
+    mon_put(mo, "mon", "mon.loss.koleo", m.loss[1]);
+    if (t->mni) mon_put(mo, "mon", "mon.loss.ibot", t->mi / t->mni);
+    if (t->mnm) mon_put(mo, "mon", "mon.loss.mgm", t->mm / t->mnm);
     if (t->c.vic) mon_put(mo, "mon", "mon.loss.vic", t->vn ? t->vsum / t->vn : 0);   /* 0 while the anchors are measured (VIC_WARM calls a level: no vic term applied yet); NaN there stopped a smoke run with mon_every 10 at step 10 (health nonfinite) */
     t->vsum = 0, t->vn = 0;
-    mon_put(mo, "mon", "mon.r_backbone", t->rn ? t->rsum / t->rn : NAN);
+    if (t->rn) mon_put(mo, "mon", "mon.r_backbone", t->rsum / t->rn);
     mon_put(mo, "mon", "mon.trip", trip), mon_put(mo, "mon", "mon.trip_raw", raw);
     mon_row(mo, "mon", step);
     t->rsum = 0, t->rn = 0;
