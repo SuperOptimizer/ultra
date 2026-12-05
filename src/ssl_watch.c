@@ -970,7 +970,7 @@ static void prec(sslw *w, int step)
     free(l78); free(l137); free(l78p); free(bp);
     w->t_probe = now() - t0;
     double *o = w->pv;
-    o[0] = T[0].out[0], o[1] = T[0].out[1], o[2] = T[0].out[2], o[3] = T[0].out[3], o[4] = T[1].out[0], o[5] = T[1].out[1], o[6] = drop, o[7] = dse;
+    o[0] = T[0].out[0], o[1] = T[0].out[1], o[2] = T[0].out[2], o[3] = T[0].out[3], o[4] = w->x137.nb ? T[1].out[0] : NAN, o[5] = w->x137.nb ? T[1].out[1] : NAN, o[6] = drop, o[7] = dse;
     o[8] = E.out[2], o[9] = E.out[3], o[10] = w->t_probe;
     w->pstep = step;
     w->pdone = step;
@@ -1093,6 +1093,11 @@ static int cmd_watchctl(int argc, char **argv)
     const double *o = w->pv;
     printf("# ultra watchctl: untrained net (seed %llu) on %s: ink AUC %.4f +- %.4f, edge margin %d\n", (unsigned long long)seed, spec, o[0], o[1], w->emargin);
     printf("edge_ctrl %.6f\nedge_ctrl_se %.6f\n", o[8], o[9]);
+    /* the whole record, for a judge's constants: key value se (the q.* names of the probe record) */
+    printf("# record: key value se\nq.ink_auc %.6f %.6f\nq.ink_aucw %.6f %.6f\n", o[0], o[1], o[2], o[3]);
+    static const char *const an[NAV] = {"q.ink_auc_d0", "q.ink_auc_d3", "q.ink_auc_bb"};
+    for (int a = 0; a < NAV; a++) printf("%s %.6f %.6f\n", an[a], w->av[a][0], w->av[a][1]);
+    printf("q.x137_auc %.6f %.6f\nq.drop %.6f %.6f\nq.edge_auc %.6f %.6f\n", o[4], o[5], o[6], o[7], o[8], o[9]);
     if (twice) {   /* the same net probed again: the paired change against the first must be 0 within the device's rounding */
         prec(w, 1);
         printf("# again: all %+.6f +- %.6f, d0 %+.6f +- %.6f against the first probe\n", w->dv[0][0], w->dv[0][1], w->dv[1][0], w->dv[1][1]);
