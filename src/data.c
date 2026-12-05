@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -59,6 +60,7 @@ typedef struct {
     int vol, kt[2];                /* vol: a volume pair (docs/DATA.md 9): ct and soft only, the soft byte b is p = b / 255 on every material voxel */
     int64_t zr[2];                 /* the cfg's z range of a volume pair (zr[1] <= zr[0]: none) */
     int64_t co[3];                 /* "ct_origin" (ultra label --link-ct): ct is the scan's whole level, the sample's voxel v is ct voxel v + co */
+    int lk;                        /* ct_origin given: ct is a link to the scan's level, ink and dep are sparse (absent chunks read as 0) */
     char *path;                    /* the sample group as the cfg names it */
     int level;                     /* a volume pair's level of its CT volume (attribute "level"; 0 without) */
     char *cturl;                   /* "ct_url", else "source_url": where ct is read from when the group's ct link is absent (ct_open) */
@@ -470,7 +472,7 @@ static void box_read(const sample *s, const int64_t lo[3], const int64_t m[3], b
 }
 
 /* ---- the streaming pass: the labelled box, the hold-out, per-block kind counts and the evaluation tiles, once per sample (cached) ---- */
-typedef struct { sample *s; const uint8_t *ink, *soft; int64_t z0, *hist[3]; pthread_mutex_t mu; } lab_ctx;   /* soft: nullptr without soft targets */
+typedef struct { sample *s; const uint8_t *ink, *soft, *dep; int64_t z0, *hist[3]; pthread_mutex_t mu; } lab_ctx;   /* soft, dep: nullptr without */
 static void lab_plane(void *c_, int64_t z)   /* plane z0 + z: labelled box and ink voxels per coordinate */
 {
     lab_ctx *c = c_;
@@ -479,8 +481,11 @@ static void lab_plane(void *c_, int64_t z)   /* plane z0 + z: labelled box and i
     int64_t *h = calloc(S[1] + S[2], 8), lo[3] = {S[0], S[1], S[2]}, hi[3] = {0, 0, 0}, nz = 0, any = 0;
     for (int64_t y = 0; y < S[1]; y++)
         for (int64_t x = 0; x < S[2]; x++) {
-            const uint8_t v = c->ink[(z * S[1] + y) * S[2] + x];
-            if (v == LABEL_UNK && !(c->soft && c->soft[(z * S[1] + y) * S[2] + x])) continue;   /* a soft target is a label too */
+            const size_t q = (size_t)((z * S[1] + y) * S[2] + x);
+            const uint8_t v = c->ink[q];
+            /* a label needs a face (dep != 0), as kind_row has it: a sparse ink array's absent chunks read as 0 = no ink, and counted as labelled
+               they stretched the labelled box over the whole array (rev2-label 9). A soft target is a label too */
+            if ((v == LABEL_UNK || (c->dep && !c->dep[q])) && !(c->soft && c->soft[q])) continue;
             lo[1] = y < lo[1] ? y : lo[1], hi[1] = y + 1 > hi[1] ? y + 1 : hi[1], lo[2] = x < lo[2] ? x : lo[2], hi[2] = x + 1 > hi[2] ? x + 1 : hi[2];
             any = 1;
             if (v == LABEL_INK) h[y]++, h[S[1] + x]++, nz++;
@@ -533,18 +538,19 @@ static void count_block(void *c_, int64_t i)   /* block i of the slab: training-
 static int stream(sample *s)
 {
     const int64_t *S = s->S, P = S[1] * S[2];
-    uint8_t *ink = malloc(SLAB * P), *soft = s->z[3] ? malloc(SLAB * P) : nullptr;
+    uint8_t *ink = malloc(SLAB * P), *soft = s->z[3] ? malloc(SLAB * P) : nullptr, *dep = s->z[2] ? malloc(SLAB * P) : nullptr;
     int64_t *hist[3] = {calloc(S[0], 8), calloc(S[1], 8), calloc(S[2], 8)};
     for (int a = 0; a < 3; a++) s->lab_lo[a] = S[a], s->lab_hi[a] = 0;
-    lab_ctx L = {s, ink, soft, 0, {hist[0], hist[1], hist[2]}, PTHREAD_MUTEX_INITIALIZER};
+    lab_ctx L = {s, ink, soft, dep, 0, {hist[0], hist[1], hist[2]}, PTHREAD_MUTEX_INITIALIZER};
     int bad = 0;
     for (int64_t z0 = 0; !bad && z0 < S[0]; z0 += SLAB) {
         const int64_t nz = S[0] - z0 < SLAB ? S[0] - z0 : SLAB;
         L.z0 = z0;
-        bad = zarr_read(s->z[1], (int64_t[3]){z0, 0, 0}, (int64_t[3]){nz, S[1], S[2]}, ink) || (soft && zarr_read(s->z[3], (int64_t[3]){z0, 0, 0}, (int64_t[3]){nz, S[1], S[2]}, soft));
+        bad = zarr_read(s->z[1], (int64_t[3]){z0, 0, 0}, (int64_t[3]){nz, S[1], S[2]}, ink) || (soft && zarr_read(s->z[3], (int64_t[3]){z0, 0, 0}, (int64_t[3]){nz, S[1], S[2]}, soft)) ||
+              (dep && zarr_read(s->z[2], (int64_t[3]){z0, 0, 0}, (int64_t[3]){nz, S[1], S[2]}, dep));
         if (!bad) par(nz, lab_plane, &L);
     }
-    free(ink), free(soft);
+    free(ink), free(soft), free(dep);
     if (bad) { fprintf(stderr, "data: %s: read failed\n", s->id); return -1; }
     if (s->lab_hi[0] <= s->lab_lo[0]) { fprintf(stderr, "data: %s: no labelled voxels\n", s->id); return -1; }
     int64_t ext = 0;
@@ -714,6 +720,20 @@ static int dsig_cb(const char *p, const struct stat *st, int type, struct FTW *)
     dsig += rng(&h);   /* a sum: independent of the walk order */
     return 0;
 }
+/* a linked ct (ct_origin: the scan's whole level, read only inside the box): its resolved path and array metadata (.zarray / zarr.json, size
+   and time), not a walk over every chunk of the scan level (rev-data 12: minutes on the NAS, for an array no build changes) */
+static uint64_t link_sig(const char *rp)
+{
+    uint64_t h = crc32(0, (const Bytef *)rp, (uInt)strlen(rp));
+    for (int k = 0; k < 2; k++) {
+        char m[PATH_MAX + 16];
+        struct stat st;
+        snprintf(m, sizeof m, "%s/%s", rp, k ? "zarr.json" : ".zarray");
+        if (stat(m, &st)) continue;
+        h = rng(&h) ^ (uint64_t)st.st_size ^ ((uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec) * 31;
+    }
+    return h;
+}
 static uint64_t cache_key(const sample *s, const char *path)
 {
     char p[1100];
@@ -722,9 +742,13 @@ static uint64_t cache_key(const sample *s, const char *path)
         char rp[PATH_MAX];
         snprintf(p, sizeof p, "%s/%s", path, (const char *[]){"ct", "ink", "dep", "soft", "ct_tab", "soft_tab"}[a]);
         dsig = 0;
-        if (realpath(p, rp)) droot = strlen(rp), nftw(rp, dsig_cb, 16, FTW_PHYS);
+        if (realpath(p, rp)) {
+            if (!a && s->lk) dsig = link_sig(rp);
+            else droot = strlen(rp), nftw(rp, dsig_cb, 16, FTW_PHYS);
+        }
         k = rng(&k) ^ dsig;
     }
+    if (s->lk) k = rng(&k) ^ 0x6c6b32;   /* ct_origin samples: the labelled box needs dep != 0 since 2026-12-04 (rev2-label 9): their caches re-stream once */
     if (s->zv) {   /* the coverage (only when there is one: other samples keep their caches) */
         char rp[PATH_MAX];
         snprintf(p, sizeof p, "%s/cov", path);
@@ -903,6 +927,7 @@ static int load(const char *path, int test, const int64_t zr[2], const int n[3],
     s->vol = !strcmp(json_str(json_get(a, "targets"), ""), "volume");
     const json *b = json_get(a, "box_level0"), *bd = json_get(a, "band"), *co = json_get(a, "ct_origin");
     const int lk = co && co->n == 3;
+    s->lk = lk;
     for (int d = 0; d < 3 && lk; d++) s->co[d] = (int64_t)json_num(json_at(co, d), 0);
     const int hasbox = b && b->n == 3, hasband = bd && bd->n == 2;
     for (int i = 0; i < 6 && hasbox; i++) s->box[i] = json_num(json_at(json_at(b, i / 2), i % 2), 0);
@@ -2617,6 +2642,76 @@ static int test_cache(void)
     return 0;
 }
 ULTRA_TEST(cache);
+/* a --link-ct sample (ct_origin): (rev2-label 9) ink 0 with dep 0, which is what an absent chunk of its sparse ink and dep arrays reads as, is
+   not labelled: the labelled box stays the labels'; (rev-data 12) the cache key does not walk the linked ct's chunks, so a chunk written
+   there keeps the key, while its metadata changing changes it */
+static int test_linkkey(void)
+{
+    syn_rm();
+    CHECK(!data_synth(SYN, SRC, 0));
+    char za[1100], txt[16384], out[17500], f[1100];
+    snprintf(za, sizeof za, "%s/.zattrs", SYN);
+    FILE *o = fopen(za, "r");
+    const size_t n = o ? fread(txt, 1, sizeof txt - 1, o) : 0;
+    if (o) fclose(o);
+    txt[n] = 0;
+    char *b = strchr(txt, '{');
+    CHECK(b);
+    snprintf(out, sizeof out, "{\"ct_origin\": [0, 0, 0], %s", b + 1);
+    o = fopen(za, "w");
+    CHECK(o);
+    fputs(out, o), fclose(o);
+    cfg *c = tcfg(SYN, "");
+    data *d = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d && d->s[0].lk);
+    int64_t lo[3], hi[3];
+    memcpy(lo, d->s[0].lab_lo, sizeof lo), memcpy(hi, d->s[0].lab_hi, sizeof hi);
+    data_close(d);
+    /* a corner outside the labelled box written as an absent chunk reads: ink 0, dep 0 */
+    const int64_t clo[3] = {SZ - 4, SY - 4, SX - 8}, cn[3] = {4, 4, 8};
+    int outside = 0;
+    for (int a = 0; a < 3; a++) outside |= clo[a] >= hi[a] || clo[a] + cn[a] <= lo[a];
+    uint8_t zb[128] = {0};
+    for (int k = 1; k < 3; k++) {
+        snprintf(f, sizeof f, "%s/%s", SYN, k == 1 ? "ink" : "dep");
+        zarr *z = zarr_open(f, nullptr, 0);
+        CHECK(z && !zarr_write(z, clo, cn, zb));
+        zarr_close(z);
+    }
+    cache_name(SYN, 0, f, sizeof f);
+    unlink(f);
+    d = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d);
+    const int same = !memcmp(lo, d->s[0].lab_lo, sizeof lo) && !memcmp(hi, d->s[0].lab_hi, sizeof hi);
+    printf("  linkkey: labelled box z %lld..%lld y %lld..%lld x %lld..%lld; after an absent corner chunk (outside it: %d) z %lld..%lld y %lld..%lld x %lld..%lld (%s)\n",
+           (long long)lo[0], (long long)hi[0], (long long)lo[1], (long long)hi[1], (long long)lo[2], (long long)hi[2], outside, (long long)d->s[0].lab_lo[0],
+           (long long)d->s[0].lab_hi[0], (long long)d->s[0].lab_lo[1], (long long)d->s[0].lab_hi[1], (long long)d->s[0].lab_lo[2], (long long)d->s[0].lab_hi[2],
+           same ? "the same" : "STRETCHED");
+    const uint64_t k0 = cache_key(&d->s[0], SYN);
+    data_close(d);
+    /* a ct chunk rewritten: the key holds; the ct metadata touched: it changes */
+    snprintf(f, sizeof f, "%s/ct", SYN);
+    zarr *z = zarr_open(f, nullptr, 0);
+    uint8_t blk[8] = {200, 200, 200, 200, 200, 200, 200, 200};
+    CHECK(z && !zarr_write(z, (int64_t[3]){5, 5, 5}, (int64_t[3]){2, 2, 2}, blk));
+    zarr_close(z);
+    d = data_open(c, (int[3]){32, 32, 64});
+    CHECK(d);
+    const uint64_t k1 = cache_key(&d->s[0], SYN);
+    snprintf(f, sizeof f, "%s/ct/.zarray", SYN);
+    struct stat st;
+    const int v2 = stat(f, &st);
+    if (v2) snprintf(f, sizeof f, "%s/ct/zarr.json", SYN);
+    const struct timespec ts[2] = {{0, UTIME_OMIT}, {12345, 0}};
+    CHECK(!utimensat(AT_FDCWD, f, ts, 0));
+    const uint64_t k2 = cache_key(&d->s[0], SYN);
+    data_close(d);
+    printf("  linkkey: cache key after a ct chunk write %s, after the ct metadata changed %s\n", k1 == k0 ? "the same" : "CHANGED", k2 != k1 ? "changed" : "THE SAME");
+    cfg_free(c);
+    syn_rm();
+    return !outside || !same || k1 != k0 || k2 == k1;
+}
+ULTRA_TEST(linkkey);
 
 /* the memory refusal: MemAvailable from a meminfo file; refused below 16 GB left */
 static int test_memguard(void)

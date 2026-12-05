@@ -18,6 +18,9 @@
 #include "ultra.h"
 #include "zarr.h"
 #include "json.h"
+#include "data.h"
+#include "fp.h"
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -415,6 +418,19 @@ static int raster(const patches *s, zarr *out, zarr *sideout, zarr *ct0, const u
     return 0;
 }
 
+/* whether the patches reach a reserved z of the CT's scan (data_reserved_hit on their level-0 bounding box grown by the shell R, which is how
+   far the labels reach): the band computes it rather than trusting the caller. 1: reserved (why filled), 0: not */
+static int patches_reserved(const patches *s, const char *src, double R, char *why, size_t n)
+{
+    double b[6] = {DBL_MAX, -DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX, -DBL_MAX};   /* z, y, x */
+    for (int k = 0; k < s->n; k++)
+        for (size_t i = 0; i < (size_t)s->a[k].rows * s->a[k].cols; i++) {
+            const float *v = s->a[k].p + i * 3;
+            if (!fp_isfinite(v[0]) || !fp_isfinite(v[1]) || !fp_isfinite(v[2])) continue;
+            for (int d = 0; d < 3; d++) b[2 * d] = fmin(b[2 * d], v[2 - d] - R), b[2 * d + 1] = fmax(b[2 * d + 1], v[2 - d] + R);
+        }
+    return data_reserved_hit(src, b[0] <= b[1] ? b : nullptr, why, n);
+}
 /* the group's and arrays' attributes: source_url and box_level0 of the CT (the loader and the guard key on them), saw_reserved a boolean */
 static void band_attrs(char *at, size_t n, const char *url, const int64_t s0[3], double um, int L, int reserved, double H, double Hl, double R, int patches, const char *prov)
 {
@@ -477,7 +493,15 @@ static int band_cmd(int argc, char **argv)
         const double um = cl ? zarr_voxel_um(cl) : zarr_voxel_um(c0) * (1 << L);
         if (cl) zarr_close(cl);
         const double Hl = fmax(H, 0.5 * (1 << L));
-        char at[4096], p2[4200];
+        char at[4096], p2[4200], why[600];
+        if (patches_reserved(&s, url ? url : ct, R, why, sizeof why)) {   /* the patches' own z against the reserved table */
+            if (!reserved) {
+                fprintf(stderr, "band: --saw-reserved 0, but the patches reach a reserved region (%s): refused\n", why);
+                zarr_close(c0);
+                patches_free(&s);
+                return 1;
+            }
+        } else if (reserved) printf("band: --saw-reserved 1 kept, although the patches reach no reserved z of %s\n", url ? url : ct);
         band_attrs(at, sizeof at, url ? url : ct, s0, um, L, reserved, H, Hl, R, s.n, src);
         int bad = zarr_group_create(out, 0, at);
         snprintf(p2, sizeof p2, "%s/surf", out);
@@ -570,6 +594,18 @@ int test_band(void)
         CHECK(!strcmp(json_str(json_get(j, "source_url"), ""), "/x/PHerc0000/20250101000000-9um.zarr"));
         CHECK(json_num(json_path(j, "box_level0.0.1"), 0) == 100 && json_num(json_path(j, "box_level0.2.1"), 0) == 300);
         json_free(j);
+    }
+    /* the reserved check: the plane patch (z 27..37, shell 5) on PHerc0191's prize volume (reserved from z 12652) is clear; moved up to z
+       12650 it reaches the range (the shell too: 12648 + 5 > 12652); any z of a non-prize scan is clear */
+    {
+        patches ps = {&q, 1};
+        char why[600];
+        const char *gp = "/v/PHerc0191/volumes/20250821151635-7.91um.zarr";
+        CHECK(!patches_reserved(&ps, gp, 5, why, sizeof why));
+        for (int i = 0; i < 21 * 21; i++) q.p[i * 3 + 2] += 12648 - 32;
+        CHECK(patches_reserved(&ps, gp, 5, why, sizeof why));
+        printf("  reserved: %s\n", why);
+        CHECK(!patches_reserved(&ps, "/v/PHerc0139/volumes/20250108000005-9um.zarr", 5, why, sizeof why));
     }
     free(buf), free(side), free(ct);
     free(q.p);

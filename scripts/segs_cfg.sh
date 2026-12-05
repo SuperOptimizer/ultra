@@ -5,7 +5,7 @@
 # usage: scripts/segs_cfg.sh SAMPLEDIR > ink-segments.cfg
 D=${1:?usage: segs_cfg.sh SAMPLEDIR}
 echo "# mesh ink segment samples in $D (scripts/segs_cfg.sh)"
-echo "# the loader takes every test group's labels plus test_margin_um (default 2500) out of the training groups on its scan (docs/DATA.md 10):"
+echo "# the loader takes every test group's labels plus test_margin_um (default 500) out of the training groups on its scan (docs/DATA.md 10):"
 echo "# ultra holdout --cfg THIS_FILE prints the overlap table and what each margin takes"
 ls "$D" | grep '\.zarr$' | while read -r g; do
     [ -e "$D/$g/.zattrs" ] || continue

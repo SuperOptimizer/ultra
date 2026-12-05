@@ -42,8 +42,18 @@ int xreg_load(xreg *r, const char *dir)
     json *j = json_parse(t, len);
     free(t);
     const json *m = json_get(j, "transformation_matrix");
-    if (!m || m->n < 3) { fprintf(stderr, "xreg: %s: no transformation_matrix\n", p); return -1; }
-    for (int a = 0; a < 3; a++) for (int b = 0; b < 4; b++) r->T[a][b] = json_num(json_at(json_at(m, (size_t)a), (size_t)b), 0);
+    if (!m || m->n < 3) { fprintf(stderr, "xreg: %s: no transformation_matrix\n", p); json_free(j); return -1; }
+    /* every entry a finite number (a missing one is not 0: rev2-label 10, as register.c's xform_open checks) */
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 4; b++) {
+            const json *v = json_at(json_at(m, (size_t)a), (size_t)b);
+            r->T[a][b] = json_num(v, NAN);
+            if (!v || v->type != J_NUM || !fp_isfinite(r->T[a][b])) {
+                fprintf(stderr, "xreg: %s: transformation_matrix[%d][%d] missing or not a finite number\n", p, a, b);
+                json_free(j);
+                return -1;
+            }
+        }
     json_free(j);
     const double (*A)[4] = r->T;
     const double det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
@@ -51,6 +61,7 @@ int xreg_load(xreg *r, const char *dir)
     double I[3][3] = {{A[1][1] * A[2][2] - A[1][2] * A[2][1], A[0][2] * A[2][1] - A[0][1] * A[2][2], A[0][1] * A[1][2] - A[0][2] * A[1][1]},
                       {A[1][2] * A[2][0] - A[1][0] * A[2][2], A[0][0] * A[2][2] - A[0][2] * A[2][0], A[0][2] * A[1][0] - A[0][0] * A[1][2]},
                       {A[1][0] * A[2][1] - A[1][1] * A[2][0], A[0][1] * A[2][0] - A[0][0] * A[2][1], A[0][0] * A[1][1] - A[0][1] * A[1][0]}};
+    if (!fp_isfinite(det) || fabs(det) < 1e-12) { fprintf(stderr, "xreg: %s: singular transformation_matrix (det %g)\n", p, det); return -1; }
     for (int a = 0; a < 3; a++) {
         for (int b = 0; b < 3; b++) r->Ti[a][b] = I[a][b] / det;
         r->Ti[a][3] = 0;
@@ -63,15 +74,22 @@ int xreg_load(xreg *r, const char *dir)
     j = json_parse(t, len);
     free(t);
     const json *sh = json_get(j, "shape"), *o = json_get(j, "origin_xyz");
-    for (int a = 0; a < 3; a++) { r->n[a] = (int)json_num(json_at(sh, (size_t)a), 0); r->org[a] = json_num(json_at(o, (size_t)a), 0); }
+    for (int a = 0; a < 3; a++) { r->n[a] = (int)json_num(json_at(sh, (size_t)a), 0); r->org[a] = json_num(json_at(o, (size_t)a), NAN); }
     r->sp = json_num(json_get(j, "spacing"), 0);
     json_free(j);
+    /* a field of at least 2 nodes an axis (xreg_map interpolates between two), a finite origin and a positive spacing */
+    if (r->n[0] < 2 || r->n[1] < 2 || r->n[2] < 2 || !fp_isfinite(r->org[0]) || !fp_isfinite(r->org[1]) || !fp_isfinite(r->org[2]) || !(r->sp > 0)) {
+        fprintf(stderr, "xreg: %s: field.json needs shape (3 counts >= 2), origin_xyz and spacing > 0\n", p);
+        return -1;
+    }
     snprintf(p, sizeof p, "%s/field.f32", dir);
     const size_t cnt = (size_t)r->n[0] * (size_t)r->n[1] * (size_t)r->n[2] * 3;
     FILE *f = fopen(p, "rb");
     r->D = malloc(cnt * 4);
-    if (!f || fread(r->D, 4, cnt, f) != cnt) { fprintf(stderr, "xreg: %s: short\n", p); return -1; }
+    if (!f || fread(r->D, 4, cnt, f) != cnt) { fprintf(stderr, "xreg: %s: short\n", p); if (f) fclose(f); free(r->D); r->D = nullptr; return -1; }
     fclose(f);
+    for (size_t i = 0; i < cnt; i++)
+        if (!fp_isfinite(r->D[i])) { fprintf(stderr, "xreg: %s: a non-finite displacement\n", p); free(r->D); r->D = nullptr; return -1; }
     return 0;
 }
 /* fixed L0 (x, y, z) -> moving L0 (x, y, z) */
@@ -488,6 +506,23 @@ int test_xfer(void)
     xreg r;
     snprintf(p, sizeof p, "%s/reg", d);
     CHECK(!xreg_load(&r, p) && !r.D);
+    {   /* a matrix with an entry missing, or a singular one, is refused (it used to read the missing entry as 0) */
+        xreg rb = {};
+        char pb[512];
+        const char *bad[2] = {"{\"transformation_matrix\":[[0.25,0,0,-0.375],[0,0.25,0],[0,0,0.25,-0.375]]}\n",
+                              "{\"transformation_matrix\":[[0.25,0,0,-0.375],[0.25,0,0,-0.375],[0,0,0.25,-0.375]]}\n"};
+        snprintf(pb, sizeof pb, "%s/regbad", d);
+        mkdir(pb, 0755);
+        for (int k = 0; k < 2; k++) {
+            snprintf(pb, sizeof pb, "%s/regbad/transform.json", d);
+            FILE *fb = fopen(pb, "w");
+            CHECK(fb);
+            fputs(bad[k], fb);
+            fclose(fb);
+            snprintf(pb, sizeof pb, "%s/regbad", d);
+            CHECK(xreg_load(&rb, pb) != 0);
+        }
+    }
     const double q[3] = {3, 5, 7};
     double m[3], back[3];
     xreg_map(&r, q, m);
@@ -1537,6 +1572,26 @@ int test_carry(void)
     CHECK(a && !pair_attrs_saw(a) && !strncmp(json_str(json_get(a, "coverage"), ""), "none (--no-cov 1", 16));
     json_free(a);
     printf("  carry -> pair: coverage linked, saw_reserved carried, a carry without coverage refused unless --no-cov 1\n");
+    {   /* rev2-label 10: a soft array of the same shape at another voxel size is refused; a table must be 2, 4 or 8 times coarser */
+        zarr *zl = zarr_open(like, nullptr, 0);
+        CHECK(zl);
+        const double ul = zarr_voxel_um(zl);
+        const int64_t *sl = zarr_shape(zl), half[3] = {(sl[0] + 1) / 2, (sl[1] + 1) / 2, sl[2] / 2}, same[3] = {sl[0], sl[1], sl[2]};
+        char q1[512], q2[512], q3[512], pq[512];
+        snprintf(q1, sizeof q1, "%s/odd.zarr", d), snprintf(q2, sizeof q2, "%s/tab2.zarr", d), snprintf(q3, sizeof q3, "%s/tab1.zarr", d);
+        zarr *z1 = zarr_create(q1, 0, same, (const int[3]){64, 64, 64}, 1, ul > 0 ? 2 * ul : 9.0, "{}");
+        zarr *z2 = zarr_create(q2, 0, half, (const int[3]){64, 64, 64}, 1, 0, "{}");
+        zarr *z3 = zarr_create(q3, 0, same, (const int[3]){64, 64, 64}, 1, 0, "{}");
+        CHECK(z1 && z2 && z3);
+        zarr_close(z1), zarr_close(z2), zarr_close(z3), zarr_close(zl);
+        snprintf(pq, sizeof pq, "%s/pairq.zarr", d);
+        snprintf(out, sizeof out, "%s/out1.zarr", d);
+        const int odd = ul > 0 ? pair_make(like, q1, nullptr, nullptr, pq, src137, nullptr, 4.8, 1, nullptr, 1, 0) : 1;
+        const int t2 = pair_make(like, out, q2, q2, pq, src137, nullptr, 4.8, 1, nullptr, 0, 0), t1 = pair_make(like, out, q3, nullptr, pq, src137, nullptr, 4.8, 1, nullptr, 0, 0);
+        printf("  pair: another voxel size %s, a table 2x coarser %s, a table at the same size %s\n", odd ? "refused" : "ACCEPTED", t2 ? "REFUSED" : "accepted",
+               t1 ? "refused" : "ACCEPTED");
+        CHECK(odd && !t2 && t1);
+    }
     snprintf(p, sizeof p, "%s/soft", pg);
     z = zarr_open(p, nullptr, 0);
     CHECK(z && zarr_shape(z)[0] == 160);

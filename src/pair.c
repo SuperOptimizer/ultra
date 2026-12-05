@@ -6,6 +6,7 @@
 #include "zarr.h"
 #include "json.h"
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,9 +46,32 @@ int pair_make(const char *ct, const char *soft, const char *ct_tab, const char *
         S[a] = zarr_shape(zc)[a];
         if (zarr_shape(zs)[a] != S[a]) { fprintf(stderr, "pair: %s and %s are not on one grid (shapes differ)\n", ct, soft); return 1; }
     }
-    if (!(um > 0)) um = zarr_voxel_um(zc);
+    /* both arrays' recorded voxel sizes, where both record one, agree (within 0.5 %: printed sizes are rounded): the same shape at another
+       spacing is another grid (rev2-label 10) */
+    const double uc = zarr_voxel_um(zc), us = zarr_voxel_um(zs);
+    if (uc > 0 && us > 0 && fabs(uc - us) > 0.005 * uc) {
+        fprintf(stderr, "pair: %s (%g um) and %s (%g um) have the same shape but different voxel sizes\n", ct, uc, soft, us);
+        zarr_close(zc), zarr_close(zs);
+        return 1;
+    }
+    if (!(um > 0)) um = uc;
     zarr_close(zc), zarr_close(zs);
     if (!(um > 0)) { fprintf(stderr, "pair: %s records no voxel size: give --um\n", ct); return 1; }
+    /* the table arrays: 2, 4 or 8 times coarser than the grid (the last plane rounded either way), as the loader requires (data.c); checked
+       here so a wrong table fails at pairing, not at the first training open */
+    for (int k = 0; k < 2; k++) {
+        const char *tp = k ? soft_tab : ct_tab;
+        if (!tp) continue;
+        zarr *zt = zarr_open(tp, nullptr, 0);
+        int kt = 1;
+        for (; zt && kt < 4; kt++) {
+            int ok = 1;
+            for (int a = 0; a < 3; a++) { const int64_t t = zarr_shape(zt)[a]; ok &= t == S[a] >> kt || t == (S[a] + ((int64_t)1 << kt) - 1) >> kt; }
+            if (ok) break;
+        }
+        if (zt) zarr_close(zt);
+        if (!zt || kt == 4) { fprintf(stderr, "pair: %s is not %s's grid 2, 4 or 8 times coarser\n", tp, k ? soft : ct); return 1; }
+    }
     json *sa = zarr_attrs(soft);
     const int carried = json_get(sa, "carried_from") != nullptr, ssaw = pair_attrs_saw(sa);
     const json *sc = json_get(sa, "complete");

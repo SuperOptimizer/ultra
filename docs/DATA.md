@@ -709,10 +709,21 @@ with reason codes in the unlabelled inventory (README there). `--finder old` giv
 
 The face is an iso crossing, and the iso is measured per build: (peak + gap) / 2 of the build's own mean profile, or, when that profile
 has no clear peak within 2 voxels of the mesh, the scan's bulk iso. The two halves of a split segment are separate builds and can get
-different isos (14 of the 46 segs11 groups fell back to bulk; report: fixlabel-work/report.md). Since 2026-12-04 the fallback is said on
-stderr and recorded (`iso_source` "bulk_fallback", `iso_fallback` true, `iso_bulk`); `--iso VALUE` pins one iso (e.g. the other half's;
-`iso_source` "given"). `ultra labcheck --sample GROUP --iso A,B` (read-only) measures how far the faces of a built group move between
-isos and checks its papyrus side (ink AUC at the front against the back face; the face's air side against the scan's axis).
+different isos (14 of the 46 segs11 groups fell back to bulk; report: fixlabel-work/report.md). Since 2026-12-04 (fix round 3) a build
+with no clear peak is refused: give `--iso VALUE` (e.g. the other half's; `iso_source` "given") or `--iso bulk` (`iso_source` "bulk").
+The segs11 groups built before that keep their record (`iso_source` "bulk_fallback", `iso_fallback` true, `iso_bulk`); rebuilding one of
+them needs one of the two flags. `ultra labcheck --sample GROUP --iso A,B` (read-only) measures how far the faces of a built group move
+between isos and checks its papyrus side (ink AUC at the front against the back face; the face's air side against the scan's axis).
+
+**Side check** (since fix round 3): every `--face sheet` build with zarr canvases runs labcheck's two side tests on what it wrote and
+records `side_check` ("agrees", "disagrees", "undetermined", "not run"), `side_radial` (columns whose air side points toward / away from
+/ neither the axis), `side_auc_front_back`, `side_back_ink_cols` and `side_votes` (radial, AUC: +1 / -1 / 0; rules in label.c
+side_verdict). "disagrees" is also a WARNING on stderr; the build stands, since which face carries the ink is a label question for the
+user. The segs11 groups predate it (labcheck gives the same numbers: fixlabel-work/tables.md T3, none disagree).
+
+**Edges** (since fix round 3, `erode` "both"): the eroded label edge leaves out px on both sides of an ink / no-ink boundary (before:
+ink px only), and a voxel between an ink and a no-ink column goes to the nearer by squared distance in steps of 0.006 voxel^2 (before:
+0.05, ties to no ink). New builds only; PHerc1667 w018-train rebuilt this way had 0.7 % fewer band voxels and 0.08 % more ink voxels.
 
 **Default label source** (2026-12-03, approved for training by the user): the desk build `/scratch/soft-2/segs11` (46 sample groups,
 link-ct, sampler caches beside them). A cfg's sample lines come from `scripts/segs_cfg.sh /scratch/soft-2/segs11`. For A/B against the

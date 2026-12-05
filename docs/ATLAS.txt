@@ -30,7 +30,9 @@ shell), so no verso target follows from ATLAS; row 30 can use the band as its po
 Group layout and side (2026-12-02, incremental): `--out` is a zarr group with arrays `surf` (the distance codes above) and `side`
 (u8, 0 unknown, 1 = the recto / gap side of the labelled face, 2 = the body side) and `patches.tsv`. Group attrs: source_url and
 box_level0 of the CT (the loader and the guard key on them), voxel_size_um, level, saw_reserved (a JSON boolean, set by --saw-reserved 0|1:
-whether the patches include any that reach a reserved z), half_l0, half, shell_l0, patches, provenance.
+whether the patches include any that reach a reserved z; since fix round 3 band checks it: the patches' level-0 bounding box grown by
+the shell against the reserved table (data.c data_reserved_hit), and --saw-reserved 0 is refused when they reach a reserved z),
+half_l0, half, shell_l0, patches, provenance.
 Side rule, measured (docs: tests of 2026-12-02): along the grid normal the CT of the 3..5 voxels each side of the face, A = mean(+3..+5) - mean(-3..-5),
 over a window of 64 x 64 nodes about the patch middle. The sheet's body is the brighter side, so the recto normal is -sign(A) x grid normal;
 only patches with |A| > 2 grey (--side-min) get a side, the others side 0. The label is on the inward face of its sheet: sign(A) agrees with
