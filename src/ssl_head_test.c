@@ -1534,7 +1534,11 @@ static int test_gsslrce(void)
 ULTRA_TEST(gsslrce);
 
 /* ssl_head_rows on the device, through gnet's own forward and backward (gnet_fwd, gnet_logits, gnet_gz, gnet_bwd):
-   K = 3 with the ink loss alone and the balancer off is the plain step (setloss inside gnet_bwd): the same loss, dL/dP within 1e-6;
+   K = 3 with the ink loss alone and the balancer off: dL/dP equals the CPU reference's (ref_grad, the same FP4 rounding) within 1e-9, and
+   the plain step (setloss inside gnet_bwd) gives the same loss and, overall, the same direction (cosine >= 0.98) but not the same bytes:
+   setloss's float gz and the host's double one fall on opposite sides of an SR or exponent boundary at a few voxels, and the FP4 backward
+   turns each such voxel into fresh rounding noise in every conv behind it (2026-12-05 at s = 1/sqrt8: plain against SSL path rel 8.8e-2,
+   cosine per conv 0.86 .. 1.00; SSL path against ref_grad 1.3e-12; at s = 0 the bytes happened to agree, which this test once required);
    K = 19 with MGM: the fused fp16 path's packed gz (ssl_head_rows16) against the CPU reference's ssl_head_rows on the same logits
    widened, and the step completes with gradient in the grey rows */
 static int test_gsslrows(void)
@@ -1570,12 +1574,21 @@ static int test_gsslrows(void)
     double L[2];
     ssl_head_rows16(sd, gnet_logits(g), 3, g->set, g->wt, nullptr, nullptr, dskip, V, mx_seed(Q->run, step, REF_NCONV, 1), gnet_gz(g), L);
     const double lb = gnet_bwd(g);
-    double e = 0, nn = 0;
-    for (size_t i = 0; i < Q->np; i++) { e += (Q->g[i] - gp[i]) * (Q->g[i] - gp[i]); nn += gp[i] * gp[i]; }
-    printf("  K = 3, %dx%dx%d, ink only, balancer off: loss %.9f (plain step %.9f), gnet_bwd %g; dL/dP against the plain step rel %.2e\n",
-           n[0], n[1], n[2], L[0], lp, lb, sqrt(e / nn));
-    CHECK(fp_lt(fabs(L[0] - lp), 1e-6 * lp) && lb == 0 && fp_le(sqrt(e / nn), 1e-6) && !Q->bad, "the SSL head path is not the plain step at K = 3");
+    const int gbad = Q->bad;
+    double e = 0, nn = 0, ab = 0, aa = 0;
+    for (size_t i = 0; i < Q->np; i++) { e += (Q->g[i] - gp[i]) * (Q->g[i] - gp[i]); nn += gp[i] * gp[i]; ab += Q->g[i] * gp[i]; aa += Q->g[i] * Q->g[i]; }
+    const double cs = ab / sqrt(aa * nn);
+    double *gs = malloc(Q->np * 8);
+    memcpy(gs, Q->g, Q->np * 8);
     gnet_close(g);
+    const double lr = ref_grad(Q, ct, set, wt, n, step);
+    double er = 0, nr = 0;
+    for (size_t i = 0; i < Q->np; i++) { er += (gs[i] - Q->g[i]) * (gs[i] - Q->g[i]); nr += Q->g[i] * Q->g[i]; }
+    printf("  K = 3, %dx%dx%d, ink only, balancer off: loss %.9f (plain step %.9f, reference %.9f), gnet_bwd %g; dL/dP against the reference rel %.2e; "
+           "against the plain step rel %.2e, cosine %.4f\n", n[0], n[1], n[2], L[0], lp, lr, lb, sqrt(er / nr), sqrt(e / nn), cs);
+    CHECK(fp_lt(fabs(L[0] - lr), 1e-6 * lr) && fp_le(sqrt(er / nr), 1e-9) && !gbad && !Q->bad, "the SSL head path is not the reference at K = 3");
+    CHECK(fp_lt(fabs(L[0] - lp), 1e-6 * lp) && lb == 0 && fp_le(0.98, cs), "the SSL head path and the plain step disagree beyond rounding noise at K = 3");
+    free(gs);
     ref_close(Q);
     free(gp);
     /* K = 19, ink + MGM */
