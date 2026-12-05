@@ -1202,6 +1202,23 @@ static void *scratch(int k, size_t n)
     }
     return scr.p[k];
 }
+/* o[x] (=, or += unless set) w0 a0[x] + .. + w3 a3[x], x < L: four taps a pass, so o is read and written once per four taps, not per tap */
+static inline void taps4(float *restrict o, const float *restrict a0, const float *restrict a1, const float *restrict a2, const float *restrict a3,
+                         float w0, float w1, float w2, float w3, size_t L, int set)
+{
+    if (set) for (size_t x = 0; x < L; x++) o[x] = w0 * a0[x] + w1 * a1[x] + w2 * a2[x] + w3 * a3[x];
+    else for (size_t x = 0; x < L; x++) o[x] += w0 * a0[x] + w1 * a1[x] + w2 * a2[x] + w3 * a3[x];
+}
+/* o[x] = sum over j < n of k[j] a[j st + x], x < L; the last pass's missing taps weigh 0 (and read row 0 again) */
+static inline void taps(float *restrict o, const float *a, size_t st, const float *k, int n, size_t L)
+{
+    for (int j = 0; j < n; j += 4) {
+        const float *r[4];
+        float w[4];
+        for (int u = 0; u < 4; u++) r[u] = a + (size_t)(j + u < n ? j + u : j) * st, w[u] = j + u < n ? k[j + u] : 0.f;
+        taps4(o, r[0], r[1], r[2], r[3], w[0], w[1], w[2], w[3], L, j == 0);
+    }
+}
 /* One row (x) of the separable Gaussian, every output written once: the edges with the taps inside the row, the interior tap by tap */
 static inline void conv_row(const float *restrict a, float *restrict o, int m, const float *k, int R)
 {
@@ -1216,12 +1233,7 @@ static inline void conv_row(const float *restrict a, float *restrict o, int m, c
         o[x] = s;
     }
     if (m <= 2 * R) return;
-    const float w = k[0];
-    for (int x = R; x < m - R; x++) o[x] = w * a[x - R];
-    for (int q = -R + 1; q <= R; q++) {
-        const float wq = k[q + R];
-        for (int x = R; x < m - R; x++) o[x] += wq * a[x + q];
-    }
+    taps(o + R, a, 1, k, 2 * R + 1, (size_t)(m - 2 * R));   /* o[R + x] = sum_j k[j] a[x + j] */
 }
 /* rows i of the output (n floats apart, rows of L floats from x0) along an axis of m rows of stride st: the 2 R + 1 input rows of a strip of
    CONV_STRIP floats stay in L1 */
@@ -1233,14 +1245,7 @@ static void conv_rows(const float *restrict in, float *restrict out, int m, size
         for (int i = 0; i < m; i++) {
             float *o = out + (size_t)i * st + x0;
             const int q0 = i - R < 0 ? -i : -R, q1 = i + R >= m ? m - 1 - i : R;
-            {
-                const float w = k[q0 + R], *a = in + (size_t)(i + q0) * st + x0;
-                for (size_t x = 0; x < L; x++) o[x] = w * a[x];
-            }
-            for (int q = q0 + 1; q <= q1; q++) {
-                const float w = k[q + R], *a = in + (size_t)(i + q) * st + x0;
-                for (size_t x = 0; x < L; x++) o[x] += w * a[x];
-            }
+            taps(o, in + (size_t)(i + q0) * st + x0, st, k + q0 + R, q1 - q0 + 1, L);
         }
     }
 }
