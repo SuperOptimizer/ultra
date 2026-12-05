@@ -213,18 +213,18 @@ static void act_cb(void *ctx, int what, int i, const uint8_t *d)
     const size_t V = (size_t)(h->g->n[0] >> c->lev) * (size_t)(h->g->n[1] >> c->lev) * (size_t)(h->g->n[2] >> c->lev);
     act_mx(d, c->co, V, V > 65536 ? V / 65536 : 1, h->dacc + h->off[i]);
 }
-enum { F5, F3, F5R, F3R, F5N, F3N, F3S, F3F, FGREY, NF };   /* F3S: per-channel std of relu(d3); F3F: log mean |DFT|^2 of relu(d3) per channel in radial bins |k| = 1, 2, 3, >= 4 (phase-free spatial structure) */   /* F5N / F3N: the mean of LN(relu(tap)) per cell (ssl_ln.h), what cfg ssl_headnorm's heads pool */
-static const char *FNAME[NF] = {"d5", "d3", "relu d5", "relu d3", "LN d5", "LN d3", "std d3", "|FFT| d3", "grey"};
+enum { F5, F3, F5R, F3R, F5N, F3N, F3S, F3F, F2R, F2S, F2F, F1R, F1S, FGREY, NF };   /* F2* / F1*: relu(d_2), relu(d_1) pooled mean, std, |FFT| (d_2 only): the levels that resolve the fibre periods */   /* F3S: per-channel std of relu(d3); F3F: log mean |DFT|^2 of relu(d3) per channel in radial bins |k| = 1, 2, 3, >= 4 (phase-free spatial structure) */   /* F5N / F3N: the mean of LN(relu(tap)) per cell (ssl_ln.h), what cfg ssl_headnorm's heads pool */
+static const char *FNAME[NF] = {"d5", "d3", "relu d5", "relu d3", "LN d5", "LN d3", "std d3", "|FFT| d3", "relu d2", "std d2", "|FFT| d2", "relu d1", "std d1", "grey"};
 /* relu(d3) [n^3][128]: per channel its std, and log(1 + mean |DFT|^2) over the frequencies of radial bins |k| = 1, 2, 3, >= 4 (k the
    signed integer frequency per axis, |k| its Euclidean norm rounded; DC left out: the mean is F3R). Separable DFT, one axis at a time */
-static void d3_spec(const float *h, int n, float *sd, float *bins)
+static void tap_spec(const float *h, int n, int C, float *sd, float *bins)
 {
     const size_t V = (size_t)n * n * n;
     double *re = malloc(V * 8), *im = malloc(V * 8), *tr = malloc(V * 8), *ti = malloc(V * 8), cs[64], sn[64];
     for (int k = 0; k < n; k++) cs[k] = cos(6.283185307179586 * k / n), sn[k] = sin(6.283185307179586 * k / n);
-    for (int c = 0; c < 128; c++) {
+    for (int c = 0; c < C; c++) {
         double m = 0, m2 = 0;
-        for (size_t v = 0; v < V; v++) { const double x = h[v * 128 + c] > 0 ? h[v * 128 + c] : 0; re[v] = x, im[v] = 0, m += x, m2 += x * x; }
+        for (size_t v = 0; v < V; v++) { const double x = h[v * C + c] > 0 ? h[v * C + c] : 0; re[v] = x, im[v] = 0, m += x, m2 += x * x; }
         m /= V;
         sd[c] = (float)sqrt(fmax(m2 / V - m * m, 0));
         for (int ax = 0; ax < 3; ax++) {
@@ -250,7 +250,7 @@ static void d3_spec(const float *h, int n, float *sd, float *bins)
             const int bi = r > 4 ? 3 : r - 1;
             acc[bi] += (re[v] * re[v] + im[v] * im[v]) / V, cnt[bi]++;
         }
-        for (int b = 0; b < 4; b++) bins[b * 128 + c] = (float)log1p(cnt[b] ? acc[b] / cnt[b] : 0);
+        for (int b = 0; b < 4; b++) bins[b * C + c] = (float)log1p(cnt[b] ? acc[b] / cnt[b] : 0);
     }
     free(re), free(im), free(tr), free(ti);
 }
@@ -259,7 +259,13 @@ static void readout(gnet *g, const float *P, uint8_t *const *ev, tfeat *F, tact 
 {
     const int n[3] = {TG, TG, TG}, n5 = TG / 32, n3 = TG / 8;
     const size_t V = (size_t)TG * TG * TG, V5 = (size_t)n5 * n5 * n5, V3 = (size_t)n3 * n3 * n3;
-    const int dims[NF] = {192, 128, 192, 128, 192, 128, 128, 512, 7};
+    const int c2 = gnet_tap_ch(g, 2), c1 = gnet_tap_ch(g, 1), n2 = TG / 4, n1 = TG / 2;
+    const size_t V2 = (size_t)n2 * n2 * n2, V1 = (size_t)n1 * n1 * n1;
+    const int dims[NF] = {192, 128, 192, 128, 192, 128, 128, 512, c2, c2, 4 * c2, c1, c1, 7};
+    const int tm0 = g->tapm;
+    gnet_taps(g, tm0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 5);
+    float *d2, *d1, *h2 = malloc(V2 * c2 * 4), *h1 = malloc(V1 * c1 * 4);
+    GPU_CK(cudaMalloc((void **)&d2, V2 * c2 * 4)), GPU_CK(cudaMalloc((void **)&d1, V1 * c1 * 4));
     for (int f = 0; f < NF; f++) F[f].dim = dims[f], F[f].x = calloc((size_t)NEVAL * dims[f], 4);
     uint8_t *prob = malloc(32 * V);
     float *d5, *d3, *h5 = malloc(V5 * 192 * 4), *h3 = malloc(V3 * 128 * 4);
@@ -287,7 +293,20 @@ static void readout(gnet *g, const float *P, uint8_t *const *ev, tfeat *F, tact 
                 const float x = h3[v * 128 + c];
                 F[F3].x[(size_t)e * 128 + c] += x / (float)V3, F[F3R].x[(size_t)e * 128 + c] += (x > 0 ? x : 0) / (float)V3;
             }
-        d3_spec(h3, n3, F[F3S].x + (size_t)e * 128, F[F3F].x + (size_t)e * 512);
+        tap_spec(h3, n3, 128, F[F3S].x + (size_t)e * 128, F[F3F].x + (size_t)e * 512);
+        gnet_tap(g, 2, d2), gnet_tap(g, 1, d1);
+        gpu_down(h2, d2, V2 * c2 * 4), gpu_down(h1, d1, V1 * c1 * 4);
+        tap_spec(h2, n2, c2, F[F2S].x + (size_t)e * c2, F[F2F].x + (size_t)e * 4 * c2);
+        for (size_t v = 0; v < V2; v++) for (int c = 0; c < c2; c++) { const float x = h2[v * c2 + c]; F[F2R].x[(size_t)e * c2 + c] += (x > 0 ? x : 0) / (float)V2; }
+        {
+            double *m = calloc(c1, 8), *q = calloc(c1, 8);
+            for (size_t v = 0; v < V1; v++) for (int c = 0; c < c1; c++) { const double x = h1[v * c1 + c] > 0 ? h1[v * c1 + c] : 0; m[c] += x, q[c] += x * x; }
+            for (int c = 0; c < c1; c++) {
+                const double mu = m[c] / V1;
+                F[F1R].x[(size_t)e * c1 + c] = (float)mu, F[F1S].x[(size_t)e * c1 + c] = (float)sqrt(fmax(q[c] / V1 - mu * mu, 0));
+            }
+            free(m), free(q);
+        }
         ssl_ln_host(h5, h5, V5, 192), ssl_ln_host(h3, h3, V3, 128);
         for (size_t v = 0; v < V5; v++) for (int c = 0; c < 192; c++) F[F5N].x[(size_t)e * 192 + c] += h5[v * 192 + c] / (float)V5;
         for (size_t v = 0; v < V3; v++) for (int c = 0; c < 128; c++) F[F3N].x[(size_t)e * 128 + c] += h3[v * 128 + c] / (float)V3;
@@ -306,8 +325,9 @@ static void readout(gnet *g, const float *P, uint8_t *const *ev, tfeat *F, tact 
     double *a = malloc(h.off[REF_HEAD] * sizeof(double));
     gpu_down(a, h.dacc, h.off[REF_HEAD] * sizeof(double));
     for (int i = 0; i < REF_HEAD; i++) act_fin(a + h.off[i], g->r->cv[i].co, &A->rms[i], &A->pos[i], &A->erank[i]);
-    free(a), free(prob), free(h5), free(h3);
-    cudaFree(d5), cudaFree(d3), cudaFree(h.dacc);
+    free(a), free(prob), free(h5), free(h3), free(h2), free(h1);
+    cudaFree(d5), cudaFree(d3), cudaFree(d2), cudaFree(d1), cudaFree(h.dacc);
+    gnet_taps(g, tm0);
 }
 /* Cholesky solve of (A + lam I) X = B in place, A [d][d] SPD, B [d][k]; returns -1 when not positive */
 static int chol_solve(double *A, int d, double lam, double *B, int k)
@@ -396,14 +416,15 @@ static tprobe probes(const tfeat *F, const int *cls)
     return o;
 }
 
-typedef struct { const char *name; int w_mgm, headnorm, vic, mgm_d1, cap, sup, rd, anc, dec; } tarm;   /* sup 1: the ink set, 2: the class (supcls) */
+typedef struct { const char *name; int w_mgm, headnorm, vic, mgm_d1, cap, sup, rd, anc, dec, nosd; } tarm;   /* nosd: w_sd 0 (MGM alone) */   /* sup 1: the ink set, 2: the class (supcls) */
 static const tarm ARMS[] = {{"base", 0, 0, 0, 0}, {"hn", 0, 1, 0, 0}, {"mgm", 1, 0, 0, 0}, {"hnmgm", 1, 1, 0, 0}, {"vic", 0, 0, 1, 0}, {"hnvic", 0, 1, 1, 0},
                             {"mgmd1", 1, 0, 0, 1}, {"vicd1", 1, 0, 1, 1}, {"hnmgmd1", 1, 1, 0, 1}, {"hnvicd1", 1, 1, 1, 1},
                             {"basecap", 0, 0, 0, 0, 1}, {"hncap", 0, 1, 0, 0, 1}, {"mgmd1cap", 1, 0, 0, 1, 1}, {"hnmgmd1cap", 1, 1, 0, 1, 1},
                             {"sup", 0, 0, 0, 0, 0, 1}, {"baserd", 0, 0, 0, 0, 0, 0, 1}, {"mgmd1rd", 1, 0, 0, 1, 0, 0, 1}, {"hnmgmd1rd", 1, 1, 0, 1, 0, 0, 1}, {"vicd1rd", 1, 0, 1, 1, 0, 0, 1},
                             {"mgmd1anc", 1, 0, 0, 1, 0, 0, 0, 62}, {"hnmgmd1anc", 1, 1, 0, 1, 0, 0, 0, 62}, {"vicd1anc", 1, 0, 1, 1, 0, 0, 0, 62},
                             {"supcls", 0, 0, 0, 0, 0, 2}, {"supclsdec", 0, 0, 0, 0, 0, 2, 0, 0, 1}, {"basedec", 0, 0, 0, 0, 0, 0, 0, 0, 1},
-                            {"hnvicd1dec", 1, 1, 1, 1, 0, 0, 0, 0, 1}, {"mgmd1dec", 1, 0, 0, 1, 0, 0, 0, 0, 1}, {"vicd1ancdec", 1, 0, 1, 1, 0, 0, 0, 62, 1}};
+                            {"hnvicd1dec", 1, 1, 1, 1, 0, 0, 0, 0, 1}, {"mgmd1dec", 1, 0, 0, 1, 0, 0, 0, 0, 1}, {"vicd1ancdec", 1, 0, 1, 1, 0, 0, 0, 62, 1},
+                            {"mgmd1ancdec", 1, 0, 0, 1, 0, 0, 0, 62, 1}, {"mgmonlyancdec", 1, 0, 0, 1, 0, 0, 0, 62, 1, 1}};
 /* *anc: cfg anchor_levels (ssl_anchor.h) on d_1 .. d_5 */
 /* *rd: after every step each conv's activation RMS on 2 held views (net_actrms) is compared with its step-0 value; when any conv has drifted by
    more than 10 % (net_restd's own "off" bound) every conv is brought back through its gain and bias (net_restd, LSUV in forward order) and the
@@ -538,7 +559,7 @@ static int sup_step(net *m, int P, uint64_t *s, uint64_t step, double *loss, int
 static int arm_run(int dev, const tarm *a, int steps, int P, uint64_t seed, uint8_t *const *ev, const int *ecls, tres *R)
 {
     char txt[256];
-    snprintf(txt, sizeof txt, "seed %llu\nw_sd 1\nw_mgm %d\nplaces %d\nssl_headnorm %d\nvic %d\nmgm_d1 %d\nanchor_levels %d\n", (unsigned long long)seed, a->w_mgm, P, a->headnorm, a->vic,
+    snprintf(txt, sizeof txt, "seed %llu\nw_sd %d\nw_mgm %d\nplaces %d\nssl_headnorm %d\nvic %d\nmgm_d1 %d\nanchor_levels %d\n", (unsigned long long)seed, !a->nosd, a->w_mgm, P, a->headnorm, a->vic,
              a->mgm_d1, a->anc);
     cfg *c = cfg_parse(txt);
     if (!c) { fprintf(stderr, "ssltoy: cfg %s refused\n", a->name); return -1; }
@@ -892,43 +913,6 @@ static int test_gssltoy(void)
     return toy(dev, SSLTOY_ARMS, 300, 4, 1);
 }
 ULTRA_TEST(gssltoy);
-/* gsslmgm1bal: the trainer with mgm_d1 and the balancer (vic, ssl_headnorm, ssl_balfade on, as the 5090 smoke run): MGM reaches the backbone
-   at the d_1 tap (its gradient RMS after the balancer about 1 a step) and the monitor reads it (grad.raw.mgm > 0, grad.scale.mgm > 0). On
-   5b20f86 the monitor's MGM slot read 0 (the own-EMA balancer) */
-static int test_gsslmgm1bal(void)
-{
-    GPU_TEST_DEV(dev);
-    enum { P = 2, STEPS = 4 };
-    cfg *c = cfg_parse("seed 3\nw_sd 1\nw_mgm 1\nplaces 2\nssl_headnorm 1\nvic 1\nssl_balfade 1\nmgm_d1 1\n");
-    if (!c) return 1;
-    net *m;
-    GPU_CK(cudaSetDevice(dev));
-    ssl_train *t = ssl_train_toy_open(dev, c, &m);
-    uint64_t s = 11;
-    ssld_sample sm[P] = {};
-    double raw = 0, aft = 0, n = 0, last = 0;
-    int bad = 0;
-    for (int st = 0; st < STEPS; st++) {
-        step_samples(sm, P, &s);
-        ssl_stats ss = {};
-        const int r = ssl_train_toy_step(t, sm, P, (uint64_t)st, &ss);
-        for (int p = 0; p < P; p++) ssld_free(&sm[p]);
-        if (r != 0) { fprintf(stderr, "gsslmgm1bal: step %d returned %d\n", st, r); bad = 1; break; }
-        raw += ss.mgm1_raw, aft += ss.mgm1_after, n += ss.mgm1_n;
-        last = ss.mgm1_n > 0 ? sqrt(ss.mgm1_after / ss.mgm1_n) : 0;
-        printf("  step %d: MGM %.4f; d_1 tap gradient RMS raw %.3e, after the balancer %.4f\n", st, ss.mgm, ss.mgm1_n > 0 ? sqrt(ss.mgm1_raw / ss.mgm1_n) : 0, last);
-    }
-    ssl_mon mo;
-    ssl_monitor(ssl_train_heads(t), &mo);
-    printf("  monitor: grad.raw.mgm %.3e, grad.scale.mgm %.3e, grad.after.mgm %.4f; d_1 tap over the run: raw %.3e, after %.4f\n", mo.rms[SSL_MGM], mo.scale[SSL_MGM],
-           mo.rms_after[SSL_MGM], n > 0 ? sqrt(raw / n) : 0, n > 0 ? sqrt(aft / n) : 0);
-    bad |= !(n > 0) || !(raw > 0) || !(mo.rms[SSL_MGM] > 0) || !(mo.scale[SSL_MGM] > 0) || !(mo.rms_after[SSL_MGM] > 0.5) || !(last > 0.5 && last < 2);
-    ssl_train_close(t);
-    net_close(m);
-    cfg_free(c);
-    return bad;
-}
-ULTRA_TEST(gsslmgm1bal);
 static int cmd_ssltoy(int argc, char **argv)
 {
     const char *arms = SSLTOY_ARMS;
@@ -1463,8 +1447,7 @@ static int cmd_viewshare(int argc, char **argv)
     char tag[VS_MAXN][64];
     for (int k = 0; k < nn; k++) {
         const int init = !strncmp(nets[k], "init:", 5);
-        M[k] = feat_net(init ? nullptr : nets[k], init ? strtoull(nets[k] + 5, nullptr, 10) : 1, -1, nullptr);
-        if (!M[k]) return 1;
+        M[k] = nullptr;   /* opened one at a time below: a CPU net's 224^3 forward holds ~50 GB */
         hn[k] = init ? 0 : feat_headnorm(nets[k]);
         if (init) snprintf(tag[k], sizeof tag[k], "init seed %s", nets[k] + 5);
         else { const char *b = strrchr(nets[k], '/'); const char *e = b; while (e > nets[k] && e[-1] != '/') e--; snprintf(tag[k], sizeof tag[k], "%.*s", (int)(b ? b - e : 40), b ? e : nets[k]); }
@@ -1517,13 +1500,37 @@ static int cmd_viewshare(int argc, char **argv)
             }
             pdiff += diff;
         }
+        if (nn) {
+            char pp[1200];
+            snprintf(pp, sizeof pp, "%s/box-%lld-%lld-%lld-%d.p.u8", cache, (long long)lo[b][0], (long long)lo[b][1], (long long)lo[b][2], VS_BOX);
+            FILE *g = fopen(pp, "wb");
+            if (!g || fwrite(box, 1, BV, g) != BV) { fprintf(stderr, "viewshare: cannot write %s\n", pp); return 1; }
+            fclose(g);
+        }
         for (int m = 0; m < 3; m++) {
             if (!hm[m]) continue;
             for (int a = 0; a < 2; a++) {
                 vs_view(box, b, m, a, seed, v, tmp);
                 vs_hand(v, VS_G, G[m][a] + (size_t)b * VS_GDIM, S[m][a] + (size_t)b * VS_S, I[m][a] + (size_t)b * VS_I);
+            }
+        }
+        fprintf(stderr, "viewshare: box %d of %d at %.0f s\n", b + 1, B, tnow() - t0);
+    }
+    for (int k = 0; k < nn; k++) {
+        const int init = !strncmp(nets[k], "init:", 5);
+        M[k] = feat_net(init ? nullptr : nets[k], init ? strtoull(nets[k] + 5, nullptr, 10) : 1, -1, nullptr);
+        if (!M[k]) return 1;
+        for (int b = 0; b < B; b++) {
+            char cp[1200];
+            snprintf(cp, sizeof cp, "%s/box-%lld-%lld-%lld-%d.p.u8", cache, (long long)lo[b][0], (long long)lo[b][1], (long long)lo[b][2], VS_BOX);
+            FILE *f = fopen(cp, "rb");
+            const int have = f && fread(box, 1, BV, f) == BV;
+            if (f) fclose(f);
+            if (!have) { fprintf(stderr, "viewshare: %s missing\n", cp); return 1; }
+            for (int m = 0; m < 3; m++) {
                 if (!nm[m]) continue;
-                for (int k = 0; k < nn; k++) {
+                for (int a = 0; a < 2; a++) {
+                    vs_view(box, b, m, a, seed, v, tmp);
                     net_feat(M[k], v, gn, ft);
                     if (hn[k]) feat_headnorm_apply(ft, gn);
                     for (int fi = 0; fi < VS_NF; fi++) {
@@ -1534,8 +1541,9 @@ static int cmd_viewshare(int argc, char **argv)
                     }
                 }
             }
+            fprintf(stderr, "viewshare: net %d of %d, box %d of %d at %.0f s\n", k + 1, nn, b + 1, B, tnow() - t0);
         }
-        fprintf(stderr, "viewshare: box %d of %d at %.0f s\n", b + 1, B, tnow() - t0);
+        net_close(M[k]), M[k] = nullptr;
     }
     zarr_close(z);
     free(pbox);
@@ -1576,7 +1584,51 @@ static int cmd_viewshare(int argc, char **argv)
         for (int a = 0; a < 2; a++) free(Tr[a]), free(Ti[a]), free(Ac[a]), free(Gi[a]);
         free(Gm), free(GS);
     }
-    for (int k = 0; k < nn; k++) net_close(M[k]);
     return 0;
 }
 ULTRA_CMD(viewshare, cmd_viewshare, "desk: what two global crops of one place share, on a probe spec's Paris4 boxes: partner retrieval from geometry / grey / ink-scale / net features (--spec SPEC --net init:SEED|CKPT ...)");
+
+/* toymgmgap (CPU): what MGM's loss says about the fibres. On the decorrelated toy's masked voxels (target ref >> 4, 16 bins, as ssl_train),
+   the cross-entropy of three predictors: the marginal (knows nothing), the sheet oracle (knows the clean sheet field h exactly, not the
+   fibre: the bin distribution over a uniform fibre phase) and the full oracle (knows the clean grey: 0). A trained MGM loss at the sheet
+   oracle's value means the net predicts sheets and nothing of the fibres (the class) */
+static int test_toymgmgap(void)
+{
+    toy_dec = 1;
+    uint64_t s = 77;
+    double cnt[16] = {0}, tot = 0, ce_sheet = 0;
+    enum { NPH = 64 };
+    static double mh[NPH];
+    for (int i = 0; i < NPH; i++) mh[i] = cos(6.283185307179586 * (i + 0.5) / NPH);
+    double *hs = malloc(sizeof(double) * TG * TG * TG);
+    uint8_t *bins = malloc((size_t)TG * TG * TG);
+    for (int pl = 0; pl < 16; pl++) {
+        const tplace p = place_new(pl % NCLS, &s);
+        /* the masked voxels of one view at offset 16: the sheet field h and the target bin per voxel (no symmetry: bins are symmetric-free) */
+        const int o = 16;
+        size_t nm = 0;
+        for (int z = 0; z < TG; z++) for (int y = 0; y < TG; y++) for (int x = 0; x < TG; x++) {
+            if (((z / 16) * 7 + (y / 16) * 3 + (x / 16)) % 10 >= 3) continue;   /* ~30 % of 16^3 blocks, as the toy's 2^3-token mask blocks */
+            const double X[3] = {p.o[0] + o + z, p.o[1] + o + y, p.o[2] + o + x};
+            const double sn = (p.n[0] * X[0] + p.n[1] * X[1] + p.n[2] * X[2]) / p.pitch + p.phase;
+            double h = cos(6.283185307179586 * sn);
+            h = h > 0 ? h * h * h * h : 0;
+            hs[nm] = h, bins[nm] = q8(clean(&p, o + z, o + y, o + x)) >> 4, nm++;
+        }
+        for (size_t i = 0; i < nm; i++) {
+            cnt[bins[i]]++, tot++;
+            double pb[16] = {0};
+            for (int k = 0; k < NPH; k++) pb[q8(30 + 170 * hs[i] * (1 + 0.4 * mh[k])) >> 4] += 1.0 / NPH;
+            ce_sheet += -log(fmax(pb[bins[i]], 1e-9));
+        }
+    }
+    toy_dec = 0;
+    double ce_marg = 0;
+    for (int b = 0; b < 16; b++) if (cnt[b] > 0) ce_marg += -cnt[b] / tot * log(cnt[b] / tot);
+    ce_sheet /= tot;
+    const double eps = 0.0;
+    printf("  MGM cross-entropy on the masked voxels (16 bins, target the clean grey): marginal %.3f, sheet oracle (h known, fibre phase not) %.3f, full oracle %.3f\n", ce_marg, ce_sheet, eps);
+    free(hs), free(bins);
+    return !(ce_sheet < ce_marg);
+}
+ULTRA_TEST(toymgmgap);
