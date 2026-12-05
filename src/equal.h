@@ -28,6 +28,7 @@ int eq_apply(const eq_filter *e, const uint8_t *in, const int n[3], uint8_t *out
    a papyrus run of at least 10 voxels each whose normal lies within 18 degrees of the axis. */
 typedef struct { double s[EQ_NE], n[EQ_NE], edges; } eq_esf;
 void eq_esf_add(eq_esf *a, const uint8_t *v, int n, int T);   /* a cube of side n */
+void eq_esf_add_axes(eq_esf *a, eq_esf ax3[3], const uint8_t *v, int n, int T);   /* the same, and each edge also into ax3[z, y, x] by its axis (nullptr: none) */
 /* modulation transfer function of a profile at eq_freq(0 .. EQ_NF - 1), 1 at zero frequency; air, pap: the profile's plateaus (6 .. 8 voxels from the
    edge). 0 ok, -1 if a bin is empty or the profile has no contrast */
 int eq_mtf(const eq_esf *a, double mtf[EQ_NF], double *air, double *pap);
@@ -38,4 +39,7 @@ int eq_mtf(const eq_esf *a, double mtf[EQ_NF], double *air, double *pap);
 double eq_fit(const double ratio[EQ_NF], const double weight[EQ_NF], double tol, eq_filter *e);
 
 /* per-scan constants file (ultra eq --table): the entry whose name equals `scan`. 0 ok, -1 absent */
-int eq_load(const char *json_path, const char *scan, eq_filter *e);
+int eq_load(const char *json_path, const char *scan, eq_filter *e);   /* the entry of the same scan (eq_same_scan); 0, or -1 none */
+/* 1 when two scan names "<scroll>__<volume id>-<um>um" name one scan: scroll and id equal, the voxel size's digits ignored (9.362 / 9.3620);
+   names without "__" compare whole */
+int eq_same_scan(const char *a, const char *b);

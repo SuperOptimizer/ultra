@@ -18,12 +18,13 @@ extern "C" {   /* C headers without their own guards */
 static unsigned nblk(size_t n) { return (unsigned)((n + 255) / 256); }
 
 enum { SV_NREG = 2 * 64, SV_NVC = 2 * 64 };   /* a step's regions (a place's box and a pair's other scan) and globals: ssl_train's MAXP places */
-typedef struct { const ssld_sample *s; uint64_t i, seed; int k; uint8_t *d; size_t cap; unsigned stamp; } sreg;
-typedef struct { const ssld_sample *s; uint64_t i, seed; int j, has_ref; uint8_t *tch, *ref; uint32_t *hist; size_t cap; } sview_c;
+typedef struct { const ssld_sample *s; uint64_t gen; int k; uint8_t *d; size_t cap; unsigned stamp; } sreg;   /* keyed by the load (gen), not the address */
+typedef struct { const ssld_sample *s; uint64_t gen; int j, has_ref; uint8_t *tch, *ref; uint32_t *hist; size_t cap; } sview_c;
 struct sviews {
     sreg reg[SV_NREG];                 /* within a step (sviews_step): the regions, one slot each */
     sview_c vc[SV_NVC];                /* within a step: the globals made (tch, ref, fill) */
-    int cache_on;
+    int cache_on;                      /* between sviews_step and sviews_end */
+    int dev;                           /* the device every call runs on (set again on each call: loader and trainer threads differ) */
     unsigned clk;
     float *F, *U, *A, *B;              /* the work cube: the value, the unsharp copy, two scratch planes for the blurs */
     uint8_t *rg, *mask, *view;         /* the region u8; the view's token mask; a view of n^3 for sviews_host */
@@ -32,8 +33,7 @@ struct sviews {
     size_t cap, vcap, tcap;            /* voxels of the work cube, of the view buffer, of the mask */
     uint8_t *raw[2];                   /* the sample's regions on the device */
     size_t rcap[2];
-    const ssld_sample *last;           /* whose regions are up */
-    uint64_t last_i, last_seed;
+    uint64_t last_gen;                 /* whose regions are up (ssld_sample.gen; 0: none) */
 };
 
 /* ---- kernels ---- */
@@ -162,7 +162,9 @@ sviews *sviews_open(int dev)
     int nd = 0;
     if (cudaGetDeviceCount(&nd) != cudaSuccess || nd < 1 || dev >= nd) return nullptr;
     if (dev >= 0) GPU_CK(cudaSetDevice(dev));
+    else GPU_CK(cudaGetDevice(&dev));
     sviews *v = (sviews *)calloc(1, sizeof *v);
+    v->dev = dev;
     v->hist = (uint32_t *)dmal(257 * 4), v->taps = (float *)dmal(3 * 129 * 4);
     if (!v->hist || !v->taps) { sviews_close(v); return nullptr; }
     return v;
@@ -187,6 +189,7 @@ static int grow(sviews *v, size_t M)
 }
 int sviews_reserve(sviews *v, int n, int box, int places)
 {
+    GPU_CK(cudaSetDevice(v->dev));
     const size_t m = (size_t)n + 2 * SSLD_PAD, b = (size_t)box + 2 * SSLD_PAD;   /* rad <= SSLD_PAD: eq_radius of the constants in use is at most 12, + 2 */
     if (grow(v, m * m * m)) return -1;
     for (int k = 0; k < 2; k++)
@@ -216,7 +219,7 @@ int sviews_reserve(sviews *v, int n, int box, int places)
 }
 static int up_regions(sviews *v, const ssld_sample *s)
 {
-    if (v->last == s && v->last_i == s->i && v->last_seed == s->seed) return 0;
+    if (s->gen && v->last_gen == s->gen) return 0;
     const uint8_t *src[2] = {s->raw, s->raw1};
     const int64_t *m[2] = {s->raw_m, s->raw1_m};
     for (int k = 0; k < 2; k++) {
@@ -226,7 +229,7 @@ static int up_regions(sviews *v, const ssld_sample *s)
         if (!v->raw[k]) return -1;
         GPU_CK(cudaMemcpy(v->raw[k], src[k], N, cudaMemcpyHostToDevice));
     }
-    v->last = s, v->last_i = s->i, v->last_seed = s->seed;
+    v->last_gen = s->gen;
     return 0;
 }
 /* the taps of a sampled Gaussian of sigma sig (ssl_data.c gtaps): its radius, 0 for none */
@@ -240,15 +243,27 @@ static int taps_of(double sig, float *k)
     for (int q = -R; q <= R; q++) k[q + R] = (float)(exp(-0.5 * q * q / (sig * sig)) / t);
     return R;
 }
+/* the taps of taps_of on the device, in stream order (a host copy per blur was a synchronous pageable cudaMemcpy that stalled the loader) */
+__global__ void sv_taps_k(float *k, double sig, int R)
+{
+    __shared__ double t[129];
+    const int q = (int)threadIdx.x - R;
+    if (q <= R) t[q + R] = exp(-0.5 * q * q / (sig * sig));
+    __syncthreads();
+    if (q > R) return;
+    double s = 0;
+    for (int u = 0; u <= 2 * R; u++) s += t[u];
+    k[q + R] = (float)(t[q + R] / s);
+}
 /* dst = the normalised Gaussian of sigma sig of src over the known voxels of rg (nblur3), src and dst may be the same; slot: the taps' slot */
 static void nblur(sviews *v, const float *src, float *dst, int m, double sig, int slot)
 {
     float k[129];
-    const int R = taps_of(sig, k);
+    const int R = taps_of(sig, k);   /* the radius (host taps are the reference's, ssl_data.c gtaps) */
     const size_t M = (size_t)m * m * m;
     if (!R) { if (src != dst) sv_copyf_k<<<nblk(M), 256>>>(src, dst, M); return; }
     float *dk = v->taps + slot * 129;
-    GPU_CK(cudaMemcpy(dk, k, (size_t)(2 * R + 1) * 4, cudaMemcpyHostToDevice));
+    sv_taps_k<<<1, 2 * R + 1>>>(dk, sig, R);
     sv_conv_k<<<nblk(M), 256>>>(src, nullptr, v->A, m, 2, dk, R);
     sv_conv_k<<<nblk(M), 256>>>(v->A, nullptr, v->B, m, 1, dk, R);
     sv_conv_k<<<nblk(M), 256>>>(v->B, nullptr, dst, m, 0, dk, R);   /* dst is written only by the last pass */
@@ -283,6 +298,7 @@ static int make_view(sviews *v, const ssld_sample *s, const ssld_view *w, const 
 {
     const int n = w->n, rb = eq_radius(&w->base), rl = eq_radius(&w->look), rad = (rb > rl ? rb : rl) + 2, m = n + 2 * rad;
     const size_t M = (size_t)m * m * m, V = (size_t)n * n * n;
+    if (rad > SSLD_PAD) return fprintf(stderr, "sviews: a filter of radius %d needs more context than the %d read about the box\n", rad, SSLD_PAD), -1;
     if (grow(v, M)) return fprintf(stderr, "sviews: no device memory for a %d^3 cube\n", m), -1;
     const int64_t *ro = w->src ? s->raw1_o : s->raw_o, *rm = w->src ? s->raw1_m : s->raw_m;
     sv_cut_k<<<nblk(M), 256>>>(reg, ro[0], ro[1], ro[2], rm[0], rm[1], rm[2], w->o[0] - rad, w->o[1] - rad, w->o[2] - rad, m, v->rg, v->F);
@@ -330,7 +346,7 @@ static const uint8_t *region(sviews *v, const ssld_sample *s, int k)
     int lru = 0;
     for (int r = 0; r < SV_NREG; r++) {
         sreg *g = &v->reg[r];
-        if (g->s == s && g->i == s->i && g->seed == s->seed && g->k == k) { g->stamp = ++v->clk; return g->d; }
+        if (g->s && s->gen && g->gen == s->gen && g->k == k) { g->stamp = ++v->clk; return g->d; }   /* gen 0 (not from ssld_load): never cached */
         if (!v->reg[lru].s) continue;
         if (!g->s || g->stamp < v->reg[lru].stamp) lru = r;
     }
@@ -338,7 +354,7 @@ static const uint8_t *region(sviews *v, const ssld_sample *s, int k)
     if (N > g->cap) { cudaFree(g->d); g->d = (uint8_t *)dmal(N), g->cap = g->d ? N : 0; }
     if (!g->d) return nullptr;
     GPU_CK(cudaMemcpy(g->d, src, N, cudaMemcpyHostToDevice));
-    g->s = s, g->i = s->i, g->seed = s->seed, g->k = k, g->stamp = ++v->clk;
+    g->s = s, g->gen = s->gen, g->k = k, g->stamp = ++v->clk;
     return g->d;
 }
 void sviews_step(sviews *v)
@@ -347,13 +363,19 @@ void sviews_step(sviews *v)
     for (int c = 0; c < SV_NVC; c++) v->vc[c].s = nullptr;
     v->cache_on = 1;
 }
+void sviews_end(sviews *v)
+{
+    for (int r = 0; r < SV_NREG; r++) v->reg[r].s = nullptr;
+    for (int c = 0; c < SV_NVC; c++) v->vc[c].s = nullptr;
+    v->cache_on = 0, v->last_gen = 0;
+}
 /* within a step: a global's view, ref and fill made once (the teacher's tch, the student's ct and the MGM target are all cut from it) */
 static sview_c *cached(sviews *v, const ssld_sample *s, int j, const uint8_t *reg, int ref)
 {
     const ssld_view *w = &s->v[j];
     sview_c *e = nullptr;
     for (int c = 0; c < SV_NVC && !e; c++)
-        if (v->vc[c].s == s && v->vc[c].i == s->i && v->vc[c].seed == s->seed && v->vc[c].j == j) e = &v->vc[c];
+        if (v->vc[c].s && s->gen && v->vc[c].gen == s->gen && v->vc[c].j == j) e = &v->vc[c];
     const size_t V = (size_t)w->n * w->n * w->n;
     const int cube[3] = {w->n, w->n, w->n}, zero[3] = {0, 0, 0};
     if (!e) {
@@ -367,7 +389,7 @@ static sview_c *cached(sviews *v, const ssld_sample *s, int j, const uint8_t *re
         if (!e->cap || !e->hist) return nullptr;
         if (make_view(v, s, w, reg, e->tch, cube, zero, e->hist, 0)) return nullptr;
         sv_fill_k<<<1, 1>>>(e->hist);
-        e->s = s, e->i = s->i, e->seed = s->seed, e->j = j, e->has_ref = 0;
+        e->s = s, e->gen = s->gen, e->j = j, e->has_ref = 0;
     }
     if (ref && !e->has_ref) {
         if (make_view(v, s, w, reg, e->ref, cube, zero, nullptr, 1)) return nullptr;
@@ -377,6 +399,7 @@ static sview_c *cached(sviews *v, const ssld_sample *s, int j, const uint8_t *re
 }
 int sviews_put(sviews *v, const ssld_sample *s, int j, uint8_t *d_ct, uint8_t *d_tch, uint8_t *d_ref, const int an[3], const int o[3])
 {
+    GPU_CK(cudaSetDevice(v->dev));
     const ssld_view *w = &s->v[j];
     const uint8_t *reg = region(v, s, w->src);
     if (!reg) return fprintf(stderr, "sviews: draw %llu view %d: no region on the device (ssld_opt.views_gpu off, or no memory)\n", (unsigned long long)s->i, j), -1;

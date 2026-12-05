@@ -534,7 +534,7 @@ static void smooth_d(sg_ws *w, float *a, int nc, const int n[3], double s)
     int r = 0;
     if (s >= 0.05) {
         r = (int)ceil(4 * s);
-        if (2 * r + 1 > 2048) { fprintf(stderr, "sgeo: smoothing sigma %.1f too large\n", s); exit(2); }
+        if (2 * r + 1 > 2048) r = 1023;   /* not reached: sgeo_targets refuses sigma_c above SGEO_SIGMA_MAX, and rho = P / 2 <= SGEO_LMAX / 2 */
         double S = 0;
         for (int q = -r; q <= r; q++) S += (t[q + r] = exp(-q * q / (2 * s * s)));
         for (int q = 0; q <= 2 * r; q++) tf[q] = (float)(t[q] / S);
@@ -599,7 +599,7 @@ int sgeog_targets(const uint8_t *ref, const int n[3], const sgeo_look *lk, float
 {
     prof(nullptr);
     const size_t V = (size_t)n[0] * n[1] * n[2], NC = V / (SGEO_CELL * SGEO_CELL * SGEO_CELL);
-    if (n[0] > EMAX || n[1] > EMAX || n[2] > EMAX) { fprintf(stderr, "sgeog_targets: side above %d\n", EMAX); exit(2); }
+    if (n[0] > EMAX || n[1] > EMAX || n[2] > EMAX) return fprintf(stderr, "sgeog_targets: side above %d\n", EMAX), -2;   /* sgeo_targets refuses first */
     sg_ws *w = ws_get(V, NC);
     double *hcp = (double *)malloc(NC * 8), *hcw = (double *)malloc(NC * 8);
     float *hlp = (float *)malloc(NC * 4), *hcwf = (float *)malloc(NC * 4);

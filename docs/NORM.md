@@ -742,6 +742,19 @@ scans have no registered pair here.
   and papyrus within 1.5 and 2.4. The edge response at 0.2 cycles / voxel, `ultra eq --measure --blocks 160` lossless: PHerc1545 0.713 (store
   0.651), PHerc1218 0.550 (0.480), PHerc0268 0.357 (0.287). The SSL views' noise range takes the lossless top (src/ssl_data.c `NOISE_R`); the
   table above is still the stores'.
+  The files: `/vesuvius/ultra/norm-lossless/<scroll>__<volume id>-<um>um.json` (13 scans, `ultra norm` format, `q` 0) and
+  `/vesuvius/ultra/eq-lossless/<same>.eq.json` (PHerc0268, 1218, 1545; `ultra eq --measure` format, 160 blocks), each with its run log.
+- The fallbacks of a scan without measurements (`MED_*` in src/ssl_data.c) stay the stores' medians on purpose: such a scan's views are cut
+  from its store, so the store's levels and noise describe what is read. Only the noise range's top moves to the lossless prize scans
+  (what inference reads).
+- Edge selection (rev2-norm 4): the profile uses clean edges between wide air and thick papyrus because the transfer is the system's (point
+  spread function), which the next sheet's halo would contaminate; the place-dependent part inside a scan (radius, z) is the jitter of
+  "What the transform does not remove". Anisotropy, measured per axis of the edge normal (`--measure` writes `mtf_axis`, 2026-12-04,
+  lossless, 160 blocks): MTF at 0.2 z / y / x PHerc1545 0.718 / 0.713 / 0.712, PHerc0268 0.370 / 0.348 / 0.347: within 6 %, inside the
+  within-scan jitter (sd 0.10 in log), so one isotropic filter per scan stays.
+- Exact 0 is read as the mask everywhere (`norm`, `eq`). In the published u8 stores a value below the export window's floor is also
+  written 0, so clipped-low voxels count as mask: harmless on the 8.64 / 9.362 um recipe (air about 55), larger on the 2.2 um scans,
+  whose open air sits near 31.
 - The estimators are as good as the table says: edge width within about +-15 % per orientation, noise assumed white; `norm_map`'s noise and blur
   additions are first order and should be checked end to end (map a fine scan, re-measure, compare with the target).
 - Exact re-window versus level matching for the seven scans with another window (above): the sampler needs one rule.

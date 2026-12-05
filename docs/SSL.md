@@ -278,7 +278,10 @@ Status: design accepted 2026-12-02, not built. The user wants it "eventually", a
 # Geometric targets (rows 24-31)
 
 Status: design approved 2026-12-02; CPU reference, device path and the head hook built; loader wiring not yet done (it needs the
-look values from `ssl_data`, below). Code: `src/ssl_geom.h` (API and every formula), `ssl_geom.c` (reference and loss),
+look values from `ssl_data`, below). Until it is, `ssl_train` refuses a head of K = 32 (`sgeo_unwired`: rows 24-31 would train on
+nothing). When wired: targets per crop, not per arena (pitch, iso level and look are one view's); `sgeo_targets` returns 1 for a window
+without a pitch (every weight 0; the trainer must count these), -2 for a side off the 8-grid or above 512 on the device (`sgeo_max_side`)
+or sigma_c above 64. Code: `src/ssl_geom.h` (API and every formula), `ssl_geom.c` (reference and loss),
 `ssl_geom.cu` (device), `ssl_geom_test.c`.
 
 **What.** Targets derived from the CT alone, on every corpus window, computed on a student global's undegraded view (`ssld_view.ref`:

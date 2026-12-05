@@ -118,7 +118,8 @@ int eq_apply(const eq_filter *e, const uint8_t *in, const int n[3], uint8_t *out
 /* ---------------------------------------------------------------- edge profile and its transfer function ---------------------------------------------------------------- */
 
 enum { EW = 10 };   /* least run of one class on each side of an edge: the unsharp halo of the recipe has settled by then (docs/NORM.md) */
-void eq_esf_add(eq_esf *A, const uint8_t *v, int n, int T)
+void eq_esf_add(eq_esf *A, const uint8_t *v, int n, int T) { eq_esf_add_axes(A, nullptr, v, n, T); }
+void eq_esf_add_axes(eq_esf *A, eq_esf ax3[3], const uint8_t *v, int n, int T)
 {
     const ptrdiff_t st[3] = {1, n, (ptrdiff_t)n * n};
     for (int ax = 0; ax < 3; ax++) {
@@ -139,12 +140,15 @@ void eq_esf_add(eq_esf *A, const uint8_t *v, int n, int T)
                              g2 = 0.5 * ((c0[s2] - c0[-s2]) + (c1[s2] - c1[-s2])), gg = g0 * g0 + g1 * g1 + g2 * g2;
                 if (g0 * g0 < 0.9 * gg) continue;   /* cos^2 of 18.4 degrees: the profile along the axis is at most 5.4 % wider than along the normal */
                 const double cs = fabs(g0) / sqrt(gg), x0 = i + (double)(T - a) / (double)(b - a), sgn = b >= T ? 1 : -1;
+                eq_esf *X = ax3 ? &ax3[2 - ax] : nullptr;   /* ax 0 runs along x (stride 1): z y x order in ax3 */
                 for (int q = -EW + 1; q <= EW; q++) {
                     const int bin = (int)floor((((i + q) - x0) * cs * sgn + 10) * 4);
                     if (bin < 0 || bin >= EQ_NE) continue;
                     A->s[bin] += L[(i + q) * s]; A->n[bin]++;
+                    if (X) X->s[bin] += L[(i + q) * s], X->n[bin]++;
                 }
                 A->edges++;
+                if (X) X->edges++;
             }
         }
     }
@@ -250,6 +254,13 @@ static char *slurp(const char *p, size_t *len)
     *len = (size_t)n;
     return b;
 }
+int eq_same_scan(const char *a, const char *b)
+{
+    const char *u = strstr(a, "__"), *w = strstr(b, "__");
+    if (!u || !w) return !strcmp(a, b);
+    const size_t la = (size_t)(strchr(u + 2, '-') ? strchr(u + 2, '-') - a : (long)strlen(a)), lb = (size_t)(strchr(w + 2, '-') ? strchr(w + 2, '-') - b : (long)strlen(b));
+    return la == lb && !strncmp(a, b, la);
+}
 int eq_load(const char *path, const char *scan, eq_filter *e)
 {
     size_t len;
@@ -262,7 +273,7 @@ int eq_load(const char *path, const char *scan, eq_filter *e)
     for (size_t i = 0; s && i < s->n && rc; i++) {
         const json *o = json_at(s, i);
         const char *nm = json_str(json_get(o, "name"), "");
-        if (strcmp(scan, nm)) continue;
+        if (!eq_same_scan(scan, nm)) continue;
         *e = (eq_filter){json_num(json_get(o, "g"), 1), json_num(json_get(o, "o"), 0), json_num(json_get(o, "sb"), 0), json_num(json_get(o, "c"), 0), json_num(json_get(o, "su"), 0)};
         rc = 0;
     }
@@ -272,7 +283,8 @@ int eq_load(const char *path, const char *scan, eq_filter *e)
 
 /* ---------------------------------------------------------------- ultra eq --measure ---------------------------------------------------------------- */
 
-enum { MB = 64, NT = 8 };   /* block side (the profile needs 2 EW + margin; 64 holds five sheet periods); worker threads */
+enum { MB = 64, NTMAX = 64 };   /* block side (the profile needs 2 EW + margin; 64 holds five sheet periods); most worker threads */
+static int nthreads(void) { const int t = ultra_threads(); return t < 1 ? 1 : t > NTMAX ? NTMAX : t; }   /* affinity and cgroup quota */
 
 static void edt_1d(const float *f, float *d, int n, int *v, float *z)
 {
@@ -305,8 +317,8 @@ static void edt3(const uint8_t *feat, float *d, int n)
             for (int t = 0; t < n; t++) p[(size_t)t * st[ax]] = o[t];
         }
 }
-typedef struct { eq_esf half[2]; double air_s, air_n, pap_s, pap_n; } macc;
-typedef struct { const uint8_t *blk; int nb, T; macc acc[NT]; _Atomic int next; _Atomic int tid; } mjob;
+typedef struct { eq_esf half[2], ax[3]; double air_s, air_n, pap_s, pap_n; } macc;   /* ax: the edges along z, y, x */
+typedef struct { const uint8_t *blk; int nb, T; macc acc[NTMAX]; _Atomic int next; _Atomic int tid; } mjob;
 /* level plateaus: ridge voxels (local maxima of the distance to the other class) of air at least 6 voxels from papyrus, and of papyrus 4 to 6 voxels
    from air: where the thickness law (docs/NORM.md) is flat */
 static void ridge_levels(const uint8_t *v, int T, macc *a)
@@ -336,7 +348,7 @@ static void *measure_thr(void *u)
         const int i = J->next++;
         if (i >= J->nb) break;
         const uint8_t *v = J->blk + (size_t)i * MB * MB * MB;
-        eq_esf_add(&a->half[i & 1], v, MB, J->T);
+        eq_esf_add_axes(&a->half[i & 1], a->ax, v, MB, J->T);
         ridge_levels(v, J->T, a);
     }
     return nullptr;
@@ -387,7 +399,7 @@ static int measure_cmd(const char *in, const char *name, int level, int nb, cons
     const int64_t g5 = norm_z_limit(p5, 5, s5), zl5 = zlim / sc < g5 ? zlim / sc : g5, n5[3] = {zl5 < s5[0] ? zl5 : s5[0], s5[1], s5[2]}, l0[3] = {0, 0, 0};
     uint8_t *m5 = malloc((size_t)(n5[0] * n5[1] * n5[2]));
     if (norm_read(z5, p5, 5, l0, n5, m5)) return 1;
-    /* candidates: z stratified over the allowed range, y and x uniform, centre inside the level-5 footprint; read on NT threads, the first nb whole ones kept */
+    /* candidates: z stratified over the allowed range, y and x uniform, centre inside the level-5 footprint; read on the worker threads, the first nb whole ones kept */
     const int nc = 2 * nb;
     rjob R = {.z = z, .url = p, .level = level, .n = nc};
     R.org = malloc((size_t)nc * sizeof *R.org);
@@ -404,9 +416,10 @@ static int measure_cmd(const char *in, const char *name, int level, int nb, cons
         R.org[made][0] = zc; R.org[made][1] = yc; R.org[made][2] = xc; made++;
     }
     R.n = made;
-    pthread_t rt[NT];
-    for (int t = 0; t < NT; t++) ultra_spawn(&rt[t], read_thr, &R, "equal read");
-    for (int t = 0; t < NT; t++) pthread_join(rt[t], nullptr);
+    const int nt = nthreads();
+    pthread_t rt[NTMAX];
+    for (int t = 0; t < nt; t++) ultra_spawn(&rt[t], read_thr, &R, "equal read");
+    for (int t = 0; t < nt; t++) pthread_join(rt[t], nullptr);
     if (R.err) return 1;
     uint8_t *blk = R.blk;
     double hist[256] = {0};
@@ -422,13 +435,14 @@ static int measure_cmd(const char *in, const char *name, int level, int nb, cons
     if (got < 16) { fprintf(stderr, "eq: %s: only %d usable blocks\n", in, got); return 1; }
     mjob *J = calloc(1, sizeof *J);
     J->blk = blk; J->nb = got; J->T = otsu(hist);
-    pthread_t th[NT];
-    for (int t = 0; t < NT; t++) ultra_spawn(&th[t], measure_thr, J, "equal measure");
-    for (int t = 0; t < NT; t++) pthread_join(th[t], nullptr);
-    eq_esf h[2] = {{{0}}, {{0}}}, all = {{0}};
+    pthread_t th[NTMAX];
+    for (int t = 0; t < nt; t++) ultra_spawn(&th[t], measure_thr, J, "equal measure");
+    for (int t = 0; t < nt; t++) pthread_join(th[t], nullptr);
+    eq_esf h[2] = {{{0}}, {{0}}}, all = {{0}}, ax[3] = {{{0}}, {{0}}, {{0}}};
     double as = 0, an = 0, ps = 0, pn = 0;
-    for (int t = 0; t < NT; t++) {
+    for (int t = 0; t < nt; t++) {
         merge(&h[0], &J->acc[t].half[0]); merge(&h[1], &J->acc[t].half[1]);
+        for (int a = 0; a < 3; a++) merge(&ax[a], &J->acc[t].ax[a]);
         as += J->acc[t].air_s; an += J->acc[t].air_n; ps += J->acc[t].pap_s; pn += J->acc[t].pap_n;
     }
     merge(&all, &h[0]); merge(&all, &h[1]);
@@ -451,10 +465,20 @@ static int measure_cmd(const char *in, const char *name, int level, int nb, cons
     for (int i = 0; i < EQ_NF; i++) json_fprintf(f, "%s%.5f", i ? ", " : "", m1[i]);
     json_fprintf(f, "]],\n \"esf\": [");
     for (int b = 0; b < EQ_NE; b++) json_fprintf(f, "%s%.3f", b ? ", " : "", all.s[b] / all.n[b]);
-    json_fprintf(f, "]\n}\n");
+    json_fprintf(f, "],\n \"mtf_axis\": [");   /* per axis of the edge normal (z, y, x; edges within 18 degrees of it; null: too few): the filter is isotropic, this says how far the scan is not */
+    double max3[3] = {NAN, NAN, NAN};
+    for (int a = 0; a < 3; a++) {
+        double ma[EQ_NF];
+        if (eq_mtf(&ax[a], ma, nullptr, nullptr)) { json_fprintf(f, "%snull", a ? ", " : ""); continue; }
+        max3[a] = ma[7];
+        json_fprintf(f, "%s[", a ? ", " : "");
+        for (int i = 0; i < EQ_NF; i++) json_fprintf(f, "%s%.5f", i ? ", " : "", ma[i]);
+        json_fprintf(f, "]");
+    }
+    json_fprintf(f, "],\n \"edges_axis\": [%.0f, %.0f, %.0f]\n}\n", ax[0].edges, ax[1].edges, ax[2].edges);
     fclose(f);
-    printf("eq %s: %d blocks, threshold %d, %.0f edges; wide air %.2f, thick papyrus %.2f; MTF at 0.1 / 0.2 / 0.3: %.3f / %.3f / %.3f\n", name, got, J->T, all.edges, as / an, ps / pn, mtf[3], mtf[7],
-           mtf[11]);
+    printf("eq %s: %d blocks, threshold %d, %.0f edges; wide air %.2f, thick papyrus %.2f; MTF at 0.1 / 0.2 / 0.3: %.3f / %.3f / %.3f; at 0.2 by axis z / y / x: %.3f / %.3f / %.3f\n",
+           name, got, J->T, all.edges, as / an, ps / pn, mtf[3], mtf[7], mtf[11], max3[0], max3[1], max3[2]);
     free(blk); free(m5); free(J);
     return 0;
 }
@@ -509,13 +533,24 @@ static int table_cmd(const char *dir, double fmax, const char *out, const char *
     closedir(d);
     if (!ne) { fprintf(stderr, "eq: no evaluation scan among the %d measurements in %s: no target\n", n, dir); return 1; }
     qsort(S, (size_t)n, sizeof *S, by_name);
+    int ti = -1;   /* --target: one scan, named whole or by scroll and id (a substring such as "PHerc0268" matched several and the last won) */
+    if (tname) {
+        int nt = 0;
+        const size_t tl = strlen(tname);
+        for (int k = 0; k < n; k++) {
+            const char *u = strstr(S[k].name, "__");
+            const int by_scroll = !strstr(tname, "__") && u && (size_t)(u - S[k].name) == tl && !strncmp(S[k].name, tname, tl);
+            if (!strcmp(S[k].name, tname) || by_scroll || (strstr(tname, "__") && eq_same_scan(S[k].name, tname))) ti = k, nt++;
+        }
+        if (nt != 1) { fprintf(stderr, "eq: --target %s names %d of the measured scans (a scroll with one scan, or <scroll>__<volume id>)\n", tname, nt); return 1; }
+    }
     /* target: per frequency the median over the evaluation scans; levels likewise */
     double T[EQ_NF], Trep[EQ_NF], tmp[512], Ta, Tp;
     for (int i = 0; i < EQ_NF; i++) {
         int k = 0;
         for (int s = 0; s < n; s++) if (S[s].eval) tmp[k++] = S[s].mtf[i];
         T[i] = median(tmp, k);
-        if (tname) for (int s = 0; s < n; s++) if (strstr(S[s].name, tname)) T[i] = S[s].mtf[i];   /* --target: one scan's response instead of the median (levels stay the medians) */
+        if (ti >= 0) T[i] = S[ti].mtf[i];   /* --target: one scan's response instead of the median (levels and the repeatability stay the medians) */
         k = 0;
         for (int s = 0; s < n; s++) if (S[s].eval) tmp[k++] = S[s].rep[i];
         Trep[i] = median(tmp, k);
@@ -605,8 +640,9 @@ static int apply_cmd(const char *in, const char *eqf, const char *scan, const ch
     memcpy(J->sh, zarr_shape(J->in), sizeof J->sh);
     /* the reserved third of an evaluation volume is transformed like the rest (the constants were measured below it); nothing is measured here */
     const int chunk[3] = {TILE, TILE, TILE};
-    char attrs[512];
-    snprintf(attrs, sizeof attrs, "{\"equalised\": {\"scan\": \"%s\", \"g\": %.5f, \"o\": %.3f, \"sb\": %.2f, \"c\": %.1f, \"su\": %.1f}}", scan, J->f.g, J->f.o, J->f.sb, J->f.c, J->f.su);
+    char attrs[5000];   /* source_url and level: the derived store keeps its source's name for the name-based guard and provenance */
+    snprintf(attrs, sizeof attrs, "{\"source_url\": \"%s\", \"level\": %d, \"equalised\": {\"scan\": \"%s\", \"g\": %.5f, \"o\": %.3f, \"sb\": %.2f, \"c\": %.1f, \"su\": %.1f}}",
+             in, norm_level_of(in), scan, J->f.g, J->f.o, J->f.sb, J->f.c, J->f.su);
     J->out = zarr_create(out, 0, J->sh, chunk, 1, zarr_voxel_um(J->in), attrs);
     if (!J->out) return 1;
     J->R = eq_radius(&J->f);

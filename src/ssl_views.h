@@ -11,17 +11,17 @@
 extern "C" {
 #endif
 typedef struct sviews sviews;
-sviews *sviews_open(int dev);     /* on device dev (cudaSetDevice; -1: the current one); nullptr without a device */
+sviews *sviews_open(int dev);     /* on device dev (-1: the current one), which every later call sets again; nullptr without a device */
 void sviews_close(sviews *);
 /* its device work for views of side up to n cut from boxes of side up to box (+ SSLD_PAD context), and a step's cache for `places` places
    (a region and two globals each), made now (a trainer's budget is measured after): 0, or -1 without the memory */
 int sviews_reserve(sviews *, int n, int box, int places);
 /* a trainer's step begins: within it each sample's region is uploaded once and each global made once (tch, ref and fill), then placed into
-   every arena that asks for it (the teacher's, the student's, the MGM target). The cache, keyed on (sample address, draw, seed, view), is
-   emptied here and stays on until the next call: a caller that has called it must call it again before each new set of samples (ssl_train
-   does, at every step; its samples within a step are distinct and alive, and draw indices are unique in a loader's stream). A handle that
-   never calls it (tests, benches) keeps only the last sample's regions, keyed the same way */
+   every arena that asks for it (the teacher's, the student's, the MGM target); sviews_end closes it. Outside a step only the last loaded
+   sample's regions are kept. Every cache is keyed by the sample's load (ssld_sample.gen), so a sample re-planned or reloaded at the same
+   address is never taken for the earlier one */
 void sviews_step(sviews *);
+void sviews_end(sviews *);
 /* view j of sample s into device arenas of sides an at crop origin o (z, y, x): ct (the student's input: masked tokens set to the view's
    median grey, CT 0 stays 0), tch (globals: unmasked), ref (globals: no look, shift or noise); any may be nullptr. The sample's raw regions
    are uploaded once and kept until another sample comes. 0, or -1 (a message on stderr) */

@@ -108,6 +108,7 @@ typedef struct {
        (the box and its context); raw1: a pair's other scan resampled onto the grid about global 1 */
     uint8_t *raw, *raw1;
     int64_t raw_o[3], raw_m[3], raw1_o[3], raw1_m[3];
+    uint64_t gen;                  /* ssld_load: unique per load in the process (> 0), so a device cache never takes a reloaded sample for the last; 0 (made by hand): never cached */
 } ssld_sample;
 
 extern const int ssld_perm[6][3];

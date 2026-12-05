@@ -5,7 +5,8 @@
        optional linear level map (the measured air and papyrus of the source onto the evaluation scans'); v2 group, 6 levels.
        Output voxel j covers source [j num/den, (j + 1) num/den) (voxel i = [i, i + 1)), so its centre is source (j + 0.5) num/den - 0.5.
        --zero mask (the ESRF stores): 0 is the mask, zeros are left out of the mean, a cell less than half covered by real voxels is 0.
-       --zero real (the DLS stores, whose air is clipped at 0 and which have no mask): every voxel counts. A real cell is never 0.
+       --zero real (the DLS stores, whose air is clipped at 0 and which have no mask): every voxel counts. A real cell is never 0, except a
+       border cell less than half inside the source array (what lies outside the array is unknown, as under --zero mask).
    ultra volpkg: the volpkg's per-pixel map (.ppm: x, y, z, nx, ny, nz doubles per canvas px, level-0 voxels of the scan the surface
        was segmented in; all 0 = unmapped) -> tifxyz_raw in voxels of the resampled store, and the label / mask PNGs drawn on that
        canvas -> inklabels_raw.tif / mask_raw.tif. No registration: the labels were drawn on this canvas. */
@@ -420,7 +421,8 @@ static int cmd_volpkg(int argc, char **argv)
             if (ppm_at(&m, r0 + (int64_t)i * step, (int64_t)j * step, v)) return fprintf(stderr, "volpkg: read error in %s\n", ppmp), 1;
             const int set = v[0] != 0 || v[1] != 0 || v[2] != 0;
             for (int k = 0; k < 3; k++) {
-                const double p = (v[k] + 0.5) * f - 0.5;
+                /* a set vertex within half a voxel of the origin resamples to -0.5..0: kept at 0, as -1 marks an unset vertex (tifxyz) */
+                const double p = fmax((v[k] + 0.5) * f - 0.5, 0);
                 g[k][(size_t)i * gw + j] = set ? (float)p : -1;
                 if (set) lo[k] = p < lo[k] ? p : lo[k], hi[k] = p > hi[k] ? p : hi[k];
             }

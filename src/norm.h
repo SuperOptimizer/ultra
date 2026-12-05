@@ -61,6 +61,8 @@ int64_t norm_z_reserved(const char *url, int level, const int64_t shape[3]);
    z size (other scrolls' scans share heights: PHerc0139's pag0 / pag50 have PHerc1545's), and PHerc1203's 2.403 um scan is not one. What `eval`
    means in norm and eq measurements and their tables */
 int norm_is_eval(const char *url);
+/* the pyramid level of an array url: its last path component when that is a digit 0..5 ("…/zarr/2"), else 0 (a level-0 array or a copy) */
+int norm_level_of(const char *url);
 int64_t norm_z_limit(const char *url, int level, const int64_t shape[3]);
 /* zarr_read of a box reaching past norm_z_reserved: under REFUSE refused (returns -2, message on stderr); under ALLOW read, and the run marked */
 int norm_read(zarr *, const char *url, int level, const int64_t lo[3], const int64_t n[3], uint8_t *dst);

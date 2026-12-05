@@ -155,6 +155,36 @@ int test_sgeoplane(void)
 }
 ULTRA_TEST(sgeoplane);
 
+/* refusals instead of exits, and no-pitch windows reported (rev2-views 1, 2, 4, 8): K = 32 is refused while the geometry rows are not wired;
+   a side off the cell grid or above the device's 512 returns -2 (it exit(2)ed); a window without sheets returns 1 (P = 0: every weight 0);
+   the reference smooths a sigma_c whose taps passed the old fixed 512 (rho0 = 3 sigma_c = 66 -> 529 taps) without overflow */
+int test_sgeorefuse(void)
+{
+    int bad = 0;
+    CHECK(!sgeo_unwired(24) && !sgeo_unwired(19) && sgeo_unwired(32), "K = 32 not refused, or K < 32 refused");
+    enum { N = 32 };
+    const size_t V = (size_t)N * N * N;
+    uint8_t *v = malloc(V);
+    float *tgt = malloc(8 * V * 4), *wt = malloc(4 * V * 4);
+    memset(v, 0, V);   /* no data: no pitch (P = 0) */
+    const sgeo_look lk = {1.0, 1.3, 40, 130};
+    sgeo_info info = {.pitch = -1};
+    CHECK(sgeo_targets(v, (const int[3]){N, N, 36}, &lk, -1, tgt, wt, &info) == -2, "side 36 accepted");
+    CHECK(sgeo_targets(v, (const int[3]){N, N, 520}, &lk, 0, tgt, wt, &info) == -2, "device side 520 accepted");
+    CHECK(sgeo_targets(v, (const int[3]){N, N, N}, &(sgeo_look){1.0, 80, 40, 130}, 0, tgt, wt, &info) == -2, "device sigma_c 80 accepted");
+    CHECK(sgeo_max_side(-1) == 0 && sgeo_max_side(0) == 512, "max sides");
+    const int rc = sgeo_targets(v, (const int[3]){N, N, N}, &lk, -1, tgt, wt, &info);
+    CHECK(rc == 1 && info.pitch == 0, "no data: rc %d pitch %.2f (want 1, 0)", rc, info.pitch);
+    const double P0 = info.pitch;
+    memset(v, 40, V);
+    const int rc2 = sgeo_targets(v, (const int[3]){N, N, N}, &(sgeo_look){1.0, 22, 40, 130}, -1, tgt, wt, &info);
+    CHECK(rc2 == 0 || rc2 == 1, "sigma_c 22 on the reference: rc %d", rc2);
+    printf("  sgeorefuse: K 32 refused, sides 36 / 520 and device sigma_c 80 refused (-2), empty window rc %d pitch %.1f, reference at sigma_c 22 rc %d\n", rc, P0, rc2);
+    free(v), free(tgt), free(wt);
+    return bad;
+}
+ULTRA_TEST(sgeorefuse);
+
 int test_sgeocyl(void)
 {
     int bad = 0;

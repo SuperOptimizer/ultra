@@ -6,6 +6,7 @@
 #include "feat.h"
 #include "ref.h"
 #include "zarr.h"
+#include "norm.h"
 #include "fill.h"
 #include "fp.h"
 #include <ftw.h>
@@ -85,7 +86,7 @@ static int cmd_feat(int argc, char **argv)
     const size_t V = (size_t)n[0] * n[1] * n[2];
     uint8_t *ct = malloc(V);
     float *q[NET_FEATS];
-    if (zarr_read(z, lo, nn, ct)) { fprintf(stderr, "feat: cannot read the box from %s\n", ctp); return 1; }
+    if (norm_read(z, ctp, norm_level_of(ctp), lo, nn, ct)) { fprintf(stderr, "feat: cannot read the box from %s (or refused: reserved range)\n", ctp); return 1; }
     const int64_t filled = zfill(ct, n);
     size_t live = 0;
     for (size_t v = 0; v < V; v++) live += ct[v] != 0;

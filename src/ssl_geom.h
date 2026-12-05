@@ -48,9 +48,18 @@ typedef struct { double blur, sigma_c, air, pap; } sgeo_look;
 /* what sgeo_targets measured: the window's pitch P (0: no sheet found; then every weight is 0), the scales used, scored shares */
 typedef struct { double pitch, rho, sigma_g, w_nn, w_sdf, w_pitch; int cells; } sgeo_info;
 
-/* ref: the view, n[0] x n[1] x n[2] (multiples of SGEO_CELL), 0 = no data. tgt [8][V], wt [4][V]: fp32 planes, overwritten. gpu < 0:
-   host arrays and the reference; else device pointers on the current device. 0 ok, -1 no memory */
+/* ref: ONE view, n[0] x n[1] x n[2] (multiples of SGEO_CELL), 0 = no data. tgt [8][V], wt [4][V]: fp32 planes, overwritten. gpu < 0:
+   host arrays and the reference; else device pointers on the current device. The pitch, the iso level and the scales are measured once
+   for the whole window and the look is one scan's: an arena holding several crops needs one call per crop (its ref cut out), not one
+   per arena. Returns 0 ok; 1 no sheet pitch found (P = 0: every weight 0, the loss reads 0 for this window, so callers must count these
+   and say so); -1 no memory; -2 refused (message on stderr): a side not a multiple of SGEO_CELL, above sgeo_max_side, or a smoothing
+   scale past the device taps (sigma_c above SGEO_SIGMA_MAX) */
 int sgeo_targets(const uint8_t *ref, const int n[3], const sgeo_look *, int gpu, float *tgt, float *wt, sgeo_info *);
+int sgeo_max_side(int gpu);   /* the largest side sgeo_targets accepts: 0 none (the reference), 512 on the device (per-thread EDT lines) */
+#define SGEO_SIGMA_MAX 64.0   /* sigma_c (voxels) the device's 2048 taps cover at rho0 = 3 sigma_c (r = ceil(12 sigma_c) <= 1023 needs <= 85) */
+/* the trainer's check: K = 32 asks for the geometry rows 24-31, which ssl_train does not wire yet (no sgeo_targets or ssl_head_geom call):
+   1 and a message for K = 32, so a run cannot silently train those rows on nothing */
+int sgeo_unwired(int K);
 size_t sgeo_bytes(const int n[3]);   /* device work bytes of sgeo_targets for a window n (kept per device, grown to the largest) */
 
 /* the loss state (masked share, target variances) and its monitor; gpu as above */

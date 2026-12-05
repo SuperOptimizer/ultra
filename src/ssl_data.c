@@ -347,6 +347,21 @@ static void *ix_thread(void *a)
 /* the scan's measurements: noise and levels from ultra norm (measured at this level), the equalisation constants and the levels they aim at.
    A scan the norm directory or the constants file has no entry for gets the corpus medians or no equalisation: said once, here (the scan is
    opened once per source) */
+/* the norm file of a scan: DIR/<scroll>__<volume id>-<um>um.json, found by scroll and id whatever the voxel size's digits (9.362 / 9.3620 /
+   9.36): the first such file in the directory; p gets the name looked for when there is none */
+static void norm_file(const char *dir, const svol *v, const char *name, char *p, size_t n)
+{
+    char pre[80];
+    snprintf(pre, sizeof pre, "%s__%s-", v->scroll, v->id);
+    snprintf(p, n, "%s/%s.json", dir, name);
+    if (!access(p, R_OK)) return;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        const size_t l = strlen(e->d_name);
+        if (!strncmp(e->d_name, pre, strlen(pre)) && l > 7 && !strcmp(e->d_name + l - 7, "um.json")) { snprintf(p, n, "%s/%s", dir, e->d_name); break; }
+    }
+    if (d) closedir(d);
+}
 static void vol_look(svol *v, const ssld_opt *o, const double eqt[2])
 {
     v->noise = MED_NOISE, v->lev[0] = MED_AIR, v->lev[1] = MED_PAP, v->eq = EQ_IDENTITY, v->blur = MED_BLUR;
@@ -355,7 +370,7 @@ static void vol_look(svol *v, const ssld_opt *o, const double eqt[2])
     snprintf(name, sizeof name, "%s__%s-%.3fum", v->scroll, v->id, um0);
     if (o->norm_dir) {
         norm_scan s;
-        snprintf(p, sizeof p, "%s/%s.json", o->norm_dir, name);
+        norm_file(o->norm_dir, v, name, p, sizeof p);
         if (!access(p, R_OK) && !norm_load(p, &s) && fabs(s.level_um / v->um - 1) < 0.01 && fp_isfinite(s.noise)) {
             v->has_norm = 1, v->noise = s.noise, v->lev[0] = s.air, v->lev[1] = s.pap;
             if (fp_isfinite(s.blur) && s.blur > 0) v->blur = s.blur;   /* norm measures it at this level */
@@ -1423,6 +1438,7 @@ static void gather(const ssld_view *w, int rad, const uint8_t *z8, const float *
 static int view_make(const sbuf *b, const eq_filter *base, ssld_view *w, uint64_t h)
 {
     const int n = w->n, rb = eq_radius(base), rl = eq_radius(&w->look), rad = (rb > rl ? rb : rl) + 2, m = n + 2 * rad;
+    if (rad > SSLD_PAD) return fprintf(stderr, "ssl: a filter of radius %d needs more context than the %d read about the box\n", rad, SSLD_PAD), -1;
     const size_t M = (size_t)m * (size_t)m * (size_t)m, V = (size_t)n * (size_t)n * (size_t)n;
     uint8_t *rg = scratch(SCR_RG, M), *out = malloc(V);
     float *F = scratch(SCR_F, M * sizeof(float)), *G = scratch(SCR_G, M * sizeof(float));
@@ -1733,6 +1749,8 @@ int ssld_load(const ssld_src *S, ssld_sample *s)
     if (!rc) rc = views_make(S, &b, &v->eq, s);
     if (!rc) score_data(s);
     for (int j = 0; j < s->nv && !rc; j++) if (!view_live(s, &s->v[j])) rc = SSLD_EMPTY;   /* only when the whole box is empty */
+    static atomic_uint_fast64_t gens;
+    s->gen = atomic_fetch_add(&gens, 1) + 1;
     return rc;
 }
 int ssld_draw_k(const ssld_src *S, uint64_t i, int k, ssld_sample *s)
@@ -2242,6 +2260,30 @@ int test_ssld_held(void)
 }
 ULTRA_TEST(ssld_held);
 
+/* rev2-norm 5: a scan's norm file and equalisation entry are found by scroll and volume id, whatever the voxel size's digits */
+int test_ssld_lookkey(void)
+{
+    char d[96], p[600], f[300];
+    snprintf(d, sizeof d, "/tmp/ultra_lookkey_%d", (int)getpid());
+    mkdir(d, 0700);
+    snprintf(f, sizeof f, "%s/PHercX__20250101000000-9.3620um.json", d);
+    FILE *o = fopen(f, "w");
+    if (o) fputs("{}\n", o), fclose(o);
+    svol v = {.scroll = "PHercX", .id = "20250101000000"};
+    norm_file(d, &v, "PHercX__20250101000000-9.362um", p, sizeof p);
+    const int found = !strcmp(p, f);
+    svol w = {.scroll = "PHercX", .id = "20250101000001"};
+    char p2[600];
+    norm_file(d, &w, "PHercX__20250101000001-9.362um", p2, sizeof p2);
+    const int other = access(p2, F_OK) != 0;
+    const int same = eq_same_scan("PHercX__20250101000000-9.362um", "PHercX__20250101000000-9.3620um") && !eq_same_scan("PHercX__20250101000000-9.362um", "PHercX__20250101000001-9.362um") &&
+                     !eq_same_scan("PHercX__20250101000000-9.362um", "PHercXY__20250101000000-9.362um") && eq_same_scan("a", "a") && !eq_same_scan("a", "b");
+    remove(f), rmdir(d);
+    printf("ssld_lookkey: norm file by scroll and id %d (1), another id not found %d (1), equalisation names %d (1)\n", found, other, same);
+    return !found || !other || !same;
+}
+ULTRA_TEST(ssld_lookkey);
+
 /* Scored tokens: masked, and at least SSLD_EDGE voxels from every face of both views. The distance is taken from the voxels: the token's own
    position in its view, and the volume coordinates of its two opposite corner voxels against the other view's box. */
 int test_ssld_edge(void)
@@ -2476,6 +2518,18 @@ int test_ssld_degrade(void)
     /* worst: an unfiltered view (sb 0) of a scan without constants, shifted, its own noise 0.39 of a 0.55 total, reads 3.9 % above the model (the
        shift's interpolation noise is modelled, not exact); views with a filter stay within 1 % (2026-12-04, look base draw) */
     bad += worst > 0.05 || own > 0.1 || wlev[0] > 0.15 || wlev[1] > 0.5 || in != nw;
+    {   /* a look whose filter needs more context than SSLD_PAD (sb 4: radius 16, + 2 for the shift) is refused, not cut from unknown voxels */
+        enum { BW = 64 };
+        sbuf bb = {.m = {BW, BW, BW}};
+        bb.v = calloc((size_t)BW * BW * BW, 1);
+        memset(bb.v, 100, (size_t)BW * BW * BW);
+        ssld_view w = {.n = 32, .o = {16, 16, 16}, .look = {1, 0, 4, 0, 0}};
+        const int rc = view_make(&bb, &EQ_IDENTITY, &w, 1);
+        printf("ssld_degrade: a look of radius %d (context %d): view_make %d (-1)\n", eq_radius(&w.look) + 2, SSLD_PAD, rc);
+        bad += rc != -1;
+        if (!rc) free(w.ct);
+        free(bb.v);
+    }
     return bad != 0;
 }
 ULTRA_TEST(ssld_degrade);
@@ -3086,7 +3140,30 @@ int test_gviews(void)
                 ssld_free(&a), ssld_free(&b);
             }
     }
+    /* a sample reloaded at the same address with the same draw index and seed (rev2-views 5): the device must cut the new region, inside a
+       step and outside one; before the load key (gen) it reused the earlier sample's region. Noiseless, so the host view is the reference */
+    long long stale = 0;
+    for (int st = 0; st < 2 && !bad; st++) {
+        ssld_sample b;
+        test_noiseless = 1;
+        if (st) sviews_step(V);
+        for (int i = 0; i < 2 && !bad; i++) {
+            ssld_sample a;
+            if (ssld_plan(Sc, (uint64_t)(2 + i), &a) || ssld_plan(Sg, (uint64_t)(2 + i), &b) || ssld_load(Sc, &a) || ssld_load(Sg, &b)) { bad++; break; }
+            b.i = 2;   /* the second sample poses as the first */
+            const ssld_view *w = &a.v[0];
+            const size_t Vn = (size_t)w->n * w->n * w->n;
+            uint8_t *ct = malloc(Vn);
+            if (sviews_host(V, &b, 0, ct, nullptr, nullptr)) bad++;
+            for (size_t x = 0; x < Vn; x++) stale += abs((int)w->ct[x] - (int)ct[x]) > 1;
+            free(ct);
+            ssld_free(&a), ssld_free(&b);
+        }
+        if (st) sviews_end(V);
+    }
     test_noiseless = 0;
+    printf("gviews: a sample reloaded under the same address, index and seed: %lld voxels off by more than 1 (0)\n", stale);
+    bad += stale != 0;
     ssld_close(Sc), ssld_close(Sg);
     /* pairs: global 1 cut from the other scan's resampled region (raw1); the synthetic pair of ssld_pair, noise off */
     long long pvox = 0, pdiff = 0, pbig = 0;

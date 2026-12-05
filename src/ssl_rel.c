@@ -4,6 +4,7 @@
 #include "ssl_rel_k.h"
 #include "opt.h"
 #include "ultra.h"
+#include "fp.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,13 +60,14 @@ static void grow(srel *q, int np)
     q->dx = realloc(q->dx, (size_t)np * 2 * q->c.cg * sizeof *q->dx);
     q->cnt = realloc(q->cnt, (size_t)np * 2 * sizeof *q->cnt);
 }
-static void boxck(const int n5[3], const int *box)
+static int boxck(const int n5[3], const int *box)   /* -1 (a message) for a box outside the grid: the caller returns NAN, the run goes on */
 {
     for (int a = 0; a < 3; a++)
         if (box[a] < 0 || box[3 + a] < 1 || box[a] + box[3 + a] > n5[a]) {
             fprintf(stderr, "srel: box %d %d %d + %d %d %d outside the level-5 grid %d %d %d\n", box[0], box[1], box[2], box[3], box[4], box[5], n5[0], n5[1], n5[2]);
-            exit(2);
+            return -1;
         }
+    return 0;
 }
 /* the CPU pool (ssl_head's: mean over the non-masked cells, double sums) */
 static int pool(const float *tap, const uint8_t *mk, const int n5[3], const int *box, int C, float *x)
@@ -141,16 +143,17 @@ static void head(const srel *q, const float *P, const float *x, double *y, const
     free(a1);
 }
 /* the tokens of np pairs into q->x [np][2 cg] (A then B), q->cnt */
-static void tokens(srel *q, const float *tap5, const uint8_t *mk5, const int n5[3], const srel_pair *p, int np)
+static int tokens(srel *q, const float *tap5, const uint8_t *mk5, const int n5[3], const srel_pair *p, int np)
 {
     const int C = q->c.cg;
     grow(q, np);
-    for (int i = 0; i < np; i++) boxck(n5, p[i].a), boxck(n5, p[i].b);
-    if (q->gpu >= 0) { srelg_pool(q, tap5, mk5, n5, p, np); return; }
+    for (int i = 0; i < np; i++) if (boxck(n5, p[i].a) || boxck(n5, p[i].b)) return -1;
+    if (q->gpu >= 0) { srelg_pool(q, tap5, mk5, n5, p, np); return 0; }
     for (int i = 0; i < np; i++) {
         q->cnt[2 * i] = pool(tap5, mk5, n5, p[i].a, C, q->x + (size_t)i * 2 * C);
         q->cnt[2 * i + 1] = pool(tap5, mk5, n5, p[i].b, C, q->x + (size_t)i * 2 * C + C);
     }
+    return 0;
 }
 /* the target variance per term (per component), its EMA (bias-corrected); nrm[t] = 1 / (n_t var_t) */
 static void norms(srel *q, const srel_pair *p, int np, double nrm[SREL_NT], int upd)
@@ -206,7 +209,7 @@ static double score(srel *q, const srel_pair *p, int np, const int *perm, const 
 }
 double srel_loss(srel *q, ssl *s, const float *tap5, const uint8_t *mk5, const int n5[3], const srel_pair *p, int np, float *gtap5, double *out)
 {
-    tokens(q, tap5, mk5, n5, p, np);
+    if (tokens(q, tap5, mk5, n5, p, np)) return NAN;
     double nrm[SREL_NT];
     norms(q, p, np, nrm, 1);
     const double loss = score(q, p, np, nullptr, nrm, 1, out);
@@ -229,16 +232,20 @@ double srel_loss(srel *q, ssl *s, const float *tap5, const uint8_t *mk5, const i
         }
     return loss;
 }
+/* the shuffle control's partners: a rotation by one offset per call in 1..np-1 (a permutation, never the pair itself; one offset per pair
+   was not a permutation: np 4, ev 0 gave 1 3 1 0) */
+static void rotate(srel *q, int np, int *perm)
+{
+    const int off = 1 + (int)(q->ev++ % (unsigned)(np - 1));
+    for (int i = 0; i < np; i++) perm[i] = (i + off) % np;
+}
 double srel_eval(srel *q, const float *tap5, const uint8_t *mk5, const int n5[3], const srel_pair *p, int np, int shuffle, double *out)
 {
-    tokens(q, tap5, mk5, n5, p, np);
+    if (tokens(q, tap5, mk5, n5, p, np)) return NAN;
     double nrm[SREL_NT];
     norms(q, p, np, nrm, 0);
     int *perm = nullptr;
-    if (shuffle && np > 1) {
-        perm = malloc((size_t)np * sizeof *perm);
-        for (int i = 0; i < np; i++) perm[i] = (i + 1 + (int)(q->ev++ % (unsigned)(np - 1))) % np;   /* never the pair itself */
-    }
+    if (shuffle && np > 1) rotate(q, np, perm = malloc((size_t)np * sizeof *perm));
     const double l = score(q, p, np, perm, nrm, 0, out);
     free(perm);
     return l;
@@ -274,6 +281,7 @@ int srel_crossings(const float *sdf, const uint8_t *D, const int n[3], const dou
 void srel_save(const srel *q, ckpt *c)
 {
     ckpt_add(c, "srel_p", (int[]){(int)q->np}, 1, q->p);
+    ckpt_add(c, "srel_ema", (int[]){(int)q->np}, 1, q->ema);
     const size_t no = opt_state(q->o, nullptr);
     float *b = calloc(no / 4 + 8, 4);
     opt_state(q->o, b);
@@ -286,15 +294,51 @@ void srel_save(const srel *q, ckpt *c)
 }
 int srel_load(srel *q, const ckpt *c)
 {
-    const ckpt_t *p = ckpt_get(c, "srel_p"), *o = ckpt_get(c, "srel_opt"), *nv = ckpt_get(c, "srel_nvar");
+    const ckpt_t *p = ckpt_get(c, "srel_p"), *o = ckpt_get(c, "srel_opt"), *nv = ckpt_get(c, "srel_nvar"), *e = ckpt_get(c, "srel_ema");
     if (!p) return 0;
-    if (p->n != q->np || !o || !nv) { fprintf(stderr, "srel_load: checkpoint head of another configuration\n"); exit(1); }
-    memcpy(q->p, p->d, q->np * 4);
-    memcpy(q->ema, p->d, q->np * 4);
+    if (p->n != q->np || !o || !nv) return fprintf(stderr, "srel_load: checkpoint head of another configuration\n"), -1;
     const size_t no = opt_state(q->o, nullptr);
-    if (o->n != no / 4 + 4) { fprintf(stderr, "srel_load: optimiser state of another size\n"); exit(1); }
+    if (o->n != no / 4 + 4) return fprintf(stderr, "srel_load: optimiser state of another size\n"), -1;
+    memcpy(q->p, p->d, q->np * 4);
+    memcpy(q->ema, e && e->n == q->np ? e->d : p->d, q->np * 4);   /* checkpoints before srel_ema: the live weights */
     opt_restore(q->o, o->d, no);
     const double *v = (const double *)(o->d + no / 4);
     q->var[0] = v[0], q->var[1] = v[1], q->nvar[0] = (long)nv->d[0], q->nvar[1] = (long)nv->d[1];
     return 1;
 }
+
+/* rev2-views 6, 7: the shuffle is a permutation without fixed points; srel_save / srel_load carry the EMA head; a pair box outside the grid
+   and a checkpoint of another configuration return errors (they exited) */
+int test_srelstate(void)
+{
+    int bad = 0;
+    srel_cfg sc = srel_defaults();
+    srel *q = srel_open(&sc, -1, 3), *r = srel_open(&sc, -1, 4);
+    for (int np = 2; np <= 7; np++)
+        for (int call = 0; call < 12; call++) {
+            int perm[7], seen[7] = {0};
+            rotate(q, np, perm);
+            for (int i = 0; i < np; i++) bad += perm[i] == i || perm[i] < 0 || perm[i] >= np || seen[perm[i]]++;
+        }
+    for (size_t i = 0; i < q->np; i++) q->p[i] = (float)(0.001 * (double)i), q->ema[i] = (float)(-0.002 * (double)i);
+    ckpt *c = ckpt_new();
+    srel_save(q, c);
+    const int rc = srel_load(r, c);
+    double de = 0;
+    for (size_t i = 0; i < q->np; i++) de = fmax(de, fabs((double)r->ema[i] - q->ema[i]));
+    bad += rc != 1 || de != 0;
+    sc.hid = 128;
+    srel *w = srel_open(&sc, -1, 5);
+    const int rw = srel_load(w, c);
+    bad += rw != -1;
+    const int n5[3] = {4, 4, 4};
+    float tap[64 * 192] = {0};
+    srel_pair p = {{0, 0, 0, 2, 2, 2}, {3, 3, 3, 2, 2, 2}, {0, 0, 0}, -1};   /* b reaches 5 > 4 */
+    const double l = srel_eval(q, tap, nullptr, n5, &p, 1, 0, nullptr);
+    bad += fp_isfinite(l);
+    printf("srelstate: shuffles are permutations without fixed points (np 2-7, 12 calls each); EMA after save / load off by %.1g; another "
+           "configuration rc %d (-1); a box outside the grid scores %g (nan)\n", de, rw, l);
+    ckpt_free(c), srel_close(q), srel_close(r), srel_close(w);
+    return bad;
+}
+ULTRA_TEST(srelstate);

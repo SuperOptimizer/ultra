@@ -14,7 +14,7 @@
 
 #define B 128
 #define NBLK 48
-#define NT 8
+enum { NTMAX = 64 };   /* worker threads: ultra_threads() (affinity and cgroup quota), at most this */
 
 /* vol: the volume the z values belong to (data.c's reserved[] has the same ids) */
 static const struct { const char *name; int64_t Z, res; const char *vol; } EVAL[13] = {
@@ -55,6 +55,12 @@ static int eval_index_by(const char *url, int level, const int64_t shape[3], int
         if (shape[0] >= z - 1 && shape[0] <= z + 1) return i;
     }
     return -1;
+}
+int norm_level_of(const char *url)
+{
+    size_t n = strlen(url);
+    while (n > 1 && url[n - 1] == '/') n--;
+    return n >= 2 && url[n - 2] == '/' && url[n - 1] >= '0' && url[n - 1] <= '5' ? url[n - 1] - '0' : 0;
 }
 int norm_is_eval(const char *url)
 {
@@ -518,24 +524,25 @@ static void measure(const uint8_t *blk, int nb, const int64_t (*org)[3], const g
 }
 /* ---- threads ---- */
 
-typedef struct { void (*fn)(int, void *); void *u; int n, t; } pjob;
+typedef struct { void (*fn)(int, void *); void *u; int n, t, nt; } pjob;
 
 static void *par_main(void *a)
 {
     pjob *p = a;
-    for (int i = p->t; i < p->n; i += NT) p->fn(i, p->u);
+    for (int i = p->t; i < p->n; i += p->nt) p->fn(i, p->u);
     return nullptr;
 }
 
 static void par_run(int n, void (*fn)(int, void *), void *u)
 {
-    pthread_t th[NT];
-    pjob j[NT];
-    for (int t = 0; t < NT; t++) {
-        j[t] = (pjob){fn, u, n, t};
+    const int u0 = ultra_threads(), nt = u0 < 1 ? 1 : u0 > NTMAX ? NTMAX : u0;
+    pthread_t th[NTMAX];
+    pjob j[NTMAX];
+    for (int t = 0; t < nt; t++) {
+        j[t] = (pjob){fn, u, n, t, nt};
         ultra_spawn(&th[t], par_main, &j[t], "norm");
     }
-    for (int t = 0; t < NT; t++) pthread_join(th[t], nullptr);
+    for (int t = 0; t < nt; t++) pthread_join(th[t], nullptr);
 }
 
 
@@ -719,13 +726,22 @@ static int measure_store(const char *url, int level, const int64_t zr[2], const 
     return 0;
 }
 
-static int measure_cmd(const char *in, int level, const int64_t zr[2], const char *meta, const char *out)
+static int measure_cmd(const char *in, int level, const int64_t zr[2], const char *meta, const char *out, double um_o, double kev_o)
 {
     char url[4096], scroll[64] = "?";
     snprintf(url, sizeof url, "%s", in);
     for (size_t n = strlen(url); n > 1 && url[n - 1] == '/';) url[--n] = 0;
     if (strstr(url, "/PHerc")) sscanf(strstr(url, "/PHerc") + 1, "%63[^/]", scroll);
-    double um = num_before(url, "um"), kev = num_before(url, "keV");
+    double um = um_o > 0 ? um_o : num_before(url, "um"), kev = kev_o > 0 ? kev_o : num_before(url, "keV");
+    if (!(um > 0)) {   /* the store's own level-0 voxel size (zarr attributes) when the path names none */
+        char a0[4200];
+        snprintf(a0, sizeof a0, "%s/0", url);
+        zarr *z0 = zarr_open(a0, nullptr, 0);
+        if (z0) um = zarr_voxel_um(z0), zarr_close(z0);
+    }
+    /* every consumer drops a file with um 0 (norm_load needs level_um > 0) and reads keV 0 as off-recipe: refuse instead of writing one */
+    if (!(um > 0)) return fprintf(stderr, "norm: no voxel size: the path has no \"<n>um\" and the store no voxel size; pass --um\n"), 2;
+    if (!(kev > 0)) return fprintf(stderr, "norm: no energy: the path has no \"<n>keV\"; pass --kev\n"), 2;
     norm_win w;
     if (norm_meta(meta, &w)) return fprintf(stderr, "norm: cannot read the metadata %s\n", meta), 1;
     scan_res R;
@@ -1067,6 +1083,7 @@ static int norm_main(int argc, char **argv)
 {
     const char *in = nullptr, *out = nullptr, *table = nullptr, *meta = nullptr;
     int level = 0;
+    double um_o = 0, kev_o = 0;
     int64_t z[2] = {-1, -1};
     for (int i = 1; i < argc; i += 2) {
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -1076,14 +1093,16 @@ static int norm_main(int argc, char **argv)
         else if (!strcmp(k, "--table")) table = v;
         else if (!strcmp(k, "--meta")) meta = v;
         else if (!strcmp(k, "--level")) level = atoi(v);
+        else if (!strcmp(k, "--um")) um_o = atof(v);
+        else if (!strcmp(k, "--kev")) kev_o = atof(v);
         else if (!strcmp(k, "--z")) {
             if (sscanf(v, "%ld:%ld", &z[0], &z[1]) != 2) goto usage;
         } else goto usage;
     }
     if (table) return table_cmd(table);
-    if (in && out && meta) return measure_cmd(in, level, z, meta, out);
+    if (in && out && meta) return measure_cmd(in, level, z, meta, out, um_o, kev_o);
 usage:
-    fprintf(stderr, "usage: ultra norm --in ZARR_GROUP --meta METADATA_JSON [--level L] [--z A:B] --out FILE.json | --table DIR\n");
+    fprintf(stderr, "usage: ultra norm --in ZARR_GROUP --meta METADATA_JSON [--level L] [--z A:B] [--um UM] [--kev KEV] --out FILE.json | --table DIR\n");
     return 2;
 }
 ULTRA_CMD(norm, norm_main, "measure a scan (levels, noise, blur, T_void, trends): norm --in ZARR --meta METADATA.json [--level L] [--z A:B] --out FILE.json | --table DIR");
@@ -1295,6 +1314,25 @@ int test_norm_eval(void)
     return bad;
 }
 ULTRA_TEST(norm_eval);
+
+/* rev2-norm 6: a path with no "<n>um" or "<n>keV" is refused before anything is written (a file with um 0 was dropped by every consumer);
+   norm_level_of reads the level of an array url */
+int test_norm_units(void)
+{
+    char d[96], out[200];
+    snprintf(d, sizeof d, "/tmp/ultra_norm_units_%d", (int)getpid());
+    snprintf(out, sizeof out, "%s.json", d);
+    const int64_t z[2] = {-1, -1};
+    const int r1 = measure_cmd("/nowhere/PHercX/volumes/scan.zarr", 0, z, "/nowhere/meta.json", out, 0, 0);
+    const int r2 = measure_cmd("/nowhere/PHercX/volumes/scan-9.362um.zarr", 0, z, "/nowhere/meta.json", out, 0, 0);
+    const int wrote = !access(out, F_OK);
+    const int l[5] = {norm_level_of("/x/a.zarr/2"), norm_level_of("/x/a.zarr/0/"), norm_level_of("/x/a.zarr"), norm_level_of("/x/a.zarr/12"), norm_level_of("2")};
+    int bad = r1 != 2 || r2 != 2 || wrote || l[0] != 2 || l[1] != 0 || l[2] != 0 || l[3] != 0 || l[4] != 0;
+    printf("norm_units: no um rc %d (2), no keV rc %d (2), file written %d (0); levels %d %d %d %d %d (2 0 0 0 0)\n", r1, r2, wrote, l[0], l[1], l[2], l[3], l[4]);
+    if (wrote) remove(out);
+    return bad;
+}
+ULTRA_TEST(norm_units);
 
 /* the guard also covers what the new measurements read: measure_store on a reserved z range is refused, and the sampled blocks / patches end below the start */
 int test_norm_guard_store(void)

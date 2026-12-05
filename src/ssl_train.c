@@ -20,6 +20,7 @@ void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t 
 }
 #endif
 #include "ssl_head.h"
+#include "ssl_geom.h"
 #include "ssl_head_k.h"   /* the centre (struct ssl), for the monitor */
 #include "ssl_data.h"
 #include "data.h"   /* data_host_room */
@@ -163,6 +164,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     gnet *g = net_gnet(m);
     if (!g) { fprintf(stderr, "ssl_train: self-distillation runs on the GPU only\n"); return nullptr; }
     const int K = g->r->K;
+    if (sgeo_unwired(K)) return nullptr;   /* rows 24-31 (geometry) are not wired here yet */
     if (c->mgm_d1 && !c->w_mgm) { fprintf(stderr, "ssl_train: mgm_d1 moves MGM to d_1: it needs w_mgm 1\n"); return nullptr; }
     if (c->vic && !c->w_sd) { fprintf(stderr, "ssl_train: vic acts on the taps the heads read: it needs w_sd 1\n"); return nullptr; }
     if (c->w_mgm && !c->mgm_d1 && K < REF_ROW_GREY + SSL_BINS) {
@@ -921,6 +923,7 @@ static int run(ssl_train *t, ssld_sample *sm, int P, uint64_t step, int k0, ssl_
     prep_build(t, &q, sm, P, step);
     q.sm = sm, q.nsm = P, q.own = 0;   /* the caller's samples (ssl_views gpu reads their regions) */
     const int r = run_prep(t, &q, k0, st);
+    if (t->sv) sviews_end(t->sv);   /* the step's device cache closes with the step */
     prep_free(&q);
     return r;
 }
@@ -1032,6 +1035,7 @@ int ssl_train_step(ssl_train *t, uint64_t step, int k0, ssl_stats *st)
     t->next = q->next;
     t->lstep = step;
     const int r = run_prep(t, q, k0, st);
+    if (t->sv) sviews_end(t->sv);   /* the step's device cache closes with the step */
     st->wait = wait;
     mon_means(t, st);
     pthread_mutex_lock(&Q->mu);

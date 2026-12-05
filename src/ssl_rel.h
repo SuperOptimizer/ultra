@@ -38,6 +38,7 @@ srel  *srel_open(const srel_cfg *, int gpu, uint64_t seed);   /* gpu: taps and m
 void   srel_close(srel *);
 /* one arena's pairs: returns the loss (sum of the two terms); gtap5 [V5][cg] += the balanced gradient (s: the balancer, nullptr: none);
    the head's gradient accumulates until srel_apply. out (optional): the terms' losses [SREL_NT] */
+/* (srel_loss and srel_eval return NAN, with a message, for a pair box outside the level-5 grid) */
 double srel_loss(srel *, ssl *s, const float *tap5, const uint8_t *mk5, const int n5[3], const srel_pair *p, int np, float *gtap5, double *out);
 int    srel_apply(srel *);                                    /* Adam step of the head; 0: a non-finite gradient (nothing changed) */
 /* the controls of docs/SSL.md (B): the loss of the pairs with each pair's B token replaced by another pair's (shuffle 1), or with the
@@ -49,7 +50,7 @@ double srel_eval(srel *, const float *tap5, const uint8_t *mk5, const int n5[3],
 int    srel_crossings(const float *sdf, const uint8_t *D, const int n[3], const double a[3], const double b[3]);
 
 void   srel_save(const srel *, ckpt *);
-int    srel_load(srel *, const ckpt *);   /* 0 when the checkpoint has no srel tensors (then nothing changes) */
+int    srel_load(srel *, const ckpt *);   /* 1 loaded (weights, EMA, optimiser, variances); 0 the checkpoint has no srel tensors (nothing changes); -1 another configuration (a message) */
 #ifdef __cplusplus
 }
 #endif

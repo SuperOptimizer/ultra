@@ -2,6 +2,7 @@
 #include "ssl_geom_k.h"
 #include "ssl_geom_f.h"
 #include "ultra.h"
+#include "ref.h"
 #include "fp.h"
 #include <float.h>
 #include <math.h>
@@ -25,9 +26,9 @@ static int taps(double s, double *t)
 /* separable smoothing of nc planes in place, zero outside the window */
 static void smooth(float *a, int nc, const int n[3], double s)
 {
-    double t[512];
+    double *t = malloc(sizeof(double) * (size_t)(2 * (s >= 0.05 ? (int)ceil(4 * s) : 0) + 1));   /* any sigma (a fixed t[512] overflowed above 63) */
     const int r = taps(s, t);
-    if (!r) return;
+    if (!r) { free(t); return; }
     const size_t V = (size_t)n[0] * n[1] * n[2];
     const int mx = n[0] > n[1] ? (n[0] > n[2] ? n[0] : n[2]) : (n[1] > n[2] ? n[1] : n[2]);
     double *line = malloc((size_t)mx * 8), *out = malloc((size_t)mx * 8);
@@ -48,7 +49,7 @@ static void smooth(float *a, int nc, const int n[3], double s)
                     for (int k = 0; k < L; k++) p[k * st[ax]] = (float)out[k];
                 }
         }
-    free(line), free(out);
+    free(line), free(out), free(t);
 }
 
 /* exact squared Euclidean distance transform with the nearest site (Felzenszwalb and Huttenlocher, one axis at a time, carrying the
@@ -333,12 +334,26 @@ static int targets_cpu(const uint8_t *ref, const int n[3], const sgeo_look *lk, 
     return 0;
 }
 
+int sgeo_max_side(int gpu) { return gpu >= 0 ? 512 : 0; }
+int sgeo_unwired(int K)
+{
+    if (K < REF_KMAX) return 0;
+    fprintf(stderr, "ssl_train: the head has %d rows; rows %d-%d are the geometry targets (docs/SSL.md), which ssl_train does not wire yet "
+                    "(no sgeo_targets / ssl_head_geom call): they would train on nothing. Use cfg rows %d or fewer\n", K, REF_ROW_GEOM, REF_KMAX - 1, REF_ROW_FREE);
+    return 1;
+}
 int sgeo_targets(const uint8_t *ref, const int n[3], const sgeo_look *lk, int gpu, float *tgt, float *wt, sgeo_info *info)
 {
-    for (int a = 0; a < 3; a++)
-        if (n[a] <= 0 || n[a] % SGEO_CELL) { fprintf(stderr, "sgeo_targets: side %d not a multiple of %d\n", n[a], SGEO_CELL); exit(2); }
-    if (gpu >= 0) return sgeog_targets(ref, n, lk, tgt, wt, info);
-    return targets_cpu(ref, n, lk, tgt, wt, info);
+    const int mx = sgeo_max_side(gpu);
+    for (int a = 0; a < 3; a++) {
+        if (n[a] <= 0 || n[a] % SGEO_CELL) return fprintf(stderr, "sgeo_targets: side %d not a multiple of %d\n", n[a], SGEO_CELL), -2;
+        if (mx && n[a] > mx) return fprintf(stderr, "sgeo_targets: side %d above %d (the device path; one call per crop, not per arena)\n", n[a], mx), -2;
+    }
+    if (gpu >= 0 && !(lk->sigma_c <= SGEO_SIGMA_MAX)) return fprintf(stderr, "sgeo_targets: sigma_c %.1f above %.0f (the device taps)\n", lk->sigma_c, SGEO_SIGMA_MAX), -2;
+    sgeo_info li;
+    const int rc = gpu >= 0 ? sgeog_targets(ref, n, lk, tgt, wt, &li) : targets_cpu(ref, n, lk, tgt, wt, &li);
+    if (info) *info = li;
+    return rc ? rc : li.pitch > 0 ? 0 : 1;
 }
 
 /* ---- loss ---- */
