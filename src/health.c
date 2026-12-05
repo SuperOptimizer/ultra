@@ -449,7 +449,9 @@ static void r_usage(const mrun *r, hcheck *c)
             const int delta = fp_isfinite(var) && var >= 0 && N > 0;
             /* delta method plus the plug-in estimator's bias, (m - 1) / 2N with m = exp(H) effective prototypes (Miller 1955), as an
                additive margin: the delta SE alone is 0 for usage uniform over a subset */
-            const double se = delta ? sqrt(var / N) + (exp(H) - 1) / (2 * N) : log(N) / sqrt(N), z = (H - thr) / se;
+            /* m at least 2: a read whose few samples all hit one prototype (H = 0, var = 0: SE 0, z = -inf) cannot tell that from two
+               prototypes used; the u-ssla-gt smoke with mon_every 1 (2 global samples a read) failed here at step 5 */
+            const double se = delta ? sqrt(var / N) + (fmax(exp(H), 2) - 1) / (2 * N) : log(N) / sqrt(N), z = (H - thr) / se;
             const int last = k == a->n - 1;
             if (z <= -3) {
                 judged++;
@@ -1349,9 +1351,10 @@ static void synth_run(const char *dir, const synth *x)
             if (x->emb == 1) emb = 1 - 0.95 * u;
             if (x->emb == 2) emb = late ? 0.35 - 0.6 * (u - 0.75) : 0.9 - 0.7 * u;
             mon_put(m, "mon", "mon.emb_std", emb);
-            const double eg = x->ent >= 2 ? 1.55 + 0.01 * hn(&z) : (x->ent ? 0.4 : 0.85) * 8.3 + 0.01 * hn(&z);
+            const double eg = x->ent == 4 ? 0 : x->ent >= 2 ? 1.55 + 0.01 * hn(&z) : (x->ent ? 0.4 : 0.85) * 8.3 + 0.01 * hn(&z);
             mon_put(m, "mon", "mon.ent_g", eg + 0.3), mon_put(m, "mon", "mon.ent_g_t", eg);   /* the rule judges the targets' usage */
-            if (x->ent >= 2) mon_put(m, "mon", "mon.ent_g_max", log(200.0)), mon_put(m, "mon", "mon.n_g", 200);
+            if (x->ent == 4) mon_put(m, "mon", "mon.ent_g_max", log(2.0)), mon_put(m, "mon", "mon.n_g", 2);   /* 'enttiny': 2 samples a read, both on one prototype */
+            else if (x->ent >= 2) mon_put(m, "mon", "mon.ent_g_max", log(200.0)), mon_put(m, "mon", "mon.n_g", 200);
             else mon_put(m, "mon", "mon.ent_g_max", 8.3), mon_put(m, "mon", "mon.n_g", 20000);
             mon_put(m, "mon", "mon.n_d", 2e5);
             const double ed = 0.8 * 9 + 0.01 * hn(&z);
@@ -1392,8 +1395,8 @@ static void synth_run(const char *dir, const synth *x)
             mon_put(m, "mon", "grad.raw.mgm", x->raw0 && s == 200 ? 0 : 5e-4 * (1 + 0.1 * hn(&z)));
             mon_put(m, "mon", "mon.loss.dino", (x->teach && bad) || x->teach >= 4 ? 1.002 * log(kg) : (x->dino3 ? 3 : 1) * dino), mon_put(m, "mon", "mon.loss.koleo", -1 + 0.01 * hn(&z)), mon_put(m, "mon", "mon.loss.ibot", ibot);
             mon_put(m, "mon", "mon.loss.mgm", x->mgm0 ? 0 : mgm), mon_put(m, "mon", "mon.trip", x->teach == 1 && un >= 3 ? 16 : 0), mon_put(m, "mon", "mon.trip_raw", x->teach == 1 && un >= 3 ? 16 : 0);
-            if (x->ent != 2) mon_put(m, "mon", "mon.ent_g_v", x->ent == 3 ? 1.2 : 0.8);
-            if (x->ent != 2) mon_put(m, "mon", "mon.ent_g_tv", x->ent == 3 ? 1.2 : 0.8);   /* 'entfew': not logged (an older ssl_head): the bound */
+            if (x->ent != 2) mon_put(m, "mon", "mon.ent_g_v", x->ent == 4 ? 0 : x->ent == 3 ? 1.2 : 0.8);
+            if (x->ent != 2) mon_put(m, "mon", "mon.ent_g_tv", x->ent == 4 ? 0 : x->ent == 3 ? 1.2 : 0.8);   /* 'entfew': not logged (an older ssl_head): the bound */
             mon_put(m, "mon", "mon.ent_d_tv", 1.0);
             mon_put(m, "mon", "mon.ent_d_v", 1.0);
             mon_row(m, "mon", s);
@@ -1557,7 +1560,7 @@ static int test_health(void)
         {"ended3", "run_state", H_FAIL, 1000, ok}, {"gone", "run_state", H_FAIL, -1, ok}, {"stale", "run_state", H_WARN, -1, ok},
         {"nan", "nonfinite", H_FAIL, 500, ok}, {"skipstep", "nonfinite", H_FAIL, 600, ok}, {"gap", "gaps", H_WARN, 100, ok}, {"mgm0", "dead_metric", H_FAIL, 100, ok}, {"mgm0c", "consistency", H_WARN, -1, ok},
         {"dino3", "consistency", H_WARN, -1, ok}, {"diverge", "loss_trend", H_FAIL, -1, ok}, {"flat", "loss_trend", H_WARN, -1, ok}, {"chance", "loss_trend", H_WARN, -1, ok},
-        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"balout", "balancer", H_WARN, 400, ok}, {"balspike", "balancer", H_OK, -1, ok}, {"edgenoctl", "shortcuts", H_OK, -1, ok}, {"edgeleak", "shortcuts", H_FAIL, -1, ok}, {"edgectl", "shortcuts", H_OK, -1, ok}, {"inkfall", "probe_trend", H_WARN, -1, ok}, {"inknoise", "probe_trend", H_OK, -1, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
+        {"emb", "collapse", H_FAIL, -1, ok}, {"embhead", "collapse", H_WARN, -1, ok}, {"ent", "usage_entropy", H_FAIL, 100, ok}, {"entfew", "usage_entropy", H_NA, -1, ok}, {"entvar", "usage_entropy", H_FAIL, 100, ok}, {"enttiny", "usage_entropy", H_NA, -1, ok}, {"teach", "targets_teach", H_FAIL, 400, ok}, {"teachwarn", "targets_teach", H_WARN, 900, ok}, {"teachcalc", "targets_teach", H_FAIL, 400, ok}, {"teachlearn", "targets_teach", H_OK, -1, ok}, {"teach090", "targets_teach", H_OK, -1, ok}, {"teachfall", "targets_teach", H_WARN, 200, ok}, {"holdrec", "head_hold", H_WARN, 200, ok}, {"holdstuck", "head_hold", H_FAIL, 400, ok}, {"holdrel", "head_hold", H_OK, -1, ok}, {"holdprobe", "head_hold", H_FAIL, 400, ok}, {"holdprobewarn", "head_hold", H_WARN, 200, ok}, {"holdprobelast", "head_hold", H_WARN, 200, ok}, {"holdproberel", "head_hold", H_OK, -1, ok}, {"norel", "heads_step", H_WARN, 500, ok}, {"norelall", "heads_step", H_FAIL, 200 + 100 * SSL_UN_READS, ok}, {"tokempty", "tokens", H_WARN, 400, ok}, {"balout", "balancer", H_WARN, 400, ok}, {"balspike", "balancer", H_OK, -1, ok}, {"edgenoctl", "shortcuts", H_OK, -1, ok}, {"edgeleak", "shortcuts", H_FAIL, -1, ok}, {"edgectl", "shortcuts", H_OK, -1, ok}, {"inkfall", "probe_trend", H_WARN, -1, ok}, {"inknoise", "probe_trend", H_OK, -1, ok}, {"koleoclip", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"koleoclipn", "tokens", H_WARN, 200 + 100 * SSL_UN_READS, ok}, {"agree", "collapse", H_FAIL, 100, ok},
         {"tripev", "collapse", H_FAIL, 500, ok}, {"raw0", "balancer", H_FAIL, 200, ok}, {"wait", "loader", H_WARN, -1, ok}, {"starve", "loader", H_FAIL, -1, ok},
         {"bad", "loader", H_WARN, -1, ok}, {"slow", "throughput", H_WARN, -1, ok}, {"stall", "throughput", H_FAIL, -1, ok}, {"memlow", "memory", H_WARN, -1, ok},
         {"memfull", "memory", H_FAIL, -1, ok}, {"fp4nf", "fp4_levels", H_FAIL, -1, ok}, {"fp4dead", "fp4_levels", H_FAIL, -1, ok}, {"fp4zero", "fp4_levels", H_WARN, -1, ok},
@@ -1594,6 +1597,7 @@ static int test_health(void)
     CS("ent").ent = 1;
     CS("entfew").ent = 2;
     CS("entvar").ent = 3;
+    CS("enttiny").ent = 4;
     CS("teach").teach = 1;
     CS("teachwarn").teach = 2;
     CS("teachcalc").teach = 3;
