@@ -21,6 +21,7 @@ struct wind_grid {
     uint8_t *ref;      /* 1: written by a reference (non-yielding) source */
     int8_t *off;       /* [3][V] the sheet point nearest the voxel centre among the samples, x 254 (sub-voxel position) */
     int32_t *site;     /* nearest sheet voxel (wind_fields), -1 none */
+    float *d2;         /* squared distance from the voxel centre to its site's (wind_fields; an integer, exact), >= 1e30 none */
 };
 
 /* ---- a small parallel for (at most 8 workers: the desk's CPU rule) ---- */
@@ -42,6 +43,8 @@ double wnow(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
 }
+static void pfor(long n, long chunk, void (*fn)(void *, long, long), void *u);
+void wind_pfor(long n, long chunk, void (*fn)(void *, long, long), void *u) { pfor(n, chunk, fn, u); }
 static void pfor(long n, long chunk, void (*fn)(void *, long, long), void *u)
 {
     int T = ultra_threads();   /* the process's CPUs (affinity, cgroup quota) */
@@ -69,7 +72,7 @@ wind_grid *wind_grid_new(const int n[3])
 void wind_grid_free(wind_grid *g)
 {
     if (!g) return;
-    free(g->q), free(g->grp), free(g->src), free(g->nrm), free(g->off), free(g->ref), free(g->site), free(g);
+    free(g->q), free(g->grp), free(g->src), free(g->nrm), free(g->off), free(g->ref), free(g->site), free(g->d2), free(g);
 }
 const float *wind_grid_q(const wind_grid *g) { return g->q; }
 const uint8_t *wind_grid_group(const wind_grid *g) { return g->grp; }
@@ -77,11 +80,19 @@ const uint8_t *wind_grid_src(const wind_grid *g) { return g->src; }
 const int8_t *wind_grid_normal(const wind_grid *g) { return g->nrm; }
 const int32_t *wind_grid_site(const wind_grid *g) { return g->site; }
 
-long wind_grid_add(wind_grid *g, const float *zyx, const float *q, int w, int h, int group, int src, int yield, long *dropped)
+/* the samples of a sheet whose voxel lies in grid planes z0 <= z < z1: the threads take one z range each, every one walking the quads in
+   the same order, so each voxel sees its samples in the serial order (the result does not depend on the thread count) */
+typedef struct { wind_grid *g; const float *zyx, *q; int w, h, group, src, yield, parts; _Atomic long in, drop; } addjob;
+static void add_part(void *u, long pb, long pe)
 {
-    if (group < 0 || group >= WIND_GROUPS) return -1;
-    long in = 0, drop = 0;
+    addjob *A = u;
+    wind_grid *g = A->g;
+    const float *zyx = A->zyx, *q = A->q;
+    const int w = A->w, h = A->h, group = A->group, src = A->src, yield = A->yield;
     const int *n = g->n;
+    for (long part = pb; part < pe; part++) {
+    const long z0 = (long)n[0] * part / A->parts, z1 = (long)n[0] * (part + 1) / A->parts;
+    long in = 0, drop = 0;
     for (int r = 0; r + 1 < h; r++)
         for (int c = 0; c + 1 < w; c++) {
             const size_t i[4] = {(size_t)r * w + c, (size_t)r * w + c + 1, (size_t)(r + 1) * w + c, (size_t)(r + 1) * w + c + 1};
@@ -101,6 +112,7 @@ long wind_grid_add(wind_grid *g, const float *zyx, const float *q, int w, int h,
             }
             if (!ok || qmx - qmn > 0.25f) continue;
             if (hi[0] < -1 || hi[1] < -1 || hi[2] < -1 || lo[0] > n[0] || lo[1] > n[1] || lo[2] > n[2]) continue;
+            if (hi[0] < (float)z0 - 1 || lo[0] > (float)z1) continue;   /* no sample of it rounds into this part's planes */
             const float *P00 = zyx + 3 * i[0], *P01 = zyx + 3 * i[1], *P10 = zyx + 3 * i[2], *P11 = zyx + 3 * i[3];
             double lu = 0, lv = 0, e[4][3];
             for (int a = 0; a < 3; a++) e[0][a] = P01[a] - P00[a], e[1][a] = P11[a] - P10[a], e[2][a] = P10[a] - P00[a], e[3][a] = P11[a] - P01[a];
@@ -126,7 +138,7 @@ long wind_grid_add(wind_grid *g, const float *zyx, const float *q, int w, int h,
                         p[k] = lrint(c), f[k] = c - (double)p[k], f2 += f[k] * f[k];
                         inside &= p[k] >= 0 && p[k] < n[k];
                     }
-                    if (!inside) continue;
+                    if (!inside || p[0] < z0 || p[0] >= z1) continue;
                     in++;
                     const float qs = (float)(w00 * qq[0] + w01 * qq[1] + w10 * qq[2] + w11 * qq[3]);
                     const size_t v = ((size_t)p[0] * n[1] + (size_t)p[1]) * n[2] + (size_t)p[2];
@@ -149,8 +161,20 @@ long wind_grid_add(wind_grid *g, const float *zyx, const float *q, int w, int h,
                     } else if (g->grp[v] == group && qok(g->q[v]) && fabsf(g->q[v] - qs) > 0.25f) g->q[v] = QNONE;   /* two wraps in one voxel */
                 }
         }
-    if (dropped) *dropped = drop;
-    return in;
+    atomic_fetch_add(&A->in, in), atomic_fetch_add(&A->drop, drop);
+    }
+}
+long wind_grid_add(wind_grid *g, const float *zyx, const float *q, int w, int h, int group, int src, int yield, long *dropped)
+{
+    if (group < 0 || group >= WIND_GROUPS) return -1;
+    int T = ultra_threads();
+    if (T > 64) T = 64;
+    if (T > g->n[0]) T = g->n[0];
+    if (T < 1) T = 1;
+    addjob A = {g, zyx, q, w, h, group, src, yield, T, 0, 0};
+    pfor(T, 1, add_part, &A);
+    if (dropped) *dropped = atomic_load(&A.drop);
+    return atomic_load(&A.in);
 }
 
 /* ---- exact Euclidean feature transform (Felzenszwalb and Huttenlocher), one axis at a time carrying the site ---- */
@@ -188,10 +212,11 @@ static void edt_lines(void *u, long b, long e)
 static int edt(wind_grid *g)
 {
     const size_t V = g->V;
-    float *D = malloc(V * 4);
+    float *D = g->d2 ? g->d2 : malloc(V * 4);
     int32_t *s2 = malloc(V * 4);
     if (!g->site) g->site = malloc(V * 4);
-    if (!D || !s2 || !g->site) { free(D), free(s2); return -1; }
+    if (!D || !s2 || !g->site) { if (D != g->d2) free(D); free(s2); return -1; }
+    g->d2 = D;   /* kept: the rays step on it */
     for (size_t v = 0; v < V; v++) {
         const int s = g->grp[v] != 255;
         D[v] = s ? 0.f : 1e31f, g->site[v] = s ? (int32_t)v : -1;
@@ -202,7 +227,7 @@ static int edt(wind_grid *g)
         const int a1 = ax == 0 ? 1 : 0, a2 = ax == 2 ? 1 : 2;
         pfor((long)g->n[a1] * g->n[a2], 256, edt_lines, &J);
     }
-    free(D), free(s2);
+    free(s2);
     return 0;
 }
 
@@ -230,15 +255,13 @@ static int march(const wind_grid *g, const double x[3], const double u[3], int g
             if (iy[k] < 0 || iy[k] >= n[k]) return M_EDGE;
         }
         const size_t v = ((size_t)iy[0] * n[1] + (size_t)iy[1]) * n[2] + (size_t)iy[2];
-        const int32_t f = g->site[v];
-        if (f < 0) return M_FAR;
-        double pf[3], D = 0;
-        coords(g, (size_t)f, pf);
-        for (int k = 0; k < 3; k++) D += (pf[k] - (double)iy[k]) * (pf[k] - (double)iy[k]);
-        D = sqrt(D);
-        const float qf = g->q[f];
-        const int same = g->grp[f] == ga && qok(qf) && fabsf(qf - qa) < 0.5f;
+        const float d2 = g->d2[v];   /* the squared distance to the site, an integer: the site itself is read only near a sheet */
+        if (!(d2 < 1e30f)) return M_FAR;
+        const double D = sqrt((double)d2);
         if (D <= 1.0) {
+            const int32_t f = g->site[v];
+            const float qf = g->q[f];
+            const int same = g->grp[f] == ga && qok(qf) && fabsf(qf - qa) < 0.5f;
             if (!same) { *hit = f; return g->grp[f] != ga ? M_GROUP : !qok(qf) ? M_CONF : M_HIT; }
             if (tau > 2.0) return M_SAME;
         }
@@ -249,6 +272,8 @@ static int march(const wind_grid *g, const double x[3], const double u[3], int g
     }
 }
 
+enum { C_SHEET, C_CONFL, C_BRACK, C_PHASE, C_MOD4, C_DENS, C_SIDE, C_ENV1, C_ENV0, C_NOSITE, C_EDGE, C_SAME, C_SKIP, C_ODD, C_GROUP, C_CONFHIT, C_FAR,
+       C_SENSEN, C_SENSEOUT, C_OFFEDGE, C_SKIPCT, C_AIR, C_AIRSHEET, C_SENSEN0, C_SENSEOUT0, C_SKMEMO, C_SKVOX, C_SENSENC, C_BIN0, C_N = C_BIN0 + 60 };
 typedef struct {
     wind_grid *g;
     const wind_params *p;
@@ -256,10 +281,9 @@ typedef struct {
     wind_out *o;
     double rmax;
     float *sv;                     /* spacing per crop voxel for the medians (0: none) */
-    _Atomic size_t cnt[24];
+    _Atomic int8_t *memo;          /* skip test per sheet voxel and side of its normal (2 v + side): -1 not yet, 0 / 1, 2 no gap that way */
+    _Atomic size_t cnt[C_N];
 } fjob;
-enum { C_SHEET, C_CONFL, C_BRACK, C_PHASE, C_MOD4, C_DENS, C_SIDE, C_ENV1, C_ENV0, C_NOSITE, C_EDGE, C_SAME, C_SKIP, C_ODD, C_GROUP, C_CONFHIT, C_FAR,
-       C_SENSEN, C_SENSEOUT, C_OFFEDGE, C_SKIPCT };
 
 static inline uint8_t mod4code(double W)
 {
@@ -274,6 +298,38 @@ static inline uint8_t denscode(double s)
     return (uint8_t)(c < 1 ? 1 : c > 254 ? 254 : c);
 }
 /* is x outward of the sheet point p (radially, about the axis at p's z)? 1 / 0, -1 no axis */
+/* the skip test of sheet voxel a's gap on one side of its normal (side 1: along +n), once per sheet voxel and side (memo): the gap from
+   a's voxel centre along the normal to the next wrap (one turn apart), the layer test on the segment between the two sheet positions
+   (inner first). 2: no such gap that way */
+static int gap_skip(const fjob *J, size_t a, int side)
+{
+    const int8_t had = atomic_load_explicit(&J->memo[2 * a + side], memory_order_relaxed);
+    if (had >= 0) return had;
+    const wind_grid *g = J->g;
+    const wind_params *P = J->p;
+    double na[3], nl = 0, x[3], pa[3];
+    for (int k = 0; k < 3; k++) na[k] = g->nrm[k * g->V + a] / 127.0, nl += na[k] * na[k];
+    int r = 2;
+    if (nl > 0 && qok(g->q[a])) {
+        nl = sqrt(nl);
+        const size_t P2 = (size_t)g->n[1] * g->n[2];
+        x[0] = (double)(a / P2), x[1] = (double)((a % P2) / g->n[2]), x[2] = (double)(a % g->n[2]);
+        const double uu[3] = {(side ? 1 : -1) * na[0] / nl, (side ? 1 : -1) * na[1] / nl, (side ? 1 : -1) * na[2] / nl};
+        int32_t h;
+        if (march(g, x, uu, g->grp[a], g->q[a], J->rmax, &h) == M_HIT) {
+            const double dq = g->q[h] - g->q[a];
+            if (fabs(fabs(dq) - 1) <= 0.25) {
+                double pb[3];
+                sheetpos(g, a, pa), sheetpos(g, (size_t)h, pb);
+                r = P->skip(P->skip_ud, dq > 0 ? pa : pb, dq > 0 ? pb : pa) ? 1 : 0;
+                atomic_fetch_add_explicit((_Atomic size_t *)&J->cnt[C_SKMEMO], 1, memory_order_relaxed);
+            }
+        }
+    }
+    atomic_store_explicit(&J->memo[2 * a + side], (int8_t)r, memory_order_relaxed);
+    return r;
+}
+
 static int outward(const wind_params *P, const double p[3], const double x[3])
 {
     if (!P->axis) return -1;
@@ -288,9 +344,10 @@ static void fields_rows(void *u, long b, long e)
     wind_grid *g = J->g;
     const wind_params *P = J->p;
     const int *m = J->m;
-    size_t c[24] = {0};
+    size_t c[C_N] = {0};
     for (long li = b; li < e; li++) {   /* one (z, y) row of the crop */
         const int cz = (int)(li / m[1]), cy = (int)(li % m[1]);
+        if (P->row_step > 1 && (cz % P->row_step || cy % P->row_step)) continue;   /* a check: a subsample of the rows */
         for (int cx = 0; cx < m[2]; cx++) {
             const size_t o = ((size_t)cz * m[1] + cy) * m[2] + cx;
             const double x[3] = {(double)(cz + J->lo[0]), (double)(cy + J->lo[1]), (double)(cx + J->lo[2])};
@@ -312,6 +369,7 @@ static void fields_rows(void *u, long b, long e)
                     kn |= WK_SHEET, c[C_SHEET]++;
                     en = 1;
                     if (!qok(qa)) { c[C_CONFL]++; goto store; }
+                    if (P->air && P->air[g->src[a]]) { c[C_AIRSHEET]++; goto store; }   /* a sheet on no papyrus: no winding labels */
                     ph = 0, m4 = mod4code(qa), cp = (uint8_t)ga, kn |= WK_PHASE | WK_MOD4;
                     if (nl > 0) {   /* the spacing: the gaps either way along the normal */
                         double sum = 0, gap_out = 0;
@@ -322,9 +380,14 @@ static void fields_rows(void *u, long b, long e)
                             if (march(g, x, uu, ga, qa, J->rmax, &h) != M_HIT) continue;
                             const double dq = g->q[h] - qa;
                             if (fabs(fabs(dq) - 1) > 0.25) continue;
+                            if (P->air && P->air[g->src[h]]) continue;   /* the next wrap's sheet lies on no papyrus: not a spacing */
                             double ph2[3], d2 = 0;
                             sheetpos(g, (size_t)h, ph2);
-                            if (P->skip && P->skip(P->skip_ud, dq > 0 ? pa : ph2, dq > 0 ? ph2 : pa)) continue;   /* a gap that skips CT layers */
+                            if (P->skip) {   /* a gap that skips CT layers: once per sheet voxel and side */
+                                const int sk = gap_skip(J, (size_t)a, sg > 0);
+                                if (sk == 2) c[C_SKVOX]++;
+                                if (sk == 1 || (sk == 2 && P->skip(P->skip_ud, dq > 0 ? pa : ph2, dq > 0 ? ph2 : pa))) continue;
+                            }
                             for (int k = 0; k < 3; k++) d2 += (ph2[k] - x[k]) * (ph2[k] - x[k]);
                             d2 = sqrt(d2), sum += d2, k2++;
                             if (dq > 0) gap_out = d2;
@@ -362,15 +425,45 @@ static void fields_rows(void *u, long b, long e)
                     const int a_in = dq > 0;
                     const double din = a_in ? da : db, dout = a_in ? db : da, qin = a_in ? qa : g->q[h], qout = a_in ? g->q[h] : qa, s = din + dout, t = din / s;
                     const double W = qin + t * (qout - qin);
-                    if (P->axis && (o & 63) == 0) {   /* the q sense, on a subsample */
+                    int ow = -1, binix = -1, owb = 0;
+                    if (P->axis && (o & (P->row_step > 1 ? 3u : 63u)) == 0) {   /* the q sense, on a subsample (a check: denser): every pair (SENSEN0), and below the pairs that keep labels */
                         const double *pin = a_in ? pa : pb, *pout = a_in ? pb : pa;
-                        const int ow = outward(P, pin, pout);
-                        c[C_SENSEN]++, c[C_SENSEOUT] += ow == 1;
+                        /* checkable only when the pair's direction is near the radial line about the axis (|cos| >= sense_cos): where the
+                           sheets run along it (a squashed scroll, or the axis off) the radial test has no sign */
+                        double cyx, cxx;
+                        P->axis(P->axis_ud, pin[0], &cyx, &cxx);
+                        const double d0 = pout[0] - pin[0], d1 = pout[1] - pin[1], d2 = pout[2] - pin[2], r1 = pin[1] - cyx, r2 = pin[2] - cxx;
+                        const double dl = sqrt(d0 * d0 + d1 * d1 + d2 * d2), rl = sqrt(r1 * r1 + r2 * r2);
+                        const double cs = dl > 0 && rl > 0 ? fabs(d1 * r1 + d2 * r2) / (dl * rl) : 0;
+                        const int ow0 = outward(P, pin, pout), kind = g->ref[a] && g->ref[h] ? 0 : g->ref[a] != g->ref[h] ? 1 : 2;
+                        const int bin = cs >= 1 ? 9 : (int)(cs * 10);
+                        binix = C_BIN0 + 2 * (10 * kind + bin), owb = ow0 == 1;   /* counted below when the pair keeps its labels */
+                        if (cs >= P->sense_cos) {
+                        ow = ow0;
+                        c[C_SENSEN0]++, c[C_SENSEOUT0] += ow == 1;
+                        if (P->mix && g->ref[a] != g->ref[h]) {   /* a yielding sheet against a reference one */
+                            const int sy = g->ref[a] ? g->src[h] : g->src[a];
+                            atomic_fetch_add_explicit(&P->mix[sy], 1, memory_order_relaxed);
+                            if (ow == 1) atomic_fetch_add_explicit(&P->mix[255 + sy], 1, memory_order_relaxed);
+                        }
+                        } else c[C_SENSENC]++;
                     }
-                    if (P->skip && P->skip(P->skip_ud, a_in ? pa : pb, a_in ? pb : pa)) {   /* the pair skips CT layers: no winding labels */
+                    int skp = 0;
+                    if (P->skip) {   /* the gap's test, once per sheet voxel and side of a (the voxel's own segment where a has none that way) */
+                        const int sk = gap_skip(J, (size_t)a, dot > 0);
+                        c[C_SKVOX] += sk == 2;
+                        skp = sk == 1 || (sk == 2 && P->skip(P->skip_ud, a_in ? pa : pb, a_in ? pb : pa));
+                    }
+                    if (skp) {   /* the pair skips CT layers: no winding labels */
                         en = 1, kn |= WK_ENV, c[C_SKIPCT]++;
                         goto store;
                     }
+                    if (P->air && (P->air[g->src[a]] || P->air[g->src[h]])) {   /* a sheet of the pair lies on no papyrus: no winding labels */
+                        en = 1, kn |= WK_ENV, c[C_AIR]++;
+                        goto store;
+                    }
+                    if (ow >= 0) c[C_SENSEN]++, c[C_SENSEOUT] += ow == 1;
+                    if (binix >= 0) c[binix]++, c[binix + 1] += owb;
                     long pc = lrint(WIND_PERIOD * t);
                     ph = (uint8_t)(pc % WIND_PERIOD), m4 = mod4code(W), cp = (uint8_t)ga, ds = denscode(s), en = 1;
                     kn |= WK_PHASE | WK_MOD4 | WK_DENS | WK_ENV;
@@ -399,7 +492,7 @@ static void fields_rows(void *u, long b, long e)
             J->o->phase[o] = ph, J->o->mod4[o] = m4, J->o->comp[o] = cp, J->o->dens[o] = ds, J->o->side[o] = sd, J->o->env[o] = en, J->o->known[o] = kn;
         }
     }
-    for (int k = 0; k < 24; k++) if (c[k]) atomic_fetch_add(&J->cnt[k], c[k]);
+    for (int k = 0; k < C_N; k++) if (c[k]) atomic_fetch_add(&J->cnt[k], c[k]);
 }
 
 /* the second pass: outward of the outermost wrap, farther than half the group's median spacing -> outside, nearer -> unknown */
@@ -453,7 +546,9 @@ int wind_fields(wind_grid *g, const wind_params *p, const int lo[3], const int m
     }
     J->p = &P;
     J->sv = malloc(M * 4);
-    if (!J->sv) { free(J); return -1; }
+    J->memo = P.skip ? malloc(2 * g->V) : nullptr;
+    if (!J->sv || (P.skip && !J->memo)) { free(J->sv), free((void *)J->memo), free(J); return -1; }
+    if (J->memo) memset((void *)J->memo, 0xff, 2 * g->V);
     pfor((long)m[0] * m[1], 16, fields_rows, J);
     info->t_rays = wnow() - t0, t0 = wnow();
     /* the median spacing per group (bracketed and sheet voxels) */
@@ -484,7 +579,13 @@ int wind_fields(wind_grid *g, const wind_params *p, const int lo[3], const int m
     info->no_site = J->cnt[C_NOSITE], info->edge = J->cnt[C_EDGE], info->same_wrap = J->cnt[C_SAME], info->skipped_wrap = J->cnt[C_SKIP];
     info->odd_step = J->cnt[C_ODD], info->other_group = J->cnt[C_GROUP], info->conflict_hit = J->cnt[C_CONFHIT], info->far = J->cnt[C_FAR];
     info->off_edge = J->cnt[C_OFFEDGE], info->skip_ct = J->cnt[C_SKIPCT], info->sense_n = J->cnt[C_SENSEN], info->sense_out = J->cnt[C_SENSEOUT];
-    free(J->sv), free(J);
+    info->sense_nc = J->cnt[C_SENSENC];
+    for (int k = 0; k < 3; k++)
+        for (int b2 = 0; b2 < 10; b2++)
+            for (int e2 = 0; e2 < 2; e2++) info->sense_bins[k][b2][e2] = J->cnt[C_BIN0 + 2 * (10 * k + b2) + e2];
+    info->skip_calls_memo = J->cnt[C_SKMEMO], info->skip_calls_vox = J->cnt[C_SKVOX];
+    info->air = J->cnt[C_AIR], info->air_sheet = J->cnt[C_AIRSHEET], info->sense_n_all = J->cnt[C_SENSEN0], info->sense_out_all = J->cnt[C_SENSEOUT0];
+    free(J->sv), free((void *)J->memo), free(J);
     return 0;
 }
 
@@ -640,32 +741,48 @@ int wind_ct_layer(const uint8_t *ct, const int n[3], const double a[3], const do
     const double len = sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
     const int N = (int)(len / 0.5) + 1;
     if (N < 4 || N > 4096) return 0;
-    float pr[4096], sm[4096];
+    float pr[4096];
+    /* trilinear in float along the segment; a sample whose cell leaves the CT or touches CT 0 ends the test (0) */
+    const float a0 = (float)a[0], a1 = (float)a[1], a2 = (float)a[2], d0 = (float)((b[0] - a[0]) / (N - 1)), d1 = (float)((b[1] - a[1]) / (N - 1)),
+                d2 = (float)((b[2] - a[2]) / (N - 1));
+    const size_t sy = (size_t)n[2], sz = (size_t)n[1] * n[2];
     for (int i = 0; i < N; i++) {
-        const double f = (double)i / (N - 1), p[3] = {a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]), a[2] + f * (b[2] - a[2])};
-        int ok = 1;
-        pr[i] = (float)ctlin(ct, n, p, &ok);
-        if (!ok) return 0;
+        const float pz = a0 + (float)i * d0, py = a1 + (float)i * d1, px = a2 + (float)i * d2;
+        if (!(pz >= 0 && py >= 0 && px >= 0)) return 0;
+        const int z0 = (int)pz, y0 = (int)py, x0 = (int)px;
+        if (z0 + 1 >= n[0] || y0 + 1 >= n[1] || x0 + 1 >= n[2]) return 0;
+        const uint8_t *c = ct + (size_t)z0 * sz + (size_t)y0 * sy + (size_t)x0;
+        const float v000 = c[0], v001 = c[1], v010 = c[sy], v011 = c[sy + 1], v100 = c[sz], v101 = c[sz + 1], v110 = c[sz + sy], v111 = c[sz + sy + 1];
+        if (!(c[0] && c[1] && c[sy] && c[sy + 1] && c[sz] && c[sz + 1] && c[sz + sy] && c[sz + sy + 1])) return 0;   /* no data: not tested */
+        const float fz = pz - (float)z0, fy = py - (float)y0, fx = px - (float)x0;
+        const float c00 = v000 + fx * (v001 - v000), c01 = v010 + fx * (v011 - v010), c10 = v100 + fx * (v101 - v100), c11 = v110 + fx * (v111 - v110);
+        const float c0 = c00 + fy * (c01 - c00), c1 = c10 + fy * (c11 - c10);
+        pr[i] = c0 + fz * (c1 - c0);
     }
     static const float gk[9] = {1.f, 0.8824969f, 0.6065307f, 0.3246525f, 0.1353353f, 0.0439369f, 0.0111090f, 0.0021875f, 0.0003355f};   /* exp(-k^2 / 8) */
+    float sw = 0;
+    for (int k = -8; k <= 8; k++) sw += gk[k < 0 ? -k : k];
+    const float thr = (float)iso * sw;   /* smoothed >= iso  <=>  the weighted sum >= iso times the weights' sum */
+    /* smoothed lazily, the runs followed as it goes: the first interior run long enough ends the test. Reflected ends (scipy's default) */
+    int run0 = -1;
     for (int i = 0; i < N; i++) {
-        double sw = 0, sv = 0;
-        for (int k = -8; k <= 8; k++) {
-            int j = i + k;
-            j = j < 0 ? -j - 1 : j >= N ? 2 * N - 1 - j : j;   /* reflected, as scipy's default */
-            if (j < 0) j = 0;
-            if (j >= N) j = N - 1;
-            const double w = gk[k < 0 ? -k : k];
-            sw += w, sv += w * pr[j];
+        float sv = 0;
+        if (i >= 8 && i + 8 < N)
+            for (int k = -8; k <= 8; k++) sv += gk[k < 0 ? -k : k] * pr[i + k];
+        else
+            for (int k = -8; k <= 8; k++) {
+                int j = i + k;
+                j = j < 0 ? -j - 1 : j >= N ? 2 * N - 1 - j : j;
+                if (j < 0) j = 0;
+                if (j >= N) j = N - 1;
+                sv += gk[k < 0 ? -k : k] * pr[j];
+            }
+        const int up = sv >= thr;
+        if (up && run0 < 0) run0 = i;
+        else if (!up && run0 >= 0) {
+            if (run0 > 0 && i - run0 >= minrun) return 1;
+            run0 = -1;
         }
-        sm[i] = (float)(sv / sw);
-    }
-    for (int i = 0; i < N;) {
-        if (sm[i] < iso) { i++; continue; }
-        int j = i;
-        while (j < N && sm[j] >= iso) j++;
-        if (i > 0 && j < N && j - i >= minrun) return 1;
-        i = j;
     }
     return 0;
 }

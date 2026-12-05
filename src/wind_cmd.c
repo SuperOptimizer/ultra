@@ -264,6 +264,10 @@ typedef struct {
     char kind[20];
     float *zyx, *q;
     long samples, dropped;
+    int air;                 /* its sheet lies on no papyrus in the box (profile peak under the iso): not moved */
+    long mixn;               /* yielding: subsampled pairs with a reference sheet checked against the axis; mixs their outward share */
+    double mixs;
+    int ydrop;               /* yielding: left out by --yield-floor (its pairs with the reference sheets in reverse) */
     double span_rec, span_got, qmin, qmax, shift;   /* shift: voxels moved along the outward normal (the CT anchor) */
     size_t voxels;
 } wsrc;
@@ -285,35 +289,61 @@ static double trilin(const uint8_t *ct, const int n[3], double z, double y, doub
 }
 /* per source, the mean CT profile along the outward normal (-R..R voxels in halves) over a fifth of its sheet voxels in the crop */
 typedef struct { double sum[PROF_N]; size_t n[PROF_N]; } wprof;
-static void profiles(const wind_grid *g, const uint8_t *ctb, const int n[3], int pad, const int m[3], const gaxis *GA, wprof *pr, wsrc *src)
+/* in blocks of PROF_BZ crop planes on the threads, each block its own partial sums, added in block order (the result does not depend on
+   the thread count) */
+enum { PROF_BZ = 8 };
+typedef struct { const wind_grid *g; const uint8_t *ctb; const int *n, *m; int pad; const gaxis *GA; wprof *part; size_t *vox; } pjob_t;
+static void prof_blocks(void *u, long b, long e)
 {
+    const pjob_t *J = u;
+    const int *n = J->n, *m = J->m, pad = J->pad;
     const size_t NV = (size_t)n[0] * n[1] * n[2];
-    const float *gq = wind_grid_q(g);
-    const uint8_t *gs = wind_grid_src(g);
-    const int8_t *gn = wind_grid_normal(g);
+    const float *gq = wind_grid_q(J->g);
+    const uint8_t *gs = wind_grid_src(J->g);
+    const int8_t *gn = wind_grid_normal(J->g);
+    for (long blk = b; blk < e; blk++) {
+        wprof *pr = J->part + (size_t)blk * WMAXS;
+        size_t *vox = J->vox + (size_t)blk * WMAXS;
+        const int z1 = (int)(blk + 1) * PROF_BZ < m[0] ? (int)(blk + 1) * PROF_BZ : m[0];
+        for (int z = (int)blk * PROF_BZ; z < z1; z++)
+            for (int y = 0; y < m[1]; y++)
+                for (int x = 0; x < m[2]; x++) {
+                    const size_t v = ((size_t)(z + pad) * n[1] + (y + pad)) * n[2] + (x + pad);
+                    if (gs[v] >= WMAXS || !(gq[v] > -1e29f)) continue;
+                    vox[gs[v]]++;
+                    if ((z * 7 + y * 3 + x) % 5) continue;
+                    double nv[3] = {gn[v] / 127.0, gn[NV + v] / 127.0, gn[2 * NV + v] / 127.0};
+                    const double nl = sqrt(nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]);
+                    if (!(nl > 0.5)) continue;
+                    const double p[3] = {(double)(z + pad), (double)(y + pad), (double)(x + pad)};
+                    double cy, cx;
+                    gaxis_fn((void *)J->GA, p[0], &cy, &cx);
+                    if (nv[1] * (p[1] - cy) + nv[2] * (p[2] - cx) < 0) nv[0] = -nv[0], nv[1] = -nv[1], nv[2] = -nv[2];
+                    for (int k = 0; k < PROF_N; k++) {
+                        const double d = 0.5 * (k - 2 * PROF_R) / nl;
+                        int ok = 1;
+                        const double c = trilin(J->ctb, n, p[0] + d * nv[0], p[1] + d * nv[1], p[2] + d * nv[2], &ok);
+                        if (ok) pr[gs[v]].sum[k] += c, pr[gs[v]].n[k]++;
+                    }
+                }
+    }
+}
+static int profiles(const wind_grid *g, const uint8_t *ctb, const int n[3], int pad, const int m[3], const gaxis *GA, wprof *pr, wsrc *src)
+{
+    const long nb = (m[0] + PROF_BZ - 1) / PROF_BZ;
+    pjob_t J = {g, ctb, n, m, pad, GA, calloc((size_t)nb * WMAXS, sizeof(wprof)), calloc((size_t)nb * WMAXS, sizeof(size_t))};
+    if (!J.part || !J.vox) { free(J.part), free(J.vox); return -1; }
+    wind_pfor(nb, 1, prof_blocks, &J);
     memset(pr, 0, WMAXS * sizeof *pr);
     for (int s = 0; s < WMAXS; s++) src[s].voxels = 0;
-    for (int z = 0; z < m[0]; z++)
-        for (int y = 0; y < m[1]; y++)
-            for (int x = 0; x < m[2]; x++) {
-                const size_t v = ((size_t)(z + pad) * n[1] + (y + pad)) * n[2] + (x + pad);
-                if (gs[v] >= WMAXS || !(gq[v] > -1e29f)) continue;
-                src[gs[v]].voxels++;
-                if ((z * 7 + y * 3 + x) % 5) continue;
-                double nv[3] = {gn[v] / 127.0, gn[NV + v] / 127.0, gn[2 * NV + v] / 127.0};
-                const double nl = sqrt(nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]);
-                if (!(nl > 0.5)) continue;
-                const double p[3] = {(double)(z + pad), (double)(y + pad), (double)(x + pad)};
-                double cy, cx;
-                gaxis_fn((void *)GA, p[0], &cy, &cx);
-                if (nv[1] * (p[1] - cy) + nv[2] * (p[2] - cx) < 0) nv[0] = -nv[0], nv[1] = -nv[1], nv[2] = -nv[2];
-                for (int k = 0; k < PROF_N; k++) {
-                    const double d = 0.5 * (k - 2 * PROF_R) / nl;
-                    int ok = 1;
-                    const double c = trilin(ctb, n, p[0] + d * nv[0], p[1] + d * nv[1], p[2] + d * nv[2], &ok);
-                    if (ok) pr[gs[v]].sum[k] += c, pr[gs[v]].n[k]++;
-                }
-            }
+    for (long blk = 0; blk < nb; blk++)
+        for (int s = 0; s < WMAXS; s++) {
+            const wprof *q = J.part + (size_t)blk * WMAXS + s;
+            src[s].voxels += J.vox[(size_t)blk * WMAXS + s];
+            for (int k = 0; k < PROF_N; k++) pr[s].sum[k] += q->sum[k], pr[s].n[k] += q->n[k];
+        }
+    free(J.part), free(J.vox);
+    return 0;
 }
 /* the peak of a mean profile nearest the surface (parabolic between the half-voxel samples), voxels outward of it; *lo the profile's
    minimum, *hi the peak's value. -1: no profile or no interior peak */
@@ -381,11 +411,18 @@ static wind_grid *rasterise(const int n[3], wsrc *src, int ns, int refs_only)
                 src[s].samples = wind_grid_add(g, src[s].zyx, src[s].q, src[s].w, src[s].h, src[s].group, s, src[s].yield, &src[s].dropped);
     return g;
 }
-/* .wsl: one z slab of a source (ultra windslice), so a box reads only its slab: "WSL1", int32 w, h, lift, float bbox[6] (level-0 x, y, z
-   min then max), double qmin, qmax (the whole surface's), char kind[20], then float x y z per vertex (-1 invalid), float q per vertex */
+/* .wsl: one z slab of a source (ultra windslice), so a box reads only its slab. "WSL2": the head (int32 w, h, lift, float bbox[6]
+   (level-0 x, y, z min then max), double qmin, qmax (the whole surface's), char kind[20]), int32 cb, nb, float bb[nb][6] (each block of
+   cb columns' bbox, as bbox; min > max: no valid vertex), then the vertices column by column: float x y z (-1 invalid) [w][h], float q
+   [w][h]. A box reads only the column blocks near it (wwin). "WSL1" (read only): the head, then x y z and q row by row [h][w] */
 typedef struct { char magic[4]; int32_t w, h, lift; float bbox[6]; double qmin, qmax; char kind[20]; } wsl_head;
+enum { WSL_CB = 16 };
+typedef struct { double org[3]; int n[3], level; } wwin;   /* a padded box: the columns within 16 of its voxels are read */
 static int wsl_is(const char *path) { const size_t l = strlen(path); return l > 4 && !strcmp(path + l - 4, ".wsl"); }
-static int wsl_head_read(FILE *f, wsl_head *H) { return fread(H, sizeof *H, 1, f) == 1 && !memcmp(H->magic, "WSL1", 4) && H->w > 0 && H->h > 0 ? 0 : -1; }
+static int wsl_head_read(FILE *f, wsl_head *H)
+{
+    return fread(H, sizeof *H, 1, f) == 1 && (!memcmp(H->magic, "WSL1", 4) || !memcmp(H->magic, "WSL2", 4)) && H->w > 0 && H->h > 0 ? 0 : -1;
+}
 static int wsl_miss(const char *path, const double org[3], const int n[3], int level)   /* 1: the slice's bbox misses the padded box */
 {
     FILE *f = fopen(path, "rb");
@@ -397,44 +434,124 @@ static int wsl_miss(const char *path, const double org[3], const int n[3], int l
     for (int a = 0; a < 3; a++) miss |= from_l0(H.bbox[5 - a], org[a], level) < -2 || from_l0(H.bbox[2 - a], org[a], level) > n[a] + 1;
     return miss;
 }
-static int wsl_read(const char *path, wsrc *s, float **pxyz, float **pq)
+static int wsl_near(const float bb[6], const wwin *W)   /* a column block's bbox within 16 voxels of the window (plus a voxel's rounding) */
+{
+    if (!(bb[0] <= bb[3])) return 0;
+    for (int a = 0; a < 3; a++)
+        if (from_l0(bb[5 - a], W->org[a], W->level) < -17 || from_l0(bb[2 - a], W->org[a], W->level) > W->n[a] + 16) return 0;
+    return 1;
+}
+static int wsl_read(const char *path, wsrc *s, float **pxyz, float **pq, const wwin *W)
 {
     FILE *f = fopen(path, "rb");
     wsl_head H;
     if (!f || wsl_head_read(f, &H)) { if (f) fclose(f); return -1; }
-    const size_t N = (size_t)H.w * H.h;
-    float *xyz = malloc(N * 12), *q = malloc(N * 4);
-    const int ok = xyz && q && fread(xyz, 12, N, f) == N && fread(q, 4, N, f) == N;
+    float *xyz = nullptr, *q = nullptr;
+    int ok = 0, w = H.w;
+    const int h = H.h;
+    if (!memcmp(H.magic, "WSL1", 4)) {
+        const size_t N = (size_t)H.w * H.h;
+        xyz = malloc(N * 12), q = malloc(N * 4);
+        ok = xyz && q && fread(xyz, 12, N, f) == N && fread(q, 4, N, f) == N;
+    } else {
+        int32_t cb_nb[2];
+        float *bb = nullptr;
+        uint8_t *keep = nullptr;
+        if (fread(cb_nb, 4, 2, f) == 2 && cb_nb[0] > 0 && cb_nb[1] == (H.w + cb_nb[0] - 1) / cb_nb[0]) {
+            const int cb = cb_nb[0], nb = cb_nb[1];
+            bb = malloc((size_t)nb * 24), keep = calloc((size_t)nb + 2, 1);
+            if (bb && keep && fread(bb, 24, (size_t)nb, f) == (size_t)nb) {
+                /* the blocks near the window and their neighbours (the crop keeps two columns of margin; the mesh normals read the next) */
+                for (int b = 0; b < nb; b++)
+                    if (!W || wsl_near(bb + 6 * b, W)) keep[b] = 1, keep[b + 1] |= 2, b > 0 ? keep[b - 1] |= 2 : 0;
+                w = 0;
+                int runs = 0;
+                for (int b = 0; b < nb; b++)
+                    if (keep[b]) w += (b + 1) * cb < H.w ? cb : H.w - b * cb, runs += b == 0 || !keep[b - 1];
+                if (!runs) w = 1;   /* nothing near: one invalid column */
+                else w += runs - 1;  /* an invalid column between runs (no quad across it) */
+                const long off_xyz = (long)sizeof H + 8 + 24L * nb, off_q = off_xyz + 12L * H.w * H.h;
+                xyz = malloc((size_t)w * h * 12), q = malloc((size_t)w * h * 4);
+                float *tx = malloc((size_t)H.w < (size_t)cb * nb ? (size_t)cb * nb * h * 12 : (size_t)H.w * h * 12), *tq = nullptr;
+                ok = xyz && q && tx;
+                if (ok) tq = tx;   /* reused: q after xyz, per run */
+                int k = 0;
+                for (int b = 0; b < nb && ok;) {
+                    if (!keep[b]) { b++; continue; }
+                    int e = b;
+                    while (e < nb && keep[e]) e++;
+                    const int c0 = b * cb, c1 = e * cb < H.w ? e * cb : H.w, nc = c1 - c0;
+                    if (k) {   /* the separator */
+                        for (int r = 0; r < h; r++) {
+                            const size_t o = (size_t)r * w + k;
+                            xyz[3 * o] = xyz[3 * o + 1] = xyz[3 * o + 2] = -1, q[o] = -1e30f;
+                        }
+                        k++;
+                    }
+                    ok = fseek(f, off_xyz + 12L * c0 * h, SEEK_SET) == 0 && fread(tx, 12, (size_t)nc * h, f) == (size_t)nc * h;
+                    for (int c = 0; c < nc && ok; c++)
+                        for (int r = 0; r < h; r++) memcpy(xyz + 3 * ((size_t)r * w + k + c), tx + 3 * ((size_t)c * h + r), 12);
+                    ok = ok && fseek(f, off_q + 4L * c0 * h, SEEK_SET) == 0 && fread(tq, 4, (size_t)nc * h, f) == (size_t)nc * h;
+                    for (int c = 0; c < nc && ok; c++)
+                        for (int r = 0; r < h; r++) q[(size_t)r * w + k + c] = tq[(size_t)c * h + r];
+                    k += nc, b = e;
+                }
+                if (ok && !runs)
+                    for (int r = 0; r < h; r++) xyz[3 * r] = xyz[3 * r + 1] = xyz[3 * r + 2] = -1, q[r] = -1e30f;
+                free(tx);
+            }
+        }
+        free(bb), free(keep);
+    }
     fclose(f);
     if (!ok) { free(xyz), free(q); return -1; }
-    s->w = H.w, s->h = H.h, s->lift = H.lift, s->qmin = H.qmin, s->qmax = H.qmax;
+    s->w = w, s->h = h, s->lift = H.lift, s->qmin = H.qmin, s->qmax = H.qmax;
     snprintf(s->kind, sizeof s->kind, "wsl:%.15s", H.kind);
     *pxyz = xyz, *pq = q;
     return 0;
 }
 static int wsl_write(const char *path, const wsrc *s, const float *xyz, const float *q, int w, int h, const float bbox[6])
 {
-    wsl_head H = {{'W', 'S', 'L', '1'}, w, h, s->lift, {0}, s->qmin, s->qmax, {0}};
+    wsl_head H = {{'W', 'S', 'L', '2'}, w, h, s->lift, {0}, s->qmin, s->qmax, {0}};
     memcpy(H.bbox, bbox, sizeof H.bbox);
     snprintf(H.kind, sizeof H.kind, "%s", s->kind);
+    const int cb = WSL_CB, nb = (w + cb - 1) / cb;
+    const size_t N = (size_t)w * h;
+    float *bb = malloc((size_t)nb * 24), *cx = malloc(N * 12), *cq = malloc(N * 4);
+    if (!bb || !cx || !cq) { free(bb), free(cx), free(cq); return -1; }
+    for (int b = 0; b < nb; b++) bb[6 * b] = bb[6 * b + 1] = bb[6 * b + 2] = 1e30f, bb[6 * b + 3] = bb[6 * b + 4] = bb[6 * b + 5] = -1e30f;
+    for (int c = 0; c < w; c++)
+        for (int r = 0; r < h; r++) {
+            const size_t i = (size_t)r * w + c, o = (size_t)c * h + r;
+            memcpy(cx + 3 * o, xyz + 3 * i, 12), cq[o] = q[i];
+            if (!(q[i] > -1e29f) || xyz[3 * i] < 0) continue;
+            float *B = bb + 6 * (c / cb);
+            for (int k = 0; k < 3; k++) {
+                if (xyz[3 * i + k] < B[k]) B[k] = xyz[3 * i + k];
+                if (xyz[3 * i + k] > B[3 + k]) B[3 + k] = xyz[3 * i + k];
+            }
+        }
     char tmp[PATH_MAX + 8];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
-    if (!f) return -1;
-    const size_t N = (size_t)w * h;
-    int ok = fwrite(&H, sizeof H, 1, f) == 1 && fwrite(xyz, 12, N, f) == N && fwrite(q, 4, N, f) == N;
-    ok &= fclose(f) == 0;
+    int ok = f != nullptr;
+    const int32_t cbnb[2] = {cb, nb};
+    ok = ok && fwrite(&H, sizeof H, 1, f) == 1 && fwrite(cbnb, 4, 2, f) == 2 && fwrite(bb, 24, (size_t)nb, f) == (size_t)nb && fwrite(cx, 12, N, f) == N &&
+         fwrite(cq, 4, N, f) == N;
+    if (f) ok &= fclose(f) == 0;
+    free(bb), free(cx), free(cq);
     return ok && !rename(tmp, path) ? 0 : -1;
 }
 
 /* a source's vertices (x, y, z level-0 voxels; -1 invalid) and q (-1e30 none), from a tifxyz dir (q.tif, or a --seeds / --assign
    record) or a .wsl slice of ultra windslice; s gets its kind, size, lift and q range. 0, or -1 with a message */
-static int src_read(const char *path, int grp, const char *role, const json *sj, const json *aj, const waxis *Ax, wsrc *s, float **pxyz, float **pq)
+static int src_read(const char *path, int grp, const char *role, const json *sj, const json *aj, const waxis *Ax, wsrc *s, float **pxyz, float **pq,
+                    const wwin *W)
 {
     const waxis A = *Ax;
     memset(s, 0, sizeof *s);
     if (wsl_is(path)) {
-        if (wsl_read(path, s, pxyz, pq)) { fprintf(stderr, "wind: cannot read %s\n", path); return -1; }
+        if (wsl_read(path, s, pxyz, pq, W)) { fprintf(stderr, "wind: cannot read %s\n", path); return -1; }
         snprintf(s->path, sizeof s->path, "%s", path), s->group = grp, s->yield = !strcmp(role, "yield");
         s->lift_chk = s->yield;   /* a yielding slice is checked on the box's reference sheets (its lift is already in q) */
         return 0;
@@ -543,13 +660,44 @@ static int skip_fn(void *ud, const double in[3], const double out[3])
     return wind_ct_layer(K->ct, K->n, a, b, K->iso, K->minrun);
 }
 
+/* the q-sense summary of one fields pass: per pair kind and |cos| tenth (n, outward share), then the checkable pairs' sense */
+static void sense_print(const char *when, const wind_info *I, double cut)
+{
+    static const char *kn[3] = {"ref-ref", "mixed", "yield-yield"};
+    for (int k = 0; k < 3; k++) {
+        printf("wind: q sense %sby |cos| tenth, %s pairs that keep labels (outward/n):", when, kn[k]);
+        for (int b = 0; b < 10; b++) {
+            const size_t n = I->sense_bins[k][b][0], o = I->sense_bins[k][b][1];
+            printf(" %zu/%zu", o, n);
+        }
+        printf("\n");
+    }
+    printf("wind: q sense %s(|cos| >= %.2f): outward in %.4f of %zu checkable pairs that keep labels (%.4f of %zu before the skip and air "
+           "tests), %zu not checkable\n", when, cut, I->sense_n ? (double)I->sense_out / I->sense_n : -1, I->sense_n,
+           I->sense_n_all ? (double)I->sense_out_all / I->sense_n_all : -1, I->sense_n_all, I->sense_nc);
+}
 static int cmd_wind(int argc, char **argv)
 {
     const char *ct = nullptr, *source = nullptr, *out = nullptr, *surfs = nullptr, *seeds = nullptr, *assign = nullptr, *axisp = nullptr, *box = nullptr,
                *recto = "inward", *pngp = nullptr, *anchor = "ct", *skipct = nullptr;
-    int level = -1, outer = -1, pad = 64, saw = -1, skiplev = -1, into = 0;
+    int level = -1, outer = -1, pad = 64, saw = -1, skiplev = -1, into = 0, airdrop = 1;   /* user 2026-12-05: labels between sheets in air are dropped */
+    /* --sense-floor: a box whose kept pairs' q sense is under it (with at least --sense-min-pairs checked pairs: the binomial standard
+       error then <= 0.016) loses its winding rows; 0: off. Measured from the full build's distribution, not fixed here */
+    double sense_floor = 0;
+    long sense_min = 1000;
+    /* --yield-floor: a yielding source whose pairs with the box's reference sheets have the outer sheet radially outward in a share under
+       it (over at least --yield-min-pairs subsampled pairs: standard error <= 0.05) is left out of the box; 0: off */
+    double yield_floor = 0;
+    /* --sense-cos: the q-sense check's cutoff on |cos| between a pair's direction and the radial line (wind_params sense_cos); measured
+       from the June-only pairs' order against |cos| over the Paris4 boxes (DESIGN 11) */
+    double sense_cos = 0.5;   /* the lowest |cos| tenth where June-June and July-July pairs are >= 0.99 outward (0.9945, 0.9959; 1023 boxes) */
+    int check_only = 0;
+    /* --air-ratio: a source is on no papyrus when its profile's peak is under this share of the box's iso. 0.625: the valley between the
+       air mode (~0.45) and the papyrus mode (~1.02) of peak / iso over 9787 source profiles of 1023 Paris4 boxes (DESIGN 11) */
+    double air_ratio = 0.625;   /* --check-only 1: the q-sense check alone (no skip test, no side, nothing written; every 4th crop row) */
+    long yield_min = 100;
     double skipum = 28.8;   /* lead for the user, 2026-12-04: a skipped layer is a CT run >= 28.8 um thick (6 voxels at 4.8 um) */
-    double rmax = 0, iso = 0;
+    double rmax = 0, iso = 0, iso_def = 0;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 >= argc) goto usage;
         const char *k = argv[i], *v = argv[i + 1];
@@ -569,16 +717,26 @@ static int cmd_wind(int argc, char **argv)
         else if (!strcmp(k, "--skip-um")) skipum = atof(v);
         else if (!strcmp(k, "--anchor")) anchor = v;
         else if (!strcmp(k, "--iso")) iso = atof(v);
+        else if (!strcmp(k, "--iso-default")) iso_def = atof(v);
         else if (!strcmp(k, "--outer-complete")) outer = !strcmp(v, "1") ? 1 : !strcmp(v, "0") ? 0 : -1;
         else if (!strcmp(k, "--pad")) pad = atoi(v);
         else if (!strcmp(k, "--rmax")) rmax = atof(v);
         else if (!strcmp(k, "--png")) pngp = v;
+        else if (!strcmp(k, "--air-drop")) airdrop = !strcmp(v, "1") ? 1 : !strcmp(v, "0") ? 0 : -1;
+        else if (!strcmp(k, "--sense-floor")) sense_floor = atof(v);
+        else if (!strcmp(k, "--sense-min-pairs")) sense_min = atol(v);
+        else if (!strcmp(k, "--yield-floor")) yield_floor = atof(v);
+        else if (!strcmp(k, "--yield-min-pairs")) yield_min = atol(v);
+        else if (!strcmp(k, "--sense-cos")) sense_cos = atof(v);
+        else if (!strcmp(k, "--air-ratio")) air_ratio = atof(v);
+        else if (!strcmp(k, "--check-only")) check_only = !strcmp(v, "1") ? 1 : !strcmp(v, "0") ? 0 : -1;
         else if (!strcmp(k, "--saw-reserved")) saw = !strcmp(v, "1") ? 1 : !strcmp(v, "0") ? 0 : -1;
         else goto usage;
     }
     long bx[6];
     if (!ct || !source || !out || !surfs || !box || !axisp || level < 0 || level > 8 || outer < 0 || saw < 0 || pad < 0 ||
-        (skipct && (skiplev < 0 || skiplev > level || !(skipum > 0))) || into < 0 ||
+        (skipct && (skiplev < 0 || skiplev > level || !(skipum > 0))) || into < 0 || airdrop < 0 || !(sense_floor >= 0 && sense_floor <= 1) ||
+        sense_min < 1 || !(yield_floor >= 0 && yield_floor <= 1) || yield_min < 1 || !(sense_cos >= 0 && sense_cos <= 1) || check_only < 0 || !(air_ratio >= 0 && air_ratio <= 2) ||
         (strcmp(anchor, "ct") && strcmp(anchor, "surface")) || sscanf(box, "%ld,%ld,%ld,%ld,%ld,%ld", &bx[0], &bx[1], &bx[2], &bx[3], &bx[4], &bx[5]) != 6)
         goto usage;
     const int rec = !strcmp(recto, "inward") ? 1 : !strcmp(recto, "outward") ? -1 : !strcmp(recto, "unknown") ? 0 : 9, anc = !strcmp(anchor, "ct");
@@ -639,7 +797,8 @@ static int cmd_wind(int argc, char **argv)
         if (wsl_is(path) && wsl_miss(path, org, n, level)) continue;
         wsrc *s = &src[ns];
         float *xyz = nullptr, *q = nullptr;
-        if (src_read(path, grp, role, sj, aj, &A, s, &xyz, &q)) return 1;
+        const wwin win = {{org[0], org[1], org[2]}, {n[0], n[1], n[2]}, level};
+        if (src_read(path, grp, role, sj, aj, &A, s, &xyz, &q, &win)) return 1;
         const size_t N = (size_t)s->w * s->h;
         const int w = s->w, h = s->h;
         if (s->qmax > qmax[grp]) qmax[grp] = s->qmax;
@@ -655,19 +814,69 @@ static int cmd_wind(int argc, char **argv)
         if (s->lift_chk) printf(", lifted %+d turns", s->lift);
         printf(", %ld vertices near the grid\n", inside);
         if (!inside) { free(xyz), free(q); continue; }   /* read, but nothing of it here: not kept */
+        {   /* only the vertex rows and the runs of columns near the grid (a quad is at most a few voxels across; 16 voxels of margin): a
+               source crossing the box once per wrap keeps one run of columns per crossing, two columns of margin each side (the mesh
+               normals read the next column), runs apart joined by one invalid column (no quad across it) */
+            int r0 = h, r1 = -1;
+            uint8_t *cn = calloc((size_t)w, 1);
+            for (int r = 0; r < h; r++)
+                for (int c = 0; c < w; c++) {
+                    const size_t i = (size_t)r * w + c;
+                    if (!(q[i] > -1e29f)) continue;
+                    const float *v = xyz + 3 * i;
+                    if (v[0] < -16 || v[1] < -16 || v[2] < -16 || v[0] > n[0] + 15 || v[1] > n[1] + 15 || v[2] > n[2] + 15) continue;
+                    if (r < r0) r0 = r;
+                    if (r > r1) r1 = r;
+                    cn[c] = 1;
+                }
+            if (r1 < 0) { free(cn), free(xyz), free(q); continue; }
+            r0 = r0 > 0 ? r0 - 1 : 0, r1 = r1 + 1 < h ? r1 + 1 : r1;
+            /* the kept columns: within 2 of a near one */
+            uint8_t *keep = calloc((size_t)w, 1);
+            for (int c = 0; c < w; c++)
+                if (cn[c])
+                    for (int d = -2; d <= 2; d++) if (c + d >= 0 && c + d < w) keep[c + d] = 1;
+            int cw = 0;
+            for (int c = 0; c < w; c++) cw += keep[c];
+            /* the runs, one separator column between consecutive runs */
+            int nrun = 0;
+            for (int c = 0; c < w; c++) nrun += keep[c] && (c == 0 || !keep[c - 1]);
+            cw += nrun - 1;
+            const int ch = r1 - r0 + 1;
+            if (cw < w || ch < h) {
+                float *nx = malloc((size_t)cw * ch * 12), *nq = malloc((size_t)cw * ch * 4);
+                for (int r = 0; r < ch; r++) {
+                    int k = 0;
+                    for (int c = 0; c < w; c++) {
+                        if (!keep[c]) continue;
+                        if (k && c > 0 && !keep[c - 1]) {   /* a separator column */
+                            const size_t o = (size_t)r * cw + k++;
+                            nx[3 * o] = nx[3 * o + 1] = nx[3 * o + 2] = -1e30f, nq[o] = -1e30f;
+                        }
+                        const size_t o = (size_t)r * cw + k++, i = (size_t)(r + r0) * w + c;
+                        memcpy(nx + 3 * o, xyz + 3 * i, 12), nq[o] = q[i];
+                    }
+                }
+                free(xyz), free(q);
+                xyz = nx, q = nq;
+                s->w = cw, s->h = ch;
+            }
+            free(cn), free(keep);
+        }
         s->zyx = xyz, s->q = q;
         ns++;
     }
     fclose(lf);
     const double Tsrc = wnow() - Tsrc0, Tlift0 = wnow();
     if (!ns) { fprintf(stderr, "wind: no source reaches the box\n"); return 1; }
-    /* the assign sources' multiple of 14 from the reference sheets */
+    /* pass 1 starts with the reference sheets alone: the yielding sources' multiple of 14 is checked on them, then they are added */
+    wind_grid *g = rasterise(n, src, ns, 1);
+    if (!g) { fprintf(stderr, "wind: out of memory\n"); return 1; }
     {
         int todo = 0;
         for (int s = 0; s < ns; s++) todo |= src[s].lift == LIFT_TODO || src[s].lift_chk;
         if (todo) {
-            wind_grid *g0 = rasterise(n, src, ns, 1);
-            if (!g0) { fprintf(stderr, "wind: out of memory\n"); return 1; }
+            const wind_grid *g0 = g;
             for (int s = 0; s < ns; s++) {
                 if (src[s].lift != LIFT_TODO && !src[s].lift_chk) continue;
                 const int named = src[s].lift_chk, before = src[s].lift;
@@ -678,40 +887,65 @@ static int cmd_wind(int argc, char **argv)
                 else if (src[s].lift == LIFT_NONE) printf("wind: source %d: %ld vertices on its group's reference sheets, no clear multiple of 14 turns: left out\n", s, nv);
                 else printf("wind: source %d: lifted by %+d turns (%ld vertices on its group's reference sheets)\n", s, src[s].lift, nv);
             }
-            wind_grid_free(g0);
         }
         for (int k = 0; k < WIND_GROUPS; k++) qmax[k] = -1e30;
         for (int s = 0; s < ns; s++) if (src[s].lift != LIFT_NONE && src[s].qmax > qmax[src[s].group]) qmax[src[s].group] = src[s].qmax;
     }
     const double Tlift = wnow() - Tlift0, Tr1s = wnow();
-    /* pass 1: the surfaces as published; the CT profile per source; the iso of the CT (middle of the pooled profile's extremes) */
-    wind_grid *g = rasterise(n, src, ns, 0);
-    if (!g) { fprintf(stderr, "wind: out of memory\n"); return 1; }
+    /* pass 1: the surfaces as published (the yielding ones now); the CT profile per source; the iso of the CT (middle of the pooled
+       profile's extremes) */
+    for (int s = 0; s < ns; s++)
+        if (src[s].yield && src[s].lift != LIFT_NONE)
+            src[s].samples = wind_grid_add(g, src[s].zyx, src[s].q, src[s].w, src[s].h, src[s].group, s, 1, &src[s].dropped);
     static wprof pr[WMAXS];
-    profiles(g, ctb, n, pad, m, &GA, pr, src);
-    double peak0[WMAXS] = {0};
+    if (profiles(g, ctb, n, pad, m, &GA, pr, src)) { fprintf(stderr, "wind: out of memory\n"); return 1; }
+    double peak0[WMAXS] = {0}, phi0[WMAXS], plo0[WMAXS];
+    int hasp[WMAXS] = {0};
     wprof pool = {0};
     for (int s = 0; s < ns; s++) {
-        double lo_, hi_;
-        if (prof_peak(&pr[s], &peak0[s], &lo_, &hi_)) { peak0[s] = 0; continue; }
+        if (prof_peak(&pr[s], &peak0[s], &plo0[s], &phi0[s])) { peak0[s] = 0; continue; }
+        hasp[s] = 1;
         for (int k = 0; k < PROF_N; k++) pool.sum[k] += pr[s].sum[k], pool.n[k] += pr[s].n[k];
         printf("wind: source %d: %zu sheet voxels in the box; mean CT profile along the outward normal peaks at %+.2f voxels (%.1f; min %.1f)\n", s, src[s].voxels,
-               peak0[s], hi_, lo_);
+               peak0[s], phi0[s], plo0[s]);
     }
+    /* the iso: the middle of the pooled profile of the sources on papyrus (their peak at or above the middle of all sources' pooled
+       profile); a source whose peak stays below the iso lies on no papyrus here (a fit strip through air): it is not moved */
     double ppk, plo, phi_;
-    if (prof_peak(&pool, &ppk, &plo, &phi_)) { fprintf(stderr, "wind: no sheet voxel with a CT profile in the box\n"); return 1; }
-    const double iso_m = 0.5 * (plo + phi_);
-    if (!(iso > 0)) iso = iso_m;
-    printf("wind: CT iso %.1f (%s; the pooled profile's middle is %.1f)\n", iso, iso == iso_m ? "measured" : "given", iso_m);
+    double iso_m = -1;
+    if (prof_peak(&pool, &ppk, &plo, &phi_)) {   /* no sheet voxel of the crop has CT on its profile (sheets through no-data regions) */
+        if (!(iso > 0) && !(iso_def > 0)) { fprintf(stderr, "wind: no sheet voxel with a CT profile in the box (--iso-default V builds it anyway)\n"); return 1; }
+        if (!(iso > 0)) iso = iso_def;
+        printf("wind: no sheet voxel with a CT profile in the box: no source moved, iso %.1f (given)\n", iso);
+    } else {
+        const double iso0 = 0.5 * (plo + phi_);
+        wprof pp = {0};
+        int npap = 0;
+        for (int s = 0; s < ns; s++)
+            if (hasp[s] && phi0[s] >= iso0) {
+                npap++;
+                for (int k = 0; k < PROF_N; k++) pp.sum[k] += pr[s].sum[k], pp.n[k] += pr[s].n[k];
+            }
+        if (npap && !prof_peak(&pp, &ppk, &plo, &phi_)) iso_m = 0.5 * (plo + phi_);
+        else iso_m = iso0;
+        if (!(iso > 0)) iso = iso_m;
+        printf("wind: CT iso %.1f (%s; the papyrus sources' pooled profile's middle is %.1f, all sources' %.1f)\n", iso, iso == iso_m ? "measured" : "given", iso_m,
+               iso0);
+    }
+    for (int s = 0; s < ns; s++)
+        if (hasp[s] && phi0[s] < air_ratio * iso) {
+            printf("wind: source %d: its profile's peak %.1f is under %.3f of the iso: on no papyrus here, not moved\n", s, phi0[s], air_ratio);
+            src[s].air = 1;
+        }
     const double Tr1 = wnow() - Tr1s, Tr2s = wnow();
     /* pass 2 (anchor ct): each source moved along its outward normal by its measured offset, so phase 0 is the CT sheet centre */
     double resid[WMAXS] = {0};
     if (anc) {
         wind_grid_free(g);
-        for (int s = 0; s < ns; s++) if (src[s].voxels) src[s].shift = peak0[s], shift_sheet(&src[s], &GA, peak0[s]);
+        for (int s = 0; s < ns; s++) if (src[s].voxels && !src[s].air) src[s].shift = peak0[s], shift_sheet(&src[s], &GA, peak0[s]);
         g = rasterise(n, src, ns, 0);
         if (!g) { fprintf(stderr, "wind: out of memory\n"); return 1; }
-        profiles(g, ctb, n, pad, m, &GA, pr, src);
+        if (profiles(g, ctb, n, pad, m, &GA, pr, src)) { fprintf(stderr, "wind: out of memory\n"); return 1; }
         for (int s = 0; s < ns; s++) {
             double lo_, hi_;
             if (!prof_peak(&pr[s], &resid[s], &lo_, &hi_)) printf("wind: source %d moved %+.2f voxels: its profile now peaks at %+.2f\n", s, src[s].shift, resid[s]);
@@ -719,8 +953,16 @@ static int cmd_wind(int argc, char **argv)
     }
     const double Tr2 = wnow() - Tr2s;
     wind_params P = {.rmax = rmax, .outer_complete = outer, .qmax = qmax, .axis = gaxis_fn, .axis_ud = &GA};
+    uint8_t airv[255] = {0};
+    int nair = 0;
+    if (airdrop) {   /* lead for the user, 2026-12-05 (a switch): pairs with a sheet on no papyrus (src air) lose their winding labels */
+        for (int s = 0; s < ns && s < 255; s++) airv[s] = (uint8_t)src[s].air, nair += src[s].air;
+        P.air = airv;
+    }
     double Tsk = wnow();
     wskip SK = {0};
+    P.sense_cos = sense_cos, P.row_step = check_only ? 4 : 1;
+    if (check_only) skipct = nullptr;
     if (skipct) {   /* the CT layer count between sheet pairs, on the padded box at --skip-level */
         zarr *zs = zarr_open(skipct, nullptr, 0);
         if (!zs) { fprintf(stderr, "wind: cannot open %s\n", skipct); return 1; }
@@ -748,7 +990,32 @@ static int cmd_wind(int argc, char **argv)
     wind_out o = {buf, buf + M, buf + 2 * M, buf + 3 * M, buf + 4 * M, buf + 5 * M, buf + 6 * M};
     wind_info inf;
     Tsk = wnow() - Tsk;
+    _Atomic size_t mix[2 * 255];
+    for (int k = 0; k < 2 * 255; k++) atomic_init(&mix[k], 0);
+    P.mix = mix;
     if (wind_fields(g, &P, lo, m, &o, &inf)) { fprintf(stderr, "wind: out of memory\n"); return 1; }
+    sense_print("", &inf, sense_cos);
+    {   /* the yielding sources against the reference sheets (the q sense of their mixed pairs); --yield-floor leaves out the reversed ones */
+        int nd = 0;
+        for (int s = 0; s < ns && s < 255; s++) {
+            if (!src[s].yield) continue;
+            src[s].mixn = (long)atomic_load(&mix[s]), src[s].mixs = src[s].mixn ? (double)atomic_load(&mix[255 + s]) / src[s].mixn : -1;
+            if (!src[s].mixn) continue;
+            const int drop = yield_floor > 0 && src[s].mixn >= yield_min && src[s].mixs < yield_floor && src[s].lift != LIFT_NONE;
+            printf("wind: source %d (yields): %ld pairs with the reference sheets, outer sheet radially outward in %.4f%s\n", s, src[s].mixn, src[s].mixs,
+                   drop ? ": under the yield floor, left out" : "");
+            if (drop) src[s].ydrop = 1, src[s].lift = LIFT_NONE, nd++;
+        }
+        if (nd) {   /* the fields again without them */
+            wind_grid_free(g);
+            g = rasterise(n, src, ns, 0);
+            if (!g) { fprintf(stderr, "wind: out of memory\n"); return 1; }
+            P.mix = nullptr;
+            if (wind_fields(g, &P, lo, m, &o, &inf)) { fprintf(stderr, "wind: out of memory\n"); return 1; }
+            sense_print("after the yield floor ", &inf, sense_cos);
+        }
+    }
+    if (check_only) { printf("wind: check only: nothing written\n"); return 0; }
     const double Tside0 = wnow();
     /* row 6: depth from the recto face through every papyrus voxel */
     double reach[WIND_GROUPS];
@@ -790,17 +1057,30 @@ static int cmd_wind(int argc, char **argv)
     wind_known_bits(o.known, ctc, m, bx[0], zres);
     size_t ct0 = 0, ct0k = 0, resv = 0;
     for (size_t i = 0; i < M; i++) ct0 += !ctc[i], ct0k += !ctc[i] && (o.known[i] & WK_PHASE), resv += (o.known[i] & WK_RES) != 0;
-    const double sense = inf.sense_n ? (double)inf.sense_out / inf.sense_n : -1;
+    const double sense = inf.sense_n ? (double)inf.sense_out / inf.sense_n : -1, sense_all = inf.sense_n_all ? (double)inf.sense_out_all / inf.sense_n_all : -1;
+    size_t sense_drop = 0;
+    const int sdrop = sense_floor > 0 && (long)inf.sense_n >= sense_min && sense < sense_floor;
+    if (sdrop) {   /* the box's sheet order disagrees with the axis: no phase / mod 4 / density anywhere in it */
+        for (size_t i = 0; i < M; i++) {
+            if (o.known[i] & WK_PHASE && !(o.known[i] & WK_SHEET)) sense_drop++;
+            o.phase[i] = WIND_UNK, o.mod4[i] = WIND_UNK, o.comp[i] = WIND_UNK, o.dens[i] = 0, o.known[i] &= (uint8_t)~(WK_PHASE | WK_MOD4 | WK_DENS);
+        }
+    }
     printf("wind: crop %zu voxels: sheet %zu (conflict %zu), bracketed %zu; known phase %.4f dens %.4f; side %zu of %zu papyrus voxels (%.4f); env1 %.4f env0 %.4f\n", M,
            inf.sheet, inf.conflict, inf.bracketed, (double)inf.phase / M, (double)inf.dens / M, nside, pap, pap ? (double)nside / pap : 0, (double)env1 / M,
            (double)env0 / M);
     printf("wind: not bracketed: no sheet %zu, edge %zu, beyond reach %zu, same wrap %zu, skipped wrap %zu, odd step %zu, other group %zu, conflict %zu, "
            "off a sheet's edge %zu\n", inf.no_site, inf.edge, inf.far, inf.same_wrap, inf.skipped_wrap, inf.odd_step, inf.other_group, inf.conflict_hit,
            inf.off_edge);
+    if (skipct) printf("wind: skip tests run: %zu per sheet voxel and side, %zu per voxel\n", inf.skip_calls_memo, inf.skip_calls_vox);
     if (skipct) printf("wind: skipped CT layers: %zu voxels between a sheet pair lose their winding labels (%.4f of the pair voxels; kept %.4f)\n", inf.skip_ct,
                        inf.skip_ct + inf.bracketed ? (double)inf.skip_ct / (inf.skip_ct + inf.bracketed) : 0,
                        inf.skip_ct + inf.bracketed ? (double)inf.bracketed / (inf.skip_ct + inf.bracketed) : 0);
-    printf("wind: q sense: outer sheet radially outward in %.4f of %zu checked pairs\n", sense, inf.sense_n);
+    if (airdrop) printf("wind: sheets on no papyrus (%d sources): %zu voxels between a sheet pair and %zu sheet voxels lose their winding labels\n", nair, inf.air,
+                        inf.air_sheet);
+    printf("wind: q sense: outer sheet radially outward in %.4f of %zu checked pairs that keep labels (%.4f of %zu pairs before the skip and air tests)\n", sense,
+           inf.sense_n, sense_all, inf.sense_n_all);
+    if (sdrop) printf("wind: q sense %.4f under the floor %.4f: the box's winding rows dropped (%zu pair voxels)\n", sense, sense_floor, sense_drop);
     printf("wind: CT 0 voxels %zu (%.4f of the crop), of them phase-labelled %zu; reserved: %s%s (voxels %zu)\n", ct0, (double)ct0 / M, ct0k, hit ? "HIT, " : "none",
            hit ? why : "", resv);
     for (int k = 0; k < WIND_GROUPS; k++) if (inf.s_med[k] > 0) printf("wind: group %d median spacing %.2f voxels (%.1f um)\n", k, inf.s_med[k], inf.s_med[k] * um);
@@ -813,9 +1093,9 @@ static int cmd_wind(int argc, char **argv)
         sl += (size_t)snprintf(srcj + sl, 400000 - sl,
                                "%s{\"path\":\"%s\",\"kind\":\"%s\",\"group\":%d,\"role\":\"%s\",\"q_min\":%.4f,\"q_max\":%.4f,\"lift_turns\":%d,\"samples_in_grid\":%ld,"
                                "\"dropped\":%ld,\"sheet_voxels_in_box\":%zu,\"span_rebuilt\":%.4f,\"span_seed\":%.4f,\"profile_peak_published\":%.3f,"
-                               "\"shift_outward\":%.3f,\"profile_peak_after\":%.3f}",
+                               "\"shift_outward\":%.3f,\"profile_peak_after\":%.3f,\"on_papyrus\":%d,\"yield_pairs\":%ld,\"yield_sense\":%.4f,\"yield_dropped\":%d}",
                                s ? "," : "", ep, src[s].kind, src[s].group, src[s].yield ? "yield" : "ref", src[s].qmin, src[s].qmax, src[s].lift == LIFT_NONE ? -999 : src[s].lift == LIFT_TODO ? 0 : src[s].lift, src[s].samples,
-                               src[s].dropped, src[s].voxels, src[s].span_got, src[s].span_rec, peak0[s], src[s].shift, resid[s]);
+                               src[s].dropped, src[s].voxels, src[s].span_got, src[s].span_rec, peak0[s], src[s].shift, resid[s], !src[s].air, src[s].mixn, src[s].mixs, src[s].ydrop);
         if (sl > 400000 - 6000) break;
     }
     snprintf(srcj + sl, 400000 - sl, "]");
@@ -867,12 +1147,12 @@ static int cmd_wind(int argc, char **argv)
              "\"wenv\":\"1 inside, 0 outside the outermost labelled wrap (outer_complete), 255 unknown (also at CT 0)\","
              "\"wknown\":\"1 phase 2 mod4 4 dens 8 side 16 env 32 CT0 64 reserved 128 sheet\"},"
              "\"recto\":\"%s\",\"anchor\":\"%s\",\"iso\":%.2f,\"outer_complete\":%d,\"axis\":\"%s\",\"pad\":%d,\"rmax\":%.6g,\"q_sense_outward\":%.4f,"
-             "\"q_sense_pairs\":%zu,\"counts\":{\"voxels\":%zu,\"sheet\":%zu,\"conflict\":%zu,\"bracketed\":%zu,\"phase\":%zu,\"papyrus\":%zu,\"side\":%zu,"
+             "\"q_sense_pairs\":%zu,\"q_sense_all\":%.4f,\"q_sense_all_pairs\":%zu,\"air_drop\":%d,\"sense_floor\":%.4f,\"sense_min_pairs\":%ld,\"yield_floor\":%.4f,\"yield_min_pairs\":%ld,\"counts\":{\"voxels\":%zu,\"sheet\":%zu,\"conflict\":%zu,\"bracketed\":%zu,\"phase\":%zu,\"papyrus\":%zu,\"side\":%zu,"
              "\"env1\":%zu,\"env0\":%zu,\"ct0\":%zu,\"ct0_phase\":%zu,\"no_sheet\":%zu,\"edge\":%zu,\"beyond_reach\":%zu,\"same_wrap\":%zu,\"skipped_wrap\":%zu,"
-             "\"odd_step\":%zu,\"other_group\":%zu,\"conflict_hit\":%zu,\"off_edge\":%zu,\"skip_ct\":%zu},\"skip\":{\"ct\":\"%s\",\"level\":%d,\"um\":%.4g},\"sources\":%s},\"git\":\"%s\",\"command\":\"%s\",\"complete\":true}",
+             "\"odd_step\":%zu,\"other_group\":%zu,\"conflict_hit\":%zu,\"off_edge\":%zu,\"skip_ct\":%zu,\"air\":%zu,\"air_sheet\":%zu,\"sense_drop\":%zu},\"skip\":{\"ct\":\"%s\",\"level\":%d,\"um\":%.4g},\"sources\":%s},\"git\":\"%s\",\"command\":\"%s\",\"complete\":true}",
              sawr, es, um, level, bx[0], bx[1], bx[2], b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], hit, ew, zres, resv, recto, anchor, iso, outer, ea, pad, rmax,
-             sense, inf.sense_n, M, inf.sheet, inf.conflict, inf.bracketed, inf.phase, pap, nside, env1, env0, ct0, ct0k, inf.no_site, inf.edge, inf.far,
-             inf.same_wrap, inf.skipped_wrap, inf.odd_step, inf.other_group, inf.conflict_hit, inf.off_edge, inf.skip_ct, eskip, skipct ? skiplev : -1, skipct ? skipum : 0.0,
+             sense, inf.sense_n, sense_all, inf.sense_n_all, airdrop, sense_floor, sense_min, yield_floor, yield_min, M, inf.sheet, inf.conflict, inf.bracketed, inf.phase, pap, nside, env1, env0, ct0, ct0k, inf.no_site, inf.edge, inf.far,
+             inf.same_wrap, inf.skipped_wrap, inf.odd_step, inf.other_group, inf.conflict_hit, inf.off_edge, inf.skip_ct, inf.air, inf.air_sheet, sense_drop, eskip, skipct ? skiplev : -1, skipct ? skipum : 0.0,
              srcj, mon_git(), ecmd);
     if (into) {   /* one line per box, appended in one write */
         snprintf(p, sizeof p, "%s/boxes.jsonl", out);
@@ -921,8 +1201,10 @@ static int cmd_wind(int argc, char **argv)
 usage:
     fprintf(stderr,
             "usage: ultra wind --ct ARRAY --level L --source URL --box Z0,Y0,X0,NZ,NY,NX --surfs LIST --axis AXIS.json --out GROUP.zarr\n"
-            "       --outer-complete 0|1 --saw-reserved 0|1 [--recto inward|outward|unknown] [--anchor ct|surface] [--iso V] [--seeds SEEDS.jsonl]\n"
+            "       --outer-complete 0|1 --saw-reserved 0|1 [--recto inward|outward|unknown] [--anchor ct|surface] [--iso V | --iso-default V] [--seeds SEEDS.jsonl]\n"
             "       [--assign ASSIGN.jsonl] [--skip-ct ARRAY --skip-level L1 [--skip-um 28.8]] [--into 0|1] [--pad P] [--rmax R] [--png FILE]\n"
+            "       [--air-drop 0|1] [--air-ratio R] [--sense-floor F [--sense-min-pairs N]] [--yield-floor F [--yield-min-pairs N]]\n"
+            "       [--sense-cos C] [--check-only 1]\n"
             "  ARRAY: the scan's CT at level L (whole level; linked as the group's ct, the box at ct_origin). --box: in voxels of level L.\n"
             "  LIST: lines 'TIFXYZ_DIR [GROUP [ref|yield]]': GROUP 0..253 (sheets numbered together); a 'yield' sheet gives way to the group's 'ref'\n"
             "  sheets (ufsm qB: a later generation in the first's gauge). Each dir has x/y/z.tif (level-0 voxels) and q.tif, or a record in --seeds\n"
@@ -930,13 +1212,22 @@ usage:
             "  the surface's median q in its name's wAAA-BBB, checked on the box's reference sheets; unnamed: from them alone).\n"
             "  AXIS: the umbilicus (control_points, level-0 voxels). --anchor ct (default): each source is moved along its outward normal by its measured\n"
             "  CT-profile peak, so phase 0 is the sheet centre; surface: as published. --iso: the papyrus level (default: measured, the middle of the\n"
-            "  sheets' mean CT profile). --recto: which way the recto face looks (row 6, the depth from it; default inward, the user's\n"
+            "  sheets' mean CT profile; --iso-default: only where the box has no sheet on CT, e.g. a neighbouring box's measured iso). --recto: which way the recto face looks (row 6, the depth from it; default inward, the user's\n"
             "  rule for every scroll; unknown: none). --skip-ct: the scan's CT at level L1 <= L: a sheet pair whose gap holds a CT layer\n"
             "  >= --skip-um thick loses its winding labels (phase, mod 4, density). --outer-complete 1: the\n"
             "  outermost labelled wrap bounds the scroll (envelope 0 outside it). --saw-reserved: the sources saw reserved data (OR-ed with the box's\n"
             "  own overlap, which is recorded, not refused). --pad: grid margin in voxels (default 64). --rmax: ray reach (default: the grid).\n"
             "  --png FILE: the box's middle z plane as gray panels. --into 1: GROUP is a mosaic of the whole level (arrays of the CT's shape, the\n"
-            "  box at its place, its attributes a line of GROUP/boxes.jsonl; ultra windmerge finishes the group).\n");
+            "  box at its place, its attributes a line of GROUP/boxes.jsonl; ultra windmerge finishes the group).\n"
+            "  --air-drop 1 (default; anchor ct): a source whose CT-profile peak stays under the iso lies on no papyrus in the box; its sheet voxels and\n"
+            "  every gap with it on either side lose their winding labels (user 2026-12-05; 0: kept as published; such a source is never moved).\n"
+            "  --sense-floor F: when the box's kept pairs have the outer sheet radially outward in a share under F (over at least N checked\n"
+            "  pairs, default 1000), the box loses its winding rows (default 0: off). --yield-floor F: a yielding source whose pairs with\n"
+            "  the reference sheets have the outer sheet radially outward in a share under F (over at least N subsampled pairs, default 100)\n"
+            "  is left out of the box (a July sheet in another turn's gauge than June's here; default 0: off). --air-ratio: a source is on\n"
+            "  no papyrus when its CT-profile peak is under R x the iso (default 0.625, measured). --sense-cos: the q-sense check counts a\n"
+            "  pair only when its direction and the radial line have |cos| >= C (default 0.5, measured; others not checkable).\n"
+            "  --check-only 1: the q-sense check alone (no skip test, no side, nothing written).\n");
     return 2;
 }
 ULTRA_CMD(wind, cmd_wind, "winding / side / envelope labels from published surfaces on a CT box: wind --ct ARRAY --level L --source URL --box ... --surfs LIST --axis AXIS --out GROUP");
@@ -986,7 +1277,7 @@ static int cmd_wind_slice(int argc, char **argv)
         if (line[0] == '#' || sscanf(line, "%4095s %d %15s", path, &grp, role) < 1) continue;
         wsrc S;
         float *xyz = nullptr, *q = nullptr;
-        if (src_read(path, grp, role, sj, aj, &A, &S, &xyz, &q)) return 1;
+        if (src_read(path, grp, role, sj, aj, &A, &S, &xyz, &q, nullptr)) return 1;
         if (S.lift == LIFT_TODO) { fprintf(stderr, "windslice: %s: an assign source needs a wAAA-BBB name here\n", path); return 1; }
         const int w = S.w, h = S.h;
         long kept = 0;
@@ -1111,15 +1402,35 @@ static int cmd_windmerge(int argc, char **argv)
         if (!n2) break;
         c = n2 + 1;
     }
-    static const char *ck[] = {"voxels", "sheet", "conflict", "bracketed", "phase", "papyrus", "side", "env1", "env0", "ct0", "ct0_phase", "skip_ct"};
+    static const char *ck[] = {"voxels", "sheet", "conflict", "bracketed", "phase", "papyrus", "side", "env1", "env0", "ct0", "ct0_phase", "skip_ct", "air",
+                               "air_sheet", "sense_drop"};
     enum { NC = sizeof ck / sizeof *ck };
-    double sum[NC] = {0}, bb[NB + 1][2] = {{0}};
+    double sum[NC] = {0}, bb[NB + 1][4] = {{0}};
+    size_t nsdrop = 0;
     int saw = 0, hit = 0;
-    size_t nbox = 0;
+    size_t nbox = 0, ndup = 0;
     const json *first = nullptr;
+    /* a box built twice (a rerun) counts once: its last line */
+    int64_t *key = malloc(B->n * 3 * sizeof *key);
+    size_t *ord = malloc(B->n * sizeof *ord);
+    uint8_t *skip = calloc(B->n, 1);
+    for (size_t i = 0; i < B->n; i++) {
+        const json *o = json_get(B->items[i], "ct_origin");
+        for (int k = 0; k < 3; k++) key[3 * i + k] = (int64_t)json_num(json_at(o, (size_t)k), -1);
+        ord[i] = i;
+    }
+    for (size_t i = 1; i < B->n; i++)   /* insertion sort by (key, line): equal keys stay in line order */
+        for (size_t j = i; j > 0; j--) {
+            const int64_t *x = key + 3 * ord[j - 1], *y = key + 3 * ord[j];
+            const int gt = x[0] != y[0] ? x[0] > y[0] : x[1] != y[1] ? x[1] > y[1] : x[2] > y[2];
+            if (!gt) break;
+            const size_t t = ord[j]; ord[j] = ord[j - 1], ord[j - 1] = t;
+        }
+    for (size_t i = 0; i + 1 < B->n; i++)
+        if (!memcmp(key + 3 * ord[i], key + 3 * ord[i + 1], 3 * sizeof *key)) skip[ord[i]] = 1, ndup++;
     for (size_t i = 0; i < B->n; i++) {
         const json *a = B->items[i], *c = json_get(json_get(a, "wind"), "counts");
-        if (!c) continue;
+        if (!c || skip[i]) continue;
         if (!first) first = a;
         nbox++;
         saw |= (int)json_num(json_get(a, "saw_reserved"), 0) != 0, hit |= (int)json_num(json_get(json_get(a, "reserved"), "hit"), 0) != 0;
@@ -1127,18 +1438,25 @@ static int cmd_windmerge(int argc, char **argv)
         const double zc = 0.5 * (json_num(json_at(json_at(json_get(a, "box_level0"), 0), 0), 0) + json_num(json_at(json_at(json_get(a, "box_level0"), 0), 1), 0));
         int b = 0;
         while (b < ne && zc >= edge[b]) b++;
-        bb[b][0] += json_num(json_get(c, "bracketed"), 0), bb[b][1] += json_num(json_get(c, "skip_ct"), 0);
+        bb[b][0] += json_num(json_get(c, "bracketed"), 0), bb[b][1] += json_num(json_get(c, "skip_ct"), 0), bb[b][2] += json_num(json_get(c, "air"), 0),
+            bb[b][3] += json_num(json_get(c, "sense_drop"), 0);
+        nsdrop += json_num(json_get(c, "sense_drop"), 0) > 0;
     }
+    free(key), free(ord), free(skip);
     if (!first) { fprintf(stderr, "windmerge: no box with counts in %s\n", p); return 1; }
-    printf("windmerge: %zu boxes, %.0f voxels; sheet %.0f, between a sheet pair %.0f, of them kept %.0f (%.4f), dropped by the skip test %.0f; "
-           "phase known %.0f; side %.0f of %.0f papyrus; env1 %.0f env0 %.0f; CT 0 %.0f\n", nbox, sum[0], sum[1], sum[3] + sum[11], sum[3],
-           sum[3] + sum[11] > 0 ? sum[3] / (sum[3] + sum[11]) : 0, sum[11], sum[4], sum[6], sum[5], sum[7], sum[8], sum[9]);
+    if (ndup) printf("windmerge: %zu lines of boxes built again (their last line counts)\n", ndup);
+    const double pairs = sum[3] + sum[11] + sum[12], kept = sum[3] - sum[14];   /* bracketed counts the pairs that passed the skip and air tests */
+    printf("windmerge: %zu boxes, %.0f voxels; sheet %.0f, between a sheet pair %.0f, of them kept %.0f (%.4f), dropped by the skip test %.0f, by sheets "
+           "on no papyrus %.0f (and %.0f sheet voxels), by the q-sense floor %.0f (%zu boxes); phase known %.0f; side %.0f of %.0f papyrus; env1 %.0f env0 %.0f; "
+           "CT 0 %.0f\n", nbox, sum[0], sum[1], pairs, kept, pairs > 0 ? kept / pairs : 0, sum[11], sum[12], sum[13], sum[14], nsdrop, sum[4], sum[6], sum[5],
+           sum[7], sum[8], sum[9]);
     for (int b = 0; b <= ne; b++) {
-        const double t = bb[b][0] + bb[b][1];
+        const double t = bb[b][0] + bb[b][1] + bb[b][2];
         char lo[32] = "start", hi[32] = "end";
         if (b) snprintf(lo, sizeof lo, "%.0f", edge[b - 1]);
         if (b < ne) snprintf(hi, sizeof hi, "%.0f", edge[b]);
-        printf("windmerge: level-0 z %s..%s: between a sheet pair %.0f, kept %.0f (%.4f)\n", lo, hi, t, bb[b][0], t > 0 ? bb[b][0] / t : 0);
+        printf("windmerge: level-0 z %s..%s: between a sheet pair %.0f, kept %.0f (%.4f); skip test %.0f, no papyrus %.0f, q-sense floor %.0f\n", lo, hi, t,
+               bb[b][0] - bb[b][3], t > 0 ? (bb[b][0] - bb[b][3]) / t : 0, bb[b][1], bb[b][2], bb[b][3]);
     }
     zarr *zc = zarr_open(ct, nullptr, 0);
     if (!zc) { fprintf(stderr, "windmerge: cannot open %s\n", ct); return 1; }
@@ -1184,4 +1502,34 @@ usage:
     fprintf(stderr, "usage: ultra windmerge --into GROUP --ct ARRAY --level L --source URL [--bands Z1,Z2,...]\n");
     return 2;
 }
+/* ultra windwsl2 LIST: each .wsl of a slab list (first column) rewritten as WSL2 in place (a WSL2 file is left as it is) */
+static int cmd_wind_wsl2(int argc, char **argv)
+{
+    if (argc != 2) { fprintf(stderr, "usage: ultra windwsl2 LIST.txt (a windslice slab's list: its .wsl files become WSL2)\n"); return 2; }
+    FILE *lf = fopen(argv[1], "r");
+    if (!lf) { fprintf(stderr, "windwsl2: cannot read %s\n", argv[1]); return 1; }
+    char line[PATH_MAX + 64];
+    int nconv = 0, nkept = 0;
+    while (fgets(line, sizeof line, lf)) {
+        char path[PATH_MAX];
+        if (line[0] == '#' || sscanf(line, "%4095s", path) != 1 || !wsl_is(path)) continue;
+        FILE *f = fopen(path, "rb");
+        wsl_head H;
+        if (!f || wsl_head_read(f, &H)) { if (f) fclose(f); fprintf(stderr, "windwsl2: cannot read %s\n", path); return 1; }
+        fclose(f);
+        if (!memcmp(H.magic, "WSL2", 4)) { nkept++; continue; }
+        wsrc S = {0};
+        float *xyz, *q;
+        if (wsl_read(path, &S, &xyz, &q, nullptr)) { fprintf(stderr, "windwsl2: cannot read %s\n", path); return 1; }
+        snprintf(S.kind, sizeof S.kind, "%s", H.kind);
+        if (wsl_write(path, &S, xyz, q, S.w, S.h, H.bbox)) { fprintf(stderr, "windwsl2: cannot write %s\n", path); return 1; }
+        free(xyz), free(q);
+        nconv++;
+    }
+    fclose(lf);
+    printf("windwsl2: %s: %d converted, %d already WSL2\n", argv[1], nconv, nkept);
+    return 0;
+}
+ULTRA_CMD(windwsl2, cmd_wind_wsl2, "rewrite a windslice slab's .wsl files in the column-block format (WSL2): windwsl2 LIST.txt");
+
 ULTRA_CMD(windmerge, cmd_windmerge, "finish a winding-label mosaic of ultra wind --into 1: windmerge --into GROUP --ct ARRAY --level L --source URL [--bands Z1,Z2]");

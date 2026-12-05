@@ -3,6 +3,7 @@
 #include "ultra.h"
 #include "wind.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,8 @@ static void wt_axis_fn(void *ud, double z, double *cy, double *cx) { (void)z; co
 
 /* a sheet over z in [z0, z1] (rows 1/2 voxel apart) and theta in [th0, th1] (columns at most 1/2 voxel apart at the largest radius),
    radius r(theta) = ra + rb theta / 2 pi, winding q = qa + qb theta / 2 pi */
-static long wt_sheet(wind_grid *g, const wt_axis *ax, double z0, double z1, double th0, double th1, double ra, double rb, double qa, double qb, int group)
+static long wt_sheet_s(wind_grid *g, const wt_axis *ax, double z0, double z1, double th0, double th1, double ra, double rb, double qa, double qb, int group,
+                       int src, int yield)
 {
     const double rmax = ra + rb * fmax(fabs(th0), fabs(th1)) / (2 * M_PI) + 1;
     const int h = (int)ceil((z1 - z0) / 0.5) + 1, w = (int)ceil((th1 - th0) * rmax / 0.5) + 1;
@@ -24,9 +26,13 @@ static long wt_sheet(wind_grid *g, const wt_axis *ax, double z0, double z1, doub
             zyx[3 * i] = (float)(z0 + (z1 - z0) * r / (h - 1)), zyx[3 * i + 1] = (float)(ax->cy + rad * sin(th)), zyx[3 * i + 2] = (float)(ax->cx + rad * cos(th));
             q[i] = (float)(qa + qb * th / (2 * M_PI));
         }
-    const long in = wind_grid_add(g, zyx, q, w, h, group, group, 0, nullptr);
+    const long in = wind_grid_add(g, zyx, q, w, h, group, src, yield, nullptr);
     free(zyx), free(q);
     return in;
+}
+static long wt_sheet(wind_grid *g, const wt_axis *ax, double z0, double z1, double th0, double th1, double ra, double rb, double qa, double qb, int group)
+{
+    return wt_sheet_s(g, ax, z0, z1, th0, th1, ra, rb, qa, qb, group, group, 0);
 }
 typedef struct { wind_out o; uint8_t *buf; } wt_out;
 static int wt_alloc(wt_out *w, size_t M)
@@ -335,6 +341,67 @@ static int wt_skip(void)
     return bad;
 }
 
+/* sheets on no papyrus (wind_params air) and the yielding sources' q sense against the reference sheets (wind_params mix).
+   Air: shells at r 20, 40, 68, 100 (q 0..3, source k); shell 3 marked on no papyrus: the gap 2-3 and shell 3's sheet voxels lose their
+   winding labels, the gaps 0-1 and 1-2 keep theirs, and shell 2's spacing is its inner gap (28) instead of its outer one (32).
+   Mix: reference shells at r 20, 44, 68, 92 (q 0..3); a yielding sheet (source 10) at r 48 with q 3 (two turns over the shell 4 voxels
+   inward of it: its pair with shell 2 is reversed) and one (source 11) at r 74 with q 2.1 (its pair with shell 3 the right way) */
+static int wt_air(void)
+{
+    const int n[3] = {24, 216, 216}, lo[3] = {4, 0, 0}, m[3] = {16, 216, 216};
+    const size_t M = (size_t)m[0] * m[1] * m[2];
+    wt_axis ax = {107.5, 108.25};
+    const double R[4] = {20, 40, 68, 100};
+    wind_grid *g = wind_grid_new(n);
+    for (int k = 0; k <= 3; k++) wt_sheet_s(g, &ax, -2, 26, 0, 2 * M_PI, R[k], 0, k, 0, 0, k, 0);   /* group 0, source k */
+    uint8_t air[255] = {0};
+    air[3] = 1;
+    wind_params p = {.rmax = 0, .outer_complete = 0, .qmax = nullptr, .axis = wt_axis_fn, .axis_ud = &ax, .air = air};
+    wt_out w;
+    wind_info inf;
+    if (wt_alloc(&w, M) || wind_fields(g, &p, lo, m, &w.o, &inf)) { printf("wind air: out of memory\n"); return 1; }
+    size_t nk[3] = {0}, nb[3] = {0}, s3 = 0, s3k = 0, s2 = 0, s2ok = 0;
+    for (int z = 0; z < m[0]; z++)
+        for (int y = 0; y < m[1]; y++)
+            for (int x = 0; x < m[2]; x++) {
+                const double r = hypot(y - ax.cy, x - ax.cx);
+                const size_t o = ((size_t)z * m[1] + y) * m[2] + x;
+                if (w.o.known[o] & WK_SHEET) {
+                    if (fabs(r - R[3]) < 1) s3++, s3k += (w.o.known[o] & (WK_PHASE | WK_MOD4 | WK_DENS)) != 0;
+                    if (fabs(r - R[2]) < 0.5 && (w.o.known[o] & WK_DENS)) s2++, s2ok += abs((int)w.o.dens[o] - (int)lrint(32 * log2(28.0))) <= 2;
+                    continue;
+                }
+                int k = -1;
+                for (int j = 0; j < 3; j++) if (r > R[j] + 2 && r < R[j + 1] - 2) k = j;
+                if (k < 0) continue;
+                nb[k]++, nk[k] += (w.o.known[o] & WK_PHASE) != 0;
+            }
+    printf("wind air: phase-known share in gap 0-1 %.4f, 1-2 %.4f, 2-3 (outer sheet on no papyrus) %.4f; air %zu pair voxels, %zu sheet voxels; "
+           "shell 3 sheet voxels with winding labels %zu of %zu; shell 2 spacing its inner gap in %zu of %zu\n", (double)nk[0] / nb[0], (double)nk[1] / nb[1],
+           (double)nk[2] / nb[2], inf.air, inf.air_sheet, s3k, s3, s2ok, s2);
+    int bad = nk[0] < nb[0] * 99 / 100 || nk[1] < nb[1] * 99 / 100 || nk[2] > nb[2] / 100 || !inf.air || !inf.air_sheet || s3k || !s3 || !s2 ||
+              s2ok < s2 * 99 / 100;
+    free(w.buf), wind_grid_free(g);
+    /* mix */
+    const double R2[4] = {20, 44, 68, 92};
+    g = wind_grid_new(n);
+    for (int k = 0; k <= 3; k++) wt_sheet_s(g, &ax, -2, 26, 0, 2 * M_PI, R2[k], 0, k, 0, 0, k, 0);
+    wt_sheet_s(g, &ax, -2, 26, 0, 2 * M_PI, 48, 0, 3, 0, 0, 10, 1);
+    wt_sheet_s(g, &ax, -2, 26, 0, 2 * M_PI, 74, 0, 2.1, 0, 0, 11, 1);
+    _Atomic size_t mix[2 * 255];
+    for (int k = 0; k < 2 * 255; k++) atomic_init(&mix[k], 0);
+    wind_params p2 = {.rmax = 0, .outer_complete = 0, .qmax = nullptr, .axis = wt_axis_fn, .axis_ud = &ax, .mix = mix};
+    if (wt_alloc(&w, M) || wind_fields(g, &p2, lo, m, &w.o, &inf)) { printf("wind air: out of memory\n"); return 1; }
+    const size_t n10 = atomic_load(&mix[10]), o10 = atomic_load(&mix[255 + 10]), n11 = atomic_load(&mix[11]), o11 = atomic_load(&mix[255 + 11]);
+    size_t nref = 0;
+    for (int k = 0; k < 10; k++) nref += atomic_load(&mix[k]);
+    printf("wind air: yielding sheet two turns over: %zu of %zu pairs with the reference sheets the right way; yielding sheet in gauge: %zu of %zu; "
+           "pairs counted on reference sources %zu\n", o10, n10, o11, n11, nref);
+    bad |= n10 < 100 || o10 > n10 / 100 || n11 < 100 || o11 < n11 * 99 / 100 || nref;
+    free(w.buf), wind_grid_free(g);
+    return bad;
+}
+
 static int test_wind(void)
 {
     int bad = 0;
@@ -344,6 +411,7 @@ static int test_wind(void)
     bad |= wt_spiral();
     bad |= wt_side();
     bad |= wt_skip();
+    bad |= wt_air();
     bad |= wt_loss();
     return bad;
 }

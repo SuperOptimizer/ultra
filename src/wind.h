@@ -18,6 +18,7 @@
      not the group's outermost; 0 outward of the outermost wrap by more than half the group's median spacing, only when the source's
      outermost wrap is the scroll's last (outer_complete); else unknown.
    Codes: 255 unknown (phase, mod4, side, env), 0 unknown (dens), comp 255 none. */
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,6 +28,8 @@ enum { WK_PHASE = 1, WK_MOD4 = 2, WK_DENS = 4, WK_SIDE = 8, WK_ENV = 16, WK_CT0 
 
 typedef struct wind_grid wind_grid;
 double wnow(void);   /* monotonic seconds (stage timings) */
+/* fn(u, b, e) over [0, n) in chunks, on the process's threads (ultra_threads, at most 64) */
+void wind_pfor(long n, long chunk, void (*fn)(void *, long, long), void *u);
 /* a grid of n[0] x n[1] x n[2] voxels (z, y, x); nullptr when out of memory */
 wind_grid *wind_grid_new(const int n[3]);
 void wind_grid_free(wind_grid *);
@@ -53,6 +56,19 @@ typedef struct {
        Paris4 fit strips that merge wraps) */
     int (*skip)(void *ud, const double in[3], const double out[3]);
     void *skip_ud;
+    /* nullptr, or [255] per source id (wind_grid_add src): nonzero when the source's sheet lies on no papyrus in the box (a fit strip
+       through air; the command's CT profile test). Its sheet voxels and every gap with it on either side get no phase / mod 4 / density
+       (the envelope stays), counted in air_sheet / air, and the sheets' spacing ignores such gaps (lead for the user, 2026-12-05: a switch) */
+    const uint8_t *air;
+    /* nullptr, or [2 x 255]: per yielding source id, the subsampled bracketed pairs (before the skip and air tests) of one of its sheet
+       voxels with a reference sheet of its group (mix[s]), and of them the outer sheet radially outward (mix[255 + s]): a yielding
+       source in another turn's gauge than the reference sheets puts its wraps between theirs in reverse */
+    _Atomic size_t *mix;
+    /* the q-sense check counts a pair only when the pair's direction (inner to outer sheet) and the radial line about the axis have
+       |cos| >= sense_cos (0: every pair); others are not checkable (sense_nc). row_step > 1: a check only, every row_step-th crop row in
+       z and y labelled (the rest left as they were) */
+    double sense_cos;
+    int row_step;
 } wind_params;
 
 typedef struct { uint8_t *phase, *mod4, *comp, *dens, *side, *env, *known; } wind_out;   /* each m[0] m[1] m[2] voxels */
@@ -60,7 +76,12 @@ typedef struct {
     size_t voxels, sheet, conflict, bracketed, phase, mod4, dens, side, env1, env0;
     size_t no_site, edge, same_wrap, skipped_wrap, odd_step, other_group, conflict_hit, far, off_edge;   /* why voxels are not bracketed */
     size_t skip_ct;             /* bracketed voxels whose gap skips CT layers (wind_params skip): unlabelled, not in bracketed */
-    size_t sense_n, sense_out;  /* bracketed (subsampled) pairs checked against the axis; of them, the outer sheet radially outward */
+    size_t sense_n, sense_out;  /* bracketed (subsampled) pairs that keep their labels, checked against the axis; of them, the outer sheet radially outward */
+    size_t sense_n_all, sense_out_all;   /* the same over every bracketed pair (before the skip and air tests) */
+    size_t sense_nc;                       /* subsampled pairs not checkable (|cos| under sense_cos) */
+    size_t sense_bins[3][10][2];           /* subsampled pairs by kind (reference-reference, mixed, yielding-yielding) and |cos| tenth: n, outward */
+    size_t skip_calls_memo, skip_calls_vox;   /* skip tests run: once per sheet voxel and side (memo), per voxel (no gap from its sheet voxel that way) */
+    size_t air, air_sheet;      /* pair voxels / sheet voxels unlabelled because a sheet lies on no papyrus (wind_params air) */
     double s_med[WIND_GROUPS];  /* median spacing per group over bracketed voxels (0: none) */
     int groups;                 /* groups seen in the crop */
     double t_edt, t_rays, t_env;   /* seconds: the feature transform, the per-voxel rays (with the skip test), the envelope pass */
