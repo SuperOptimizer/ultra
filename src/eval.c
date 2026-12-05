@@ -324,7 +324,9 @@ static int test_prior(void)
         for (int v = 0; v < NP; v++) {
             const int i = v >> 8, pq = v & 255;
             const double a = i ? i : 0.5, b = pq ? pq : 0.5, m = (double)i + pq, o = rr * a / b, ni = m * o / (1 + o);
-            wrong += pp[2 * NP + v] != (uint8_t)lrint(ni) || pp[NP + v] != (uint8_t)lrint(m - ni);
+            /* rounded, then clamped to 0 .. 255 (i + p reaches 510: a wrapping (uint8_t) cast would turn a saturated 256 into 0) */
+            const long ri = lrint(ni), rp = lrint(m - ni);
+            wrong += pp[2 * NP + v] != (ri > 255 ? 255 : ri < 0 ? 0 : ri) || pp[NP + v] != (rp > 255 ? 255 : rp < 0 ? 0 : rp);
         }
     }
     free(pp);
