@@ -174,11 +174,20 @@ static void bufs(ssl_train *t)
 static void anchor_reinit(ssl_train *t) { for (int l = 1; l <= 5; l++) if (t->alev >> l & 1) ssl_anchor_init(&t->anc[l], gnet_tap_ch(t->g, l)); }
 /* cfg anchor_levels: the levels the student's global forward reaches (it stops at d_3 with w_sd alone, d_1 with mgm_d1, runs whole with
    the grey rows), their anchors (from the checkpoint's "anchor" when it has them) and taps */
+/* the levels cfg anchor_levels anchors: bits 1..5 at or above the student's stop (d_3 with w_sd alone, d_1 with mgm_d1 or the grey rows),
+   *lo that stop; -1 when refused: bit 0, or neither w_sd nor mgm_d1 (MGM alone at d_1 anchors levels 5..2 from their own taps) */
+static int anchor_levels_of(const cfg *c, int *lo)
+{
+    *lo = c->mgm_d1 ? 1 : c->w_mgm ? 1 : 3;
+    if (!c->anchor_levels) return 0;
+    if ((c->anchor_levels & 1) || !(c->w_sd || (c->mgm_d1 && c->w_mgm))) return -1;
+    return c->anchor_levels & ~((1 << *lo) - 1) & 0x3e;
+}
 static void anchor_open(ssl_train *t, const ckpt *resume)
 {
     const cfg *c = &t->c;
-    const int lo = c->mgm_d1 ? 1 : c->w_mgm ? 1 : 3;
-    t->alev = c->anchor_levels & ~((1 << lo) - 1) & 0x3e;
+    int lo;
+    t->alev = anchor_levels_of(c, &lo);
     if (c->anchor_levels && t->alev != c->anchor_levels)
         fprintf(stderr, "ssl_train: anchor_levels %#x: the student stops at d_%d, levels below it dropped (%#x)\n", c->anchor_levels, lo, t->alev);
     const ckpt_t *k = resume ? ckpt_get(resume, "anchor") : nullptr;
@@ -208,7 +217,10 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     if (c->mgm_d1 && !c->w_mgm) { fprintf(stderr, "ssl_train: mgm_d1 moves MGM to d_1: it needs w_mgm 1\n"); return nullptr; }
     if (c->vic && !c->w_sd) { fprintf(stderr, "ssl_train: vic acts on the taps the heads read: it needs w_sd 1\n"); return nullptr; }
     if (c->ssl_headnorm && !c->w_sd) { fprintf(stderr, "ssl_train: ssl_headnorm changes what the heads read: it needs w_sd 1\n"); return nullptr; }
-    if (c->anchor_levels && (!c->w_sd || (c->anchor_levels & 1))) { fprintf(stderr, "ssl_train: anchor_levels: bits 1..5 (decoder taps d_1 .. d_5), with w_sd 1\n"); return nullptr; }
+    if (c->anchor_levels) {
+        int lo;
+        if (anchor_levels_of(c, &lo) < 0) { fprintf(stderr, "ssl_train: anchor_levels: bits 1..5 (decoder taps d_1 .. d_5), with w_sd 1 or mgm_d1 1\n"); return nullptr; }
+    }
     if (c->w_mgm && !c->mgm_d1 && K < REF_ROW_GREY + SSL_BINS) {
         fprintf(stderr, "ssl_train: w_mgm needs the grey rows %d..%d of the head, which has %d rows (cfg rows %d or more)\n", REF_ROW_GREY,
                 REF_ROW_GREY + SSL_BINS - 1, K, REF_ROW_GREY + SSL_BINS);
@@ -976,7 +988,13 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
                 gnet_tap_mask(g, l, t->amk);
                 if (ssl_anchor_add(&t->anc[l], t->ax, t->amk, V >> 3 * l, t->ag, 0, t->ad2)) gnet_tap_grad(g, l, t->ag);
             }
-        }
+        } else if (t->alev)   /* MGM alone (mgm_d1, w_sd 0): the anchored levels 5 .. 2 have no gradient of their own; d_1 beside MGM's below */
+            for (int l = 5; l >= 2; l--) {
+                if (!(t->alev >> l & 1)) continue;
+                gnet_tap(g, l, t->ax);
+                gnet_tap_mask(g, l, t->amk);
+                if (ssl_anchor_add(&t->anc[l], t->ax, t->amk, V >> 3 * l, t->ag, 0, t->ad2)) gnet_tap_grad(g, l, t->ag);
+            }
         if (c->w_mgm && c->mgm_d1) {   /* MGM from d_1 (ssl_aux.h) */
             const double w = mtot > 0 ? q->mcnt[a] / mtot : 0;
             gnet_tap(g, 1, t->d1);
@@ -2502,3 +2520,22 @@ static int cmd_ckslim(int argc, char **argv)
     return bad ? 1 : 0;
 }
 ULTRA_CMD(ckslim, cmd_ckslim, "ckslim --ckpt CKPT --out OUT: a weights-only copy of a checkpoint (what `init` reads)");
+
+/* sslanclev (CPU): the levels cfg anchor_levels anchors, and the refusals: w_sd alone keeps 5, 4, 3; mgm_d1 (with or without w_sd)
+   keeps 5 .. 1; MGM alone on the head's grey rows (no mgm_d1) and bit 0 are refused */
+static int test_sslanclev(void)
+{
+    static const struct { int sd, mgm, d1, lev, want, lo; } C[] = {
+        {1, 0, 0, 62, 0x38, 3}, {1, 1, 1, 62, 62, 1}, {0, 1, 1, 62, 62, 1}, {0, 1, 1, 0x24, 0x24, 1}, {0, 1, 0, 62, -1, 1}, {1, 0, 0, 63, -1, 3}, {0, 1, 1, 0, 0, 1}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof C / sizeof *C; i++) {
+        cfg c = {0};
+        c.w_sd = C[i].sd, c.w_mgm = C[i].mgm, c.mgm_d1 = C[i].d1, c.anchor_levels = C[i].lev;
+        int lo;
+        const int got = anchor_levels_of(&c, &lo);
+        if (got != C[i].want || lo != C[i].lo) printf("  case %zu: w_sd %d w_mgm %d mgm_d1 %d anchor_levels %#x: levels %d (want %d), stop d_%d (want %d)\n", i, C[i].sd, C[i].mgm, C[i].d1, C[i].lev, got, C[i].want, lo, C[i].lo), bad = 1;
+    }
+    printf("  %zu cases\n", sizeof C / sizeof *C);
+    return bad;
+}
+ULTRA_TEST(sslanclev);
