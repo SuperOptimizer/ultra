@@ -188,14 +188,27 @@ size_t pc_encode(const uint16_t *const *frames, int n, int H, int W, float step,
 {
     const size_t N = (size_t)H * W;
     const int lossy = step > 0;
-    const uint16_t **q = malloc(sizeof *q * n);
-    uint16_t *qb = nullptr;
-    for (int f = 0; f < n; f++) q[f] = frames[f];
     int qmax = 65535, ncell = 0;
-    float *cell = nullptr;
-    if (lossy) {
-        qb = malloc(N * n * 2);
+    if (lossy) {   /* q is u16 and the decoder takes at most 2^17 cells (pc_info): a step too fine for the model is refused, not wrapped */
+        const double qm = gat(65535, m) / step + 1;
+        if (!(qm < 65535 && qm + 1 <= 1 << 17)) {
+            fprintf(stderr, "pcodec: step %g is too fine for the noise model (gain %g): %.0f levels, at most 65534\n", step, m->gain, qm);
+            return 0;
+        }
         qmax = (int)lrintf(gat(65535, m) / step) + 1, ncell = qmax + 1;
+    }
+    const uint16_t **q = malloc(sizeof *q * n);
+    uint16_t *qb = lossy ? malloc(N * n * 2) : nullptr;
+    float *cell = lossy ? malloc((size_t)ncell * 4) : nullptr;
+    int32_t *lo = lossy ? malloc((size_t)ncell * 4) : nullptr, *hi = lossy ? malloc((size_t)ncell * 4) : nullptr;
+    void *scratch = malloc(N * 2 + 16 + (size_t)W * 8 + 64);
+    if (!q || !scratch || (lossy && (!qb || !cell || !lo || !hi))) {
+        fprintf(stderr, "pcodec: out of memory for %d frames of %d x %d\n", n, H, W);
+        free(q), free(qb), free(cell), free(lo), free(hi), free(scratch);
+        return 0;
+    }
+    for (int f = 0; f < n; f++) q[f] = frames[f];
+    if (lossy) {
         for (int f = 0; f < n; f++) {
             q[f] = qb + f * N;
             for (size_t i = 0; i < N; i++) qb[f * N + i] = (uint16_t)lrintf(gat(frames[f][i], m) / step);
@@ -204,8 +217,6 @@ size_t pc_encode(const uint16_t *const *frames, int n, int H, int W, float step,
            spreads each pixel over several cells; the error of the midpoint has mean (w^2 - 1)/12 slope-weighted, w the cell width in ADU,
            which grows as w^2 = step^2 (g (z - offset) + ...): E[midpoint - z] = d(w^2)/dz / 12 = g step^2 / 12. The integer midpoint
            matters: the inverse transform of the cell centre is off by up to 1/2 ADU per cell, which does not average out at a fixed level. */
-        cell = malloc(ncell * 4);
-        int32_t *lo = malloc(ncell * 4), *hi = malloc(ncell * 4);
         for (int i = 0; i < ncell; i++) lo[i] = -1;
         for (int z = 0; z < 65536; z++) {
             const int i = (int)lrintf(gat((float)z, m) / step);
@@ -216,8 +227,8 @@ size_t pc_encode(const uint16_t *const *frames, int n, int H, int W, float step,
             const double g = m->gain, a = g * i * step / 2;
             cell[i] = (float)(lo[i] < 0 ? (a * a - 0.375 * g * g - m->rvar) / g + m->offset : (lo[i] + hi[i]) / 2.0 - g * step * step / 12);
         }
-        free(lo), free(hi);
     }
+    free(lo), free(hi);
     int32_t w[3][NT];
     for (int k = 0; k < 3; k++) fit(q, n, H, W, k, w[k]);
     uint8_t *h = dst;
@@ -231,7 +242,6 @@ size_t pc_encode(const uint16_t *const *frames, int n, int H, int W, float step,
     o += 4 + (size_t)ncell * 4;
     uint64_t *off = (uint64_t *)o;   /* aligned enough for memcpy-free use on x86; written via memcpy below for portability */
     uint8_t *crc = o + (size_t)(n + 1) * 8, *pay = crc + (size_t)n * 4 + 4, *wp = pay;
-    void *scratch = malloc(N * 2 + 16 + (size_t)W * 8 + 64);
     for (int f = 0; f < n; f++) {
         const uint64_t a = (uint64_t)(wp - pay);
         memcpy(o + (size_t)f * 8, &a, 8);
@@ -517,6 +527,26 @@ static int decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *
 int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16) { return decode(s, len, upto, f32, u16, 0, 0); }
 int pc_decode_rows(const uint8_t *s, size_t len, int upto, int r0, int r1, float *f32) { return r1 > r0 ? decode(s, len, upto, f32, nullptr, r0, r1) : -1; }
 
+int pc_check(const uint16_t *const *frames, int n, int H, int W, const uint8_t *s, size_t len, const pc_noise *m)
+{
+    int h, w, nn;
+    float step;
+    if (pc_info(s, len, &h, &w, &nn, &step) || h != H || w != W || nn != n) return -1;
+    const size_t N = (size_t)H * W;
+    float *d = malloc(N * (size_t)n * sizeof *d);
+    if (!d) return -1;
+    int bad = pc_decode(s, len, n, d, nullptr) != 0;
+    const int lossy = s[5] == 1;
+    for (int f = 0; f < n && !bad; f++)
+        for (size_t i = 0; i < N && !bad; i++) {
+            const float z = frames[f][i], v = d[(size_t)f * N + i];
+            /* lossless: exact; lossy: the decoded value in the source's cell or a neighbour (the cell's midpoint, less g step^2 / 12) */
+            bad = lossy ? fabsf(gat(v, m) - gat(z, m)) > 1.5f * step + 1e-3f : v != z;
+        }
+    free(d);
+    return bad ? -1 : 0;
+}
+
 /* ---------- noise model ---------- */
 static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 pc_noise pc_measure(const uint16_t *dark, int nd, const uint16_t *flat, int nf, int H, int W)
@@ -706,3 +736,34 @@ static int test_pcodec_rows(void)
     return bad;
 }
 ULTRA_TEST(pcodec_rows);
+
+/* the encoder's bounds and the value check (rev2-norm 8): a step too fine for the model (over 65534 cells: q would wrap in u16) is refused
+   with 0, not encoded into a stream the decoder rejects or reads wrong; pc_check passes a lossless and a lossy stream and fails both
+   once a payload value differs (a stream re-encoded from other frames with valid CRCs) */
+int test_pcodec_bounds(void)
+{
+    enum { H = 24, W = 40, n = 3 };
+    const pc_noise m = {1.2f, 100, 4};
+    uint16_t *a = malloc(sizeof *a * H * W * n), *b = malloc(sizeof *b * H * W * n);
+    const uint16_t *fa[n], *fb[n];
+    uint64_t r = 5;
+    for (int i = 0; i < H * W * n; i++) r = r * 6364136223846793005ull + 1442695040888963407ull, a[i] = b[i] = (uint16_t)(400 + (r >> 33) % 3000);
+    b[H * W + 17] += 900;   /* one pixel of frame 1 far off */
+    for (int f = 0; f < n; f++) fa[f] = a + f * H * W, fb[f] = b + f * H * W;
+    uint8_t *e = malloc(pc_bound(H, W, n));
+    const size_t tiny = pc_encode(fa, n, H, W, 1e-3f, &m, e);   /* gat(65535) / 1e-3 ~ 4e5 levels */
+    int bad = tiny != 0;
+    const float steps[2] = {0, 1};
+    int ok[2], off[2];
+    for (int k = 0; k < 2; k++) {
+        const size_t l = pc_encode(fa, n, H, W, steps[k], &m, e);
+        ok[k] = l && !pc_check(fa, n, H, W, e, l, &m);
+        off[k] = l && pc_check(fb, n, H, W, e, l, &m) != 0;
+        bad |= !ok[k] || !off[k];
+    }
+    printf("  pcodec: step 1e-3 refused %s; check passes lossless %d lossy %d, catches a changed pixel lossless %d lossy %d\n", tiny ? "NO" : "yes", ok[0],
+           ok[1], off[0], off[1]);
+    free(a), free(b), free(e);
+    return bad;
+}
+ULTRA_TEST(pcodec_bounds);

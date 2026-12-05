@@ -31,12 +31,14 @@ void ckpt_free(ckpt *c)
 }
 void ckpt_add(ckpt *c, const char *name, const int *dims, int nd, const float *src)
 {
-    c->t = realloc(c->t, (c->nt + 1) * sizeof *c->t);
+    ckpt_t *nt = realloc(c->t, (c->nt + 1) * sizeof *c->t);
+    if (!nt) { fprintf(stderr, "ckpt: out of memory adding %s\n", name); exit(1); }   /* a checkpoint missing a tensor must not go on */
+    c->t = nt;
     ckpt_t *t = &c->t[c->nt++];
     *t = (ckpt_t){.nd = nd, .n = 1};
     snprintf(t->name, sizeof t->name, "%s", name);
     for (int i = 0; i < nd; i++) t->n *= (size_t)(t->dim[i] = dims[i]);
-    t->d = malloc(t->n * 4);
+    if (!(t->d = malloc(t->n ? t->n * 4 : 1))) { fprintf(stderr, "ckpt: out of memory for %s (%zu floats)\n", name, t->n); exit(1); }
     memcpy(t->d, src, t->n * 4);
 }
 const ckpt_t *ckpt_get(const ckpt *c, const char *name)
@@ -61,8 +63,11 @@ const char *ckpt_cfg(const ckpt *c)
 
 int ckpt_write(const ckpt *c, const char *path)
 {
+    /* the temporary name: the process, the thread and a count (two threads of one process, or two writes of one thread to the same path,
+       never share a temporary file); a path too long for it is refused, not truncated into another name */
+    static _Atomic unsigned seq;
     char tmp[1024];
-    snprintf(tmp, sizeof tmp, "%s.tmp%d", path, (int)getpid());
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s.tmp%d.%lx.%u", path, (int)getpid(), (unsigned long)pthread_self(), seq++) >= sizeof tmp) return -1;
     FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
     uLong crc = crc32(0, nullptr, 0);
@@ -100,12 +105,11 @@ ckpt *ckpt_read(const char *path)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return nullptr;
-    fseek(f, 0, SEEK_END);
-    const long sz = ftell(f);
-    rewind(f);
-    uint8_t *b = malloc(sz > 0 ? sz : 1);
-    const int rd = fread(b, 1, sz, f) == (size_t)sz;
+    const long sz = fseek(f, 0, SEEK_END) ? -1 : ftell(f);   /* -1: not seekable (a pipe) or an error */
+    uint8_t *b = sz > 0 && !fseek(f, 0, SEEK_SET) ? malloc((size_t)sz) : nullptr;
+    const int rd = b && fread(b, 1, (size_t)sz, f) == (size_t)sz;
     fclose(f);
+    if (sz > 0 && !b) fprintf(stderr, "ckpt: %s: no memory for %ld bytes\n", path, sz);
     ckpt *c = nullptr;
     uint32_t cr;
     if (!rd || sz < 20) goto bad;
@@ -115,8 +119,9 @@ ckpt *ckpt_read(const char *path)
 #define NEED(n) if ((size_t)(e - p) < (size_t)(n)) goto bad
     uint32_t hl, nt;
     NEED(4); memcpy(&hl, p, 4); p += 4;
-    NEED(hl); c = ckpt_new();
-    c->header = malloc(hl + 1); memcpy(c->header, p, hl); c->header[hl] = 0; p += hl;
+    NEED(hl);
+    if (!(c = ckpt_new()) || !(c->header = malloc((size_t)hl + 1))) goto bad;
+    memcpy(c->header, p, hl); c->header[hl] = 0; p += hl;
     NEED(4); memcpy(&nt, p, 4); p += 4;
     for (uint32_t i = 0; i < nt; i++) {
         NEED(1); const int nl = *p++;
@@ -143,9 +148,44 @@ bad:
     return nullptr;
 }
 
+/* the file at path, changed by fn, CRC trailer recomputed when fix: read back must fail */
+static int corrupt_refused(const char *path, const char *copy, void (*fn)(uint8_t *, long *), int fix)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t b[4096];
+    long n = (long)fread(b, 1, sizeof b, f);
+    fclose(f);
+    fn(b, &n);
+    if (fix && n >= 4) { const uint32_t cr = (uint32_t)crc32(crc32(0, nullptr, 0), b, (uInt)(n - 4)); memcpy(b + n - 4, &cr, 4); }
+    f = fopen(copy, "wb");
+    if (!f || fwrite(b, 1, (size_t)n, f) != (size_t)n) { if (f) fclose(f); return 0; }
+    fclose(f);
+    ckpt *r = ckpt_read(copy);
+    remove(copy);
+    if (r) ckpt_free(r);
+    return !r;
+}
+static void cut_tail(uint8_t *b, long *n) { (void)b; *n -= 5; }
+static void flip_crc(uint8_t *b, long *n) { b[*n - 2] ^= 0x10; }
+static void flip_body(uint8_t *b, long *n) { (void)n; b[40] ^= 0x55; }
+static void big_hl(uint8_t *b, long *n) { (void)n; const uint32_t h = 1u << 30; memcpy(b + 8, &h, 4); }
+static void big_nt(uint8_t *b, long *n)   /* the tensor count past the header: one more tensor than the file holds */
+{
+    (void)n;
+    uint32_t hl, nt;
+    memcpy(&hl, b + 8, 4), memcpy(&nt, b + 12 + hl, 4), nt++, memcpy(b + 12 + hl, &nt, 4);
+}
+static void bad_magic(uint8_t *b, long *n) { (void)n; b[3] = 'X'; }
+static void extra(uint8_t *b, long *n) { b[*n] = b[*n - 1]; b[*n - 1] = 0; ++*n; }   /* a byte between the last tensor and the trailer */
+typedef struct { const ckpt *c; const char *path; int rc; } wjob;
+static void *wjob_run(void *u) { wjob *j = u; for (int i = 0; i < 20 && !j->rc; i++) j->rc = ckpt_write(j->c, j->path); return nullptr; }
+
 int test_ckpt(void)
 {
-    const char *path = "/tmp/ultra_test.ckpt";
+    char path[96], copy[112];
+    snprintf(path, sizeof path, "/tmp/ultra_test_%d.ckpt", (int)getpid());   /* concurrent runs of the test do not share it */
+    snprintf(copy, sizeof copy, "%s.bad", path);
     ckpt *c = ckpt_new();
     c->header = strdup("step 12\nseed 3\nmcc x\ncfg\nchannels 32\nsteps 5\n");
     float a[24], b[5] = {NAN, -0.f, 1e-40f, 3.5f, -INFINITY};
@@ -158,11 +198,28 @@ int test_ckpt(void)
            ckpt_get(r, "a")->dim[2] != 4 || ckpt_get(r, "a")->nd != 3 || !ckpt_get(r, "b") || ckpt_get(r, "zz") || strncmp(ckpt_key(r, "seed"), "3\n", 2) ||
            strcmp(ckpt_cfg(r), "channels 32\nsteps 5\n") || ckpt_key(r, "channels");
     ckpt_free(r);
-    FILE *f = fopen(path, "r+b");
-    fseek(f, 40, SEEK_SET);
-    fputc(0x55, f);
-    fclose(f);
-    bad |= ckpt_read(path) != nullptr;
+    /* refused: a truncated file, a flipped CRC, a flipped body byte, a wrong magic, and with the CRC made right again a header length past
+       the file, a tensor count past the file, a stray byte before the trailer */
+    const struct { const char *what; void (*fn)(uint8_t *, long *); int fix; } cs[] = {
+        {"truncated", cut_tail, 0}, {"crc flipped", flip_crc, 0}, {"body flipped", flip_body, 0}, {"magic", bad_magic, 1},
+        {"header length", big_hl, 1}, {"tensor count", big_nt, 1}, {"stray byte", extra, 1}};
+    int refused = 0;
+    for (size_t i = 0; i < sizeof cs / sizeof *cs; i++) {
+        const int ok = corrupt_refused(path, copy, cs[i].fn, cs[i].fix);
+        if (!ok) printf("  ckpt: %s NOT refused\n", cs[i].what);
+        refused += ok;
+    }
+    printf("  ckpt: %d of %zu corruptions refused\n", refused, sizeof cs / sizeof *cs);
+    bad |= refused != (int)(sizeof cs / sizeof *cs);
+    /* two threads writing the same path at once: each write whole (own temporary file), the result readable */
+    wjob j[2] = {{c, path, 0}, {c, path, 0}};
+    pthread_t th[2];
+    for (int i = 0; i < 2; i++) ultra_spawn(&th[i], wjob_run, &j[i], "test ckpt writer");
+    for (int i = 0; i < 2; i++) pthread_join(th[i], nullptr);
+    r = ckpt_read(path);
+    printf("  ckpt: two concurrent writers: rc %d %d, the file %s\n", j[0].rc, j[1].rc, r ? "reads" : "UNREADABLE");
+    bad |= j[0].rc || j[1].rc || !r;
+    ckpt_free(r);
     remove(path);
     ckpt_free(c);
     return bad || strlen(ckpt_mcc()) < 6;

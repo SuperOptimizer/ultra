@@ -1361,7 +1361,9 @@ static int test_gssl(void)
         double num = 0, den = 0, hi = 0;   /* SR is unbiased: the mean of the decoded gradient against the planes' */
         for (int v = 0; v < V; v++) for (int k = 0; k < 32; k++) { const double x = k < SSL_BINS + 2 ? (double)pl[k * V + v] * sc[k] : 0; num += (double)dec[v * 32 + k] - x; den += fabs(x); if (k >= SSL_BINS + 2) hi = fmax(hi, fabs((double)dec[v * 32 + k])); }
         printf("  ssl_gz_pack (18 rows, %d voxels, SR): %zu of %zu bytes differ from the reference's; decoded sum off by %.1e of the planes' |sum|; rows >= 18: %.1e\n", (int)V, nd, (size_t)V * 17, fabs(num) / den, hi);
-        CHECK(nd <= (size_t)V * 17 / 1000 && fabs(num) / den < 0.02 && hi == 0, "ssl_gz_pack off the reference");
+        /* measured on a PRO 4500 (3 runs, 2026-12-04): 0 bytes differ, the sum off by 4.4e-5: bounds 0.01 % of bytes and 1e-3 of the sum
+           (a 2 % systematic bias in the decoded gradient passed the old 0.02) */
+        CHECK(nd <= (size_t)V * 17 / 10000 && fabs(num) / den < 1e-3 && hi == 0, "ssl_gz_pack off the reference");
         GPU_CK(cudaFree(dpl)); GPU_CK(cudaFree(dz));
         free(pl); free(zh); free(zg); free(dec);
     }
@@ -1380,7 +1382,8 @@ static int test_gssl(void)
     /* fp16 operands in the products: about 1e-3 of a gradient (as the device optimiser's Newton-Schulz, gopt.h) */
     CHECK(fp_lt(worst, 1e-2) && fp_lt(wl, 1e-3), "the device is off the reference (worst tensor %.1e, worst loss %.1e)", worst, wl);
     CHECK(fp_lt(ep, 2e-2) && fp_lt(et, 1e-3) && fp_lt(ez, 5e-3), "after three steps the device's heads are off the reference's (masters %.1e, teacher %.1e, embeddings %.1e)", ep, et, ez);
-    CHECK(fabs(mg_.emb_std - mh_.emb_std) < 1e-3 && fabs(mg_.ent_d - mh_.ent_d) < 0.05 && fabs(mg_.ent_d_t - mh_.ent_d_t) < 0.05 && fabs(mg_.tent_d - mh_.tent_d) < 1e-3 * mh_.tent_d && fabs(mg_.tent_g - mh_.tent_g) < 1e-3 * (mh_.tent_g + 1e-9) && fabs(mg_.ent_g_t - mh_.ent_g_t) < 0.05 && fabs(mg_.koleo_nn - mh_.koleo_nn) < 1e-3 && mg_.n_d == mh_.n_d, "the monitors differ");
+    /* measured (PRO 4500, 3 runs): emb std equal to 4 decimals, entropies within 3e-4 nats: bounds 2e-4 and 5e-3 (were 1e-3 and 0.05) */
+    CHECK(fabs(mg_.emb_std - mh_.emb_std) < 2e-4 && fabs(mg_.ent_d - mh_.ent_d) < 5e-3 && fabs(mg_.ent_d_t - mh_.ent_d_t) < 5e-3 && fabs(mg_.tent_d - mh_.tent_d) < 1e-3 * mh_.tent_d && fabs(mg_.tent_g - mh_.tent_g) < 1e-3 * (mh_.tent_g + 1e-9) && fabs(mg_.ent_g_t - mh_.ent_g_t) < 5e-3 && fabs(mg_.koleo_nn - mh_.koleo_nn) < 1e-3 && mg_.n_d == mh_.n_d, "the monitors differ");
     ckpt *ck = ckpt_new();
     ssl_save(g, ck);
     ssl *h2 = ssl_open(&c, -1, 99);

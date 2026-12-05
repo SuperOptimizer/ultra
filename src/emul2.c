@@ -365,9 +365,9 @@ typedef struct { uint8_t *ct, *code, *vm; } evset;   /* NEL labelled, NES shifte
 static void evaluate(ref *r, const evset *e, double *o)
 {
     const int n[3] = {N, N, N};
-    sc *la = malloc(NEL * NV * sizeof *la), *sa = malloc(NES * NV * sizeof *sa), *sb = malloc(NES * NV * sizeof *sb), *sm = malloc(NES * NV * sizeof *sm);
+    sc *la = malloc(NEL * NV * sizeof *la), *lt = malloc(NEL * NV * sizeof *lt), *lv = malloc(NEL * NV * sizeof *lv), *sa = malloc(NES * NV * sizeof *sa), *sb = malloc(NES * NV * sizeof *sb), *sm = malloc(NES * NV * sizeof *sm);
     uint8_t *prob = malloc(3 * NV);
-    size_t nl = 0, na = 0, nb = 0, nm = 0;
+    size_t nl = 0, nt = 0, nv = 0, na = 0, nb = 0, nm = 0;
     double pi = 0, pin = 0, nnull = 0, vi = 0, nvd = 0;
     for (int k = 0; k < NE; k++) {
         const size_t b = (size_t)k * NV;
@@ -376,7 +376,11 @@ static void evaluate(ref *r, const evset *e, double *o)
             const float z = (float)lpink(r->logit, i);
             const int c = e->code[b + i], y = c & CI, ok = c & CO, bd = c & CB, mt = c & CMAT;
             if (k < NEL) {
-                if (ok && bd) la[nl++] = (sc){z, y};
+                if (ok && bd) {
+                    la[nl++] = (sc){z, y};
+                    if (k & 1) lv[nv++] = (sc){z, y};
+                    else lt[nt++] = (sc){z, y};
+                }
                 if (e->vm[b + i] == VVOID) { nvd++; vi += exp(z); }
             } else if (k < NEL + NES) {
                 if (ok) sa[na++] = (sc){z, y};
@@ -385,8 +389,19 @@ static void evaluate(ref *r, const evset *e, double *o)
             } else if (mt) { nnull++; pin += z > log(0.5); }
         }
     }
+    /* t* chosen on the even labelled windows, its precision and recall measured on the odd ones (chosen and measured on the same
+       windows, lab_prec and lab_rec were not independent of the choice; the kill metric sh_auc_band never was) */
     o[0] = auc(la, nl);
-    thresh(la, nl, &o[1], &o[2], &o[3]);
+    {
+        double pt, rt, Pv = 0, hv = 0, tv = 0;
+        auc(lt, nt);
+        thresh(lt, nt, &o[1], &pt, &rt);
+        for (size_t i = 0; i < nv; i++) {
+            Pv += lv[i].y;
+            if (lv[i].s >= o[1]) hv++, tv += lv[i].y;
+        }
+        o[2] = hv ? tv / hv : NAN, o[3] = Pv ? tv / Pv : NAN;
+    }
     o[4] = auc(sa, na);
     o[5] = auc(sb, nb);
     auc(sm, nm);
@@ -402,7 +417,7 @@ static void evaluate(ref *r, const evset *e, double *o)
     o[9] = pi / nm;
     o[10] = pin / nnull;
     o[11] = vi / nvd;
-    free(la); free(sa); free(sb); free(sm); free(prob);
+    free(la); free(lt); free(lv); free(sa); free(sb); free(sm); free(prob);
 }
 
 typedef struct {
@@ -490,6 +505,15 @@ static double mean_se(const double *d, int n, double *se)
     for (int i = 0; i < n; i++) v += (d[i] - m) * (d[i] - m);
     *se = n > 1 ? sqrt(v / (n - 1) / n) : NAN;
     return m;
+}
+/* the kill rule at the two-sided 95 % level of Student's t with seeds - 1 degrees of freedom (2 se, the normal value, is 2.2x too
+   lenient at 3 seeds: t 4.303); one seed has no standard error: no verdict (it was always KILL) */
+static const char *verdict(int seeds, double prec, double d, double se, double *tq)
+{
+    static const double t975[10] = {NAN, 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262};
+    *tq = seeds < 2 ? NAN : seeds - 1 < 10 ? t975[seeds - 1] : 1.96 + 2.4 / (seeds - 1);   /* past 9 df: t975 within 1 % */
+    if (seeds < 2 || !fp_isfinite(se)) return "NO VERDICT: one seed has no standard error (--seeds 2 or more)";
+    return prec < 0.5 || d <= *tq * se ? "KILL: do not build the prototype loss" : "PASS: the kill rule does not fire";
 }
 static int emul2(int argc, char **argv)
 {
@@ -626,8 +650,9 @@ static int emul2(int argc, char **argv)
             }
     fclose(f);
     for (int i = 0; i < seeds; i++) prec += s1[i][0][7] / seeds;
-    printf("stage-1 precision over all material %.4f; mt - ctlB sh_auc_band %+.4f +- %.4f\n%s\n", prec, kill_d, kill_se,
-           prec < 0.5 || !fp_isfinite(kill_se) || kill_d <= 2 * kill_se ? "KILL: do not build the prototype loss" : "PASS: the kill rule does not fire");
+    double tq;
+    const char *verd = verdict(seeds, prec, kill_d, kill_se, &tq);
+    printf("stage-1 precision over all material %.4f; mt - ctlB sh_auc_band %+.4f +- %.4f (t %.3f, %d seeds)\n%s\n", prec, kill_d, kill_se, tq, seeds, verd);
     free(fin); free(s1); free(lab);
     free(ev.ct); free(ev.code); free(ev.vm);
     return 0;
@@ -642,6 +667,13 @@ ULTRA_CMD(emul2, emul2, "stage-2 mean-teacher kill experiment on synthetic ink, 
 static int test_emul2(void)
 {
     int bad = 0;
+    {   /* the verdict: one seed none; 3 seeds a gain of 3 se kills (t 4.303), 5 se passes; low stage-1 precision kills */
+        double tq;
+        bad |= strncmp(verdict(1, 0.9, 0.1, NAN, &tq), "NO VERDICT", 10) || strncmp(verdict(3, 0.9, 0.03, 0.01, &tq), "KILL", 4) ||
+               strncmp(verdict(3, 0.9, 0.05, 0.01, &tq), "PASS", 4) || strncmp(verdict(3, 0.4, 0.05, 0.01, &tq), "KILL", 4) ||
+               fabs(tq - 4.303) > 1e-9 || (verdict(40, 0.9, 1, 0.1, &tq), fabs(tq - 2.0225) > 0.01);
+        if (bad) printf("  emul2: the kill verdict is wrong\n");
+    }
     uint32_t *seen = calloc(NV, 4);
     uint64_t sig[48];
     for (int k = 0; k < 48; k++) {

@@ -83,9 +83,16 @@ int upc_hcrc(const uint8_t *c, size_t n)
     uint32_t tl, nf;
     size_t pel, ps;
     if (layout(c, n, &tl, &nf, &pel, &ps)) return -1;
-    if (tl < UPC_HCRC_LINE) return 0;
-    const uint8_t *l = c + 8 + tl - UPC_HCRC_LINE;
-    if (memcmp(l, "hcrc ", 5)) return 0;   /* a container from before the header CRC */
+    /* without the tag: a container from before the header CRC only if its text ends as every one of those did, with the "step" line
+       (proj.c wrote source, size, etag, kind, step); anything else is a damaged tag, length or text (neither the tag nor tl is under the
+       CRC: read as "old" it would skip every check on a band or prefix decode) */
+    const uint8_t *l = tl >= UPC_HCRC_LINE ? c + 8 + tl - UPC_HCRC_LINE : nullptr;
+    if (!l || memcmp(l, "hcrc ", 5)) {
+        if (!tl || c[8 + tl - 1] != '\n') return -1;
+        size_t b = tl - 1;
+        while (b > 0 && c[8 + b - 1] != '\n') b--;
+        return tl - b > 5 && !memcmp(c + 8 + b, "step ", 5) ? 0 : -1;
+    }
     if ((tl > UPC_HCRC_LINE && l[-1] != '\n') || l[UPC_HCRC_LINE - 1] != '\n') return -1;
     uint32_t v = 0;
     for (int i = 5; i < 13; i++) {
@@ -305,6 +312,20 @@ int test_upc_synth(void)
             bad |= upc_field(c, n, "kind", v, sizeof v) || strcmp(v, lossy ? "proj" : "dark") || !s || sl != sizeof sk || memcmp(s, sk, sl);
             free(s);
             bad |= upc_hcrc(c, n) != hc;
+            {   /* the tag: a flipped letter of "hcrc" (with a CRC) or of the old last line's "step" (without): refused, also on a band decode
+                   (before, a container whose tag was damaged read as one from before the CRC, and a band decode checked nothing) */
+                uint32_t tl0;
+                memcpy(&tl0, c + 4, 4);
+                size_t ls = 8 + tl0 - 1;
+                while (ls > 8 && c[ls - 1] != '\n') ls--;   /* the text's last line */
+                c[ls + 1] ^= 0x01;
+                upc_frames G;
+                const int th = upc_hcrc(c, n), tb = upc_decode(c, n, &G, 0, 5, 20);
+                if (!tb) free(G.f);
+                c[ls + 1] ^= 0x01;
+                bad |= th != -1 || tb != -1;
+                nchk++;
+            }
             /* corrupt: the text, the skeleton, the frame table, the stream length, a payload byte near the end, the footer; truncated */
             uint32_t tl;
             memcpy(&tl, c + 4, 4);

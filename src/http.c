@@ -45,6 +45,8 @@ static pthread_key_t key;
 static void drop(void *c) { curl_easy_cleanup(c); }
 static void init(void) { curl_global_init(CURL_GLOBAL_DEFAULT); pthread_key_create(&key, drop); }
 
+_Thread_local int http_attempts;   /* tests: the requests the calling thread's last http_get made */
+
 int64_t http_get(const char *url, uint8_t **out)
 {
     *out = nullptr;
@@ -56,6 +58,7 @@ int64_t http_get(const char *url, uint8_t **out)
         pthread_setspecific(key, c);
     }
     for (int attempt = 0;; attempt++) {
+        http_attempts = attempt + 1;
         buf o = {};
         curl_easy_reset(c);
         curl_easy_setopt(c, CURLOPT_URL, url);
@@ -89,9 +92,16 @@ int64_t http_get(const char *url, uint8_t **out)
            list, and a CDN or rate limit can refuse for a while): retried like a 5xx, then an error. So is an empty 200 body (no zarr
            object is empty). Absence that was a refusal would read as zeros and be cached as absent. */
         if (r == CURLE_OK && st == 404) return -2;
-        const int retry = r != CURLE_OK || st >= 500 || st == 429 || st == 403 || st == 200;
-        if (attempt == 6 || !retry) {
-            fprintf(stderr, "http: %s: %s (HTTP %ld%s)\n", url, curl_easy_strerror(r), st, r == CURLE_OK && st == 200 ? ", empty body" : "");
+        /* retried: transport failures, 5xx, 408, 429 and an empty 200, six times (0.5 + 1 + ... + 16 s); a 403 twice only (1.5 s: a CDN or
+           rate limit that refuses for a moment, not a stall of 31 s an object on a store that refuses for good); never a request that
+           cannot succeed (a malformed URL, an unsupported scheme, a refused login or certificate, too many redirects) or another 4xx */
+        const int perm = r == CURLE_URL_MALFORMAT || r == CURLE_UNSUPPORTED_PROTOCOL || r == CURLE_NOT_BUILT_IN || r == CURLE_REMOTE_ACCESS_DENIED ||
+                         r == CURLE_LOGIN_DENIED || r == CURLE_PEER_FAILED_VERIFICATION || r == CURLE_SSL_CERTPROBLEM || r == CURLE_TOO_MANY_REDIRECTS;
+        const int retry = !perm && (r != CURLE_OK || st >= 500 || st == 408 || st == 429 || st == 403 || st == 200);
+        const int last = r == CURLE_OK && st == 403 ? 2 : 6;
+        if (attempt >= last || !retry) {
+            fprintf(stderr, "http: %s: %s (HTTP %ld%s)%s\n", url, curl_easy_strerror(r), st, r == CURLE_OK && st == 200 ? ", empty body" : "",
+                    r == CURLE_OK && st == 403 ? ": refused, not read as absent (a store that answers 403 for keys it lacks must grant listing)" : "");
             return -1;
         }
         nanosleep(&(struct timespec){.tv_sec = 1 << attempt >> 1, .tv_nsec = 500000000L * (attempt == 0)}, nullptr);

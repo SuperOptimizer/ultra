@@ -1317,8 +1317,8 @@ int test_norm_guard_store(void)
     scan_res R;
     int64_t all[2] = {-1, -1}, bad_z[2] = {13000, 14500};
     int rc = measure_store(g, 0, bad_z, &w, 9.362, &R), bad = rc != 3;
-    int rc2 = measure_store(g, 0, all, &w, 9.362, &R);   /* uniform data: no valley, no papyrus... but whatever it finds lies below the start */
-    bad |= rc2 == 3 || (rc2 == 0 && (R.zmax + B > 13894));
+    int rc2 = measure_store(g, 0, all, &w, 9.362, &R);   /* the whole store: it must measure (rc 0), and only below the reserved start */
+    bad |= rc2 != 0 || R.zmax <= 0 || R.zmax + B > 13894;   /* any other return (1: too few blocks) would not have exercised the sampling guard */
     printf("guard: reserved --z rc %d (3); full range rc %d zmax %ld (< 13894)\n", rc, rc2, rc2 ? -1L : (long)R.zmax);
     nftw(d, rm_cb, 8, FTW_DEPTH | FTW_PHYS);
     if (bad) fprintf(stderr, "FAIL norm_guard_store\n");

@@ -202,3 +202,72 @@ int test_ckpt_dims(void)
     return 0;
 }
 ULTRA_TEST(ckpt_dims);
+
+/* http_get's retry rule against a local server: 404 absent at once; 403 retried twice (three requests, about 1.5 s) then an error, not
+   absent; a 503 then a 200 retried into the data; a malformed URL refused with one attempt and no wait */
+#include "http.h"
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <time.h>
+typedef struct { int fd, n503, hits[3]; } hsrv;
+static void *hsrv_run(void *a)
+{
+    hsrv *s = a;
+    for (;;) {
+        const int c = accept(s->fd, nullptr, nullptr);
+        if (c < 0) return nullptr;
+        char q[1024];
+        const ssize_t k = recv(c, q, sizeof q - 1, 0);
+        q[k > 0 ? k : 0] = 0;
+        const char *r;
+        if (!strncmp(q, "GET /quit", 9)) { close(c); return nullptr; }
+        if (!strncmp(q, "GET /p403", 9)) s->hits[0]++, r = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        else if (!strncmp(q, "GET /p404", 9)) s->hits[1]++, r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        else r = s->hits[2]++ < s->n503 ? "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                          : "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        if (send(c, r, strlen(r), MSG_NOSIGNAL) < 0) {}
+        close(c);
+    }
+}
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+int test_http_retry(void)
+{
+    hsrv s = {.n503 = 1};
+    s.fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    CHECK(s.fd >= 0 && !bind(s.fd, (struct sockaddr *)&a, sizeof a) && !listen(s.fd, 8) && !getsockname(s.fd, (struct sockaddr *)&a, &al));
+    pthread_t th;
+    ultra_spawn(&th, hsrv_run, &s, "test http server");
+    char u[96];
+    uint8_t *b = nullptr;
+    const int port = ntohs(a.sin_port);
+    snprintf(u, sizeof u, "http://127.0.0.1:%d/p404", port);
+    const int64_t r404 = http_get(u, &b);
+    snprintf(u, sizeof u, "http://127.0.0.1:%d/p403", port);
+    double t = now_s();
+    const int64_t r403 = http_get(u, &b);
+    const double t403 = now_s() - t;
+    const int a403 = http_attempts;
+    snprintf(u, sizeof u, "http://127.0.0.1:%d/data", port);
+    const int64_t r200 = http_get(u, &b);
+    const int ok = r200 == 5 && b && !memcmp(b, "hello", 5), a200 = http_attempts;
+    free(b);
+    t = now_s();
+    const int64_t rbad = http_get("http://[::1/x", &b);
+    const double tbad = now_s() - t;
+    const int abad = http_attempts;
+    snprintf(u, sizeof u, "http://127.0.0.1:%d/quit", port);
+    if (http_get(u, &b) > 0) free(b);
+    pthread_join(th, nullptr);
+    close(s.fd);
+    printf("  http: 404 -> %lld (%d request); 403 -> %lld after %d requests in %.1f s; 503 then 200 -> %lld in %d; malformed URL -> %lld after %d in %.2f s\n",
+           (long long)r404, s.hits[1], (long long)r403, s.hits[0], t403, (long long)r200, a200, (long long)rbad, abad, tbad);
+    CHECK(r404 == -2 && s.hits[1] == 1);
+    CHECK(r403 == -1 && s.hits[0] == 3 && a403 == 3 && t403 < 5);
+    CHECK(ok && a200 == 2);
+    CHECK(rbad == -1 && abad == 1 && tbad < 0.5);
+    return 0;
+}
+ULTRA_TEST(http_retry);

@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <zstd.h>
 #include "../third_party/volcomp.h"
@@ -81,7 +82,8 @@ static int write_file(const char *path, const void *b, size_t n, int sync)
 }
 
 /* ---------- disk object cache (https only): <cache>/<url without scheme>; an object the server said is absent (404): <that>.absent,
-   empty. Every object is written via a synced temporary file, so an empty file at an object's own name is a torn write or a cache from
+   empty, trusted for ZARR_ABSENT_TTL after it was written (its mtime: never touched on use), then asked for again (a store still being
+   filled, or corrected, shows the chunk within a day; one 404 request a day for each absent chunk read is the cost). Every object is written via a synced temporary file, so an empty file at an object's own name is a torn write or a cache from
    before the marker (then an empty file meant absent, and a 403 or an empty 200 body could make one): it is fetched again. ---------- */
 
 #define DC_COUNTER ".ultra-cache-bytes"   /* <cache>/: the directory's byte count, shared by every process under flock */
@@ -135,8 +137,9 @@ static const char *noscheme(const char *u) { const char *s = strstr(u, "://"); r
    read and added to under flock by every process writing to the directory (a count per process let N processes fill N caps); a process
    resets it from a walk when it first opens the directory, and the evicting walk sets it. Without that file (a read-only directory) the
    count is the process's own. */
-typedef struct dcache { char *dir; int64_t cap, bytes; int fd; pthread_mutex_t mu; } dcache;
-static dcache DC[8];
+typedef struct dcache { char *dir; int64_t cap, bytes; int fd; pthread_mutex_t mu; } dcache;   /* cap, bytes: under mu */
+enum { NDC = 64 };
+static dcache DC[NDC];
 static int ndc;
 static pthread_mutex_t dc_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -180,8 +183,9 @@ static dcache *dc_get(const char *dir, int64_t cap)
     dcache *d = nullptr;
     for (int i = 0; i < ndc && !d; i++)
         if (!strcmp(DC[i].dir, dir)) d = &DC[i];
-    if (!d && ndc < 8) dc_open(d = &DC[ndc++], dir);
-    if (d) d->cap = cap;
+    if (!d && ndc < NDC) dc_open(d = &DC[ndc++], dir);
+    else if (!d) fprintf(stderr, "zarr: more than %d disk cache directories in one process: %s is not used as a cache\n", NDC, dir);
+    if (d) pthread_mutex_lock(&d->mu), d->cap = cap, pthread_mutex_unlock(&d->mu);
     pthread_mutex_unlock(&dc_mu);
     return d;
 }
@@ -195,6 +199,7 @@ static int64_t local_absent(const zarr *z)
     return -1;
 }
 
+enum { ZARR_ABSENT_TTL = 24 * 3600 };   /* seconds */
 static int64_t obj_get(zarr *z, const char *key, uint8_t **out)
 {
     if (!z->cache) {
@@ -211,11 +216,15 @@ static int64_t obj_get(zarr *z, const char *key, uint8_t **out)
     }
     const int empty = n == 0;
     if (empty) free(*out), *out = nullptr;
-    else if (n == -2 && !utimensat(AT_FDCWD, a, nullptr, 0)) return -2;   /* the marker (touched for the LRU) */
+    else if (n == -2) {   /* a marker younger than the TTL: absent (not touched: its mtime is its age; at 0 bytes the LRU does not need it) */
+        struct stat st;
+        if (!stat(a, &st) && (double)(time(nullptr) - st.st_mtim.tv_sec) < ZARR_ABSENT_TTL) return -2;
+    }
     n = http_get(key, out);
     if (n == -1) return -1;
     if (write_file(n == -2 ? a : p, *out, n < 0 ? 0 : (size_t)n, 1)) return n;
     if (n == -2 && empty) unlink(p);
+    if (n >= 0) unlink(a);   /* an expired marker of an object that came since */
     if (z->dc) dc_add(z->dc, n < 0 ? 0 : n);
     return n;
 }
@@ -227,6 +236,7 @@ typedef struct ent {
     uint64_t id;
     int64_t c[3], len;
     int kind, ref, ready;
+    int orphan;     /* dropped (cdrop) while a reader held it or was loading it: out of the table and the LRU, freed at the last cput */
     uint8_t *buf;   /* nullptr: absent (fill) */
 } ent;
 
@@ -308,15 +318,14 @@ static ent *cget(zarr *z, int kind, const int64_t c[3])
     int64_t n = load(z, kind, c, &buf);
     pthread_mutex_lock(&C.mu);
     if (n == -1) {
-        unlink_ent(e);
+        if (!e->orphan) unlink_ent(e);
         free(e);
         e = nullptr;
     } else {
         e->buf = n >= 0 ? buf : nullptr;
         e->len = n >= 0 ? n : 0;
         e->ready = 1;
-        C.bytes += e->len + 64;
-        evict();
+        if (!e->orphan) C.bytes += e->len + 64, evict();
     }
     pthread_cond_broadcast(&C.cv);
     pthread_mutex_unlock(&C.mu);
@@ -326,21 +335,24 @@ static ent *cget(zarr *z, int kind, const int64_t c[3])
 static void cput(ent *e)
 {
     pthread_mutex_lock(&C.mu);
-    e->ref--;
+    if (!--e->ref && e->orphan) free(e->buf), free(e);
     evict();
     pthread_mutex_unlock(&C.mu);
 }
 
-static void cdrop(uint64_t id, const int64_t *c)   /* c nullptr: every entry of the array */
+/* c nullptr: every entry of the array. An entry a reader holds (or is still loading) cannot be freed: it leaves the table and the LRU now
+   (no later read finds the old bytes, a waiter loads again) and is freed by its last cput */
+static void cdrop(uint64_t id, const int64_t *c)
 {
     pthread_mutex_lock(&C.mu);
     for (ent *e = c ? C.b[hash(id, 0, c)] : C.head, *n; e; e = n) {
         n = c ? e->hnext : e->next;
-        if (e->id != id || e->ref || !e->ready || (c && (e->kind || memcmp(e->c, c, sizeof e->c)))) continue;
-        unlink_ent(e);
-        free(e->buf);
-        free(e);
+        if (e->id != id || (c && (e->kind || memcmp(e->c, c, sizeof e->c)))) continue;
+        unlink_ent(e);   /* (a loading entry is not ready: its bytes were never counted, and its loader sees orphan) */
+        if (e->ref) e->orphan = 1;
+        else free(e->buf), free(e);
     }
+    pthread_cond_broadcast(&C.cv);
     pthread_mutex_unlock(&C.mu);
 }
 
@@ -609,7 +621,7 @@ zarr *zarr_open(const char *url, const char *cache_dir, int64_t cache_bytes)
     if (z->sharded) o += snprintf(z->desc + o, sizeof z->desc - o, "shards %dx%dx%d / ", z->shard[0], z->shard[1], z->shard[2]);
     o += snprintf(z->desc + o, sizeof z->desc - o, "%s", codec_name[z->codec]);
     if (z->codec == VOLCOMP) snprintf(z->desc + o, sizeof z->desc - o, " q=%g", z->q);
-    if (cache_dir && !z->local && (z->dc = dc_get(cache_dir, cache_bytes))) z->cache = strdup(cache_dir);
+    if (cache_dir && !z->local && cache_bytes > 0 && (z->dc = dc_get(cache_dir, cache_bytes))) z->cache = strdup(cache_dir);   /* a cap of 0: no disk cache (each write would evict everything) */
     return z;
 fail:
     json_free(j);
@@ -715,15 +727,29 @@ static int chunk_io(box *b, int64_t i)
         free(t);
         return 0;
     }
+    /* a partial write reads the chunk, merges and stores it: under an flock of <array>/.ultra-wlock (other processes and other threads
+       doing a partial write of the array wait; whole-chunk writes take no lock), read from the store, not from a RAM copy that another
+       process's write has made stale. (One lock an array: a lock a chunk, an fcntl OFD byte range, fails under microc's libc, whose fcntl
+       passes the struct pointer for F_GETLK / F_SETLK / F_SETLKW only) */
+    int lk = -1;
+    if (b->wr && !full) {
+        char lp[4200];
+        snprintf(lp, sizeof lp, "%s/.ultra-wlock", z->url);
+        if ((lk = open(lp, O_RDWR | O_CREAT | O_CLOEXEC, 0644)) < 0) return bad("cannot open the write lock", lp);
+        int lr;
+        while ((lr = flock(lk, LOCK_EX)) && errno == EINTR) {}
+        if (lr) { close(lk); return bad("cannot lock the chunk for a partial write", lp); }
+        cdrop(z->id, c);
+    }
     if (!b->wr || !full) {
-        if (!(en = cget(z, 0, c))) return -1;
+        if (!(en = cget(z, 0, c))) { if (lk >= 0) close(lk); return -1; }
         t = en->buf;
     }
     if (b->wr) {
         uint8_t *u = malloc(cv);
         if (u && t) memcpy(u, t, cv); else if (u) memset(u, z->fill, cv);
         if (en) cput(en);
-        if (!(t = u)) return bad("out of memory", z->url);
+        if (!(t = u)) { if (lk >= 0) close(lk); return bad("out of memory", z->url); }
     }
     for (int64_t zz = a[0]; zz < e[0]; zz++)
         for (int64_t yy = a[1]; yy < e[1]; yy++) {
@@ -740,6 +766,7 @@ static int chunk_io(box *b, int64_t i)
     int r = store(z, c, t, cv);
     free(t);
     cdrop(z->id, c);
+    if (lk >= 0) close(lk);   /* releases the lock */
     return r;
 }
 
@@ -1075,6 +1102,78 @@ int test_zarr_rt(void)
     return 0;
 }
 ULTRA_TEST(zarr_rt);
+
+/* a write while a reader holds the chunk's decoded copy (rev-io 17): the copy leaves the cache with the write, a later read gets the new
+   bytes, and the held copy stays valid until it is put back */
+int test_zarr_heldwrite(void)
+{
+    char root[96];
+    snprintf(root, sizeof root, "/tmp/ultra_zheld_%d", (int)getpid());
+    zarr *z = zarr_create(root, 0, (const int64_t[3]){32, 32, 32}, (const int[3]){32, 32, 32}, 1, 9, nullptr);
+    if (!z) return 1;
+    enum { V = 32 * 32 * 32 };
+    uint8_t *a = malloc(V), *got = malloc(V);
+    const int64_t lo[3] = {0, 0, 0}, n[3] = {32, 32, 32}, c[3] = {0, 0, 0};
+    memset(a, 1, V);
+    int bad = zarr_write(z, lo, n, a);
+    ent *e = cget(z, 0, c);   /* a reader's copy: ones */
+    bad |= !e || !e->buf || e->buf[0] != 1;
+    memset(a, 2, V);
+    bad |= zarr_write(z, lo, n, a);
+    bad |= zarr_read(z, lo, n, got) || memcmp(got, a, V);
+    const int held_ok = e && e->buf && e->buf[V - 1] == 1;
+    if (e) cput(e);
+    bad |= zarr_read(z, lo, n, got) || memcmp(got, a, V) || !held_ok;
+    printf("  zarr: a write while a reader holds the chunk: later reads %s, the held copy %s\n", bad ? "STALE or wrong" : "new", held_ok ? "intact" : "BROKEN");
+    zarr_close(z);
+    rmtree(root);
+    free(a), free(got);
+    return bad;
+}
+ULTRA_TEST(zarr_heldwrite);
+
+/* two processes writing different rows of the same chunks (rev-io 18): each row a partial read-modify-write of its chunk; no row is lost */
+#include <sys/wait.h>
+int test_zarr_rmw2(void)
+{
+    char root[96];
+    snprintf(root, sizeof root, "/tmp/ultra_zrmw_%d", (int)getpid());
+    enum { NCH = 8, S = 64 };
+    zarr *z = zarr_create(root, 0, (const int64_t[3]){S, S, NCH * S}, (const int[3]){S, S, S}, 1, 9, nullptr);
+    if (!z) return 1;
+    zarr_close(z);
+    pid_t pid[2];
+    for (int k = 0; k < 2; k++) {
+        if ((pid[k] = fork()) == 0) {
+            zarr *w = zarr_open(root, nullptr, 0);
+            uint8_t row[NCH * S];
+            memset(row, 1 + k, sizeof row);
+            int r = !w;
+            for (int y = k; y < S && !r; y += 2)   /* rows y of every z plane... one row of every chunk at a time */
+                for (int zz = 0; zz < 4 && !r; zz++) r = zarr_write(w, (const int64_t[3]){zz, y, 0}, (const int64_t[3]){1, 1, NCH * S}, row);
+            if (w) zarr_close(w);
+            _exit(r);
+        }
+    }
+    int bad = 0;
+    for (int k = 0; k < 2; k++) {
+        int st = 0;
+        bad |= pid[k] < 0 || waitpid(pid[k], &st, 0) != pid[k] || !WIFEXITED(st) || WEXITSTATUS(st);
+    }
+    zarr *r = zarr_open(root, nullptr, 0);
+    uint8_t *got = malloc((size_t)4 * S * NCH * S);
+    bad |= !r || zarr_read(r, (const int64_t[3]){0, 0, 0}, (const int64_t[3]){4, S, NCH * S}, got);
+    long lost = 0;
+    for (int zz = 0; zz < 4 && !bad; zz++)
+        for (int y = 0; y < S; y++)
+            for (int x = 0; x < NCH * S; x++) lost += got[((size_t)zz * S + y) * NCH * S + x] != 1 + (y & 1);
+    printf("  zarr: two processes, %d rows each over %d chunks, partial writes: %ld voxels lost\n", 4 * S / 2, NCH, lost);
+    if (r) zarr_close(r);
+    free(got);
+    rmtree(root);
+    return bad || lost;
+}
+ULTRA_TEST(zarr_rmw2);
 
 typedef struct { zarr *z; const uint8_t *a; int bad; } racer;
 static void *race(void *u)
@@ -1413,7 +1512,7 @@ ULTRA_TEST(zarr_budget);
 #include <netinet/in.h>
 #include <sys/socket.h>
 
-typedef struct { int fd; _Atomic int hits, h010, h011; } tsrv;
+typedef struct { int fd; _Atomic int hits, h010, h011, late; } tsrv;   /* late: chunks 0/0/1 and 1/0/0 uploaded since */
 
 static void chunk_bytes(const char *key, uint8_t *o)   /* 512 nonzero bytes per key */
 {
@@ -1443,7 +1542,7 @@ static void *tsrv_main(void *u)
         int st = 404;
         size_t bn = 0;
         if (k && !strcmp(k, "/a/zarr.json")) st = 200, bn = sizeof meta - 1, memcpy(body, meta, bn);
-        else if (k && (!strcmp(k, "/a/c/0/0/0") || !strcmp(k, "/a/c/1/1/1") || (!strcmp(k, "/a/c/0/1/0") && S->h010++) ||
+        else if (k && (!strcmp(k, "/a/c/0/0/0") || !strcmp(k, "/a/c/1/1/1") || (S->late && (!strcmp(k, "/a/c/0/0/1") || !strcmp(k, "/a/c/1/0/0"))) || (!strcmp(k, "/a/c/0/1/0") && S->h010++) ||
                        (!strcmp(k, "/a/c/0/1/1") && S->h011++)))
             st = 200, bn = 512, chunk_bytes(k, body);
         else if (k && !strcmp(k, "/a/c/0/1/0")) st = 403;    /* the first time: a refusal */
@@ -1469,6 +1568,8 @@ int test_zarr_absent(void)
     snprintf(p, sizeof p, "%s/%s/a/c/1/1/1", d, host);
     CHECK(!write_file(p, "", 0, 0));    /* a cache from before the marker: an empty file for an object the server holds */
     uint8_t *b = malloc(16 * 16 * 16), want[512];
+    chunk_bytes("/a/c/0/0/0", want);
+    const uint8_t want0 = want[0];
     int bad = 0;
     for (int pass = 0; pass < 2; pass++) {
         const int h0 = S.hits;
@@ -1499,6 +1600,37 @@ int test_zarr_absent(void)
     }
     snprintf(p, sizeof p, "%s/%s/a/c/0/0/1", d, host);
     CHECK(access(p, F_OK));    /* no object file for an absent chunk */
+    /* both absent chunks uploaded since; the marker of 0/0/1 is older than the TTL (asked again: data), that of 1/0/0 is not (absent still) */
+    S.late = 1;
+    snprintf(p, sizeof p, "%s/%s/a/c/0/0/1.absent", d, host);
+    const struct timespec old[2] = {{time(nullptr) - ZARR_ABSENT_TTL - 60, 0}, {time(nullptr) - ZARR_ABSENT_TTL - 60, 0}};
+    CHECK(!utimensat(AT_FDCWD, p, old, 0));
+    {
+        const int h0 = S.hits;
+        zarr *z = zarr_open(url, d, (int64_t)1 << 30);
+        CHECK(z && !zarr_read(z, (const int64_t[3]){0, 0, 0}, (const int64_t[3]){16, 16, 16}, b));
+        zarr_close(z);
+        chunk_bytes("/a/c/0/0/1", want);
+        int got001 = 1, zero100 = 1;
+        for (int i = 0; i < 512; i++) {
+            got001 &= b[((i / 64) * 16 + i / 8 % 8) * 16 + 8 + i % 8] == want[i];
+            zero100 &= !b[((8 + i / 64) * 16 + i / 8 % 8) * 16 + i % 8];
+        }
+        printf("  zarr_absent: after the uploads, %d server requests; the expired marker's chunk %s, the fresh marker's chunk %s\n", S.hits - h0,
+               got001 ? "read" : "STILL ABSENT", zero100 ? "absent (trusted)" : "READ");
+        CHECK(got001 && zero100 && S.hits - h0 == 2);
+        CHECK(access(p, F_OK));   /* the expired marker removed with the object's write */
+        snprintf(p, sizeof p, "%s/%s/a/c/0/0/1", d, host);
+        CHECK(!stat(p, &st) && st.st_size == 512);
+    }
+    {   /* a cap of 0 (data.c's free-space share on a full disk): read past the disk cache, nothing written to it */
+        char d0[160];
+        snprintf(d0, sizeof d0, "%s_cap0", d);
+        zarr *z = zarr_open(url, d0, 0);
+        CHECK(z && !zarr_read(z, (const int64_t[3]){0, 0, 0}, (const int64_t[3]){16, 16, 16}, b) && b[0] == want0);
+        zarr_close(z);
+        CHECK(access(d0, F_OK));
+    }
     shutdown(S.fd, SHUT_RDWR), close(S.fd);
     pthread_join(th, nullptr);
     rmtree(d);

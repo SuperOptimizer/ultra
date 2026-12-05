@@ -590,7 +590,28 @@ static int test_train(void)
     snprintf(p1, sizeof p1, "%s/ckpt.bin", r1);
     ckpt *a = ckpt_read(p1), *b = ckpt_read(p);
     CHECK(a && b && a->nt == b->nt && a->nt > 0 && atoi(ckpt_key(a, "step")) == 4 && atoi(ckpt_key(b, "step")) == 4);
-    for (int i = 0; i < a->nt; i++) CHECK(!strcmp(a->t[i].name, b->t[i].name) && a->t[i].n == b->t[i].n && !memcmp(a->t[i].d, b->t[i].d, a->t[i].n * 4));
+    /* equal to float sums in another order (no bit-exactness: a threaded reduction may reorder them): each tensor's RMS difference within
+       1e-4 of its RMS (a resume that lost a step or reread other windows is off by far more) */
+    double worst = 0;
+    for (int i = 0; i < a->nt; i++) {
+        CHECK(!strcmp(a->t[i].name, b->t[i].name) && a->t[i].n == b->t[i].n);
+        double dd = 0, aa = 0;
+        /* non-finite values that differ. "opt" is not float data: it is opt_state's byte blob (doubles kind, n, t, lr, S[18], gv[nseg],
+           then the float arrays) stored as a float tensor, so a finite double's low half can read as a NaN pattern (float 116 = the low
+           half of double 58 = gv[36], whose high half is finite; fix-prov, 2026-12-04). No sentinel and no leak: equal bits pass */
+        size_t nfd = 0;
+        for (size_t j = 0; j < a->t[i].n; j++) {
+            const double x = a->t[i].d[j], y = b->t[i].d[j];
+            if (!fp_isfinite(x) || !fp_isfinite(y)) { nfd += memcmp(&a->t[i].d[j], &b->t[i].d[j], 4) != 0; continue; }
+            dd += (x - y) * (x - y), aa += x * x;
+        }
+        if (nfd) dd = INFINITY;
+        const double rel = sqrt(dd) / (sqrt(aa) + 1e-30);
+        worst = rel > worst ? rel : worst;
+        if (rel > 1e-4) printf("  resume: tensor %s (%zu values) differs by %.2e of its RMS (%zu non-finite values differ)\n", a->t[i].name, a->t[i].n, rel, nfd);
+        CHECK(rel <= 1e-4);
+    }
+    printf("  resume to 4 against 4 straight: worst tensor RMS difference %.2e of its RMS\n", worst);
     ckpt_free(a), ckpt_free(b), cfg_free(c), cfg_free(c2);
     /* the cfg's optimiser kind reaches the net: AdamW's state (2 floats per parameter) in the checkpoint, and a resume with it */
     rmrf(r2);

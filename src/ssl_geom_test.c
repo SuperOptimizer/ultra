@@ -50,6 +50,16 @@ static void plane_fill(const plane *p, int N, uint8_t *v, float *sd)
                 if (sd) sd[i] = (float)d;
             }
 }
+static void plane_fill3(const plane *p, const int n[3], uint8_t *v)   /* plane_fill on a window of sides n (z, y, x) */
+{
+    for (int z = 0; z < n[0]; z++)
+        for (int y = 0; y < n[1]; y++)
+            for (int x = 0; x < n[2]; x++) {
+                const double c[3] = {z, y, x};
+                double d, val = plane_val(p, c, &d) + p->noise * gn();
+                v[((size_t)z * n[1] + y) * n[2] + x] = (uint8_t)lrint(val < 1 ? 1 : val > 255 ? 255 : val);
+            }
+}
 static void unit(double *n) { double l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]); for (int a = 0; a < 3; a++) n[a] /= l; }
 /* 3x3 n n^T (traceless part + I/3) from the 5 components */
 static void nn_mat(const float *c, size_t V, size_t v, double M[3][3])
@@ -314,18 +324,19 @@ ULTRA_TEST(sgeoloss);
 #include <cuda_runtime_api.h>
 static void *dput(const void *h, size_t b) { void *p; GPU_CK(cudaMalloc(&p, b)); gpu_up(p, h, b); return p; }
 /* device against the reference on one window: largest |difference| per row group, weighted by the smaller of the two weights */
-static int parity(int dev, const uint8_t *v, int N, const sgeo_look *lk, double tol_P, double tol_nn, double tol_sdf, double tol_p, double tol_w, const char *what)
+static int parity3(int dev, const uint8_t *v, const int n[3], const sgeo_look *lk, double tol_P, double tol_nn, double tol_sdf, double tol_p, double tol_w,
+                   const char *what)
 {
     int bad = 0;
-    const size_t V = (size_t)N * N * N;
+    const size_t V = (size_t)n[0] * n[1] * n[2];
     float *th = malloc(8 * V * 4), *wh = malloc(4 * V * 4), *td = malloc(8 * V * 4), *wd = malloc(4 * V * 4);
     sgeo_info ih, id;
-    sgeo_targets(v, (const int[3]){N, N, N}, lk, -1, th, wh, &ih);
+    sgeo_targets(v, n, lk, -1, th, wh, &ih);
     uint8_t *dv = dput(v, V);
     float *dt, *dw;
     GPU_CK(cudaMalloc((void **)&dt, 8 * V * 4));
     GPU_CK(cudaMalloc((void **)&dw, 4 * V * 4));
-    sgeo_targets(dv, (const int[3]){N, N, N}, lk, dev, dt, dw, &id);
+    sgeo_targets(dv, n, lk, dev, dt, dw, &id);
     gpu_down(td, dt, 8 * V * 4), gpu_down(wd, dw, 4 * V * 4);
     double e[4] = {0}, ew = 0, nsd = 0;
     for (size_t i = 0; i < V; i++) {
@@ -342,13 +353,17 @@ static int parity(int dev, const uint8_t *v, int N, const sgeo_look *lk, double 
         printf("  weights per term: %.2e %.2e %.2e %.2e; worst sdf weight at %zu: dev t %.4f w %.4f, host t %.4f w %.4f\n", ewt[0], ewt[1], ewt[2], ewt[3], at, td[5 * V + at], wd[V + at], th[5 * V + at], wh[V + at]);
         for (size_t i = 0; i < V; i += V / 7) printf("    v %zu: sdf dev %.4f host %.4f; w dev %.3f host %.3f\n", i, td[5 * V + i], th[5 * V + i], wd[V + i], wh[V + i]);
     }
-    printf("  %s, %d^3: window pitch device %.4f host %.4f (cells %d / %d); largest weighted difference n n^T %.2e, sdf / P %.2e (above 0.01 at %.0f voxels), "
-           "log2 pitch %.2e; weights %.2e\n", what, N, id.pitch, ih.pitch, id.cells, ih.cells, e[0], e[1], nsd, e[3], ew);
+    printf("  %s, %d x %d x %d: window pitch device %.4f host %.4f (cells %d / %d); largest weighted difference n n^T %.2e, sdf / P %.2e (above 0.01 at %.0f voxels), "
+           "log2 pitch %.2e; weights %.2e\n", what, n[0], n[1], n[2], id.pitch, ih.pitch, id.cells, ih.cells, e[0], e[1], nsd, e[3], ew);
     CHECK(fp_lt(fabs(id.pitch - ih.pitch), tol_P * ih.pitch + 1e-9), "%s: window pitch", what);
     CHECK(fp_lt(e[0], tol_nn) && fp_lt(e[1], tol_sdf) && fp_lt(e[3], tol_p) && fp_lt(ew, tol_w) && fp_lt(nsd, 1e-3 * V), "%s: device off the reference", what);
     cudaFree(dv), cudaFree(dt), cudaFree(dw);
     free(th), free(wh), free(td), free(wd);
     return bad;
+}
+static int parity(int dev, const uint8_t *v, int N, const sgeo_look *lk, double tol_P, double tol_nn, double tol_sdf, double tol_p, double tol_w, const char *what)
+{
+    return parity3(dev, v, (const int[3]){N, N, N}, lk, tol_P, tol_nn, tol_sdf, tol_p, tol_w, what);
 }
 int test_gsgeo(void)
 {
@@ -367,6 +382,23 @@ int test_gsgeo(void)
     /* noise only: the cells' tensors are near-degenerate, so fp32 sums against the reference's doubles admit slightly different cells; the
        window pitch of noise is meaningless (its weights are about 0) */
     bad += parity(dev, v, N, &(sgeo_look){1.0, 1.3, 40, 130}, 5e-2, 2e-3, 2e-2, 1e-2, 1e-2, "noise only");
+    /* the branches the cubic pitch-14 window never takes (rev2-views 9), at the planar case's tolerances, each pitch inside the estimator's
+       lag bound L = min(n_min / 4, SGEO_LMAX) (a pitch past it is not measured at all, rev2-views 4): a pitch of 34 in 160^3 (L 40; rho 17
+       > 16, the radius 68 passes TR = 64: conv_d's global fallback sg_conv_k), a pitch of 28 in 128^3 (L 32: P above L / 2), and a
+       non-cubic window whose sides are not multiples of 32 (the sg_convzy_k grid, partial blocks) */
+    {
+        const struct { double P; int n[3]; const char *what; } cs[3] = {{34, {160, 160, 160}, "planar sheets, pitch 34 (global conv)"},
+                                                                         {28, {128, 128, 128}, "planar sheets, pitch 28 > L / 2"},
+                                                                         {14, {80, 72, 104}, "planar sheets, pitch 14, non-cubic 80 x 72 x 104"}};
+        for (int k = 0; k < 3; k++) {
+            uint8_t *w = malloc((size_t)cs[k].n[0] * cs[k].n[1] * cs[k].n[2]);
+            plane q = {{0.3, -0.5, 0.8}, {1.3, 2.1, 0.7}, cs[k].P, 0.7, 1.0, 5.0, 40, 130};
+            unit(q.n);
+            plane_fill3(&q, cs[k].n, w);
+            bad += parity3(dev, w, cs[k].n, &(sgeo_look){1.0, 1.3, 40, 130}, 1e-3, 2e-3, 2e-2, 2e-3, 2e-3, cs[k].what);
+            free(w);
+        }
+    }
     /* the loss: random planes, weights, a mask; device against host for three calls (the EMAs carry) */
     {
         enum { W = 40000 };

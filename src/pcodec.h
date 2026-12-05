@@ -20,8 +20,11 @@
 typedef struct { float gain, offset, rvar; } pc_noise;   /* ADU per photon, dark level (ADU), read-noise variance (ADU^2) */
 
 size_t pc_bound(int H, int W, int n);
-/* frames: n pointers to H x W frames; step in noise sigmas, 0 = lossless (m unused). Returns the stream length. */
+/* frames: n pointers to H x W frames; step in noise sigmas, 0 = lossless (m unused). Returns the stream length; 0 (a message on stderr)
+   when step is too fine for the model (over 65534 levels) or memory runs out */
 size_t pc_encode(const uint16_t *const *frames, int n, int H, int W, float step, const pc_noise *m, uint8_t *dst);
+/* the stream s of len bytes decodes to frames: lossless exactly, lossy within 1.5 steps of each pixel in the GAT domain of m. 0 / -1 */
+int pc_check(const uint16_t *const *frames, int n, int H, int W, const uint8_t *s, size_t len, const pc_noise *m);
 /* the stream's shape; 0 ok, -1 not a valid header */
 int pc_info(const uint8_t *s, size_t len, int *H, int *W, int *n, float *step);
 /* decode frames 0 .. upto-1 (upto <= n) into f32 (lossy: the cell means; lossless: exact) and/or u16 (rounded); either may be nullptr.

@@ -226,21 +226,23 @@ static int test_evalscore(void)
     evalres r;
     s->pos[200] = 10, s->neg[50] = 90;   /* perfect */
     score(s, &r);
-    CHECK(fabs(r.auc - 1) < 1e-12 && fabs(r.pfrac - 1) < 1e-12 && r.npos == 10 && r.nneg == 90);
+    CHECK(fabs(r.auc - 1) < 1e-12 && fabs(r.pfrac - 1) < 1e-12 && fabs(r.ap - 1) < 1e-12 && r.npos == 10 && r.nneg == 90);
     memset(s, 0, sizeof *s);
     s->pos[100] = 10, s->neg[100] = 90;   /* one bin: no ranking */
     score(s, &r);
-    CHECK(fabs(r.auc - 0.5) < 1e-12 && fabs(r.pfrac - 0.1) < 1e-12);
+    CHECK(fabs(r.auc - 0.5) < 1e-12 && fabs(r.pfrac - 0.1) < 1e-12 && fabs(r.ap - 0.1) < 1e-12);   /* AP of no ranking: the ink fraction */
     memset(s, 0, sizeof *s);
     s->pos[200] = 5, s->neg[200] = 5, s->pos[10] = 5, s->neg[10] = 85;   /* the top 10 hold half the ink */
     score(s, &r);
-    CHECK(fabs(r.pfrac - 0.5) < 1e-12 && fabs(r.auc - (5 * (85 + 2.5) + 5 * 42.5) / 900) < 1e-12);
+    /* AP, a tied bin taken whole: half the ink at precision 5/10, the other half at 10/100 */
+    CHECK(fabs(r.pfrac - 0.5) < 1e-12 && fabs(r.auc - (5 * (85 + 2.5) + 5 * 42.5) / 900) < 1e-12 && fabs(r.ap - (0.5 * 0.5 + 0.5 * 0.1)) < 1e-12);
     memset(s, 0, sizeof *s);
     for (int i = 0; i < 256; i++) s->pos[i] = 40 * i / 255.0, s->neg[i] = 40 * (1 - i / 255.0);   /* soft targets predicted exactly: p_ink = p */
     s->ce = 3, s->cew = 4;
     score(s, &r);
     printf("  evalscore: a net that predicts a uniform teacher's probability exactly: AUC %.4f (5/6), precision at the ink fraction %.4f (3/4), AP %.4f\n", r.auc, r.pfrac, r.ap);
-    CHECK(fabs(r.auc - 5.0 / 6) < 2e-3 && fabs(r.pfrac - 0.75) < 2e-3 && fabs(r.ce - 0.75) < 1e-12 && fabs(r.npos - r.nneg) < 1e-9);
+    /* AP of the continuous case: precision above t is (1 + t) / 2, the ink's density 2t: AP = integral (1 + t) t dt = 5/6 */
+    CHECK(fabs(r.auc - 5.0 / 6) < 2e-3 && fabs(r.pfrac - 0.75) < 2e-3 && fabs(r.ap - 5.0 / 6) < 2e-3 && fabs(r.ce - 0.75) < 1e-12 && fabs(r.npos - r.nneg) < 1e-9);
     free(s);
     return 0;
 }
@@ -338,3 +340,51 @@ static int test_prior(void)
     return e0 < 0.2 || e1 > 0.006 || wrong;
 }
 ULTRA_TEST(prior);
+
+/* the eval command end to end (rev2-tests G3): a synthetic pair store, a checkpoint of an untrained CPU net with the cfg inside it;
+   `ultra eval --ckpt` scores its test sample (exit 0); a --cfg without a test sample exits 1 with its message; a missing checkpoint 1;
+   an unknown flag 2 */
+#include <ftw.h>
+#include <stdio.h>
+#include <unistd.h>
+static int ev_rm(const char *p, const struct stat *s, int t, struct FTW *f) { (void)s, (void)t, (void)f; return remove(p), 0; }
+static int test_evalcli(void)
+{
+    char d[96], ck[128], cf[128], text[512];
+    snprintf(d, sizeof d, "/tmp/ultra_test_evalcli.%d.zarr", (int)getpid());
+    snprintf(ck, sizeof ck, "/tmp/ultra_test_evalcli.%d.ckpt", (int)getpid());
+    snprintf(cf, sizeof cf, "/tmp/ultra_test_evalcli.%d.cfg", (int)getpid());
+    CHECK(!data_synth_pair(d, "PHercParis4/volumes/20260411134726-2.400um", 0, 1));
+    snprintf(text, sizeof text, "sample %s train 32 64\nsample %s test 32 64\nseed 3\neval_tiles 2\nloaders 1\n", d, d);
+    cfg *c = cfg_parse(text);
+    net *m = c ? net_open_k(-1, c->seed, c->rows) : nullptr;
+    CHECK(m);
+    ckpt *k = ckpt_new();
+    const size_t hl = strlen(text) + 128;
+    k->header = malloc(hl);
+    snprintf(k->header, hl, "step 0\nseed 3\nopt %d\nwindow 32 32 32\ncfg\n%s", c->opt, text);
+    net_save(m, k);
+    net_close(m);
+    const int wr = ckpt_write(k, ck);
+    ckpt_free(k), cfg_free(c);
+    CHECK(!wr);
+    FILE *f = fopen(cf, "w");
+    CHECK(f);
+    fprintf(f, "sample %s train 32 64\nseed 3\n", d);
+    fclose(f);
+    char *a0[] = {"eval", "--ckpt", ck, nullptr}, *a1[] = {"eval", "--ckpt", ck, "--cfg", cf, nullptr}, *a2[] = {"eval", "--ckpt", "/nonexistent.ckpt", nullptr},
+         *a3[] = {"eval", "--ckpt", ck, "--frob", "1", nullptr};
+    const int r0 = cmd_eval(3, a0), r1 = cmd_eval(5, a1), r2 = cmd_eval(3, a2), r3 = cmd_eval(5, a3);
+    printf("  evalcli: the checkpoint's own cfg rc %d (0), a cfg without a test sample rc %d (1), no checkpoint rc %d (1), an unknown flag rc %d (2)\n", r0, r1,
+           r2, r3);
+    remove(ck), remove(cf);
+    nftw(d, ev_rm, 16, FTW_DEPTH | FTW_PHYS);
+    for (int t = 0; t < 2; t++) {   /* the loaders' sampler tables beside the store */
+        char sp[128];
+        snprintf(sp, sizeof sp, "/tmp/ultra_test_evalcli.%d.%ssampler", (int)getpid(), t ? "test." : "");
+        remove(sp);
+    }
+    CHECK(r0 == 0 && r1 == 1 && r2 == 1 && r3 == 2);
+    return 0;
+}
+ULTRA_TEST(evalcli);

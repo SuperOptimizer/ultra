@@ -196,9 +196,14 @@ static int list(const char *prefix, obj **out)
             n++;
         }
         const int more = strstr(s, "<IsTruncated>true</IsTruncated>") != nullptr;
-        if (!more || !xml_field(s, s + len, "NextContinuationToken", token, sizeof token)) {
+        if (!more) {
             free(b);
             return n;
+        }
+        if (!xml_field(s, s + len, "NextContinuationToken", token, sizeof token)) {   /* truncated, and no way to the rest: not a whole listing */
+            fprintf(stderr, "proj: the listing of %s is truncated after %d keys and gives no continuation token\n", prefix, n);
+            free(b);
+            return -1;
         }
         free(b);
     }
@@ -260,9 +265,17 @@ static int pack(const obj *o, const uint8_t *b, int kind, float step, const pc_n
         const int H = (int)D.dim[1], W = (int)D.dim[2];
         e = malloc(pc_bound(H, W, n));
         const double t0 = now();
-        el = pc_encode(fp, n, H, W, st, m, e);
+        el = e ? pc_encode(fp, n, H, W, st, m, e) : 0;
         *t_enc += now() - t0;
+        /* the decoded values against the source: lossless exact, lossy within 1.5 steps in the noise model's GAT domain (the container
+           and frame CRCs that unpack checks cover only the bytes; a lossy frame's values were never compared to its source) */
+        const int ok = el && !pc_check(fp, n, H, W, e, el, m);
         free(fp);
+        if (!ok) {
+            fprintf(stderr, "proj: %s: %s\n", o->key, el ? "the decoded frames do not match the source" : "the frames could not be encoded");
+            free(e), free(w->b), w->b = nullptr, w->n = 0;
+            return -1;
+        }
     }
     put64(w, el);
     char hx[9];   /* the header CRC into the text's last line (upc.h) */
@@ -360,7 +373,8 @@ static uint8_t *read_file(const char *path, size_t *n)
 }
 
 /* ---------------- ingest ---------------- */
-typedef struct { char dir[1024]; int kind[64]; pc_noise m; int have_m; } acq;   /* kind by scan number */
+enum { NSCAN = 256 };   /* scans an acquisition's master is asked about; a file of a scan past it is stored losslessly (K_FLAT) */
+typedef struct { char dir[1024]; int kind[NSCAN]; pc_noise m; int have_m; } acq;   /* kind by scan number */
 typedef struct {
     obj *o;
     int no, nacq, *job, nj, limit;
@@ -405,7 +419,7 @@ static int one(ingest *G, int i, uint8_t **keep)
     const double t1 = now();
     if (!etag_ok(b, (size_t)o->size, o->etag)) return fprintf(stderr, "proj: %s: ETag mismatch\n", o->key), free(b), -1;
     const int a = G->acq_of[i], sc = G->scan_of[i];
-    int kind = sc < 0 ? K_FILE : sc < 64 && a >= 0 ? G->A[a].kind[sc] : K_PROJ;
+    int kind = sc < 0 ? K_FILE : sc >= NSCAN ? K_FLAT : a >= 0 ? G->A[a].kind[sc] : K_PROJ;   /* past the table: kind unknown, lossless */
     if (kind == K_PROJ && (a < 0 || !G->A[a].have_m)) kind = K_FLAT;   /* no noise model: store losslessly */
     wbuf w = {};
     double te = 0;
@@ -516,7 +530,7 @@ static int cmd_proj(int argc, char **argv)
         while (a < G.nacq && strcmp(G.A[a].dir, d)) a++;
         if (a == G.nacq) {
             snprintf(G.A[a].dir, sizeof G.A[a].dir, "%s", d), G.nacq++;
-            for (int s = 0; s < 64; s++) G.A[a].kind[s] = K_PROJ;
+            for (int s = 0; s < NSCAN; s++) G.A[a].kind[s] = K_PROJ;
         }
         G.acq_of[i] = a;
     }
@@ -542,7 +556,7 @@ static int cmd_proj(int argc, char **argv)
         int ll;
         if (!c || unpack(c, cn, &mb, &mn, &ll, nullptr, nullptr, nullptr, nullptr)) { free(c); printf("%s: master unreadable\n", G.A[a].dir); continue; }
         printf("%s: scans", G.A[a].dir);
-        for (int s = 1; s < 64; s++) {
+        for (int s = 1; s < NSCAN; s++) {
             char path[64];
             int64_t key;
             snprintf(path, sizeof path, "/%d.1/technique/image_key", s);
@@ -564,7 +578,7 @@ static int cmd_proj(int argc, char **argv)
         int pick[2] = {-1, -1};
         for (int i = 0; i < G.no; i++)
             for (int k = 0; k < 2; k++)
-                if (G.acq_of[i] == a && G.scan_of[i] < 64 && G.A[a].kind[G.scan_of[i]] == (k ? K_FLAT : K_DARK) &&
+                if (G.acq_of[i] == a && G.scan_of[i] >= 0 && G.scan_of[i] < NSCAN && G.A[a].kind[G.scan_of[i]] == (k ? K_FLAT : K_DARK) &&
                     (pick[k] < 0 || strcmp(G.o[i].key, G.o[pick[k]].key) < 0))
                     pick[k] = i;
         if (pick[0] < 0 || pick[1] < 0) { printf("%s: no dark or flat file: projections stored losslessly\n", G.A[a].dir); continue; }
@@ -848,6 +862,107 @@ static int test_proj_hcrc(void)
     return 0;
 }
 ULTRA_TEST(proj_hcrc);
+
+/* A projection file made here (no /data file): a minimal HDF5 image (superblock v0, v1 object headers, groups by link messages, a
+   contiguous u16 dataset at the detector path, as h5.c reads them) with n frames of H x W around a skeleton. Packed losslessly and lossy,
+   unpacked: lossless rebuilds the file byte for byte and every frame matches its CRC; lossy keeps the skeleton bytes, reports not
+   lossless, and every decoded pixel lies within 1.5 steps of its source in the noise model's GAT domain (pc_check); a flipped payload
+   byte fails the unpack (rev2-tests 2 / G2) */
+static size_t h5_put_ohdr(uint8_t *f, size_t a, const uint8_t *msgs, size_t ml, int nm)
+{
+    memset(f + a, 0, 16);
+    f[a] = 1, f[a + 2] = (uint8_t)nm, f[a + 4] = 1;
+    const uint32_t hs = (uint32_t)ml;
+    memcpy(f + a + 8, &hs, 4);
+    memcpy(f + a + 16, msgs, ml);
+    return a + 16 + ml;
+}
+static size_t h5_msg(uint8_t *m, size_t p, int type, const uint8_t *d, size_t dl)
+{
+    const size_t pl = (dl + 7) & ~(size_t)7;
+    memset(m + p, 0, 8 + pl);
+    m[p] = (uint8_t)type, m[p + 2] = (uint8_t)pl, m[p + 3] = (uint8_t)(pl >> 8);
+    memcpy(m + p + 8, d, dl);
+    return p + 8 + pl;
+}
+static size_t h5_link(uint8_t *f, size_t a, const char *name, uint64_t to)   /* a group object: one hard link name -> to */
+{
+    uint8_t d[64], m[96];
+    const size_t nl = strlen(name);
+    d[0] = 1, d[1] = 0, d[2] = (uint8_t)nl;
+    memcpy(d + 3, name, nl), memcpy(d + 3 + nl, &to, 8);
+    return h5_put_ohdr(f, a, m, h5_msg(m, 0, 0x6, d, 3 + nl + 8), 1);
+}
+static size_t mk_h5(uint8_t *f, int n, int H, int W, const uint16_t *src)
+{
+    enum { G0 = 96, GS = 64 };   /* root, entry_0000, instrument, det3: one link each, GS bytes apart; the dataset after them */
+    const size_t ds = G0 + 4 * GS, dat = ds + 256, fb = (size_t)H * W * 2, len = dat + (size_t)n * fb + 512;
+    memset(f, 0, len);
+    memcpy(f, "\x89HDF\r\n\x1a\n", 8);
+    f[13] = 8, f[14] = 8, f[16] = 4, f[18] = 16;
+    const uint64_t eof = len, undef = ~0ull, root = G0;
+    memcpy(f + 32, &undef, 8), memcpy(f + 40, &eof, 8), memcpy(f + 48, &undef, 8), memcpy(f + 64, &root, 8);
+    const char *names[4] = {"entry_0000", "instrument", "det3", "data"};
+    for (int k = 0; k < 4; k++) h5_link(f, G0 + (size_t)k * GS, names[k], k < 3 ? G0 + (uint64_t)(k + 1) * GS : ds);
+    uint8_t m[160], sp[32] = {1, 3}, ty[12] = {0x10, 0, 0, 0, 2, 0, 0, 0, 0, 0, 16, 0}, ly[18] = {3, 1};
+    const uint64_t dims[3] = {(uint64_t)n, (uint64_t)H, (uint64_t)W}, addr = dat, sz = (uint64_t)n * fb;
+    memcpy(sp + 8, dims, 24), memcpy(ly + 2, &addr, 8), memcpy(ly + 10, &sz, 8);
+    size_t p = h5_msg(m, 0, 0x1, sp, 32);
+    p = h5_msg(m, p, 0x3, ty, 12);
+    p = h5_msg(m, p, 0x8, ly, 18);
+    h5_put_ohdr(f, ds, m, p, 3);
+    memcpy(f + dat, src, sz);
+    for (size_t i = dat + sz; i < len; i++) f[i] = (uint8_t)(i * 7);   /* a trailer the skeleton keeps */
+    return len;
+}
+static int test_proj_synth(void)
+{
+    enum { n = 8, H = 64, W = 96 };   /* big enough that the lossy stream beats the raw fallback (the cell table is ~1.7 kB) */
+    uint16_t *src = malloc(sizeof *src * n * H * W);
+    uint64_t r = 11;
+    for (int i = 0; i < n * H * W; i++) r = r * 6364136223846793005ull + 1442695040888963407ull, src[i] = (uint16_t)(2000 + i % W * 20 + (r >> 33) % 40);
+    uint8_t *f = malloc(4096 + sizeof *src * n * H * W);
+    const size_t len = mk_h5(f, n, H, W, src);
+    h5ds D;
+    CHECK(!h5_dataset(f, len, DET, &D) && D.ndim == 3 && D.dim[0] == n && D.esize == 2 && D.ok[n - 1]);
+    const obj o = {"PHercX/a/scan0002_det3_0001.h5", (int64_t)len, "0123456789abcdef0123456789abcdef"};
+    const pc_noise m = {1.5f, 100, 6};
+    int lossy_in = 0;
+    for (int lossy = 0; lossy < 2; lossy++) {
+        wbuf w = {};
+        double te = 0;
+        const int kind = pack(&o, f, lossy ? K_PROJ : K_FLAT, lossy ? 1.0f : 0, &m, &w, &te);
+        CHECK(kind == (lossy ? K_PROJ : K_FLAT) && upc_hcrc(w.b, w.n) == 1);
+        uint8_t *rb = nullptr;
+        size_t rn = 0;
+        int ll = -1, fh = 0, fw = 0;
+        float *fr = nullptr;
+        uint32_t nfr = 0;
+        CHECK(!unpack(w.b, w.n, &rb, &rn, &ll, &fr, &nfr, &fh, &fw) && rn == len && nfr == n && fh == H && fw == W);
+        if (!lossy) CHECK(ll == 1 && !memcmp(rb, f, len));
+        else {
+            CHECK(ll == 0 && !memcmp(rb, f, (size_t)D.frame[0]) && !memcmp(rb + D.frame[n - 1] + D.fbytes, f + D.frame[n - 1] + D.fbytes, len - D.frame[n - 1] - D.fbytes));
+            const float g = m.gain;
+            int out = 0;
+            for (int i = 0; i < n * H * W; i++) {
+                const float a = 2 / g * sqrtf(fmaxf(g * (src[i] - m.offset) + 0.375f * g * g + m.rvar, 0)), b = 2 / g * sqrtf(fmaxf(g * (fr[i] - m.offset) + 0.375f * g * g + m.rvar, 0));
+                out += fabsf(a - b) > 1.5f;
+            }
+            lossy_in = !out;
+            CHECK(!out);
+        }
+        free(rb), free(fr);
+        w.b[w.n - 40] ^= 0x20;   /* a payload byte */
+        rb = nullptr;
+        CHECK(unpack(w.b, w.n, &rb, &rn, &ll, nullptr, nullptr, nullptr, nullptr) != 0);
+        free(rb), free(w.b);
+    }
+    printf("  proj: a synthetic %d-frame HDF5 of %zu bytes: lossless rebuilt byte for byte, lossy within 1.5 steps %s, damaged payload refused\n", n, len,
+           lossy_in ? "yes" : "NO");
+    free(src), free(f);
+    return 0;
+}
+ULTRA_TEST(proj_synth);
 
 /* the sample acquisition files on the desk, if present: the HDF5 reader against libhdf5's chunk offsets (recorded), and container round
    trips (lossless byte-exact with the ETag, lossy within the cell).
