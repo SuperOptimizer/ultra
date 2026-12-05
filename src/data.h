@@ -91,7 +91,8 @@ double loader_wait(const loader *);                  /* seconds the consumer has
 void loader_close(loader *);
 
 /* void_mass: share of the p_ink mass that lies in void; pfrac: precision at the targets' ink fraction; ce: weighted soft cross-entropy (eval.c) */
-typedef struct { double auc, ap, npos, nneg, void_mass, void_mean, pfrac, ce; } evalres;
+/* auc, ap, pfrac: voxels pooled over the tiles; auc_tile: over the ink-papyrus pairs within one tile, so a large tile does not set it */
+typedef struct { double auc, ap, npos, nneg, void_mass, void_mean, pfrac, ce, auc_tile; } evalres;
 evalres eval_run(net *, const data *, int verbose);
 /* ink prior: pi = ink / (ink + papyrus) mass of the training zone (data_kind_count). The class weights are inverse frequencies, so the
    net learns ink-vs-papyrus odds pi^-1 (1 - pi) times too high; ink_prior_fix multiplies each voxel's odds q_ink / q_papyrus by

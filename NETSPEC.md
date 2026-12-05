@@ -347,7 +347,9 @@ Nothing else is lifted: no stride-2 conv, no trilinear upsample, no GroupNorm, n
 ## Details fixed by the code: optimiser (`src/opt.c`)
 
 - Step: `p -= f·u`, `u` the update per unit step (Adam: `mhat / (sqrt(vhat) + 1e-8)`; matrices: NorMuon's direction), then
-  `ema = 0.999·ema + 0.001·p`. `f` = `opt_lr` (default 1e-3) for kinds 0 and 1; kind 2: autocool factor x DoG's eta with eta0 = `opt_lr`.
+  `ema = b·ema + (1 − b)·p` with `b = min(0.999, 1 − 1/t)` at optimiser step t (opt_k.h `ema_rate`, since 2026-12-04): the running mean of
+  the weights of steps 1..t up to t = 1000, the 0.999 EMA after, so it holds nothing of the weights before step 1 (an init's or the random
+  ones; before, 37 % of them after 1000 steps). `f` = `opt_lr` (default 1e-3) for kinds 0 and 1; kind 2: autocool factor x DoG's eta with eta0 = `opt_lr`.
 - NorMuon: Nesterov (`m = 0.95 m + g`, `x = g + 0.95 m`), `x / (|x|_F + 1e-7)`, 5 iterations of the quintic (3.4445, −4.7750, 2.0315)
   through the `Co x Co` Gram (the polar map: cfg `opt_map`, below; on the host the last three iterations are folded onto the Gram,
   `ns_fold`, the same algebra to 1e-5), rows divided by sqrt of the EMA (0.95, ufsm's default, no bias correction) of their mean square, then

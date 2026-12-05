@@ -125,7 +125,7 @@ static int test_gopt(void)
         }
         gpu_down(ed, de, n * 4);
         opt_state(h, sh); gopt_state(d, sd);
-        const double se = stcmp(sd, sh, sz, kind, n, &sc), ee = rel(ed, eh, nullptr, n);   /* of |EMA|: its movement in 6 steps is a few fp32 ulps of the values */
+        const double se = stcmp(sd, sh, sz, kind, n, &sc), ee = rel(ed, eh, p0, n);   /* of the EMA's movement from p0: it is the running mean of the steps' weights (opt_k.h ema_rate), so off as the steps are */
         printf("\n    host %.0f ms, device %.1f ms per step; EMA %.1e; state arrays %.1e, scalars %.1e", 1e3 * th / T, 1e3 * td / T, ee, se, sc);
         double eta, kap, cool;
         gopt_ctl(d, &eta, &kap, &cool);
@@ -141,7 +141,7 @@ static int test_gopt(void)
         /* (fp16 operands in the Newton-Schulz products: about 1e-3 of the update; AdamW: fp32 rounding only. Polar Express's first
            stage has slope 8.24 at 0 where the quintic's has 3.44: the rounding of the small singular directions comes out about
            2.5x larger, 5.6e-3 of the step on the head's 3 live rows, PRO 4500, 2026-12-04) */
-        CHECK(worst < (map == OM_QUINTIC ? 5e-3 : 1.5e-2) && ee < 1e-6 && se < 5e-3 && sc < 5e-3 && (kind || worst < 1e-5), "kind %d: device off the host (worst %.1e, EMA %.1e, state %.1e, scalars %.1e)", kind, worst, ee, se, sc);
+        CHECK(worst < (map == OM_QUINTIC ? 5e-3 : 1.5e-2) && ee < (map == OM_QUINTIC ? 5e-3 : 1.5e-2) && (kind || ee < 1e-5) && se < 5e-3 && sc < 5e-3 && (kind || worst < 1e-5), "kind %d: device off the host (worst %.1e, EMA %.1e, state %.1e, scalars %.1e)", kind, worst, ee, se, sc);
         /* the states interchanged: the device's into a host optimiser, the host's into a device optimiser, one more step each */
         opt *h2 = opt_open(kind, s, NS, n, 1);
         gopt *d2 = gopt_open(kind, s, NS, n);

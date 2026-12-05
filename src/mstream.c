@@ -198,6 +198,7 @@ static const lmap legacy[] = {
     {"ssl_mon.tsv", "ibot", "mon.loss.ibot", 1}, {"ssl_mon.tsv", "mgm", "mon.loss.mgm", 1}, {"ssl_mon.tsv", "trip", "mon.trip", 1},
     {"eval.tsv", "auc", "eval.auc", 1}, {"eval.tsv", "ap", "eval.ap", 1}, {"eval.tsv", "ink_vox", "eval.ink_vox", 1},
     {"eval.tsv", "papyrus_vox", "eval.papyrus_vox", 1}, {"eval.tsv", "void_mass_share", "eval.void_mass", 1}, {"eval.tsv", "void_mean_p_ink", "eval.void_mean", 1},
+    {"eval.tsv", "auc_tile", "eval.auc_tile", 1},
 };
 enum { NLEG = sizeof legacy / sizeof *legacy };
 

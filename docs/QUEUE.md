@@ -11,9 +11,8 @@ else waits for the next one. Remove an item when it is done and its result is in
 
 ## Defects found by the first real training (2026-12-01), not yet fixed
 
-- Evaluation during training uses EMA weights at rate 0.999 with no bias correction: after 600 steps the EMA is still
-  about 55 % the initial net, so `eval.tsv` in a short run mostly scores the initial weights. Fix: bias-corrected or
-  warmed-up EMA, and `ultra eval --raw` in the main tree.
+- (Fixed 2026-12-04) Evaluation during training used EMA weights at rate 0.999 with no bias correction (after 600 steps
+  about 55 % the initial net). The EMA is now the running mean of the weights until step 1000 (NETSPEC, optimiser).
 - Host memory creeps during a run (7.3 GB after 3 steps, 9.4-11.1 GB after 40 minutes): leak or cache growth, unknown.
 - Opening a sample as a test sample rebuilds its shared `.sampler` cache (26.5 s), and the next training run rebuilds
   it again: the cache key should not depend on the train/test role.

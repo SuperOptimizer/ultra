@@ -147,6 +147,10 @@ static void choose(gnet *g, const gp_call *c, const int n[3])
     g->pol = L->rung[L->pick];
     g->rung = L->pick, g->nrung = L->nr;
 }
+/* plans are reused when the call is the same bytes (memcmp below and in the slab phases): neither struct may have padding, whose bytes
+   a compound literal leaves unspecified and would replan every call (rev2-new 18) */
+static_assert(sizeof(gp_call) == 3 * sizeof(int) + 5 * sizeof(int) + 2 * sizeof(uint64_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t) + 2 * sizeof(int), "gp_call has padding");
+static_assert(sizeof(gp_pol) == REF_HEAD + 5, "gp_pol has padding");
 static void setup(gnet *g, const int n[3], int train, int lev)
 {
     const gp_call c = gcall(g, n, train, lev);
@@ -1119,8 +1123,15 @@ static double tbudget(gnet *g)
 }
 int gnet_slab_plan(gnet *g, const int n[3], int S)
 {
-    if (S > 0) return slab_s(S, n[0]);
     const double b = tbudget(g);
+    if (S > 0) {   /* a forced slab size: it must fit too, or the first step dies in an allocation (rev2-new 17) */
+        const int s = slab_s(S, n[0]);
+        if ((double)gnet_bytes_gslab(g->r, n, s) > b) {
+            fprintf(stderr, "gnet: slabs of %d planes of a %dx%dx%d window need %.2f GB, the budget is %.2f GB\n", s, n[0], n[1], n[2], gnet_bytes_gslab(g->r, n, s) * 1e-9, b * 1e-9);
+            return -1;
+        }
+        return s;
+    }
     if ((double)gnet_bytes_least(g->r, n, 1, -1, 0, 0) <= b) return 0;
     S = n[0] & ~1;
     while (S > 8 && (double)gnet_bytes_gslab(g->r, n, S) > b) S = S > 64 ? S - 32 : S - 8;

@@ -234,7 +234,7 @@ void opt_close(opt *o)
     free(o->u); free(o->X); free(o->Y); free(o->T); free(o->A); free(o->B); free(o->G); free(o->C); free(o->Q); free(o->W1); free(o->W2); free(o->ps); free(o->part); free(o);
 }
 
-typedef struct { opt *o; float *p; const float *g; float *ema; float c1, c2, f; } sctx;
+typedef struct { opt *o; float *p; const float *g; float *ema; float c1, c2, f, be; } sctx;
 static void pc_finite(void *c_, int i)
 {
     const sctx *c = c_; const piece q = c->o->pc[i];
@@ -259,8 +259,8 @@ static void pc_grad(void *c_, int i)   /* Adam's u, or the matrix's Nesterov mom
 static void pc_sq(void *c_, int i) { const sctx *c = c_; const piece q = c->o->pc[i]; double ss = 0; for (size_t j = q.a; j < q.b; j++) ss += (double)c->o->u[j] * c->o->u[j]; c->o->part[i] = ss; }
 static void pc_apply(void *c_, int i)
 {
-    const sctx *c = c_; opt *o = c->o; const piece q = o->pc[i]; float *p = c->p, *ema = c->ema; const float f = c->f; double dd = 0;
-    for (size_t j = q.a; j < q.b; j++) { const float x = p[j] - f * o->u[j]; p[j] = x; ema[j] = EMA * ema[j] + (1.f - EMA) * x; }
+    const sctx *c = c_; opt *o = c->o; const piece q = o->pc[i]; float *p = c->p, *ema = c->ema; const float f = c->f, be = c->be; double dd = 0;
+    for (size_t j = q.a; j < q.b; j++) { const float x = p[j] - f * o->u[j]; p[j] = x; ema[j] = be * ema[j] + (1.f - be) * x; }
     if (o->x0) { for (size_t j = q.a; j < q.b; j++) { const double d = (double)p[j] - o->x0[j]; dd += d * d; } o->part[i] = dd; }
 }
 typedef struct { opt *o; int co, k; float sc; const float *h; float *dst; const float *w; } mctx;
@@ -467,11 +467,12 @@ static double ordered(const double *x, int n, int stride) { double s = 0; for (i
 
 int opt_step(opt *o, float *p, const float *g, float *ema)
 {
-    sctx c = {o, p, g, ema, 0, 0, 0};
+    sctx c = {o, p, g, ema, 0, 0, 0, 0};
     par(&o->P, o->npc, pc_finite, &c);
     for (int i = 0; i < o->npc; i++) if (o->part[i] == 0) return 0;
     const int64_t t = o->t + 1;
     c.c1 = (float)(1.0 / (1.0 - pow(B1, (double)t))); c.c2 = (float)(1.0 / (1.0 - pow(B2, (double)t)));
+    c.be = ema_rate(t);
     par(&o->P, o->npc, pc_grad, &c);
     if (o->kind) {
         double *ss = malloc(2 * o->nseg * sizeof(double)), *gg = ss + o->nseg;
@@ -543,7 +544,7 @@ static int test_opt_adamw(void)
     opt *o = opt_open(0, &seg, 1, N, 1), *r = opt_open(0, &seg, 1, N, 1);
     opt_lr(o, 0.1); opt_lr(r, 0.1);
     float p[N] = {0, 1, -1, 0.5f, 2}, e[N], pr[N], er[N]; memcpy(e, p, sizeof p); memcpy(pr, p, sizeof p); memcpy(er, p, sizeof p);
-    double P[N], E[N], worst = 0, worste = 0; for (int i = 0; i < N; i++) P[i] = E[i] = p[i];
+    double P[N], E[N], S[N] = {}, worst = 0, worste = 0; for (int i = 0; i < N; i++) P[i] = E[i] = p[i];
     for (int t = 1; t <= T; t++) {
         if (t == 2) {   /* a NaN step in o only: nothing may change */
             float gn[N]; memcpy(gn, gs[t - 1], sizeof gn); gn[3] = NAN; float p0[N], e0[N]; memcpy(p0, p, sizeof p); memcpy(e0, e, sizeof e);
@@ -554,12 +555,16 @@ static int test_opt_adamw(void)
         for (int i = 0; i < N; i++) {
             double m = 0, v = 0;
             for (int s = 1; s <= t; s++) { m += 0.1 * pow(0.9, t - s) * gs[s - 1][i]; v += 0.01 * pow(0.99, t - s) * gs[s - 1][i] * gs[s - 1][i]; }
-            P[i] -= 0.1 * (m / (1 - pow(0.9, t))) / (sqrt(v / (1 - pow(0.99, t))) + 1e-8); E[i] = 0.999 * E[i] + 0.001 * P[i];
+            P[i] -= 0.1 * (m / (1 - pow(0.9, t))) / (sqrt(v / (1 - pow(0.99, t))) + 1e-8); { const double be = fmin(0.999, 1.0 - 1.0 / t); E[i] = be * E[i] + (1 - be) * P[i]; S[i] += P[i]; }   /* the inference EMA: the mean of p_1..p_t here */
             worst = fmax(worst, fabs(p[i] - P[i])); worste = fmax(worste, fabs(e[i] - E[i]));
         }
     }
     printf("adamw: %d steps (a NaN step skipped), worst |p - closed form| %.2e, |ema - closed form| %.2e; p = %.6f %.6f %.6f %.6f %.6f\n", T, worst, worste, p[0], p[1], p[2], p[3], p[4]);
     CHECK(worst < 2e-6 && worste < 2e-6, "AdamW off the closed form");
+    double wm = 0;   /* no residue of the starting weights (rev-train 5): the EMA is the mean of the T iterates */
+    for (int i = 0; i < N; i++) wm = fmax(wm, fabs(e[i] - S[i] / T));
+    printf("adamw: |ema - mean of the %d iterates| %.2e\n", T, wm);
+    CHECK(wm < 2e-6, "the inference EMA holds the starting weights");
     CHECK(!memcmp(p, pr, sizeof p) && !memcmp(e, er, sizeof e), "the skipped step advanced a counter");
     /* a constant gradient: every step is lr g / (|g| + eps) exactly in closed form */
     float c[N], ce[N], cg[N] = {1, -2, 0.5f, 3e-3f, -7}; memset(c, 0, sizeof c); memset(ce, 0, sizeof ce); double cw = 0;

@@ -257,6 +257,12 @@ on a non-overlapping grid over the labelled box of every test sample, kept when 
 voxels (67 tiles on the two fragments). Reported: AUC and AP of p_ink, ink against papyrus over the labelled band voxels; the mean p_ink
 by depth below the face for ink and no-ink labels (−6 .. +12, the audit's bins); in void voxels, the mean p_ink and the share of the
 p_ink mass (over all non-mask voxels of the block) that lies in void. The stride-0.75 tent blending of inference is not applied here.
+The voxels are ranked by the net's two output bytes (p_ink against p_papyrus, the order of the prior-corrected p_ink at any prior; ties
+only where the ratio is equal), not by the corrected byte's 256 bins (since 2026-12-04, rev-train 11). AUC, AP and the precision pool the
+voxels of all tiles; `auc_tile` (eval.tsv's last column, `eval.auc_tile`) counts only the ink-papyrus pairs within one tile, so a tile
+with many labelled voxels does not set it (rev-train 12). A run without the ink probe keeps `ckpt-best.bin` at its best eval AUC
+(`best_eval_auc` in the checkpoint header; a resume keeps it, an init run starts afresh); with the probe, ckpt-best is the best probe.
+Every checkpoint header names the ultra revision it was built from (`ultra`, `git describe --always --dirty`).
 
 **Run settings (cfg).** `sample PATH [train|test]`, `seed`, `steps`, `log_every`, `eval_every`, `ckpt_every`, `loaders` (loader
 threads; 0, the default, takes a third of the cores the process may use, at most 16, fewer when host RAM is short; the SSL loader's

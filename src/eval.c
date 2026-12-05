@@ -14,24 +14,63 @@
 #include <string.h>
 
 enum { K = 3, DLO = -6, DHI = 12, NB = DHI - DLO + 1 };   /* classes (NETSPEC 4); depth bins in whole voxels from the face, as ultra audit */
-typedef struct { double pos[256], neg[256], n[2][NB], sum[2][NB], vmass, vn, mass, ce, cew; } stats;   /* [0] no ink, [1] ink */
+/* The ranking (rev-train 11): net_infer gives p_ink and p_papyrus as bytes, and the prior correction maps the pair to p = r a / (r a + b)
+   (a, b the bytes, 0 read as 0.5), monotone in a / b for every prior r. So the voxels are ranked by a / b over the 65536 byte pairs, equal
+   only where a / b is: as exact as the net's output allows, and the same under any prior (the corrected byte p_ink would tie voxels of
+   different a / b in 256 bins). The pairs' rank levels (0 = lowest a / b, ties one level) index pos and neg */
+enum { NL = 65536 };
+typedef struct { double pos[NL], neg[NL], n[2][NB], sum[2][NB], vmass, vn, mass, ce, cew, U, PN; } stats;   /* [0] no ink, [1] ink; U / PN: pairs within tiles */
+static uint16_t LEV[NL];   /* (ink byte << 8 | papyrus byte) -> rank level */
+static int lev_cmp(const void *x, const void *y)
+{
+    const int a = *(const uint16_t *)x, b = *(const uint16_t *)y;
+    const int64_t ai = a >> 8 ? 2 * (a >> 8) : 1, ap = a & 255 ? 2 * (a & 255) : 1, bi = b >> 8 ? 2 * (b >> 8) : 1, bp = b & 255 ? 2 * (b & 255) : 1;
+    const int64_t l = ai * bp, r = bi * ap;   /* a's ratio against b's, in integers */
+    return (l > r) - (l < r);
+}
+static void lev_init(void)
+{
+    static int done;
+    if (done) return;
+    uint16_t *o = malloc(NL * sizeof *o);
+    for (int i = 0; i < NL; i++) o[i] = (uint16_t)i;
+    qsort(o, NL, sizeof *o, lev_cmp);
+    int l = 0;
+    for (int i = 0; i < NL; i++) {
+        if (i && lev_cmp(&o[i - 1], &o[i])) l++;
+        LEV[o[i]] = (uint16_t)l;
+    }
+    free(o);
+    done = 1;
+}
+/* the within-tile pairs of one tile's counts (levels `lv`, nl of them, sorted): sum over ink-papyrus pairs of [ink ranked above] (ties
+   0.5), and the number of pairs */
+static int u16cmp(const void *x, const void *y) { return (int)*(const uint16_t *)x - (int)*(const uint16_t *)y; }
+static void tile_pairs(const double *tp, const double *tn, uint16_t *lv, size_t nl, double *U, double *PN)
+{
+    qsort(lv, nl, sizeof *lv, u16cmp);
+    double below = 0, P = 0, N = 0, u = 0;
+    for (size_t i = 0; i < nl; i++) u += tp[lv[i]] * (below + 0.5 * tn[lv[i]]), below += tn[lv[i]], P += tp[lv[i]], N += tn[lv[i]];
+    *U += u, *PN += P * N;
+}
 
 static void score(const stats *s, evalres *r)
 {
     double P = 0, N = 0;
-    for (int i = 0; i < 256; i++) P += s->pos[i], N += s->neg[i];
-    *r = (evalres){.auc = NAN, .ap = NAN, .pfrac = NAN, .ce = s->cew > 0 ? s->ce / s->cew : NAN, .npos = P, .nneg = N, .void_mass = s->mass > 0 ? s->vmass / s->mass : NAN, .void_mean = s->vn ? s->vmass / s->vn : NAN};
+    for (int i = 0; i < NL; i++) P += s->pos[i], N += s->neg[i];
+    *r = (evalres){.auc = NAN, .ap = NAN, .pfrac = NAN, .auc_tile = s->PN > 0 ? s->U / s->PN : NAN, .ce = s->cew > 0 ? s->ce / s->cew : NAN, .npos = P, .nneg = N,
+                   .void_mass = s->mass > 0 ? s->vmass / s->mass : NAN, .void_mean = s->vn ? s->vmass / s->vn : NAN};
     if (P <= 0 || N <= 0) return;
     double below = 0, auc = 0, tp = 0, fp = 0, ap = 0;
-    for (int i = 0; i < 256; i++) auc += s->pos[i] * (below + 0.5 * s->neg[i]), below += s->neg[i];
-    for (int i = 255; i >= 0; i--) {
+    for (int i = 0; i < NL; i++) auc += s->pos[i] * (below + 0.5 * s->neg[i]), below += s->neg[i];
+    for (int i = NL - 1; i >= 0; i--) {
         tp += s->pos[i], fp += s->neg[i];
         if (s->pos[i] > 0) ap += s->pos[i] / P * tp / (tp + fp);
     }
     r->auc = auc / (P * N);
     r->ap = ap;
     double take = P, got = 0;   /* the P highest-ranked voxels (a share of the last bin): the ink mass among them over P */
-    for (int i = 255; i >= 0 && take > 0; i--) {
+    for (int i = NL - 1; i >= 0 && take > 0; i--) {
         const double c = s->pos[i] + s->neg[i], f = c > take ? take / c : 1;
         got += f * s->pos[i], take -= f * c;
     }
@@ -74,8 +113,12 @@ double ckpt_ink_prior(const char *path)
 static void run(net *n, const data *d, stats *s)
 {
     memset(s, 0, sizeof *s);
+    lev_init();
     const double *cw = data_class_weight(d), ipi = data_ink_prior(d);
+    double *tp_ = calloc(NL, sizeof *tp_), *tn = calloc(NL, sizeof *tn);   /* one tile's counts by level (rev-train 12: pairs within tiles too) */
+    uint16_t *tl = malloc(NL * sizeof *tl);
     for (int e = 0; e < data_neval(d); e++) {
+        size_t ntl = 0;
         win w = {};
         data_eval(d, e, &w);
         const size_t V = (size_t)w.n[0] * w.n[1] * w.n[2];
@@ -93,7 +136,10 @@ static void run(net *n, const data *d, stats *s)
             const double tp = w.soft && w.soft[v] ? (w.soft[v] - 1) / 254.0 : k == T_INK ? 1 : k == T_PAP ? 0 : -1;   /* the target's ink share; -1: none */
             if (tp >= 0) {
                 const double qi = (raw[2 * V + v] ? raw[2 * V + v] : 0.5) / 255.0, qp = (raw[V + v] ? raw[V + v] : 0.5) / 255.0;
-                s->pos[pi[v]] += tp, s->neg[pi[v]] += 1 - tp;
+                const int lv = LEV[raw[2 * V + v] << 8 | raw[V + v]];
+                s->pos[lv] += tp, s->neg[lv] += 1 - tp;
+                if (tp_[lv] == 0 && tn[lv] == 0) tl[ntl++] = (uint16_t)lv;
+                tp_[lv] += tp, tn[lv] += 1 - tp;
                 s->ce += cw[T_INK] * tp * -log(qi) + cw[T_PAP] * (1 - tp) * -log(qp), s->cew += cw[T_INK] * tp + cw[T_PAP] * (1 - tp);
             }
             if (!w.ink || !w.dep || w.ink[v] == LABEL_UNK || !w.dep[v]) continue;
@@ -102,9 +148,12 @@ static void run(net *n, const data *d, stats *s)
             const int c = w.ink[v] == LABEL_INK;
             s->n[c][b]++, s->sum[c][b] += pi[v] / 255.0;
         }
+        tile_pairs(tp_, tn, tl, ntl, &s->U, &s->PN);
+        for (size_t i = 0; i < ntl; i++) tp_[tl[i]] = tn[tl[i]] = 0;
         free(prob), free(raw);
         win_free(&w);
     }
+    free(tp_), free(tn), free(tl);
 }
 
 evalres eval_run(net *n, const data *d, int verbose)
@@ -114,7 +163,8 @@ evalres eval_run(net *n, const data *d, int verbose)
     run(n, d, s);
     score(s, &r);
     if (verbose) {
-        printf("p_ink against the targets: AUC %.4f  AP %.4f  over %.1f ink and %.1f papyrus voxels (%d tiles; a soft target counts by its probability)\n", r.auc, r.ap, r.npos, r.nneg, data_neval(d));
+        printf("p_ink against the targets: AUC %.4f  AP %.4f  over %.1f ink and %.1f papyrus voxels pooled over %d tiles (a soft target counts by its probability); "
+               "AUC over the pairs within one tile %.4f\n", r.auc, r.ap, r.npos, r.nneg, data_neval(d), r.auc_tile);
         printf("precision at the targets' ink fraction (%.4f %% of them) %.4f; weighted soft cross-entropy %.4f\n", 100 * r.npos / (r.npos + r.nneg), r.pfrac, r.ce);
         printf("void: %.0f voxels, mean p_ink %.4f, %.4f of the p_ink mass\n\n", s->vn, r.void_mean, r.void_mass);
         double nd = 0;
@@ -192,6 +242,43 @@ static int test_evalscore(void)
     return 0;
 }
 ULTRA_TEST(evalscore);
+
+/* evalrank: the rank levels follow the prior-corrected p_ink at every prior (a / b order, equal ratios one level: (2, 4), (1, 2) and
+   (0, 1) as 0.5 against 1); two voxels the corrected byte ties (p_ink 0.5 % and 0.6 %) get two levels. Within-tile pairs: two tiles each
+   ranked perfectly, one a lot higher than the other: pooled AUC below 1, within-tile 1 */
+static int test_evalrank(void)
+{
+    lev_init();
+    int bad = 0;
+    bad |= LEV[2 << 8 | 4] != LEV[1 << 8 | 2] || LEV[0 << 8 | 1] != LEV[1 << 8 | 2] || !(LEV[1 << 8 | 2] < LEV[1 << 8 | 1]) || !(LEV[0 << 8 | 255] < LEV[1 << 8 | 255]);
+    /* every pair in order of p at a prior of 6 %: never a level against the order */
+    const double r = 0.06 / 0.94;
+    int64_t inv = 0;
+    for (int x = 0; x < 4000; x++) {
+        const int a = (x * 7919) % NL, b = (x * 104729 + 13) % NL;
+        const double ia = a >> 8 ? a >> 8 : 0.5, pa = a & 255 ? a & 255 : 0.5, ib = b >> 8 ? b >> 8 : 0.5, pb = b & 255 ? b & 255 : 0.5;
+        const double qa = r * ia / (r * ia + pa), qb = r * ib / (r * ib + pb);
+        inv += (qa < qb && LEV[a] >= LEV[b]) || (qa > qb && LEV[a] <= LEV[b]);
+    }
+    const int tie = LEV[2 << 8 | 250] != LEV[3 << 8 | 250];   /* p_ink about 0.05 % and 0.07 % after the prior: one corrected byte, two levels */
+    stats *s = calloc(1, sizeof *s);
+    double *tp = calloc(NL, sizeof *tp), *tn = calloc(NL, sizeof *tn);
+    uint16_t lv[4];
+    for (int k = 0; k < 2; k++) {   /* tile k: ink at level 100 + 1000 k, papyrus at 50 + 1000 k */
+        const int i = 100 + 1000 * k, p = 50 + 1000 * k;
+        s->pos[i] += 10, s->neg[p] += 30, tp[i] = 10, tn[p] = 30, lv[0] = (uint16_t)i, lv[1] = (uint16_t)p;
+        tile_pairs(tp, tn, lv, 2, &s->U, &s->PN);
+        tp[i] = tn[p] = 0;
+    }
+    /* pooled: the second tile's papyrus (1050) above the first tile's ink (100): AUC (300 + 600) / 1200 = 0.75 */
+    evalres e;
+    score(s, &e);
+    printf("  evalrank: %lld of 4000 pairs against the corrected order, the tie split %d; pooled AUC %.4f, within tiles %.4f\n", (long long)inv, tie, e.auc, e.auc_tile);
+    bad |= inv != 0 || !tie || !(fabs(e.auc - 0.75) < 1e-12) || !(fabs(e.auc_tile - 1) < 1e-12);
+    free(s), free(tp), free(tn);
+    return bad;
+}
+ULTRA_TEST(evalrank);
 
 /* prior correction: the model a loss with inverse-frequency class weights converges to on a synthetic stream (16 bins, true ink
    probability p_x from 1 % to 16 %, overall pi about 6.6 %): per bin the weighted maximum-likelihood q = w_i k / (w_i k + w_p (n - k))

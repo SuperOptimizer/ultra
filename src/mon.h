@@ -57,6 +57,7 @@ void mon_event(mon *, int step, const char *ev, const char *fmt, ...) __attribut
 int  mon_intro_due(const mon *, int step);
 double mon_time(const mon *);   /* seconds since this start */
 const char *mon_dir(const mon *);
+const char *mon_git(void);   /* the ultra revision this binary was built from (git describe --always --dirty; "unknown" outside a checkout) */
 
 /* The training run's standard metrics (docs/MONITOR.md has the table): one catalog, used by train.c (mon_def_train) and by the
    readers of older runs (mstream.c maps their TSV columns to these keys). need: when the metric exists */

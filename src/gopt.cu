@@ -267,13 +267,13 @@ __global__ void probe_k(const float *__restrict__ u, const float *__restrict__ p
 #pragma unroll
     for (int q = 0; q < 6; q++) bsum(a[q], t + q);
 }
-__global__ void apply_k(float *__restrict__ p, const float *__restrict__ u, float *__restrict__ ema, const float *__restrict__ x0, size_t n, float f, double *dist)
+__global__ void apply_k(float *__restrict__ p, const float *__restrict__ u, float *__restrict__ ema, const float *__restrict__ x0, size_t n, float f, float be, double *dist)
 {
     float s = 0.f;
     EACH(i, n) {
         const float x = p[i] - f * u[i];
         p[i] = x;
-        ema[i] = EMA * ema[i] + (1.f - EMA) * x;
+        ema[i] = be * ema[i] + (1.f - be) * x;   /* be: ema_rate(t), opt_k.h */
         if (x0) { const float d = x - x0[i]; s += d * d; }
     }
     bsum(s, dist);
@@ -553,7 +553,7 @@ ULTRA_C int gopt_step(gopt *o, float *p, float *g, float *ema)
         gpu_down(h, o->sc, 7 * 8);
         f = (float)ad_f(o->S, h + SST, h[SV2], o->lr);
     }
-    apply_k<<<nbe(o->n), 256>>>(p, g, ema, o->kind == 2 ? o->x0 : nullptr, o->n, f, o->sc + SDIST);
+    apply_k<<<nbe(o->n), 256>>>(p, g, ema, o->kind == 2 ? o->x0 : nullptr, o->n, f, ema_rate(t), o->sc + SDIST);
     if (o->kind == 2) {
         gpu_down(h, o->sc + SDIST, 8);
         o->S[DIST] = sqrt(h[0]);

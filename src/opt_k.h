@@ -5,6 +5,10 @@
 #include "opt.h"   /* OM_* */
 enum { PS = 64 };                 /* probe stride (ufsm's default when --muon-probe is unset) */
 static const float B1 = 0.9f, B2 = 0.99f, EPS = 1e-8f, EMA = 0.999f, MOM = 0.95f, NMB = 0.95f;
+/* the inference EMA's rate at optimiser step t (1, 2, ...): min(EMA, 1 - 1/t), the running mean of the weights of steps 1..t until the
+   mean spans the EMA's own window (t = 1 / (1 - EMA) = 1000), the EMA after. No residue of the weights before step 1 (an EMA started at
+   them holds 37 % of them after 1000 steps; rev-train 5): step 1 sets the EMA to its weights. No constant beyond EMA */
+static inline float ema_rate(long long t) { const double r = t > 0 ? 1.0 - 1.0 / (double)t : 0.0; return r < (double)EMA ? (float)r : EMA; }
 /* the self-distillation teacher's EMA of the masters (docs/SSL.md 1): upstream's constant 0.994 (villa dinovol), not tuned; its own
    array, apart from the inference EMA above. A parameter of gteacher_update (net_gpu.h): the agreement curve may move it */
 static const float TEMA = 0.994f;

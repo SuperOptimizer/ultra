@@ -28,14 +28,17 @@ static int targc;   /* the command line, for the run manifest (mon.h) */
 static char **targv;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int step, const char *out, const char *name)
+/* best: the best evaluation AUC so far of a run without the ink probe (the ckpt-best.bin rule; a resume keeps it); not finite: none yet */
+static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int step, const char *out, const char *name, double best)
 {
     ckpt *k = ckpt_new();
     char *man = d ? data_manifest(d) : strdup("");
-    const size_t len = strlen(man) + strlen(c->text) + 256;
+    const size_t len = strlen(man) + strlen(c->text) + 512;
+    char bl[64] = "";
+    if (fp_isfinite(best)) snprintf(bl, sizeof bl, "best_eval_auc %.17g\n", best);
     k->header = malloc(len);
-    snprintf(k->header, len, "step %d\nseed %llu\nopt %d\nnet %d\nmcc %s\nsaw_reserved %d\n%scfg\n%s", step, (unsigned long long)c->seed, c->opt, NET_VERSION,
-             ckpt_mcc(), reserved_saw(), man, c->text);
+    snprintf(k->header, len, "step %d\nseed %llu\nopt %d\nnet %d\nultra %s\nmcc %s\nsaw_reserved %d\n%s%scfg\n%s", step, (unsigned long long)c->seed, c->opt,
+             NET_VERSION, mon_git(), ckpt_mcc(), reserved_saw(), bl, man, c->text);
     free(man);
     net_save(n, k);
     if (st) ssl_train_save(st, k);
@@ -44,6 +47,14 @@ static int save(const net *n, const data *d, ssl_train *st, const cfg *c, int st
     const int r = ckpt_write(k, p);
     ckpt_free(k);
     return r;
+}
+
+/* a window with loss weight: a voxel of CT (net_grad masks ct 0) with a weight */
+static int win_weighted(const win *w)
+{
+    const size_t V = (size_t)w->n[0] * w->n[1] * w->n[2];
+    for (size_t v = 0; v < V; v++) if (w->ct[v] && w->wt[v]) return 1;
+    return 0;
 }
 
 /* a run directory that already holds a run: its log or its checkpoint */
@@ -151,9 +162,11 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     }
     net_opt_map(m, c->opt_map);   /* (before net_opt: kept by every later net_opt) */
     net_opt(m, c->opt);
+    double best = NAN;   /* a run without the ink probe: the best evaluation AUC so far (ckpt-best.bin); a resume continues it, an init starts afresh */
     if (rk) {
         net_load(m, rk);
         step = atoi(ckpt_key(rk, "step"));
+        if (ckpt_key(rk, "best_eval_auc")) best = strtod(ckpt_key(rk, "best_eval_auc"), nullptr);
         if (net_spec(m) != c->spec_var) { net_close(m); data_close(d); ckpt_free(rk); FAIL_START("spec_var differs from the resumed checkpoint's"); return 1; }
     }
     ssl_train *st = ssl_train_open(c, m, out, rk, mo);   /* w_sd / w_mgm: the self-distillation part of every step; it puts into the stream too */
@@ -177,19 +190,19 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
     if (c->eval_raw) {
         snprintf(p, sizeof p, "%s/eval_raw.tsv", out);
         evr = fopen(p, step ? "a" : "w");
-        if (evr && !step) fprintf(evr, "# the raw weights (not the inference EMA)\n# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\n");
+        if (evr && !step) fprintf(evr, "# the raw weights (not the inference EMA)\n# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\tauc_tile\n");
     }
     if (!step) {
         fprintf(log, "# step\tloss\ts/step\tMvox/s\tloader_wait_%%\tnon-finite\tskipped\n");
         if (!d) fprintf(log, "# no labelled windows (w_tgt 0): loss is nan; Mvox/s counts the self-distillation arenas, their losses are in ssl.tsv\n");
-        fprintf(ev, "# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\n");
+        fprintf(ev, "# step\tauc\tap\tink_vox\tpapyrus_vox\tvoid_mass_share\tvoid_mean_p_ink\tprecision_at_ink_fraction\tsoft_ce\tauc_tile\n");
     }
     const int na = d ? c->arenas : 0;   /* labelled windows per step: window s na + k is arena k of step s */
     const int acc = na > 1 || st;      /* gradients summed over the step's arenas */
     loader *l = d ? loader_open(d, (uint64_t)step * na, data_loaders(d), data_loaders(d) + 1) : nullptr;   /* one window ahead per loader: host RAM (data_open's estimate) */
     ssl_stats ss = {};
     double t0 = now(), w0 = 0, lsum = 0, vox = 0;
-    int nl = 0, bad = 0, ns = 0, skips = 0, nskipev = 0;
+    int nl = 0, bad = 0, ns = 0, skips = 0, nskipev = 0, nzw = 0;
     int sn[3] = {0, 0, 0}, sS = 0;   /* cfg slab: the last window shape and its slab size (0: whole) */
     if (c->slab && !net_gnet(m)) fprintf(stderr, "train: cfg slab ignored on the CPU reference net\n");
     for (int s = step; s < c->steps; s++) {
@@ -206,7 +219,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
                 memcpy(sn, w.n, sizeof sn);
                 sS = gnet_slab_plan(net_gnet(m), w.n, c->slab);
                 if (sS < 0) {
-                    fprintf(stderr, "train: a %dx%dx%d window does not fit the GPU, whole or in z-slabs\n", w.n[0], w.n[1], w.n[2]);
+                    fprintf(stderr, "train: a %dx%dx%d window does not fit the GPU, %s\n", w.n[0], w.n[1], w.n[2], c->slab > 0 ? "in the cfg's slabs" : "whole or in z-slabs");
                     mon_end(mo, s, 1, "the window does not fit, whole or in z-slabs");
                     mon_close(mo);
                     return 1;
@@ -216,8 +229,10 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             }
             const double loss = sS ? gnet_grad_slab(net_gnet(m), w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40, sS)
                                    : net_grad(m, w.ct, w.set, w.wt, w.n, (uint64_t)s | (uint64_t)k << 40);
-            if (fp_isfinite(loss)) lsum += loss, nl++;
-            else if (lbad = 1, bad++ < 4) mon_event(mo, s + 1, "nonfinite", "labelled window %d of step %d (window %llu): loss %g", k, s, (unsigned long long)((uint64_t)s * na + k), loss);
+            /* a window with no loss weight (every voxel masked or without a target) gives loss 0 and no gradient: not in the logged mean */
+            if (!fp_isfinite(loss)) { if (lbad = 1, bad++ < 4) mon_event(mo, s + 1, "nonfinite", "labelled window %d of step %d (window %llu): loss %g", k, s, (unsigned long long)((uint64_t)s * na + k), loss); }
+            else if (win_weighted(&w)) lsum += loss, nl++;
+            else if (nzw++ < 4) fprintf(stderr, "train: window %d of step %d has no loss weight (not in the logged loss)\n", k, s);
             vox += (double)w.n[0] * w.n[1] * w.n[2];
             win_free(&w);
             if (acc) net_accum(m, 1);
@@ -294,7 +309,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
                 int bs;
                 double ba, b137;
                 if (ssl_train_best(st, &bs, &ba, &b137)) {
-                    if (save(m, d, st, c, done, out, "ckpt-best.bin")) fprintf(stderr, "train: cannot write ckpt-best.bin\n");
+                    if (save(m, d, st, c, done, out, "ckpt-best.bin", best)) fprintf(stderr, "train: cannot write ckpt-best.bin\n");
                     else {
                         fprintf(stderr, "train: ckpt-best.bin at step %d: ink AUC %.4f, 137 keV %.4f (the best probe so far, at step %d)\n", done, ba, b137, bs);
                         mon_event(mo, done, "best", "ckpt-best.bin: ink AUC %.4f, 137 keV %.4f (probe at step %d)", ba, b137, bs);
@@ -339,18 +354,28 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
         if (done % c->eval_every == 0 && d && data_neval(d)) {
             const double te = now();
             const evalres r = eval_run(m, d, 0);
-            fprintf(ev, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\n", done, r.auc, r.ap, r.npos, r.nneg, r.void_mass, r.void_mean, r.pfrac, r.ce);
+            fprintf(ev, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\t%.4f\n", done, r.auc, r.ap, r.npos, r.nneg, r.void_mass, r.void_mean, r.pfrac, r.ce, r.auc_tile);
             fflush(ev);
             mon_put(mo, "eval", "eval.auc", r.auc), mon_put(mo, "eval", "eval.ap", r.ap), mon_put(mo, "eval", "eval.ink_vox", r.npos);
             mon_put(mo, "eval", "eval.papyrus_vox", r.nneg), mon_put(mo, "eval", "eval.void_mass", r.void_mass), mon_put(mo, "eval", "eval.void_mean", r.void_mean);
-            mon_put(mo, "eval", "eval.pfrac", r.pfrac), mon_put(mo, "eval", "eval.ce", r.ce);
+            mon_put(mo, "eval", "eval.pfrac", r.pfrac), mon_put(mo, "eval", "eval.ce", r.ce), mon_put(mo, "eval", "eval.auc_tile", r.auc_tile);
             mon_row(mo, "eval", done);
-            if (c->eval_raw && net_gnet(m)) {   /* the same eval of the raw weights: eval_raw.tsv (the EMA keeps a residue of the initial weights) */
+            /* a run without the ink probe keeps its best evaluation as ckpt-best.bin (the probe's runs keep the best probe instead) */
+            if (!st && fp_isfinite(r.auc) && (!fp_isfinite(best) || r.auc > best)) {
+                const double prev = best;
+                best = r.auc;
+                if (save(m, d, st, c, done, out, "ckpt-best.bin", best)) fprintf(stderr, "train: cannot write ckpt-best.bin\n");
+                else {
+                    fprintf(stderr, "train: ckpt-best.bin at step %d: eval AUC %.4f (before: %.4f)\n", done, r.auc, prev);
+                    mon_event(mo, done, "best", "ckpt-best.bin: eval AUC %.4f", r.auc);
+                }
+            }
+            if (c->eval_raw && net_gnet(m)) {   /* the same eval of the raw weights: eval_raw.tsv (the EMA averages the last ~1000 steps) */
                 net_eval_raw(m, 1);
                 const evalres q = eval_run(m, d, 0);
                 net_eval_raw(m, 0);
                 if (evr) {
-                    fprintf(evr, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\n", done, q.auc, q.ap, q.npos, q.nneg, q.void_mass, q.void_mean, q.pfrac, q.ce);
+                    fprintf(evr, "%d\t%.4f\t%.4f\t%.0f\t%.0f\t%.5f\t%.5f\t%.4f\t%.4f\t%.4f\n", done, q.auc, q.ap, q.npos, q.nneg, q.void_mass, q.void_mean, q.pfrac, q.ce, q.auc_tile);
                     fflush(evr);
                 }
             }
@@ -360,7 +385,7 @@ int train_run(const cfg *c, const int n[3], const char *out, const char *resume,
             const double tc = now();
             /* a failed write (disk full) does not stop the run: training goes on and the next checkpoint tries again; the last one failing
                ends the run with rc 1 (no weights) */
-            if (save(m, d, st, c, done, out, "ckpt.bin")) {
+            if (save(m, d, st, c, done, out, "ckpt.bin", best)) {
                 fprintf(stderr, "train: cannot write the checkpoint at step %d%s\n", done, done == c->steps ? "" : ": training continues");
                 mon_event(mo, done, "ckpt", "ckpt.bin NOT written");
                 if (done == c->steps) { mon_end(mo, done, 1, "cannot write the checkpoint"); mon_close(mo); return 1; }
@@ -390,13 +415,13 @@ static int manifest(const char *path)
     ckpt *k = ckpt_read(path);
     if (!k) { fprintf(stderr, "train: cannot read checkpoint %s\n", path); return 1; }
     /* header values run to the end of their line; any may be absent (an older or foreign header) */
-    const char *kv[3] = {ckpt_key(k, "step"), ckpt_key(k, "seed"), ckpt_key(k, "mcc")};
-    char v[3][24];
-    for (int i = 0; i < 3; i++) {
+    const char *kv[4] = {ckpt_key(k, "step"), ckpt_key(k, "seed"), ckpt_key(k, "ultra"), ckpt_key(k, "mcc")};
+    char v[4][48];
+    for (int i = 0; i < 4; i++) {
         const int l = kv[i] ? (int)strcspn(kv[i], "\n") : 0;
-        snprintf(v[i], sizeof v[i], "%.*s", kv[i] ? (i == 2 && l > 7 ? 7 : l) : 14, kv[i] ? kv[i] : "(not recorded)");   /* mcc: the short revision */
+        snprintf(v[i], sizeof v[i], "%.*s", kv[i] ? (i == 3 && l > 7 ? 7 : l) : 14, kv[i] ? kv[i] : "(not recorded)");   /* mcc: the short revision */
     }
-    printf("# Training data\n\nFrom checkpoint %s: step %s, seed %s, built with mcc %s.\n\n", path, v[0], v[1], v[2]);
+    printf("# Training data\n\nFrom checkpoint %s: step %s, seed %s, built with ultra %s and mcc %s.\n\n", path, v[0], v[1], v[2], v[3]);
     const char *sr = ckpt_key(k, "saw_reserved");
     printf("Reserved regions (the top-z third of the 13 Grand Prize volumes): %s.\n\n", !sr ? "not recorded (a checkpoint from before the switch: trained under refuse)"
            : atoi(sr) ? "SEEN (saw_reserved 1): not eligible for the 3D ink prize" : "not seen (saw_reserved 0)");
@@ -781,6 +806,76 @@ static int test_trainprov(void)
 }
 ULTRA_TEST(trainprov);
 
+/* trainbest: a run without the ink probe (CPU, a labelled training sample and a test sample of another scroll, eval every step) keeps
+   ckpt-best.bin at its best evaluation AUC; the header carries best_eval_auc and the ultra revision; a resume keeps the best (its
+   ckpt-best.bin is replaced only by a better eval), an init run starts afresh. And win_weighted: a window of weight only under CT 0 has none */
+static char bv[4][64];
+static void test_trainbest_clean(void) { for (int i = 0; i < 4; i++) rmrf(bv[i]); }
+static double hkey(const char *path, const char *key)   /* a checkpoint header's number, NaN if absent */
+{
+    ckpt *k = ckpt_read(path);
+    const char *v = k ? ckpt_key(k, key) : nullptr;
+    const double r = v ? strtod(v, nullptr) : NAN;
+    ckpt_free(k);
+    return r;
+}
+static int test_trainbest(void)
+{
+    atexit(test_trainbest_clean);
+    const char *nm[4] = {"tr.zarr", "te.zarr", "a", "b"};
+    for (int i = 0; i < 4; i++) snprintf(bv[i], sizeof bv[i], "/tmp/ultra_test_trbest_%s.%d", nm[i], (int)getpid());
+    test_trainbest_clean();
+    CHECK(!data_synth(bv[0], "PHercTEST4/volumes/20250521134555-8.640um", 0) && !data_synth(bv[1], "PHercTEST5/volumes/20250521134555-8.640um", 0));
+    const int n[3] = {32, 32, 64};
+    char t[1024], kb[160], kk[160];
+    snprintf(kb, sizeof kb, "%s/ckpt-best.bin", bv[2]), snprintf(kk, sizeof kk, "%s/ckpt.bin", bv[2]);
+    snprintf(t, sizeof t, "sample %s train\nsample %s test\nseed 3\nsteps 3\nlog_every 1\neval_every 1\nckpt_every 1\nloaders 1\neval_tiles 4\n", bv[0], bv[1]);
+    cfg *c = cfg_parse(t);
+    CHECK(c && !train_run(c, n, bv[2], nullptr, -1));
+    cfg_free(c);
+    const double b1 = hkey(kb, "best_eval_auc"), k1 = hkey(kk, "best_eval_auc"), s1 = hkey(kb, "step");
+    ckpt *k = ckpt_read(kk);
+    const int rev = k && ckpt_key(k, "ultra") && *ckpt_key(k, "ultra");
+    ckpt_free(k);
+    /* the eval rows: the best of them is the header's */
+    double mx = -1;
+    char p[200], line[512];
+    snprintf(p, sizeof p, "%s/eval.tsv", bv[2]);
+    FILE *f = fopen(p, "r");
+    while (f && fgets(line, sizeof line, f)) {
+        int st;
+        double a;
+        if (line[0] != '#' && sscanf(line, "%d %lf", &st, &a) == 2 && fp_isfinite(a) && a > mx) mx = a;
+    }
+    if (f) fclose(f);
+    /* resume to step 5: the best carries over (never lower than before), ckpt-best.bin moves only with a better eval */
+    snprintf(t, sizeof t, "sample %s train\nsample %s test\nseed 3\nsteps 5\nlog_every 1\neval_every 1\nckpt_every 1\nloaders 1\neval_tiles 4\n", bv[0], bv[1]);
+    c = cfg_parse(t);
+    CHECK(c && !train_run(c, n, bv[2], kk, -1));
+    const double b2 = hkey(kb, "best_eval_auc"), k2 = hkey(kk, "best_eval_auc");
+    /* init from it into b: no best carried (the header's best is this run's own) */
+    char ti[1200];
+    snprintf(ti, sizeof ti, "%sinit %s\nsteps 1\n", t, kk);
+    cfg *ci = cfg_parse(ti);
+    CHECK(ci && !train_run(ci, n, bv[3], nullptr, -1));
+    snprintf(p, sizeof p, "%s/ckpt-best.bin", bv[3]);
+    const double b3 = hkey(p, "best_eval_auc");
+    cfg_free(ci), cfg_free(c);
+    printf("  trainbest: ckpt-best at step %.0f with eval AUC %.4f (the eval rows' best %.4f, ckpt.bin says %.4f); after the resume %.4f (ckpt.bin %.4f); "
+           "the init run's own best %.4f; ultra revision in the header %d\n", s1, b1, mx, k1, b2, k2, b3, rev);
+    CHECK(fp_isfinite(b1) && fabs(b1 - mx) < 1e-4 && b1 == k1 && fp_isfinite(b2) && b2 >= b1 && b2 == k2 && fp_isfinite(b3) && rev);
+    /* win_weighted */
+    uint8_t ct[8] = {0, 0, 5, 5, 0, 0, 0, 0}, wt[8] = {9, 9, 0, 0, 0, 0, 0, 0};
+    win w = {.ct = ct, .wt = wt, .n = {2, 2, 2}};
+    const int w0 = win_weighted(&w);
+    wt[3] = 1;
+    const int w1 = win_weighted(&w);
+    CHECK(!w0 && w1);
+    test_trainbest_clean();
+    return 0;
+}
+ULTRA_TEST(trainbest);
+
 /* trainlock: train_lock waits for a holder (a child with the lock for 1.5 s) instead of failing, and under a holding ancestor runs at once */
 #include <sys/wait.h>
 static int test_trainlock(void)
@@ -933,11 +1028,13 @@ static int test_gtrain_slab(void)
     gnet_budget(g, s64);
     const int b = gnet_slab_plan(g, w, -1);
     gnet_budget(g, s8 / 2);
-    const int d = gnet_slab_plan(g, w, -1), e = gnet_slab_plan(g, w, 33);
-    printf("  gnet_slab_plan 256^3: budget least rung (%.2f GB) -> %d, slab-64 arena (%.2f GB) -> %d, half the slab-8 arena -> %d; forced 33 -> %d\n",
-           least * 1e-9, a, s64 * 1e-9, b, d, e);
+    const int d = gnet_slab_plan(g, w, -1), e = gnet_slab_plan(g, w, 33);   /* forced 32 planes in half the 8-plane arena: does not fit */
+    gnet_budget(g, s64);
+    const int f = gnet_slab_plan(g, w, 33);
+    printf("  gnet_slab_plan 256^3: budget least rung (%.2f GB) -> %d, slab-64 arena (%.2f GB) -> %d, half the slab-8 arena -> %d; forced 33 -> %d there, %d "
+           "in the slab-64 arena\n", least * 1e-9, a, s64 * 1e-9, b, d, e, f);
     net_close(m);
-    CHECK(a == 0 && b >= 64 && b < 256 && d == -1 && e == 32);
+    CHECK(a == 0 && b >= 64 && b < 256 && d == -1 && e == -1 && f == 32);
     rmrf(syn), rmrf(r1), rmrf(r2);
     return 0;
 }

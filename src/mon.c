@@ -12,6 +12,7 @@
 #ifndef ULTRA_GIT
 #define ULTRA_GIT "unknown"   /* the Makefile passes `git describe --always --dirty` of the tree it built */
 #endif
+const char *mon_git(void) { return ULTRA_GIT; }
 
 enum { MAXDEF = 1024 };
 static const char *const kinds[] = {"step", "mon", "intro", "eval", "q", "probe", "src", "act"};
@@ -440,6 +441,7 @@ const mon_metric mon_train[] = {
     {"eval", "eval.void_mean", "1", "mean ink probability in void", MN_TGT},
     {"eval", "eval.pfrac", "1", "precision at the teacher's ink fraction", MN_TGT},
     {"eval", "eval.ce", "nats", "soft cross-entropy against the teacher's probabilities", MN_TGT},
+    {"eval", "eval.auc_tile", "1", "ink AUC over the pairs within one test tile (eval.auc pools the voxels of all tiles)", MN_TGT},
     /* every intro_every steps (intro.h): scalars; the per-conv arrays (intro_field) are fields of the same record */
     {"intro", "intro.w_norm", "1", "L2 norm of all conv weights (fp32 masters)", MN_GPU},
     {"intro", "intro.upd_ratio", "1", "|delta W| / |W| of the step over all conv weights", MN_GPU},

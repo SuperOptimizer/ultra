@@ -1429,6 +1429,15 @@ data *data_open(const cfg *c, const int n[3])
     double mn = DBL_MAX;
     for (int k = T_VOID; k <= T_MAT; k++) if (d->cnt[k] > 0 && d->cnt[k] < mn) mn = d->cnt[k];
     for (int k = T_VOID; k <= T_MAT; k++) d->cw[k] = d->cnt[k] > 0 ? 255 * mn / d->cnt[k] : 0;
+    /* the rarest kind sets every weight (rev-train 10): one with fewer voxels than one window holds gets a third of the draw mass from
+       those few voxels, and the others' weights shrink with it (dithered, a voxel in 1 / w carries one). Said, not changed: what counts as
+       too few is the user's call (each kind an equal share is the design; ink below a window's worth is normal on a small group) */
+    const double V = (double)n[0] * n[1] * n[2];
+    static const char *const KN[T_N] = {[T_VOID] = "void", [T_PAP] = "papyrus", [T_INK] = "ink", [T_MAT] = "other material"};
+    for (int k = T_VOID; k <= T_MAT; k++)
+        if (d->cnt[k] > 0 && d->cnt[k] < V)
+            fprintf(stderr, "data: warning: %s has %.0f voxels in the training zones, fewer than one %dx%dx%d window holds, and sets the class weights "
+                    "(void %.4g, papyrus %.4g, ink %.4g, other material %.4g)\n", KN[k], d->cnt[k], n[0], n[1], n[2], d->cw[T_VOID], d->cw[T_PAP], d->cw[T_INK], d->cw[T_MAT]);
     for (int i = 0; i < d->ns; i++) d->s[i].b0 = d->nb, d->nb += d->s[i].bn[0] * d->s[i].bn[1] * d->s[i].bn[2];
     d->cum = malloc((d->nb ? d->nb : 1) * sizeof *d->cum);
     double acc = 0;

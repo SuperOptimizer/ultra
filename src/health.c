@@ -1403,7 +1403,7 @@ static void synth_run(const char *dir, const synth *x)
                 const double auc = x->eval == 3 ? NAN : x->eval == 1 ? 0.9 - 0.2 * u : 0.7 + 0.2 * u;
                 mon_put(m, "eval", "eval.auc", auc), mon_put(m, "eval", "eval.ap", auc - 0.1), mon_put(m, "eval", "eval.ink_vox", 1e5), mon_put(m, "eval", "eval.papyrus_vox", 1e6);
                 mon_put(m, "eval", "eval.void_mass", 0.01), mon_put(m, "eval", "eval.void_mean", 0.01);
-                mon_put(m, "eval", "eval.pfrac", auc - 0.3), mon_put(m, "eval", "eval.ce", 0.3 + 0.01 * hn(&z));
+                mon_put(m, "eval", "eval.pfrac", auc - 0.3), mon_put(m, "eval", "eval.ce", 0.3 + 0.01 * hn(&z)), mon_put(m, "eval", "eval.auc_tile", auc + 0.01);
                 mon_row(m, "eval", s);
             }
             if (x->act) {   /* healthy: g256p10-like values; each fault moves one of them over the run */

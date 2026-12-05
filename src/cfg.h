@@ -43,7 +43,7 @@ typedef struct cfg {
     char *watch;
     int vic;            /* 1 (w_sd): the variance / correlation term on the taps d_5 and d_3 (ssl_aux.h): scale held where the run started, channels decorrelated */
     int mgm_d1;         /* 1 (w_mgm): MGM from a 1x1 head on d_1 instead of the head's grey rows at d_0; the student stops at d_1 (ssl_aux.h) */
-    int eval_raw;       /* 1: each eval also scores the raw weights (eval_raw.tsv): the inference EMA keeps a residue of the initial weights */
+    int eval_raw;       /* 1: each eval also scores the raw weights (eval_raw.tsv): the inference EMA averages the last ~1000 steps' weights */
     char *init;         /* `init CKPT`: start from that checkpoint's net weights only (step 0, a fresh optimiser; heads, teacher and loader state
                            ignored; a head of another row count keeps the rows both have): fine-tuning from a self-distillation run */
     int init_restd;     /* 1 (with init): before step 1 each conv's activation RMS (convs 0-42, on 2 training windows) is brought to this run's own
