@@ -1639,7 +1639,7 @@ ULTRA_TEST(toymgmgap);
    tensor's two smaller eigenvectors; gradient on ref blurred sigma 1, tensor integrated sigma 4), across-sheet profile kept, in-plane
    texture (fibres, ink, cracks) averaged out: the real-data analogue of the toy's sheet oracle (toymgmgap 0.51); L2(s) ref blurred
    isotropically at sigma s (1, 2): the sub-sheet structure kept, voxel noise lost. A run's MGM above L1 models sheets at most */
-enum { MF_NR = 3, MF_NI = 2, MF_NF = 1 + MF_NR + MF_NI, MF_PER = 20000 };
+enum { MF_NR = 3, MF_NI = 2, MF_NW = MF_NR, MF_NF = 1 + MF_NR + MF_NI + MF_NW, MF_PER = 20000 };   /* MF_NW: the sheet field oriented by winding labels (--wind) */
 static const int MF_R[MF_NR] = {3, 5, 8};   /* in-plane Gaussian sigma (voxels); points to 2.5 sigma */
 static double mf_gsig = 2;   /* the gradient blur of the structure tensor */
 static const double MF_S[MF_NI] = {1, 2};
@@ -1676,7 +1676,24 @@ static double tril(const uint8_t *v, int n, double z, double y, double x, int *o
     return s;
 }
 /* one crop: ref n^3 (0 = no data), sel[v] = 1 where MGM scores (masked data voxels); into H[part] */
-static void mf_crop(const uint8_t *ref, const uint8_t *sel, int n, uint64_t seed, mfhist *H, int part)
+/* in-plane Gaussian average of ref about voxel (z, y, x) in the plane of eigenvectors E[0], E[1] */
+static int mf_disc(const uint8_t *ref, int n, int z, int y, int x, double E[3][3], double sg, int fallback)
+{
+    double sum = 0, cnt = 0;
+    const int R = (int)ceil(2.5 * sg);
+    for (int a = -R; a <= R; a++) for (int b = -R; b <= R; b++) {
+        if (a * a + b * b > R * R) continue;
+        int ok;
+        const double g = tril(ref, n, z + a * E[0][0] + b * E[1][0], y + a * E[0][1] + b * E[1][1], x + a * E[0][2] + b * E[1][2], &ok);
+        const double w = exp(-0.5 * (a * a + b * b) / (sg * sg));
+        if (ok) sum += w * g, cnt += w;
+    }
+    return cnt ? (int)lround(sum / cnt) : fallback;
+}
+/* wph, wkn (or nullptr): the winding labels on the crop's grid (wind-1's wphase, wknown): a second sheet plane from the structure tensor of
+   the phase field (cos, sin of 2 pi wphase / 252 where bit 1 is set and bit 128, sheet voxel, is not), integrated sigma 4; with them only
+   voxels where that tensor is defined are scored, so L1 and L1w read the same voxels */
+static void mf_crop(const uint8_t *ref, const uint8_t *sel, int n, uint64_t seed, mfhist *H, int part, const uint8_t *wph, const uint8_t *wkn)
 {
     const size_t V = (size_t)n * n * n;
     float *b1 = malloc(V * 4), *b2 = malloc(V * 4), *tmp = malloc(V * 4), *T[6];
@@ -1690,35 +1707,55 @@ static void mf_crop(const uint8_t *ref, const uint8_t *sel, int n, uint64_t seed
         T[0][v] = (float)(gz * gz), T[1][v] = (float)(gy * gy), T[2][v] = (float)(gx * gx), T[3][v] = (float)(gz * gy), T[4][v] = (float)(gz * gx), T[5][v] = (float)(gy * gx);
     }
     for (int k = 0; k < 6; k++) blur1(T[k], n, 4, tmp);
+    float *Tw[7] = {0};
+    if (wph) {
+        float *cs = malloc(V * 4), *sn = malloc(V * 4);
+        uint8_t *ok = malloc(V);
+        for (size_t v = 0; v < V; v++) {
+            ok[v] = (wkn[v] & 1) && !(wkn[v] & 128) && wph[v] < 252;
+            cs[v] = ok[v] ? (float)cos(6.283185307179586 * wph[v] / 252) : 0, sn[v] = ok[v] ? (float)sin(6.283185307179586 * wph[v] / 252) : 0;
+        }
+        for (int k = 0; k < 7; k++) Tw[k] = calloc(V, 4);
+        for (int z = 1; z < n - 1; z++) for (int y = 1; y < n - 1; y++) for (int x = 1; x < n - 1; x++) {
+            const size_t v = ((size_t)z * n + y) * n + x, st[3] = {(size_t)n * n, (size_t)n, 1};
+            int good = ok[v];
+            for (int a = 0; a < 3 && good; a++) good = ok[v + st[a]] && ok[v - st[a]];
+            if (!good) continue;
+            double gc[3], gs[3];
+            for (int a = 0; a < 3; a++) gc[a] = (cs[v + st[a]] - cs[v - st[a]]) / 2, gs[a] = (sn[v + st[a]] - sn[v - st[a]]) / 2;
+            Tw[0][v] = (float)(gc[0] * gc[0] + gs[0] * gs[0]), Tw[1][v] = (float)(gc[1] * gc[1] + gs[1] * gs[1]), Tw[2][v] = (float)(gc[2] * gc[2] + gs[2] * gs[2]);
+            Tw[3][v] = (float)(gc[0] * gc[1] + gs[0] * gs[1]), Tw[4][v] = (float)(gc[0] * gc[2] + gs[0] * gs[2]), Tw[5][v] = (float)(gc[1] * gc[2] + gs[1] * gs[2]);
+            Tw[6][v] = 1;
+        }
+        for (int k = 0; k < 7; k++) blur1(Tw[k], n, 4, tmp);
+        free(cs), free(sn), free(ok);
+    }
     size_t ns = 0;
-    for (size_t v = 0; v < V; v++) ns += sel[v] && ref[v];
+    for (size_t v = 0; v < V; v++) ns += sel[v] && ref[v] && (!wph || Tw[6][v] > 0.05f);
     const double keep = ns > MF_PER ? (double)MF_PER / ns : 1;
     uint64_t s = seed;
     for (size_t v = 0; v < V; v++) {
-        if (!sel[v] || !ref[v] || u01(&s) >= keep) continue;
+        if (!sel[v] || !ref[v] || (wph && !(Tw[6][v] > 0.05f)) || u01(&s) >= keep) continue;
         const int z = (int)(v / ((size_t)n * n)), y = (int)(v / n % n), x = (int)(v % n), bin = ref[v] >> 4;
         int f[MF_NF];
         f[0] = 0;
         const double S[6] = {T[0][v], T[1][v], T[2][v], T[3][v], T[4][v], T[5][v]};
         double e[3], E[3][3];
         eig3v(S, e, E);
-        for (int r = 0; r < MF_NR; r++) {
-            double sum = 0, cnt = 0;
-            const double sg = MF_R[r];
-            const int R = (int)ceil(2.5 * sg);
-            for (int a = -R; a <= R; a++) for (int b = -R; b <= R; b++) {
-                if (a * a + b * b > R * R) continue;
-                int ok;
-                const double g = tril(ref, n, z + a * E[0][0] + b * E[1][0], y + a * E[0][1] + b * E[1][1], x + a * E[0][2] + b * E[1][2], &ok);
-                const double wgt = exp(-0.5 * (a * a + b * b) / (sg * sg));
-                if (ok) sum += wgt * g, cnt += wgt;
-            }
-            f[1 + r] = cnt ? (int)lround(sum / cnt) : ref[v];
-        }
+        for (int r = 0; r < MF_NR; r++) f[1 + r] = mf_disc(ref, n, z, y, x, E, MF_R[r], ref[v]);
         f[1 + MF_NR] = (int)lround(b1[v]), f[2 + MF_NR] = (int)lround(b2[v]);
-        for (int k = 0; k < MF_NF; k++) H->h[part][k][f[k] < 0 ? 0 : f[k] > 255 ? 255 : f[k]][bin]++;
+        int nk = 1 + MF_NR + MF_NI;
+        if (wph) {
+            const double Sw[6] = {Tw[0][v], Tw[1][v], Tw[2][v], Tw[3][v], Tw[4][v], Tw[5][v]};
+            double ew[3], Ew[3][3];
+            eig3v(Sw, ew, Ew);
+            for (int r = 0; r < MF_NW; r++) f[nk + r] = mf_disc(ref, n, z, y, x, Ew, MF_R[r], ref[v]);
+            nk += MF_NW;
+        }
+        for (int k = 0; k < nk; k++) H->h[part][k][f[k] < 0 ? 0 : f[k] > 255 ? 255 : f[k]][bin]++;
     }
     for (int k = 0; k < 6; k++) free(T[k]);
+    for (int k = 0; k < 7; k++) free(Tw[k]);
     free(b1), free(b2), free(bg), free(tmp);
 }
 /* test cross-entropy of predictor k: p(bin | f) from the fit counts (add-alpha 0.1 over 16 bins; a feature value unseen in fit falls
@@ -1750,6 +1787,12 @@ static void mf_print(const char *what, const mfhist *H)
     for (int r = 0; r < MF_NR; r++) printf(" %d: %.3f", MF_R[r], mf_ce(H, 1 + r, nullptr));
     printf(" | L2 isotropic sigma");
     for (int i = 0; i < MF_NI; i++) printf(" %.0f: %.3f", MF_S[i], mf_ce(H, 1 + MF_NR + i, nullptr));
+    double nw;
+    mf_ce(H, 1 + MF_NR + MF_NI, &nw);
+    if (nw > 0) {
+        printf(" | L1w sheet field from the winding labels, sigma");
+        for (int r = 0; r < MF_NW; r++) printf(" %d: %.3f", MF_R[r], mf_ce(H, 1 + MF_NR + MF_NI + r, nullptr));
+    }
     printf("\n");
 }
 
@@ -1795,7 +1838,7 @@ static int test_toymgmfloor(void)
                 ana += -log(fmax(pb[ref[i] >> 4], 1e-9)), nana++;
             }
         }
-        mf_crop(ref, sel, n, s + (uint64_t)pl, H, pl >> 2 & 1);
+        mf_crop(ref, sel, n, s + (uint64_t)pl, H, pl >> 2 & 1, nullptr, nullptr);
         free(rg);
     }
     toy_dec = 0;
@@ -1817,7 +1860,7 @@ ULTRA_TEST(toymgmfloor);
    unconditional predictor does not depend on which voxels a mask picks), halves by box parity */
 static int cmd_mgmfloor(int argc, char **argv)
 {
-    const char *cf = nullptr, *spec = nullptr, *roots = nullptr, *eq = nullptr, *norm = nullptr, *index = nullptr;
+    const char *cf = nullptr, *spec = nullptr, *roots = nullptr, *eq = nullptr, *norm = nullptr, *index = nullptr, *wind = nullptr, *sense = nullptr;
     int draws = 200, side = 160;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--cfg")) cf = argv[i + 1];
@@ -1828,6 +1871,8 @@ static int cmd_mgmfloor(int argc, char **argv)
         else if (!strcmp(argv[i], "--index")) index = argv[i + 1];
         else if (!strcmp(argv[i], "--draws")) draws = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--side")) side = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--wind")) wind = argv[i + 1];
+        else if (!strcmp(argv[i], "--sense")) sense = argv[i + 1];
         else { fprintf(stderr, "mgmfloor: unknown %s\n", argv[i]); return 2; }
     }
     if (argc % 2 == 0 || !!cf == !!spec || draws < 2 || side < 64 || side > 256 || side % 32) {
@@ -1836,6 +1881,32 @@ static int cmd_mgmfloor(int argc, char **argv)
     }
     if (spec) {
         mfhist *H = calloc(1, sizeof *H);
+        /* --wind DIR --sense TSV: wind-1's winding labels on the CT's grid; only boxes whose overlapping sense boxes (each overlapping by
+           at least 10 % of the probe box) all have q_sense >= 0.95 over >= 1000 pairs (radial order not under review) */
+        zarr *zph = nullptr, *zkn = nullptr;
+        int64_t (*sb)[6] = nullptr;
+        double (*sq)[2] = nullptr;
+        int nsb = 0, skipped = 0;
+        if (!!wind != !!sense) { fprintf(stderr, "mgmfloor: --wind and --sense go together\n"); return 2; }
+        if (wind) {
+            char pth[1024];
+            snprintf(pth, sizeof pth, "%s/wphase", wind), zph = zarr_open(pth, nullptr, 0);
+            snprintf(pth, sizeof pth, "%s/wknown", wind), zkn = zarr_open(pth, nullptr, 0);
+            FILE *f = fopen(sense, "r");
+            if (!zph || !zkn || !f) { fprintf(stderr, "mgmfloor: cannot open %s or %s\n", wind, sense); return 1; }
+            sb = malloc(sizeof *sb * 65536), sq = malloc(sizeof *sq * 65536);
+            char line[512];
+            while (nsb < 65536 && fgets(line, sizeof line, f)) {
+                long long a[6];
+                double q, np;
+                if (sscanf(line, "%lld %lld %lld %lld %lld %lld %lf %lf", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &q, &np) == 8) {
+                    for (int k = 0; k < 6; k++) sb[nsb][k] = a[k];
+                    sq[nsb][0] = q, sq[nsb][1] = np, nsb++;
+                }
+            }
+            fclose(f);
+        }
+        uint8_t *wph = nullptr, *wkn = nullptr, *cph = nullptr, *ckn = nullptr;
         int64_t lo[3];
         int sd = 0, nb = 0;
         uint8_t *box = nullptr, *crop = malloc((size_t)side * side * side), *sel = malloc((size_t)side * side * side);
@@ -1846,21 +1917,39 @@ static int cmd_mgmfloor(int argc, char **argv)
                 const char *sn = set ? "test78" : "fit78";
                 if (sslw_read_box(spec, sn, b, nullptr, nullptr, nullptr, lo, &sd) < 0 || sd < side) break;
                 if (!box) box = malloc((size_t)sd * sd * sd);
-                if (sslw_read_box(spec, sn, b, nullptr, box, nullptr, lo, &sd)) continue;
+                if (sslw_read_box(spec, sn, b, nullptr, box, nullptr, lo, &sd)) { fprintf(stderr, "mgmfloor: %s box %d unreadable, left out\n", sn, b); continue; }
+                if (wind) {
+                    int good = 1, any = 0;
+                    for (int q = 0; q < nsb; q++) {
+                        double ov = 1;
+                        for (int k = 0; k < 3; k++) ov *= fmax(0, (double)(fmin(lo[k] + sd, sb[q][k] + sb[q][3 + k]) - fmax(lo[k], sb[q][k])));
+                        if (ov < 0.1 * sd * sd * sd) continue;
+                        any = 1, good &= sq[q][0] >= 0.95 && sq[q][1] >= 1000;
+                    }
+                    if (!any || !good) { skipped++; continue; }
+                    if (!wph) wph = malloc((size_t)sd * sd * sd), wkn = malloc((size_t)sd * sd * sd), cph = malloc((size_t)side * side * side), ckn = malloc((size_t)side * side * side);
+                    const int64_t nn[3] = {sd, sd, sd};
+                    if (zarr_read(zph, lo, nn, wph) || zarr_read(zkn, lo, nn, wkn)) { fprintf(stderr, "mgmfloor: wind read error\n"); return 1; }
+                }
                 for (int a = 0; a < 2; a++) {
                     int o[3];
                     for (int k = 0; k < 3; k++) o[k] = 8 * (int)(sm64(&s) % ((sd - side) / 8 + 1));
-                    for (int z = 0; z < side; z++) for (int y = 0; y < side; y++)
-                        memcpy(crop + ((size_t)z * side + y) * side, box + ((size_t)(o[0] + z) * sd + o[1] + y) * sd + o[2], side);
-                    mf_crop(crop, sel, side, s + (uint64_t)(nb * 2 + a), H, nb & 1);
+                    for (int z = 0; z < side; z++) for (int y = 0; y < side; y++) {
+                        const size_t d = ((size_t)z * side + y) * side, r = ((size_t)(o[0] + z) * sd + o[1] + y) * sd + o[2];
+                        memcpy(crop + d, box + r, side);
+                        if (wind) memcpy(cph + d, wph + r, side), memcpy(ckn + d, wkn + r, side);
+                    }
+                    mf_crop(crop, sel, side, s + (uint64_t)(nb * 2 + a), H, nb & 1, wind ? cph : nullptr, wind ? ckn : nullptr);
                 }
                 nb++;
                 fprintf(stderr, "mgmfloor: box %d\n", nb);
             }
         char what[256];
-        snprintf(what, sizeof what, "%s, %d boxes, %d^3 crops", spec, nb, side);
+        snprintf(what, sizeof what, "%s, %d boxes%s, %d^3 crops", spec, nb, wind ? " (winding sense >= 0.95)" : "", side);
+        if (wind) printf("  mgmfloor: %d boxes left out (sense < 0.95, < 1000 pairs, or no sense box)\n", skipped);
         mf_print(what, H);
-        free(H), free(box), free(crop), free(sel);
+        free(H), free(box), free(crop), free(sel), free(wph), free(wkn), free(cph), free(ckn), free(sb), free(sq);
+        if (zph) zarr_close(zph), zarr_close(zkn);
         return nb ? 0 : 1;
     }
     cfg *c = cfg_load(cf);
@@ -1887,8 +1976,8 @@ static int cmd_mgmfloor(int argc, char **argv)
                 const int z = (int)(q / ((size_t)n * n)), y = (int)(q / n % n), x = (int)(q % n);
                 sel[q] = v->mask[(z / SSLD_TOK * T + y / SSLD_TOK) * T + x / SSLD_TOK];
             }
-            mf_crop(v->ref, sel, n, (uint64_t)i * 2 + a + 1, &H[sm.vol], i & 1);
-            mf_crop(v->ref, sel, n, (uint64_t)i * 2 + a + 1, &H[nv], i & 1);
+            mf_crop(v->ref, sel, n, (uint64_t)i * 2 + a + 1, &H[sm.vol], i & 1, nullptr, nullptr);
+            mf_crop(v->ref, sel, n, (uint64_t)i * 2 + a + 1, &H[nv], i & 1, nullptr, nullptr);
             free(sel);
         }
         got++;
