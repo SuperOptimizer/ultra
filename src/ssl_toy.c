@@ -1632,3 +1632,284 @@ static int test_toymgmgap(void)
     return !(ce_sheet < ce_marg);
 }
 ULTRA_TEST(toymgmgap);
+
+/* ---- mgmfloor (desk CPU): reference cross-entropies for MGM's loss (target ref >> 4, 16 bins, masked data voxels) ----
+   A ladder of oracle predictors, each a conditional histogram p(bin | one value at the voxel), fit on half of the crops and scored on the
+   other half: L0 the marginal; L1(R) the sheet field, ref averaged over a disc of radius R in the local sheet plane (the structure
+   tensor's two smaller eigenvectors; gradient on ref blurred sigma 1, tensor integrated sigma 4), across-sheet profile kept, in-plane
+   texture (fibres, ink, cracks) averaged out: the real-data analogue of the toy's sheet oracle (toymgmgap 0.51); L2(s) ref blurred
+   isotropically at sigma s (1, 2): the sub-sheet structure kept, voxel noise lost. A run's MGM above L1 models sheets at most */
+enum { MF_NR = 3, MF_NI = 2, MF_NF = 1 + MF_NR + MF_NI, MF_PER = 20000 };
+static const int MF_R[MF_NR] = {3, 5, 8};   /* in-plane Gaussian sigma (voxels); points to 2.5 sigma */
+static double mf_gsig = 2;   /* the gradient blur of the structure tensor */
+static const double MF_S[MF_NI] = {1, 2};
+typedef struct { double h[2][MF_NF][256][16]; } mfhist;   /* [fit / test][predictor][feature value][bin] */
+static void blur1(float *a, int n, double sig, float *tmp)   /* separable Gaussian in place, zero outside */
+{
+    const int r = (int)ceil(3 * sig);
+    double k[64], ks = 0;
+    for (int i = -r; i <= r; i++) ks += k[i + r] = exp(-0.5 * i * i / (sig * sig));
+    for (int i = 0; i <= 2 * r; i++) k[i] /= ks;
+    const size_t st[3] = {(size_t)n * n, (size_t)n, 1}, V = (size_t)n * n * n;
+    for (int ax = 0; ax < 3; ax++) {
+        for (size_t v = 0; v < V; v++) {
+            const int c = (int)(v / st[ax] % n);
+            double s = 0;
+            for (int i = -r; i <= r; i++) { const int q = c + i; if (q >= 0 && q < n) s += k[i + r] * a[v + (ptrdiff_t)i * (ptrdiff_t)st[ax]]; }
+            tmp[v] = (float)s;
+        }
+        memcpy(a, tmp, V * 4);
+    }
+}
+static double tril(const uint8_t *v, int n, double z, double y, double x, int *ok)
+{
+    const int z0 = (int)floor(z), y0 = (int)floor(y), x0 = (int)floor(x);
+    if (z0 < 0 || y0 < 0 || x0 < 0 || z0 >= n - 1 || y0 >= n - 1 || x0 >= n - 1) { *ok = 0; return 0; }
+    const double fz = z - z0, fy = y - y0, fx = x - x0;
+    double s = 0;
+    for (int c = 0; c < 8; c++) {
+        const uint8_t g = v[((size_t)(z0 + (c >> 2)) * n + y0 + (c >> 1 & 1)) * n + x0 + (c & 1)];
+        if (!g) { *ok = 0; return 0; }
+        s += g * ((c >> 2) ? fz : 1 - fz) * ((c >> 1 & 1) ? fy : 1 - fy) * ((c & 1) ? fx : 1 - fx);
+    }
+    *ok = 1;
+    return s;
+}
+/* one crop: ref n^3 (0 = no data), sel[v] = 1 where MGM scores (masked data voxels); into H[part] */
+static void mf_crop(const uint8_t *ref, const uint8_t *sel, int n, uint64_t seed, mfhist *H, int part)
+{
+    const size_t V = (size_t)n * n * n;
+    float *b1 = malloc(V * 4), *b2 = malloc(V * 4), *tmp = malloc(V * 4), *T[6];
+    float *bg = malloc(V * 4);
+    for (size_t v = 0; v < V; v++) b1[v] = ref[v], b2[v] = ref[v], bg[v] = ref[v];
+    blur1(b1, n, MF_S[0], tmp), blur1(b2, n, MF_S[1], tmp), blur1(bg, n, mf_gsig, tmp);
+    for (int k = 0; k < 6; k++) T[k] = calloc(V, 4);
+    for (int z = 1; z < n - 1; z++) for (int y = 1; y < n - 1; y++) for (int x = 1; x < n - 1; x++) {
+        const size_t v = ((size_t)z * n + y) * n + x;
+        const double gz = (bg[v + (size_t)n * n] - bg[v - (size_t)n * n]) / 2, gy = (bg[v + n] - bg[v - n]) / 2, gx = (bg[v + 1] - bg[v - 1]) / 2;
+        T[0][v] = (float)(gz * gz), T[1][v] = (float)(gy * gy), T[2][v] = (float)(gx * gx), T[3][v] = (float)(gz * gy), T[4][v] = (float)(gz * gx), T[5][v] = (float)(gy * gx);
+    }
+    for (int k = 0; k < 6; k++) blur1(T[k], n, 4, tmp);
+    size_t ns = 0;
+    for (size_t v = 0; v < V; v++) ns += sel[v] && ref[v];
+    const double keep = ns > MF_PER ? (double)MF_PER / ns : 1;
+    uint64_t s = seed;
+    for (size_t v = 0; v < V; v++) {
+        if (!sel[v] || !ref[v] || u01(&s) >= keep) continue;
+        const int z = (int)(v / ((size_t)n * n)), y = (int)(v / n % n), x = (int)(v % n), bin = ref[v] >> 4;
+        int f[MF_NF];
+        f[0] = 0;
+        const double S[6] = {T[0][v], T[1][v], T[2][v], T[3][v], T[4][v], T[5][v]};
+        double e[3], E[3][3];
+        eig3v(S, e, E);
+        for (int r = 0; r < MF_NR; r++) {
+            double sum = 0, cnt = 0;
+            const double sg = MF_R[r];
+            const int R = (int)ceil(2.5 * sg);
+            for (int a = -R; a <= R; a++) for (int b = -R; b <= R; b++) {
+                if (a * a + b * b > R * R) continue;
+                int ok;
+                const double g = tril(ref, n, z + a * E[0][0] + b * E[1][0], y + a * E[0][1] + b * E[1][1], x + a * E[0][2] + b * E[1][2], &ok);
+                const double wgt = exp(-0.5 * (a * a + b * b) / (sg * sg));
+                if (ok) sum += wgt * g, cnt += wgt;
+            }
+            f[1 + r] = cnt ? (int)lround(sum / cnt) : ref[v];
+        }
+        f[1 + MF_NR] = (int)lround(b1[v]), f[2 + MF_NR] = (int)lround(b2[v]);
+        for (int k = 0; k < MF_NF; k++) H->h[part][k][f[k] < 0 ? 0 : f[k] > 255 ? 255 : f[k]][bin]++;
+    }
+    for (int k = 0; k < 6; k++) free(T[k]);
+    free(b1), free(b2), free(bg), free(tmp);
+}
+/* test cross-entropy of predictor k: p(bin | f) from the fit counts (add-alpha 0.1 over 16 bins; a feature value unseen in fit falls
+   back to the fit marginal) */
+static double mf_ce(const mfhist *H, int k, double *nt)
+{
+    /* p(bin | f): fit counts pooled over the feature values within +-4 of f (a kernel of 9 grey levels: the conditional is smooth in f, and
+       unpooled 256 x 16 cells over-fit the fit half), add-0.5; a pool with no fit voxel falls back to the fit marginal */
+    double marg[16] = {0}, mt = 0, ce = 0, n = 0;
+    for (int f = 0; f < 256; f++) for (int b = 0; b < 16; b++) marg[b] += H->h[0][k][f][b], mt += H->h[0][k][f][b];
+    for (int f = 0; f < 256; f++) {
+        double pc[16] = {0}, fs = 0;
+        for (int g = f - 4; g <= f + 4; g++) if (g >= 0 && g < 256) for (int b = 0; b < 16; b++) pc[b] += H->h[0][k][g][b], fs += H->h[0][k][g][b];
+        for (int b = 0; b < 16; b++) {
+            const double c = H->h[1][k][f][b];
+            if (!c) continue;
+            const double p = fs > 0 ? (pc[b] + 0.5) / (fs + 8) : (marg[b] + 0.5) / (mt + 8);
+            ce += -c * log(p), n += c;
+        }
+    }
+    if (nt) *nt = n;
+    return n ? ce / n : NAN;
+}
+static void mf_print(const char *what, const mfhist *H)
+{
+    double n;
+    const double l0 = mf_ce(H, 0, &n);
+    printf("  %s: %.0f scored voxels (test half); L0 marginal %.3f | L1 sheet field in-plane sigma", what, n, l0);
+    for (int r = 0; r < MF_NR; r++) printf(" %d: %.3f", MF_R[r], mf_ce(H, 1 + r, nullptr));
+    printf(" | L2 isotropic sigma");
+    for (int i = 0; i < MF_NI; i++) printf(" %.0f: %.3f", MF_S[i], mf_ce(H, 1 + MF_NR + i, nullptr));
+    printf("\n");
+}
+
+/* toymgmfloor (CPU): the ladder on toy_dec views (made here without symmetry; MGM's masks as the toy draws them), with the exact sheet
+   field h as one more feature through the same histogram estimator. The estimator's own bias (finite places: exact h through it against
+   the uniform-phase analytic oracle) is printed; the structure-tensor sheet field L1 must come within 0.05 of the exact h through the
+   same estimator at some sigma, else it is not good enough for real data */
+static int test_toymgmfloor(void)
+{
+    toy_dec = 1;
+    uint64_t s = 93;
+    mfhist *H = calloc(1, sizeof *H);
+    static double hx[2][256][16];
+    memset(hx, 0, sizeof hx);
+    double ana = 0, nana = 0;
+    const int n = TG, T = n / SSLD_TOK;
+    const size_t V = (size_t)n * n * n;
+    uint8_t *ref = malloc(V), *tch = malloc(V), *sel = malloc(V);
+    for (int pl = 0; pl < 128; pl++) {
+        const tplace p = place_new(pl % NCLS, &s);
+        float *rg = region(&p);
+        const tlook lk = look_new(&s);
+        const int o[3] = {16, 16, 16};
+        view_make(rg, o, n, &lk, &s, tch, ref);
+        uint8_t mk[1728];
+        for (int u = 0; u < T * T * T; u++) mk[u] = 0;
+        for (int bz = 0; bz < T; bz += 2) for (int by = 0; by < T; by += 2) for (int bx = 0; bx < T; bx += 2) {
+            if (u01(&s) >= 0.3) continue;
+            for (int d = 0; d < 8; d++) mk[((bz + (d >> 2)) * T + by + (d >> 1 & 1)) * T + bx + (d & 1)] = 1;
+        }
+        for (size_t i = 0; i < V; i++) {
+            const int z = (int)(i / ((size_t)n * n)), y = (int)(i / n % n), x = (int)(i % n);
+            sel[i] = mk[(z / SSLD_TOK * T + y / SSLD_TOK) * T + x / SSLD_TOK];
+            if (!sel[i]) continue;
+            const double X[3] = {p.o[0] + o[0] + z, p.o[1] + o[1] + y, p.o[2] + o[2] + x};
+            const double sn = (p.n[0] * X[0] + p.n[1] * X[1] + p.n[2] * X[2]) / p.pitch + p.phase;
+            double h = cos(6.283185307179586 * sn);
+            h = h > 0 ? h * h * h * h : 0;
+            hx[pl >> 2 & 1][(int)lround(h * 255)][ref[i] >> 4]++;   /* halves by place groups of 4: both hold every class */
+            {
+                double pb[16] = {0};
+                for (int k = 0; k < 64; k++) pb[q8(30 + 170 * h * (1 + 0.4 * cos(6.283185307179586 * (k + 0.5) / 64))) >> 4] += 1.0 / 64;
+                ana += -log(fmax(pb[ref[i] >> 4], 1e-9)), nana++;
+            }
+        }
+        mf_crop(ref, sel, n, s + (uint64_t)pl, H, pl >> 2 & 1);
+        free(rg);
+    }
+    toy_dec = 0;
+    mf_print("toy_dec, no symmetry", H);
+    /* the exact oracle through the same histogram estimator (all masked voxels, not subsampled) */
+    mfhist *E = calloc(1, sizeof *E);
+    for (int a = 0; a < 2; a++) for (int f = 0; f < 256; f++) for (int b = 0; b < 16; b++) E->h[a][0][f][b] = hx[a][f][b];
+    printf("  exact h through the histogram estimator: %.3f; the uniform-phase analytic oracle on the same voxels: %.3f\n", mf_ce(E, 0, nullptr), ana / nana);
+    double best = 1e9;
+    const double ex = mf_ce(E, 0, nullptr);
+    for (int r = 0; r < MF_NR; r++) best = fmin(best, fabs(mf_ce(H, 1 + r, nullptr) - ex));
+    free(H), free(E), free(ref), free(tch), free(sel);
+    return !(best < 0.05);
+}
+ULTRA_TEST(toymgmfloor);
+/* ultra mgmfloor: the ladder on (a) a run's own training draws (--cfg: its roots, eq, norm, exclude, global side; host views; MGM's
+   scored voxels = masked tokens' data voxels of each global's ref), per volume and pooled, halves by draw parity; or (b) a probe spec's
+   Paris4 boxes (--spec: sslw_read_box fit78 + test78; two 160^3 crops per box at offsets on the 8-voxel grid; every data voxel, as an
+   unconditional predictor does not depend on which voxels a mask picks), halves by box parity */
+static int cmd_mgmfloor(int argc, char **argv)
+{
+    const char *cf = nullptr, *spec = nullptr, *roots = nullptr, *eq = nullptr, *norm = nullptr, *index = nullptr;
+    int draws = 200, side = 160;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--cfg")) cf = argv[i + 1];
+        else if (!strcmp(argv[i], "--spec")) spec = argv[i + 1];
+        else if (!strcmp(argv[i], "--roots")) roots = argv[i + 1];
+        else if (!strcmp(argv[i], "--eq")) eq = argv[i + 1];
+        else if (!strcmp(argv[i], "--norm")) norm = argv[i + 1];
+        else if (!strcmp(argv[i], "--index")) index = argv[i + 1];
+        else if (!strcmp(argv[i], "--draws")) draws = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--side")) side = atoi(argv[i + 1]);
+        else { fprintf(stderr, "mgmfloor: unknown %s\n", argv[i]); return 2; }
+    }
+    if (argc % 2 == 0 || !!cf == !!spec || draws < 2 || side < 64 || side > 256 || side % 32) {
+        fprintf(stderr, "usage: ultra mgmfloor --cfg CFG [--roots R] [--eq EQ] [--norm DIR] [--index IX] [--draws N] | --spec SPEC [--side 160]\n");
+        return 2;
+    }
+    if (spec) {
+        mfhist *H = calloc(1, sizeof *H);
+        int64_t lo[3];
+        int sd = 0, nb = 0;
+        uint8_t *box = nullptr, *crop = malloc((size_t)side * side * side), *sel = malloc((size_t)side * side * side);
+        memset(sel, 1, (size_t)side * side * side);
+        uint64_t s = 5;
+        for (int set = 0; set < 2; set++)
+            for (int b = 0;; b++) {
+                const char *sn = set ? "test78" : "fit78";
+                if (sslw_read_box(spec, sn, b, nullptr, nullptr, nullptr, lo, &sd) < 0 || sd < side) break;
+                if (!box) box = malloc((size_t)sd * sd * sd);
+                if (sslw_read_box(spec, sn, b, nullptr, box, nullptr, lo, &sd)) continue;
+                for (int a = 0; a < 2; a++) {
+                    int o[3];
+                    for (int k = 0; k < 3; k++) o[k] = 8 * (int)(sm64(&s) % ((sd - side) / 8 + 1));
+                    for (int z = 0; z < side; z++) for (int y = 0; y < side; y++)
+                        memcpy(crop + ((size_t)z * side + y) * side, box + ((size_t)(o[0] + z) * sd + o[1] + y) * sd + o[2], side);
+                    mf_crop(crop, sel, side, s + (uint64_t)(nb * 2 + a), H, nb & 1);
+                }
+                nb++;
+                fprintf(stderr, "mgmfloor: box %d\n", nb);
+            }
+        char what[256];
+        snprintf(what, sizeof what, "%s, %d boxes, %d^3 crops", spec, nb, side);
+        mf_print(what, H);
+        free(H), free(box), free(crop), free(sel);
+        return nb ? 0 : 1;
+    }
+    cfg *c = cfg_load(cf);
+    if (!c) return 1;
+    ssld_opt o = {.roots = roots ? roots : c->ssl_roots, .index = index ? index : nullptr, .norm_dir = norm ? norm : c->ssl_norm, .eq_json = eq ? eq : c->ssl_eq,
+                  .exclude = c->ssl_exclude, .held = c->ssl_held, .seed = c->seed, .views_gpu = 0};
+    ssld_scale(&o, c->ssl_global);
+    ssld_src *S = ssld_open(&o);
+    if (!S) return 1;
+    const int nv = ssld_nvol(S);
+    mfhist *H = calloc((size_t)nv + 1, sizeof *H);
+    ssld_sample sm;
+    int got = 0;
+    for (int i = 0; i < draws; i++) {
+        memset(&sm, 0, sizeof sm);
+        if (ssld_draw_views(S, (uint64_t)i, &sm)) { ssld_free(&sm); continue; }
+        for (int a = 0; a < sm.ng && a < 2; a++) {
+            const ssld_view *v = &sm.v[a];
+            if (!v->ref || !v->mask) continue;
+            const int n = v->n, T = n / SSLD_TOK;
+            const size_t V = (size_t)n * n * n;
+            uint8_t *sel = malloc(V);
+            for (size_t q = 0; q < V; q++) {
+                const int z = (int)(q / ((size_t)n * n)), y = (int)(q / n % n), x = (int)(q % n);
+                sel[q] = v->mask[(z / SSLD_TOK * T + y / SSLD_TOK) * T + x / SSLD_TOK];
+            }
+            mf_crop(v->ref, sel, n, (uint64_t)i * 2 + a + 1, &H[sm.vol], i & 1);
+            mf_crop(v->ref, sel, n, (uint64_t)i * 2 + a + 1, &H[nv], i & 1);
+            free(sel);
+        }
+        got++;
+        ssld_free(&sm);
+        fprintf(stderr, "mgmfloor: draw %d of %d\n", i + 1, draws);
+    }
+    printf("  mgmfloor: %s, %d draws (host views, MGM's masked data voxels of the two globals)\n", cf, got);
+    for (int k = 0; k <= nv; k++) {
+        double n;
+        mf_ce(&H[k], 0, &n);
+        if (n < 1000) continue;
+        int lv;
+        double um, vox, p;
+        int64_t zl;
+        const char *path = k < nv ? ssld_vol(S, k, &lv, &um, &vox, &p, &zl) : "all volumes";
+        const char *bn = strrchr(path, '/');
+        mf_print(bn ? bn + 1 : path, &H[k]);
+    }
+    free(H);
+    ssld_close(S);
+    cfg_free(c);
+    return 0;
+}
+ULTRA_CMD(mgmfloor, cmd_mgmfloor, "desk: reference cross-entropies for MGM's loss (marginal, sheet field, isotropic blur) on a run's training draws (--cfg) or a probe spec's boxes (--spec)");
