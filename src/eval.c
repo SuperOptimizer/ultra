@@ -83,7 +83,10 @@ void ink_prior_table(double pi, uint16_t *T)
     for (int i = 0; i < 256; i++)
         for (int p = 0; p < 256; p++) {
             const double a = i ? i : 0.5, b = p ? p : 0.5, m = (double)i + p, o = r * a / b, ni = m * o / (1 + o);
-            T[i << 8 | p] = (uint16_t)(((int)lrint(ni) & 255) | ((int)lrint(m - ni) & 255) << 8);   /* as the u8 casts */
+            /* rounded and clamped to 0 .. 255: i + p reaches 510 and the odds put nearly all of it on one class, where & 255 wrapped
+               256 to 0 (a saturated ink voxel became 0) */
+            const long qi = lrint(ni), qp = lrint(m - ni);
+            T[i << 8 | p] = (uint16_t)((qi < 0 ? 0 : qi > 255 ? 255 : qi) | (qp < 0 ? 0 : qp > 255 ? 255 : qp) << 8);
         }
 }
 void ink_prior_fix(uint8_t *prob, size_t V, double pi)

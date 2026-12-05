@@ -412,6 +412,27 @@ static int jesc(const char *s, char *o, size_t n)
     o[k] = 0;
     return 0;
 }
+/* a path as the output's attributes name it: a URL whole; a local path by its last two components (the scan's array and its
+   parent, e.g. "PHercParis4.zarr/2"), never the machine's directories (the release carries no home paths); o JSON-escaped.
+   Identity is the checkpoint's CRC-32 and, for the CT, a hash of the path as given (pid). 0, or -1 if it does not fit */
+static int pname(const char *path, char *o, size_t n)
+{
+    if (strstr(path, "://")) return jesc(path, o, n);
+    size_t l = strlen(path);
+    while (l > 1 && path[l - 1] == '/') l--;
+    int seen = 0;
+    size_t i = l;
+    while (i > 0 && !(path[i - 1] == '/' && ++seen == 2)) i--;
+    char t[4096];
+    snprintf(t, sizeof t, "%.*s", (int)(l - i), path + i);
+    return jesc(t, o, n);
+}
+static unsigned long long pid64(const char *path)   /* FNV-1a of the path as given */
+{
+    unsigned long long h = 0xcbf29ce484222325ull;
+    for (const unsigned char *c = (const unsigned char *)path; *c; c++) h = (h ^ *c) * 0x100000001b3ull;
+    return h;
+}
 /* an empty directory at out (a run killed between creating it and its metadata, by a version before outputs were built aside and
    renamed into place): removed, as if absent. 1 if it was */
 static int pempty(const char *out)
@@ -456,8 +477,25 @@ static int put_file(const char *dir, const char *name, const char *text)   /* th
     if (fclose(f) || bad || rename(t, p)) return -1;
     return 0;
 }
+/* a checkpoint file's identity: zlib's CRC-32 of the file less its last 4 bytes (= the CRC the file stores of itself; the CRC of the
+   whole file is the same constant for every checkpoint, the CRC's residue). *ok 0 if unreadable */
+static uint32_t fcrc(const char *path, int *ok)
+{
+    FILE *f = fopen(path, "rb");
+    struct stat st;
+    *ok = f && !fstat(fileno(f), &st) && st.st_size >= 4;
+    uLong c = crc32(0, Z_NULL, 0);
+    static thread_local unsigned char buf[1 << 20];
+    for (off_t left = *ok ? st.st_size - 4 : 0; left > 0;) {
+        const size_t r = fread(buf, 1, left < (off_t)sizeof buf ? (size_t)left : sizeof buf, f);
+        if (!r) { *ok = 0; break; }
+        c = crc32(c, buf, (uInt)r), left -= (off_t)r;
+    }
+    if (f) fclose(f);
+    return (uint32_t)c;
+}
 /* the checkpoint's provenance for the output's attributes: "saw_reserved" (its header line; null when it has none, as checkpoints
-   before the reserved guard), "ckpt_step", "ckpt_seed" (null when absent) and "ckpt_crc32", zlib's CRC-32 of the whole file (the
+   before the reserved guard), "ckpt_step", "ckpt_seed" (null when absent) and "ckpt_crc32" (fcrc: the CRC the file stores of itself; the
    resume key carries it too, so a checkpoint rewritten in place is a different run). *saw: 1, 0, or -1 (no line). 0, or -1 */
 static int ckpt_prov(const char *path, char *o, size_t on, int *saw, char crc[9])
 {
@@ -469,15 +507,10 @@ static int ckpt_prov(const char *path, char *o, size_t on, int *saw, char crc[9]
     if (st) snprintf(a, sizeof a, "%lld", atoll(st));
     if (sd) snprintf(b, sizeof b, "%llu", strtoull(sd, nullptr, 10));
     ckpt_free(k);
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    uLong c = crc32(0, Z_NULL, 0);
-    static thread_local unsigned char buf[1 << 20];
-    for (size_t r; (r = fread(buf, 1, sizeof buf, f)) > 0;) c = crc32(c, buf, (uInt)r);
-    const int er = ferror(f);
-    fclose(f);
-    if (er) return -1;
-    snprintf(crc, 9, "%08lx", (unsigned long)c);
+    int ok;
+    const uint32_t c = fcrc(path, &ok);
+    if (!ok) return -1;
+    snprintf(crc, 9, "%08x", c);
     snprintf(o, on, "\"saw_reserved\": %s, \"ckpt_step\": %s, \"ckpt_seed\": %s, \"ckpt_crc32\": \"%s\"", *saw < 0 ? "null" : *saw ? "true" : "false", a, b, crc);
     return 0;
 }
@@ -530,7 +563,7 @@ static int cmd_crop(const char *ctp, const char *ck, const char *out, const long
     uint8_t *o = malloc((size_t)n[0] * n[1] * n[2]);
     char at[8192], p[4096], eck[2048], ect[2048];
     int bad = !o || predict_crop(m, z, lo, n, W, ipi, o);
-    if (jesc(ck, eck, sizeof eck) || jesc(ctp, ect, sizeof ect)) { fprintf(stderr, "predict: paths too long for the attributes\n"); bad = 1; }
+    if (pname(ck, eck, sizeof eck) || pname(ctp, ect, sizeof ect)) { fprintf(stderr, "predict: paths too long for the attributes\n"); bad = 1; }
     const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"crop\", \"ckpt\": \"%s\", \"ct\": \"%s\", %s, \"crop_zyx\": [%lld, %lld, %lld],"
                             " \"size_zyx\": [%lld, %lld, %lld], \"win_zyx\": [%d, %d, %d], \"voxel_um\": %.6g, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink), "
                             "inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", eck, ect, prov, b[0], b[1], b[2], b[3], b[4], b[5], w[0], w[1], w[2], um, ipi);
@@ -668,9 +701,10 @@ static int cmd_vol(const char *ctp, const char *ck, const char *out, const long 
     zarr *z = zarr_open(ctp, nullptr, 0);
     if (!z) return 1;
     if (!(um > 0)) um = zarr_voxel_um(z);
-    char rkey[6000], key[12000], at[16384], a[4096];
-    snprintf(rkey, sizeof rkey, "ckpt=%s crc32=%s ct=%s box=%lld,%lld,%lld,%lld,%lld,%lld win=%d stride=%d prior=%.9g", ck, crc, ctp, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
-    if (jesc(rkey, key, sizeof key)) { fprintf(stderr, "predict: paths too long for the attributes\n"); zarr_close(z); return 2; }
+    char rkey[6000], key[12000], at[16384], a[4096], nck[2048], nct[2048];
+    if (pname(ck, nck, sizeof nck) || pname(ctp, nct, sizeof nct)) { fprintf(stderr, "predict: paths too long for the attributes\n"); zarr_close(z); return 2; }
+    snprintf(rkey, sizeof rkey, "ckpt=%s crc32=%s ct=%s@%016llx box=%lld,%lld,%lld,%lld,%lld,%lld win=%d stride=%d prior=%.9g", nck, crc, nct, pid64(ctp), b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
+    snprintf(key, sizeof key, "%s", rkey);   /* its names already escaped */
     const int nt = snprintf(at, sizeof at, "{\"tool\": \"ultra predict\", \"mode\": \"box\", \"run\": \"%s\", %s, \"box_zyx\": [%lld, %lld, %lld], \"size_zyx\": [%lld, %lld, %lld],"
                             " \"win\": %d, \"stride\": %d, \"ink_prior\": %.6g, \"values\": \"round(255 p_ink): windows blended by a separable ramp over their "
                             "overlap, inference EMA, ink-vs-papyrus odds times pi / (1 - pi)\"}", key, prov, b[0], b[1], b[2], b[3], b[4], b[5], W, s, ipi);
@@ -704,140 +738,182 @@ static int cmd_vol(const char *ctp, const char *ck, const char *out, const long 
     return bad;
 }
 
-/* the checkpoint at path with "infer_win W" and "infer_stride S" as its first header lines (earlier ones of either key dropped, the
-   configuration text after "cfg" untouched), written back through a temporary file. 0, or -1 */
-static int ckpt_set_infer(const char *path, int W, int S)
+/* k's header with "infer_win W", "infer_stride S" and "infer_seam NOTE" as its first lines (earlier ones of these keys dropped, the
+   configuration text after "cfg" untouched). 0, or -1 */
+static int ckpt_set_infer(ckpt *k, int W, int S, const char *note)
 {
-    ckpt *k = ckpt_read(path);
-    if (!k) { fprintf(stderr, "seamtest: cannot read %s\n", path); return -1; }
     const char *h = k->header ? k->header : "";
     const size_t n = strlen(h);
-    char *o = malloc(n + 64);
-    if (!o) { ckpt_free(k); return -1; }
-    size_t on = (size_t)sprintf(o, "infer_win %d\ninfer_stride %d\n", W, S);
+    char *o = malloc(n + strlen(note) + 96);
+    if (!o) return -1;
+    size_t on = (size_t)sprintf(o, "infer_win %d\ninfer_stride %d\ninfer_seam %s\n", W, S, note);
     for (const char *p = h; *p;) {
         if (!strncmp(p, "cfg\n", 4)) { memcpy(o + on, p, strlen(p)), on += strlen(p); break; }   /* the configuration: verbatim */
         const char *e = strchr(p, '\n');
         const size_t l = e ? (size_t)(e - p) + 1 : strlen(p);
-        if (strncmp(p, "infer_win ", 10) && strncmp(p, "infer_stride ", 13)) memcpy(o + on, p, l), on += l;
+        if (strncmp(p, "infer_win ", 10) && strncmp(p, "infer_stride ", 13) && strncmp(p, "infer_seam ", 11)) memcpy(o + on, p, l), on += l;
         p += l;
     }
     o[on] = 0;
     free(k->header);
     k->header = o;
-    const int r = ckpt_write(k, path);
-    ckpt_free(k);
-    if (r) fprintf(stderr, "seamtest: cannot write %s\n", path);
-    return r;
+    return 0;
 }
 
 /* ---------- seamtest: how far from a window's border its p_ink differs from a neighbour's ---------- */
-/* N pairs of windows W^3 in the box, the second shifted by W/2 along one axis (z, y, x in turn); over their overlap, the mean |p_ink A
-   - p_ink B| (raw, unmasked voxels) against d, a voxel's distance to the nearer border of either window (0 .. W/4). The plateau is the
-   mean over the deepest W/16; h the smallest d from which every deeper d stays within 10 % of it; suggested stride W - 2 h (the blend's
-   overlap covers the h nearest each border from both sides, at least W/2 and at most an overlap of 128). --write records infer_win W and
-   that stride in the checkpoint measured: predict's defaults for it from then on (an unmeasured checkpoint: 3/4 W) */
+/* Regions: each --box with the --ct named before it (up to 16, of any scans). In each, N pairs of windows W^3, the second shifted
+   by W/2 along one axis (z, y, x in turn); over their overlap, the mean |p_ink A - p_ink B| (raw, unmasked voxels) against d, a
+   voxel's distance to the nearer border of either window (0 .. W/4). A region's plateau is the mean over the deepest W/16; its h the
+   smallest d from which every deeper d stays within 10 % of it. h = the largest over the regions (the stride must serve every scan
+   measured); suggested stride W - 2 h (the blend's overlap covers the h nearest each border from both sides, at least W/2 and at
+   most an overlap of 128). --write OUT writes a copy of the checkpoint to the new file OUT with infer_win, infer_stride and
+   infer_seam (the regions measured) as header lines: predict's defaults for it. The checkpoint itself is never rewritten (it may be
+   a training run's live file), and the copy is refused if the checkpoint changed while it was measured (its CRC before and after) */
+enum { SEAM_MAXR = 16 };
+static int pseam_touch;   /* test: the checkpoint is rewritten during the measurement (as a training run would) */
 static int cmd_seam(int argc, char **argv)
 {
-    const char *ctp = nullptr, *ck = nullptr, *boxs = nullptr;
-    int gpu = -1, cpu = 0, W = 0, N = 24, wr = 0, S = 0;
+    const char *ck = nullptr, *wout = nullptr, *cts[SEAM_MAXR], *ctp = nullptr;
+    long long b[SEAM_MAXR][6];
+    int gpu = -1, cpu = 0, W = 0, N = 24, nr = 0;
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
         if (!strcmp(k, "--cpu")) { cpu = 1; continue; }
-        if (!strcmp(k, "--write")) { wr = 1; continue; }
         if (!v) goto usage;
         i++;
         if (!strcmp(k, "--ct")) ctp = v;
         else if (!strcmp(k, "--ckpt")) ck = v;
         else if (!strcmp(k, "--gpu")) gpu = atoi(v);
-        else if (!strcmp(k, "--box")) boxs = v;
-        else if (!strcmp(k, "--win")) W = atoi(v);
+        else if (!strcmp(k, "--box")) {
+            if (!ctp || nr == SEAM_MAXR || sscanf(v, "%lld,%lld,%lld,%lld,%lld,%lld", &b[nr][0], &b[nr][1], &b[nr][2], &b[nr][3], &b[nr][4], &b[nr][5]) != 6) goto usage;
+            cts[nr++] = ctp;
+        } else if (!strcmp(k, "--win")) W = atoi(v);
         else if (!strcmp(k, "--n")) N = atoi(v);
+        else if (!strcmp(k, "--write")) wout = v;
         else goto usage;
     }
-    long long b[6];
-    if (!ctp || !ck || !boxs || sscanf(boxs, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6 || N < 1) goto usage;
+    if (!ck || !nr || N < 1) goto usage;
     if ((gpu < 0) == !cpu) { fprintf(stderr, "seamtest: name the device: --gpu G or --cpu\n"); return 2; }
-    if (!W) {
-        ckpt *k = ck ? ckpt_read(ck) : nullptr;
-        const char *iw = k ? ckpt_key(k, "infer_win") : nullptr;
-        W = iw ? atoi(iw) : 288;
-        ckpt_free(k);
+    if (wout) {   /* a new file, not the checkpoint */
+        struct stat sa, sb;
+        if (!stat(wout, &sb)) {
+            const int same = !stat(ck, &sa) && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+            fprintf(stderr, "seamtest: --write %s: %s\n", wout, same ? "that is the checkpoint measured: it is never rewritten (it may be a run's live file); name a new file"
+                                                                    : "exists: name a new file");
+            return 2;
+        }
     }
-    if (W < 64 || W % 32) { fprintf(stderr, "seamtest: window %d: a multiple of 32, at least 64\n", W); return 2; }
-    for (int a = 0; a < 3; a++)
-        if (b[3 + a] < W + W / 2) { fprintf(stderr, "seamtest: the box needs sides of at least %d (W + W/2)\n", W + W / 2); return 2; }
-    zarr *z = zarr_open(ctp, nullptr, 0);
-    if (!z) return 1;
+    int cok;
+    const uint32_t c0 = fcrc(ck, &cok);
+    ckpt *k0 = cok ? ckpt_read(ck) : nullptr;   /* the copy --write writes: these bytes, read before the measurement */
+    if (!k0) { fprintf(stderr, "seamtest: cannot read %s\n", ck); return 1; }
+    if (!W) {
+        const char *iw = ckpt_key(k0, "infer_win");
+        W = iw ? atoi(iw) : 288;
+    }
+    if (W < 64 || W % 32) { fprintf(stderr, "seamtest: window %d: a multiple of 32, at least 64\n", W); ckpt_free(k0); return 2; }
+    for (int r = 0; r < nr; r++)
+        for (int a = 0; a < 3; a++)
+            if (b[r][3 + a] < W + W / 2) { fprintf(stderr, "seamtest: box %d needs sides of at least %d (W + W/2)\n", r + 1, W + W / 2); ckpt_free(k0); return 2; }
     net *m = feat_net(ck, 1, gpu, nullptr);
-    if (!m) { zarr_close(z); return 1; }
+    if (!m) { ckpt_free(k0); return 1; }
     if (net_gnet(m)) gnet_keep(net_gnet(m), 0);
     const int w3[3] = {W, W, W}, H = W / 4;
     const size_t V = (size_t)W * W * W;
     uint8_t *ca = malloc(V), *cb = malloc(V), *pa = malloc(3 * V), *pb = malloc(3 * V);
-    double *sum = calloc((size_t)H, sizeof *sum), *cnt = calloc((size_t)H, sizeof *cnt);
-    int bad = !ca || !cb || !pa || !pb || !sum || !cnt;
-    uint64_t rs = 0x9e3779b97f4a7c15ull;
-    for (int i = 0; i < N && !bad; i++) {
-        const int ax = i % 3;
-        int64_t o[3], q[3];
-        for (int a = 0; a < 3; a++) {
-            rs = rs * 6364136223846793005ull + 1442695040888963407ull;
-            const int64_t span = b[3 + a] - W - (a == ax ? W / 2 : 0) + 1;
-            o[a] = b[a] + (int64_t)((rs >> 33) % (uint64_t)span);
-            q[a] = o[a] + (a == ax ? W / 2 : 0);
-        }
-        const int64_t wv[3] = {W, W, W};
-        if (zarr_read(z, o, wv, ca) || zarr_read(z, q, wv, cb)) { bad = 1; break; }
-        zfill(ca, w3), zfill(cb, w3);
-        if (pinfer(m, ca, w3, pa) || pinfer(m, cb, w3, pb)) { bad = 1; break; }
-        const uint8_t *ia = pa + 2 * V, *ib = pb + 2 * V;
-        for (int u0 = 0; u0 < W; u0++)
-            for (int u1 = 0; u1 < W; u1++)
-                for (int u2 = 0; u2 < W; u2++) {
-                    const int u[3] = {u0, u1, u2};
-                    if (u[ax] < W / 2) continue;
-                    const size_t va = ((size_t)u0 * W + u1) * W + u2;
-                    if (!ca[va]) continue;
-                    int v[3] = {u0, u1, u2}, d = W;
-                    v[ax] -= W / 2;
-                    for (int a = 0; a < 3; a++) {
-                        const int da = u[a] < W - 1 - u[a] ? u[a] : W - 1 - u[a], db = v[a] < W - 1 - v[a] ? v[a] : W - 1 - v[a];
-                        d = da < d ? da : d, d = db < d ? db : d;
+    double *sum = calloc((size_t)H, sizeof *sum), *cnt = calloc((size_t)H, sizeof *cnt), *tsum = calloc((size_t)H, sizeof *tsum), *tcnt = calloc((size_t)H, sizeof *tcnt);
+    int bad = !ca || !cb || !pa || !pb || !sum || !cnt || !tsum || !tcnt, hmax = 0;
+    char note[1024] = "";
+    for (int r = 0; r < nr && !bad; r++) {
+        zarr *z = zarr_open(cts[r], nullptr, 0);
+        if (!z) { bad = 1; break; }
+        memset(sum, 0, (size_t)H * sizeof *sum), memset(cnt, 0, (size_t)H * sizeof *cnt);
+        uint64_t rs = 0x9e3779b97f4a7c15ull;
+        for (int i = 0; i < N && !bad; i++) {
+            const int ax = i % 3;
+            int64_t o[3], q[3];
+            for (int a = 0; a < 3; a++) {
+                rs = rs * 6364136223846793005ull + 1442695040888963407ull;
+                const int64_t span = b[r][3 + a] - W - (a == ax ? W / 2 : 0) + 1;
+                o[a] = b[r][a] + (int64_t)((rs >> 33) % (uint64_t)span);
+                q[a] = o[a] + (a == ax ? W / 2 : 0);
+            }
+            const int64_t wv[3] = {W, W, W};
+            if (zarr_read(z, o, wv, ca) || zarr_read(z, q, wv, cb)) { bad = 1; break; }
+            zfill(ca, w3), zfill(cb, w3);
+            if (pinfer(m, ca, w3, pa) || pinfer(m, cb, w3, pb)) { bad = 1; break; }
+            const uint8_t *ia = pa + 2 * V, *ib = pb + 2 * V;
+            for (int u0 = 0; u0 < W; u0++)
+                for (int u1 = 0; u1 < W; u1++)
+                    for (int u2 = 0; u2 < W; u2++) {
+                        const int u[3] = {u0, u1, u2};
+                        if (u[ax] < W / 2) continue;
+                        const size_t va = ((size_t)u0 * W + u1) * W + u2;
+                        if (!ca[va]) continue;
+                        int v[3] = {u0, u1, u2}, d = W;
+                        v[ax] -= W / 2;
+                        for (int a = 0; a < 3; a++) {
+                            const int da = u[a] < W - 1 - u[a] ? u[a] : W - 1 - u[a], db = v[a] < W - 1 - v[a] ? v[a] : W - 1 - v[a];
+                            d = da < d ? da : d, d = db < d ? db : d;
+                        }
+                        if (d >= H) continue;
+                        const size_t vb = ((size_t)v[0] * W + v[1]) * W + v[2];
+                        sum[d] += abs((int)ia[va] - (int)ib[vb]), cnt[d]++;
                     }
-                    if (d >= H) continue;
-                    const size_t vb = ((size_t)v[0] * W + v[1]) * W + v[2];
-                    sum[d] += abs((int)ia[va] - (int)ib[vb]), cnt[d]++;
-                }
-    }
-    if (!bad) {
+        }
+        zarr_close(z);
+        if (bad) break;
         double pl = 0, pc = 0;
         for (int d = H - W / 16; d < H; d++) pl += sum[d], pc += cnt[d];
         pl = pc > 0 ? pl / pc : 0;
         int h = H;
         while (h > 0 && cnt[h - 1] > 0 && sum[h - 1] / cnt[h - 1] <= 1.1 * pl) h--;
-        printf("seamtest: %d window pairs of %d^3 shifted by %d; mean |p_ink A - p_ink B| (of 1) against the distance to the nearer border:\n", N, W, W / 2);
+        hmax = h > hmax ? h : hmax;
+        for (int d = 0; d < H; d++) tsum[d] += sum[d], tcnt[d] += cnt[d];
+        char nm[256];
+        if (pname(cts[r], nm, sizeof nm)) snprintf(nm, sizeof nm, "?");
+        printf("seamtest: region %d (%s box %lld,%lld,%lld,%lld,%lld,%lld): border %.4f, plateau %.4f, within 10 %% of it from d = %d\n", r + 1, nm, b[r][0], b[r][1],
+               b[r][2], b[r][3], b[r][4], b[r][5], cnt[0] > 0 ? sum[0] / cnt[0] / 255 : 0, pl / 255, h);
+        const size_t nl = strlen(note);
+        snprintf(note + nl, sizeof note - nl, "%s%s:%lld,%lld,%lld,%lld,%lld,%lld:h%d", r ? " " : "", nm, b[r][0], b[r][1], b[r][2], b[r][3], b[r][4], b[r][5], h);
+    }
+    int S = 0;
+    if (!bad) {
+        printf("seamtest: %d regions x %d window pairs of %d^3 shifted by %d; mean |p_ink A - p_ink B| (of 1) against the distance to the nearer border:\n", nr, N, W, W / 2);
         for (int d = 0; d < H; d += d < 16 ? 1 : 4)
-            printf("  d %3d: %.4f (%.0f voxels)\n", d, cnt[d] > 0 ? sum[d] / cnt[d] / 255 : 0, cnt[d]);
-        int s = W - 2 * h;
-        s = s < W / 2 ? W / 2 : s;
-        s = s < W - 128 ? W - 128 : s;
-        printf("seamtest: plateau %.4f; within 10 %% of it from d = %d: stride %d (overlap %d) for window %d\n", pl / 255, h, s, W - s, W);
-        S = s;
+            printf("  d %3d: %.4f (%.0f voxels)\n", d, tcnt[d] > 0 ? tsum[d] / tcnt[d] / 255 : 0, tcnt[d]);
+        S = W - 2 * hmax;
+        S = S < W / 2 ? W / 2 : S;
+        S = S < W - 128 ? W - 128 : S;
+        printf("seamtest: h %d (the largest of the regions): stride %d (overlap %d) for window %d\n", hmax, S, W - S, W);
     }
-    free(ca), free(cb), free(pa), free(pb), free(sum), free(cnt);
+    free(ca), free(cb), free(pa), free(pb), free(sum), free(cnt), free(tsum), free(tcnt);
     net_close(m);
-    zarr_close(z);
-    if (!bad && wr) {
-        bad = ckpt_set_infer(ck, W, S) != 0;
-        if (!bad) printf("seamtest: %s now carries infer_win %d, infer_stride %d\n", ck, W, S);
+    if (pseam_touch) {
+        ckpt *t = ckpt_read(ck);
+        if (t) {
+            char *h = malloc(strlen(t->header) + 16);
+            sprintf(h, "touched 1\n%s", t->header);
+            free(t->header), t->header = h;
+            ckpt_write(t, ck);
+            ckpt_free(t);
+        }
     }
+    if (!bad && wout) {
+        const uint32_t c1 = fcrc(ck, &cok);
+        if (!cok || c1 != c0) { fprintf(stderr, "seamtest: %s changed while it was measured (a training run wrote it?): nothing written\n", ck); bad = 1; }
+        char nt[1200];
+        snprintf(nt, sizeof nt, "src_crc32=%08x pairs=%d %s", c0, N, note);
+        if (!bad && (ckpt_set_infer(k0, W, S, nt) || ckpt_write(k0, wout))) { fprintf(stderr, "seamtest: cannot write %s\n", wout); bad = 1; }
+        if (!bad) printf("seamtest: %s written: %s with infer_win %d, infer_stride %d\n", wout, ck, W, S);
+    }
+    ckpt_free(k0);
     return bad;
 usage:
-    fprintf(stderr, "usage: ultra seamtest --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx (--gpu G | --cpu) [--win W] [--n 24] [--write]\n");
+    fprintf(stderr, "usage: ultra seamtest --ckpt CKPT (--ct ARRAY --box z0,y0,x0,nz,ny,nx)... (--gpu G | --cpu) [--win W] [--n 24] [--write NEW_CKPT]\n");
     return 2;
 }
-ULTRA_CMD(seamtest, cmd_seam, "seamtest: --ckpt CKPT --ct ARRAY --box z0,y0,x0,nz,ny,nx (--gpu G | --cpu) [--win W] [--n 24] [--write]: the disagreement of overlapping windows against the distance to their borders, and the stride it suggests (--write: recorded in the checkpoint as infer_win / infer_stride)");
+ULTRA_CMD(seamtest, cmd_seam, "seamtest: --ckpt CKPT (--ct ARRAY --box z0,y0,x0,nz,ny,nx)... (--gpu G | --cpu) [--win W] [--n 24] [--write NEW_CKPT]: the disagreement of overlapping windows against the distance to their borders over one or more regions, and the stride it suggests (--write: a copy of the checkpoint carrying infer_win / infer_stride)");
 
 static int cmd_predict(int argc, char **argv)
 {
@@ -1019,11 +1095,11 @@ static int pcrop_run(int dev)
         if (zf) fclose(zf);
         json *jj = json_parse(jb, zn);
         const json *jc = jj ? json_get(jj, "ckpt") : nullptr;
-        const int jok = jc && jc->type == J_STR && !strcmp(jc->str, qck);
+        const int jok = jc && jc->type == J_STR && !strcmp(jc->str, qck + 1);   /* the last two components ("tmp/..."), no machine directory */
         json_free(jj);
         unlink(qck);
         printf("  predict --crop: empty directory taken as absent: rc %d; a quoted checkpoint path: rc %d, attributes %s\n", r5b, r5c,
-               jok ? "valid JSON with the path" : "BROKEN");
+               jok ? "valid JSON with its name" : "BROKEN");
         bad |= r5b || r5c || !jok;
         nftw(og, prm, 16, FTW_DEPTH | FTW_PHYS);
         char *av2[] = {"predict", "--ckpt", ckp, "--ct", d, "--crop", box, "--out", og, nullptr};
@@ -1113,6 +1189,20 @@ static int test_predict(void)
         }
     printf("  predict: blend weights are the tent and sum to L + 1 at every position, %d of %d window / stride pairs\n", nchk, want);
     bad |= nchk != want || want < 50;
+    /* the prior table: rounded and clamped, never wrapped: q_ink never falls as raw ink rises (a wrap turns a saturated 256 into 0) */
+    uint16_t *T = malloc(65536 * sizeof *T);
+    int wrap = 0;
+    const double pis[3] = {0.01, 0.3, 0.99};
+    for (int k = 0; k < 3; k++) {
+        ink_prior_table(pis[k], T);
+        for (int pp = 0; pp < 256; pp++)
+            for (int ii = 1; ii < 256; ii++) wrap += (T[ii << 8 | pp] & 255) < (T[(ii - 1) << 8 | pp] & 255);
+    }
+    ink_prior_table(0.99, T);
+    const int sat = T[255 << 8 | 1] & 255;   /* 256 voxels of weight, nearly all ink: 256 before the clamp */
+    free(T);
+    printf("  predict: prior table: %d places where q_ink falls as ink rises (pi 0.01 / 0.3 / 0.99); pi 0.99, (255, 1) -> %d\n", wrap, sat);
+    bad |= wrap || sat != 255;
     char dif[256];
     kdiff("ckpt=/a b/c.ckpt crc32=0000abcd ct=/x box=1,2,3,4,5,6 win=288 stride=216 prior=0.3", "ckpt=/a b/c.ckpt crc32=0000abce ct=/x box=1,2,3,4,5,6 win=288 stride=230 prior=0.3", dif, sizeof dif);
     printf("  predict: a refused resume names the fields that differ: \"%s\"\n", dif);
@@ -1256,7 +1346,8 @@ static int pvol_run(int dev)
            r3, res.nwin, res.nchunk, same2 ? "same bytes" : "BYTES DIFFER");
     bad |= r1 || r2 || m1 || !m2 || !same1 || !nodone || r3 || !same2 || res.nchunk != 4 + 2 * K[1] * K[2] || res.nwin >= full.nwin;
     /* the provenance in the attributes; --overwrite with a net that fails to open keeps the complete output */
-    const int prov = pattr_has(o[0], "\"saw_reserved\": null") && pattr_has(o[0], "\"ckpt_crc32\": \"") && pattr_has(o[0], " crc32=");
+    const int prov = pattr_has(o[0], "\"saw_reserved\": null") && pattr_has(o[0], "\"ckpt_crc32\": \"") && pattr_has(o[0], " crc32=") &&
+                     !pattr_has(o[0], "\"/") && !pattr_has(o[0], "=/");   /* names, no absolute paths */
     ptest_nonet = 1;
     const int r3b = pv_cmd(dev, ckp, d, box, o[0], "--stride", "56", "--overwrite", nullptr);
     ptest_nonet = 0;
@@ -1289,7 +1380,9 @@ static int pvol_run(int dev)
         printf("  pvol: chunk writes failing: rc %d after %d windows of the %d the rest needs, marker %d\n", r8, fl.nwin, full.nwin - 16, pv_has(o[3], PDONE));
         bad |= r7 || !r8 || fl.nwin >= full.nwin - 16 || pv_has(o[3], PDONE);
     }
-    /* seamtest --write: the measured window and stride become the checkpoint's own (earlier lines replaced, the rest kept) */
+    /* seamtest --write NEW: a copy of the checkpoint carrying the measured window and stride (two regions; earlier lines of those keys
+       replaced, the rest kept); the checkpoint itself untouched; --write onto the checkpoint, onto an existing file, or with the
+       checkpoint rewritten during the measurement: refused */
     {
         ckpt *k0 = ckpt_read(ckp);
         if (k0) {
@@ -1298,21 +1391,49 @@ static int pvol_run(int dev)
             free(k0->header), k0->header = h;
             bad |= ckpt_write(k0, ckp) != 0;
         }
-        char dv[16], sbox[96];
+        char dv[16], sb1[96], sb2[96], ck2[160];
         snprintf(dv, sizeof dv, "%d", dev);
-        snprintf(sbox, sizeof sbox, "%lld,%lld,%lld,96,96,96", (long long)lo[0] + 20, (long long)lo[1] + 20, (long long)lo[2] + 20);
-        const char *av[] = {"seamtest", "--ckpt", ckp, "--ct", d, "--box", sbox, "--win", "64", "--n", "3", "--write", dev >= 0 ? "--gpu" : "--cpu", dv};
-        const int rs = cmd_seam(dev >= 0 ? 14 : 13, (char **)av);
-        ckpt *k1 = ckpt_read(ckp);
+        snprintf(ck2, sizeof ck2, "%s.seam.ckpt", d);
+        unlink(ck2);
+        snprintf(sb1, sizeof sb1, "%lld,%lld,%lld,96,96,96", (long long)lo[0] + 20, (long long)lo[1] + 20, (long long)lo[2] + 20);
+        snprintf(sb2, sizeof sb2, "%lld,%lld,%lld,96,96,96", (long long)lo[0] + 40, (long long)lo[1] + 10, (long long)lo[2] + 30);
+        int c0ok, c1ok;
+        const uint32_t cb0 = fcrc(ckp, &c0ok);
+        const char *av[] = {"seamtest", "--ckpt", ckp, "--ct", d, "--box", sb1, "--box", sb2, "--win", "64", "--n", "3", "--write", ck2, dev >= 0 ? "--gpu" : "--cpu", dv};
+        const int na = dev >= 0 ? 17 : 16;
+        const int rs = cmd_seam(na, (char **)av);
+        const uint32_t cb1 = fcrc(ckp, &c1ok);
+        ckpt *k1 = ckpt_read(ck2);
         const char *iw = k1 ? ckpt_key(k1, "infer_win") : nullptr, *is = k1 ? ckpt_key(k1, "infer_stride") : nullptr, *cf = k1 ? ckpt_cfg(k1) : nullptr;
+        const char *sm = k1 ? ckpt_key(k1, "infer_seam") : nullptr;
+        int nreg = 0;
+        for (const char *q = sm; q && (q = strstr(q, ":h")) && q < strchr(sm, '\n'); q += 2) nreg++;
         const int sw = is ? atoi(is) : -1;
-        int ok = !rs && iw && atoi(iw) == 64 && sw >= 32 && sw <= 64 && k1 && ckpt_key(k1, "ink_prior") && cf && !strcmp(cf, "infer_stride 9\n") &&
-                       !strstr(k1->header, "infer_stride 7") && k0 && k1->nt == k0->nt && k1->nt > 0 && 1;
+        int ok = !rs && iw && atoi(iw) == 64 && sw >= 32 && sw <= 64 && nreg == 2 && k1 && ckpt_key(k1, "ink_prior") && cf && !strcmp(cf, "infer_stride 9\n") &&
+                 !strstr(k1->header, "infer_stride 7") && k0 && k1->nt == k0->nt && k1->nt > 0;
         for (int i = 0; ok && i < k0->nt; i++)   /* every tensor (p, ema, opt, ...) */
             ok = !strcmp(k1->t[i].name, k0->t[i].name) && k1->t[i].n == k0->t[i].n && !memcmp(k1->t[i].d, k0->t[i].d, k0->t[i].n * 4);
-        printf("  pvol: seamtest --write: rc %d, checkpoint infer_win %d infer_stride %d, prior, cfg text and weights kept: %s\n", rs, iw ? atoi(iw) : -1, sw, ok ? "yes" : "NO");
-        bad |= !ok;
+        int c2ok;
+        const uint32_t cb2 = fcrc(ck2, &c2ok);
+        const int same = c0ok && c1ok && c2ok && cb0 == cb1 && cb2 != cb0 && cb0 != 0x2144df1c;   /* not the CRC residue every file shares */
+        av[14] = ckp;   /* onto the checkpoint */
+        const int rw1 = cmd_seam(na, (char **)av);
+        av[14] = ck2;   /* onto an existing file */
+        const int rw2 = cmd_seam(na, (char **)av);
+        char ck3[170];
+        snprintf(ck3, sizeof ck3, "%s.seam3.ckpt", d);
+        av[14] = ck3;
+        pseam_touch = 1;   /* the checkpoint rewritten while measured */
+        const int rw3 = cmd_seam(na, (char **)av);
+        pseam_touch = 0;
+        struct stat st3;
+        const int no3 = stat(ck3, &st3) != 0;
+        printf("  pvol: seamtest --write NEW over 2 regions: rc %d, copy infer_win %d infer_stride %d, %d regions recorded, prior, cfg text and weights kept: %s; "
+               "the checkpoint %s; onto the checkpoint rc %d, onto an existing file rc %d, checkpoint changed while measured rc %d (%s)\n", rs, iw ? atoi(iw) : -1, sw, nreg,
+               ok ? "yes" : "NO", same ? "unchanged" : "CHANGED", rw1, rw2, rw3, no3 ? "nothing written" : "WRITTEN");
+        bad |= !ok || !same || rw1 != 2 || rw2 != 2 || !rw3 || !no3;
         ckpt_free(k0), ckpt_free(k1);
+        unlink(ck2), unlink(ck3);
     }
     for (int i = 0; i < 4; i++) nftw(o[i], prm, 16, FTW_DEPTH | FTW_PHYS);
     unlink(ckp);
