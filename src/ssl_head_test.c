@@ -1769,3 +1769,142 @@ static int test_sslckpt(void)
     return bad;
 }
 ULTRA_TEST(sslckpt);
+
+/* ---- fix round 3 (rev-ssl 5, 8, 9, 10) ---- */
+/* the balancer's guards (rev-ssl 5): (a) a slot that skipped a step starts its EMA afresh, so a gradient 100 x the old one is balanced at once
+   (without: about x 10 for the first step, decaying over a horizon); (b) the dense queue coming on does the same for the dense slot; (c) a slot
+   fading 100 x (over 4000 steps) while the others stay keeps its fade instead of being scaled back to RMS 1; slots that fade together keep RMS 1 */
+static int test_sslbalguard(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();
+    c.balance = 1, c.bal_step = 0, c.bal_fade = 1;
+    {   /* (a) */
+        ssl *s = ssl_open(&c, -1, 4);
+        for (int t = 0; t < 300; t++) { ssl_begin(s, (uint64_t)t, 1, 1); ssl_balance(s, 3, 1e-6 * 1000, 1000); }
+        ssl_begin(s, 300, 1, 1);   /* a step without the slot */
+        ssl_begin(s, 301, 1, 1);
+        const double out = 0.1 * ssl_balance(s, 3, 1e-2 * 1000, 1000);
+        printf("  (a) a slot back after a skipped step with 100 x its old RMS: balanced RMS %.3f (want 1)\n", out);
+        CHECK(fabs(out - 1) < 0.05, "a slot back after a gap is not balanced afresh");
+        ssl_close(s);
+    }
+    {   /* (b) */
+        ssl_cfg d = c;
+        d.dq = 16, d.dq_from = 100;
+        ssl *s = ssl_open(&d, -1, 4);
+        s->dqn = d.dq;   /* the queue is full: it joins at dq_from */
+        double out = 0;
+        for (int t = 0; t <= 100; t++) {
+            ssl_begin(s, (uint64_t)t, 1, 1);
+            const double r = t < 100 ? 1e-3 : 1e-1;
+            out = r * ssl_balance(s, SSL_DENSE, r * r * 1000, 1000);
+        }
+        printf("  (b) the dense queue comes on at step 100 and the dense gradient grows 100 x: balanced RMS %.3f at once (want 1)\n", out);
+        CHECK(fabs(out - 1) < 0.05, "the dense slot is not balanced afresh when its queue comes on");
+        ssl_close(s);
+    }
+    for (int both = 0; both < 2; both++) {   /* (c) slot 5 fades 100 x over steps 200-4200 (both: slot 4 too); slots 3 (and 4) stay */
+        ssl *s = ssl_open(&c, -1, 4);
+        rs = 77;
+        double o[3] = {};
+        for (int t = 0; t < 4200; t++) {   /* a fade slow against the EMA's horizon (100 steps), which otherwise lags it by itself */
+            ssl_begin(s, (uint64_t)t, 1, 1);
+            const double fade = t < 200 ? 1 : pow(0.01, (t - 200) / 4000.0);
+            for (int k = 0; k < 3; k++) {
+                const double r = (k == 2 || (both && k == 1) ? fade : 1) * (1 + 0.2 * ur());
+                o[k] = r * ssl_balance(s, 3 + k, r * r * 1000, 1000);
+            }
+        }
+        printf("  (c) %s fade 100 x: balanced RMS at step 4200 slot 3 %.3f, slot 4 %.3f, slot 5 %.3f\n", both ? "slots 4 and 5" : "slot 5 alone", o[0], o[1], o[2]);
+        if (!both) CHECK(o[2] < 0.1 && o[0] > 0.7 && o[0] < 1.4 && o[1] > 0.7 && o[1] < 1.4, "a slot fading alone is scaled back up (or the others are not at 1)");
+        else CHECK(o[0] > 0.7 && o[0] < 1.4 && o[1] > 0.7 && o[1] < 1.4 && o[2] > 0.7 && o[2] < 1.4, "slots fading with the median are not kept at 1");
+        ssl_close(s);
+    }
+    return bad;
+}
+ULTRA_TEST(sslbalguard);
+
+/* the uninformative-target guard reads the student's loss as the mean over the read's steps (rev-ssl 9): 99 steps at 0.99 log K and a last
+   one at 0.85 count as uninformative (the old single-step read did not); 99 at 0.85 and a last at 0.99 do not (the old read counted them) */
+static int unmean_run(double most, double last)
+{
+    ssl_cfg c = small();
+    ssl *s = ssl_open(&c, -1, 4);
+    const double lk = log((double)c.kg);
+    int un = 0;
+    for (int r = 0; r < SSL_UN_READS; r++) {
+        for (int t = 0; t < 100; t++) {
+            ssl_begin(s, (uint64_t)(100 * r + t), 1, 1);
+            s->loss[0] = (t < 99 ? most : last) * lk;
+        }
+        s->armed[0] = 1;
+        s->ng = 100, s->th_g = 100 * 0.99 * lk, s->hg[0] = s->hgt[0] = 100;   /* targets near uniform */
+        ssl_mon m;
+        ssl_monitor(s, &m);
+        un = m.un_g;
+    }
+    ssl_close(s);
+    return un;
+}
+static int test_sslunmean(void)
+{
+    int bad = 0;
+    const int a = unmean_run(0.99, 0.85), b = unmean_run(0.85, 0.99);
+    printf("  student loss 0.99 log K but the read's last step 0.85: un_g %d (want %d); 0.85 but the last step 0.99: un_g %d (want 0)\n", a, (int)SSL_UN_READS, b);
+    CHECK(a == SSL_UN_READS && b == 0, "the guard does not read the mean loss over the read");
+    return bad;
+}
+ULTRA_TEST(sslunmean);
+
+/* the guard's state and the balancer's peaks go through a checkpoint (rev-ssl 8): a resume mid-hold stays held */
+static int test_sslguardckpt(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();
+    ssl *a = ssl_open(&c, -1, 4), *b = ssl_open(&c, -1, 4);
+    a->un_g = 3, a->un_d = 1, a->hreads[0] = 2, a->probe[1] = 1, a->lsum[0] = 7.5, a->lnum[0] = 3, a->bpk[3] = 0.25;
+    ckpt *k = ckpt_new();
+    ssl_save(a, k);
+    ssl_load(b, k);
+    const int same = b->un_g == 3 && b->un_d == 1 && b->hreads[0] == 2 && b->hreads[1] == 0 && b->probe[0] == 0 && b->probe[1] == 1 && b->lsum[0] == 7.5 &&
+                     b->lnum[0] == 3 && b->bpk[3] == 0.25 && ssl_hold(b, 0);
+    printf("  loaded: un_g %d, un_d %d, hreads %d %d, probe %d %d, global head held %d\n", b->un_g, b->un_d, b->hreads[0], b->hreads[1], b->probe[0], b->probe[1], ssl_hold(b, 0));
+    CHECK(same, "the guard's state does not survive a checkpoint");
+    ckpt_free(k);
+    ssl_close(a), ssl_close(b);
+    return bad;
+}
+ULTRA_TEST(sslguardckpt);
+
+/* a crop pooled over no cell (rev-ssl 10): a teacher crop whose box is all skipped gives no target (the tokens naming it get no DINO from it,
+   its row is not counted in the usage), and a student token pooled over no cell gets no DINO */
+static void mark_box(uint8_t *mk, const int n5[3], const int b[6])
+{
+    for (int z = b[0]; z < b[0] + b[3]; z++)
+        for (int y = b[1]; y < b[1] + b[4]; y++)
+            for (int x = b[2]; x < b[2] + b[5]; x++) mk[(z * n5[1] + y) * n5[2] + x] = 1;
+}
+static int test_sslempty(void)
+{
+    int bad = 0;
+    ssl_cfg c = small();
+    ssl *s = ssl_open(&c, -1, 4);
+    scene q = scene_new(&c, 13, 1.0);
+    uint8_t mt[V5], ms[V5];
+    memcpy(mt, q.mk5, V5), memcpy(ms, q.mk5, V5);
+    mark_box(mt, q.n5, q.box[1]);       /* teacher slot 1: nothing */
+    mark_box(ms, q.n5, q.tok[1].box);   /* student token 1: nothing */
+    ssl_begin(s, 1000, 4, 3);
+    ssl_teacher_global(s, q.ttap5, mt, q.n5, q.box, 2, 0);
+    ssl_teacher_dense(s, q.ttap3, q.tcell, NR, 0);
+    ssl_teacher_end(s);
+    ssl_student_global(s, q.tap5, ms, q.n5, q.tok, NTOK, q.g5);
+    printf("  teacher slots pooled: %d %d; targets counted %ld; DINO per token: %.4f (names the empty slot), %.4f (pooled nothing), %.4f (local, "
+           "both slots)\n", s->gok[0], s->gok[1], s->ng, s->tokg[0], s->tokg[2], s->tokg[4]);
+    CHECK(s->gok[0] && !s->gok[1] && s->ng == 1 && s->tokg[0] == 0 && s->tokg[2] == 0 && s->tokg[4] > 0, "an empty crop still gives or takes a target");
+    scene_free(&q);
+    ssl_close(s);
+    return bad;
+}
+ULTRA_TEST(sslempty);

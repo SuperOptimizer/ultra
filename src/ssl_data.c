@@ -93,7 +93,8 @@ static int vgpu_of(const struct ssld_src *S);
 
 /* ---- the held-out list: scans and scrolls that stay out of training whole, as yardsticks (docs/SSL.md, "Ink target order" 2 and "Yardsticks,
    ranked" 2; the leave-one-scroll-out scroll, "Ink target order" 3). Matched like the reserved table, by scroll directory and volume id in the
-   path, so every scan of a held-out scroll is refused, wherever it is stored. ---- */
+   path, so every scan of a held-out scroll is refused, wherever it is stored. An entry with a volume id matches that id anywhere in the path
+   (a store copied or renamed out of its scroll directory keeps its id); held_real also resolves a local path's links (rev-data 11). ---- */
 int ssld_held(const char *list, const char *path, char *why, size_t n)
 {
     if (!list) list = SSLD_HELD;
@@ -108,7 +109,7 @@ int ssld_held(const char *list, const char *path, char *why, size_t n)
             const size_t ls = strlen(ent);
             snprintf(d, sizeof d, "/%s/", ent);
             const int sc = ls && (strstr(path, d) || (!strncmp(path, ent, ls) && path[ls] == '/'));
-            if (sc && (!id || !*id || strstr(path, id))) {
+            if ((sc && (!id || !*id || strstr(path, id))) || (id && strlen(id) >= 8 && strstr(path, id))) {
                 if (why) snprintf(why, n, "%s is held out (%s%s%s on the held-out list)", path, ent, id ? "/" : "", id ? id : "");
                 return 1;
             }
@@ -118,10 +119,19 @@ int ssld_held(const char *list, const char *path, char *why, size_t n)
     return 0;
 }
 
+/* ssld_held of a path or, for a local path, of where its links lead (a store linked in under another name) */
+static int held_real(const char *held, const char *path)
+{
+    if (ssld_held(held, path, nullptr, 0)) return 1;
+    char *r = path[0] == '/' ? realpath(path, nullptr) : nullptr;
+    const int h = r && strcmp(r, path) && ssld_held(held, r, nullptr, 0);
+    free(r);
+    return h;
+}
 /* ---- the guard: the exclusive z limit of a volume at a level, and the check every read goes through ---- */
 static int64_t z_limit(const char *held, const char *path, int level, const int64_t S[3])   /* the REFUSE limit, whatever the mode (svol rlim) */
 {
-    if (ssld_held(held, path, nullptr, 0)) return 0;
+    if (held_real(held, path)) return 0;
     int64_t lim = norm_z_reserved(path, level, S);
     if (lim > S[0]) lim = S[0];
     if (lim < 0) lim = 0;
@@ -137,7 +147,7 @@ static int64_t z_limit(const char *held, const char *path, int level, const int6
 /* the limit draws keep to: the REFUSE limit under REFUSE; under ALLOW the volume's own z (a held-out volume stays at 0: held out is not reserved) */
 static int64_t z_use(const char *held, const char *path, int64_t rlim, const int64_t S[3])
 {
-    return data_reserved_allow() && !ssld_held(held, path, nullptr, 0) ? S[0] : rlim;
+    return data_reserved_allow() && !held_real(held, path) ? S[0] : rlim;
 }
 /* nonzero (and why) unless z0..z1 at the level lies wholly in the allowed range of the volume */
 static int guard(const char *held, const char *path, int level, const int64_t S[3], int64_t z0, int64_t z1, char *why, size_t n)
@@ -414,8 +424,9 @@ static int find_vol(const ssld_src *S, const char *scroll, const char *id)
     for (int k = 0; k < S->nv; k++) if (!strcmp(S->v[k].scroll, scroll) && !strcmp(S->v[k].id, id)) return k;
     return -1;
 }
-/* a Grand Prize volume as the reserved table knows it: its 8-9 um scan at level 0, limited (the table's extra 2.403 um PHerc1203 row is not one) */
-static int gp_scan(const svol *v) { return v->level == 0 && v->rlim < v->S[0]; }
+/* a Grand Prize volume as the reserved table knows it, at whatever level the corpus holds it (norm_is_eval: by scroll and volume id, never by
+   z size; the table's extra 2.403 um PHerc1203 row is not one), limited */
+static int gp_scan(const svol *v) { return norm_is_eval(v->path) && v->rlim < v->S[0]; }
 static void records_open(ssld_src *S)
 {
     const char *root = S->o.xforms ? S->o.xforms : SSLD_XFORMS;
@@ -500,32 +511,47 @@ static int fill_at(const svol *v, const double c[3])
 /* The prize rule reserves the top-z third of each Grand Prize volume "plus any other scan covering the same physical region". The reserved table
    gives a limit for the GP scans (and a z third of its own for PHerc1203's 2.403 um scan); for any other scan joined to a GP scan by a record, the
    physical region is carried through the record: the partner's limit becomes the largest z (at its level) below which every point maps into the
-   GP scan below the GP limit, over a 17 x 17 grid of (y, x) columns spanning the partner (edges included), less one cell (SSLD_CELL voxels: the
-   plane's tilt between columns and the field, at most a few voxels). A partner whose z runs against the GP scan's z (its reserved part would lie
+   GP scan below the GP limit, over (y, x) columns every SSLD_CELL voxels across the partner (edges included), less a margin: one cell, or the
+   largest change of the crossing between neighbouring columns where that is more (a record's field varies over its node spacing, so a coarse
+   grid could step over a local dip of the plane: rev-data 9). A partner whose z runs against the GP scan's z (its reserved part would lie
    at its low z) is refused whole (limit 0). Applied to the volume itself, so its standard draws keep it too. Returns the new limit. */
 static int64_t gp_partner_limit(const ssld_src *S, const spair *p, int part_fix)
 {
     const svol *P = &S->v[part_fix ? p->fix : p->mov], *R = &S->v[part_fix ? p->mov : p->fix];
     const double rl = (double)R->rlim - 0.5;   /* R voxel z rounds to rlim or more from here */
-    int64_t lim = P->S[0];
-    for (int a = 0; a <= 16; a++)
-        for (int b = 0; b <= 16; b++) {
-            const double y = (double)(P->S[1] - 1) * a / 16, x = (double)(P->S[2] - 1) * b / 16;
+    const int64_t ny = (P->S[1] - 1 + SSLD_CELL - 1) / SSLD_CELL, nx = (P->S[2] - 1 + SSLD_CELL - 1) / SSLD_CELL;   /* intervals of at most a cell */
+    int64_t *cl = malloc((size_t)((ny + 1) * (nx + 1)) * sizeof *cl), lim = P->S[0];   /* each column's first z at or past the GP limit (S[0]: none) */
+    for (int64_t a = 0; a <= ny; a++)
+        for (int64_t b = 0; b <= nx; b++) {
+            const double y = ny ? (double)(P->S[1] - 1) * (double)a / (double)ny : 0, x = nx ? (double)(P->S[2] - 1) * (double)b / (double)nx : 0;
             double q0[3], q1[3];
+            cl[a * (nx + 1) + b] = P->S[0];
             pair_pt(S, p, part_fix, (const double[3]){0, y, x}, q0);
             pair_pt(S, p, part_fix, (const double[3]){(double)(P->S[0] - 1), y, x}, q1);
-            if (!(q1[0] > q0[0])) return 0;
+            if (!(q1[0] > q0[0])) { free(cl); return 0; }
             if (q1[0] < rl) continue;   /* the whole column lies below the GP limit */
-            int64_t lo = 0, hi = P->S[0] - 1;   /* the first z of the column at or past the GP limit */
+            int64_t lo = 0, hi = P->S[0] - 1;
             while (lo < hi) {
                 const int64_t m = (lo + hi) / 2;
                 double q[3];
                 pair_pt(S, p, part_fix, (const double[3]){(double)m, y, x}, q);
                 if (q[0] >= rl) hi = m; else lo = m + 1;
             }
+            cl[a * (nx + 1) + b] = lo;
             if (lo < lim) lim = lo;
         }
-    if (lim < P->S[0]) lim = lim > SSLD_CELL ? lim - SSLD_CELL : 0;
+    /* the margin: a cell, or the largest step of the crossing between neighbouring columns where that is more (the plane can dip that much
+       between two columns: a field that varies within a cell, rev-data 9) */
+    int64_t mg = SSLD_CELL;
+    for (int64_t a = 0; a <= ny; a++)
+        for (int64_t b = 0; b <= nx; b++) {
+            const int64_t u = cl[a * (nx + 1) + b];
+            if (u >= P->S[0]) continue;
+            if (b < nx && cl[a * (nx + 1) + b + 1] < P->S[0]) { const int64_t d = llabs(u - cl[a * (nx + 1) + b + 1]); if (d > mg) mg = d; }
+            if (a < ny && cl[(a + 1) * (nx + 1) + b] < P->S[0]) { const int64_t d = llabs(u - cl[(a + 1) * (nx + 1) + b]); if (d > mg) mg = d; }
+        }
+    free(cl);
+    if (lim < P->S[0]) lim = lim > mg ? lim - mg : 0;
     return lim;
 }
 static void vol_cut(svol *v, int64_t lim)   /* lower v's limit to lim: cells not wholly below it leave the non-mask table */
@@ -837,6 +863,41 @@ void ssld_scale(ssld_opt *o, int g)
     o->std = (ssld_shape){r32(f * s.box, g + 32), g, s.nglobal, r32(f * s.local, 32), s.nlocal, 0};
     o->edge = e;
     o->mask_scale = f;
+}
+/* host bytes of a loader with `threads` threads and `cap` draws in flight, at most: each draw's sample (the box and its context as read, a
+   pair's other-scan region, each global's three planes ct / tch / ref, each local) and each thread's scratch (the box read, a pair's read
+   and resampling). The larger of the standard and (with long_every) the long-range shapes */
+static int64_t shape_bytes(const ssld_shape *h, int64_t *scr)
+{
+    const int64_t B = h->box + 2 * SSLD_PAD, G = h->global + 2 * SSLD_PAD, g = h->global, l = h->local;
+    *scr = B * B * B + 2 * G * G * G;
+    return B * B * B + G * G * G + (int64_t)h->nglobal * 3 * g * g * g + (int64_t)h->nlocal * l * l * l + ((int64_t)1 << 20);
+}
+int64_t ssld_loader_bytes(const struct ssld_src *S, int threads, int cap)
+{
+    int64_t sa, sb, a = shape_bytes(&S->std, &sa), b = S->o.long_every > 0 ? shape_bytes(&S->lng, &sb) : 0;
+    if (b > a) a = b;
+    if (S->o.long_every > 0 && sb > sa) sa = sb;
+    return (int64_t)cap * a + (int64_t)threads * sa;
+}
+int ssld_loader_threads(const struct ssld_src *S, int want, int64_t room)
+{
+    int th = want < 1 ? 1 : want;
+    if (th > ULTRA_LOADERS_MAX) {
+        fprintf(stderr, "ssl: loaders %d, at most %d for the SSL loader\n", th, ULTRA_LOADERS_MAX);
+        th = ULTRA_LOADERS_MAX;
+    }
+    const int asked = th;
+    while (room >= 0 && th > 1 && ssld_loader_bytes(S, th, th + 2) > room) th--;
+    if (room >= 0 && ssld_loader_bytes(S, th, th + 2) > room) {
+        fprintf(stderr, "ssl: refused: one SSL loader thread and its 3 samples in flight need about %.1f GB of host RAM, this process may take %.1f GB "
+                "more (16 GB stay for the machine); wait for other jobs or use smaller crops (ssl_global)\n", ssld_loader_bytes(S, th, th + 2) / 1e9, room / 1e9);
+        return 0;
+    }
+    if (th < asked)
+        fprintf(stderr, "ssl: %d SSL loaders (asked %d): %d with %d samples in flight need about %.1f GB of host RAM, this process may take %.1f GB\n", th, asked, asked,
+                asked + 2, ssld_loader_bytes(S, asked, asked + 2) / 1e9, room / 1e9);
+    return th;
 }
 int ssld_edge(const struct ssld_src *S) { return S && S->o.edge ? S->o.edge : SSLD_EDGE; }   /* nullptr (a trainer without a loader: tests): SSLD_EDGE */
 static int tok_inner(int32_t t, int T, int e)   /* e tokens (SSLD_EDGE / SSLD_TOK, or ssld_opt.edge's) from every face */
@@ -1433,7 +1494,7 @@ static int pair_view(const ssld_src *S, ssld_sample *s, uint64_t h)
     ssld_view *w = &s->v[1];
     const int M = w->n + 2 * SSLD_PAD, NL = (M - 1) / PAIR_Q + 2;
     const int64_t ro[3] = {w->o[0] - SSLD_PAD, w->o[1] - SSLD_PAD, w->o[2] - SSLD_PAD};
-    double *L = malloc((size_t)NL * NL * NL * 3 * sizeof *L), mn[3] = {1e300, 1e300, 1e300}, mx[3] = {-1e300, -1e300, -1e300};
+    double *L = malloc((size_t)NL * NL * NL * 3 * sizeof *L), mn[3] = {1e300, 1e300, 1e300}, mx[3] = {-1e300, -1e300, -1e300}, mxi = -1e300;
     if (!L) return -1;
     for (int a = 0; a < NL; a++)
         for (int b = 0; b < NL; b++)
@@ -1442,9 +1503,13 @@ static int pair_view(const ssld_src *S, ssld_sample *s, uint64_t h)
                 double *q = L + (((size_t)a * NL + b) * NL + c) * 3;
                 pair_pt(S, p, s->gside == 0, g, q);
                 for (int k = 0; k < 3; k++) mn[k] = fmin(mn[k], q[k]), mx[k] = fmax(mx[k], q[k]);
+                int in = 1;   /* a lattice point within a lattice step of the view itself (not its context): the view's own reach */
+                for (int k = 0; k < 3; k++) { const int u = (k == 0 ? a : k == 1 ? b : c) * PAIR_Q; in &= u >= SSLD_PAD - PAIR_Q && u <= SSLD_PAD + w->n + PAIR_Q; }
+                if (in) mxi = fmax(mxi, q[0]);
             }
     sbuf ob = {};
-    const int64_t lim[3] = {o->zlim, o->S[1], o->S[2]};
+    /* as read_range: a view whose own reach stays below the other scan's reserved limit reads its context only up to it (rev-data 7) */
+    const int64_t lim[3] = {(int64_t)ceil(mxi) + 2 <= o->rlim && o->rlim < o->zlim ? o->rlim : o->zlim, o->S[1], o->S[2]};
     for (int k = 0; k < 3; k++) {
         ob.o[k] = (int64_t)floor(mn[k]) - 1;
         int64_t hi = (int64_t)ceil(mx[k]) + 2;
@@ -1622,7 +1687,10 @@ static int view_live(const ssld_sample *s, const ssld_view *w)
    box's volume (global 1 is the other scan's, and a pair has no locals), so it reads that view and its context, not the whole box */
 static void read_range(const svol *v, const ssld_sample *s, int64_t lo[3], int64_t n[3])
 {
-    const int64_t lim[3] = {v->zlim, v->S[1], v->S[2]};
+    /* a draw wholly below the reserved limit reads its context only up to it (ALLOW: zlim passes rlim): the padding alone never reads, or marks
+       the run for, reserved voxels (rev-data 7); past the read the views see 0, as at the volume's end */
+    const int64_t end = s->pair ? s->v[0].o[0] + s->v[0].n : s->src.box[1];
+    const int64_t lim[3] = {end <= v->rlim && v->rlim < v->zlim ? v->rlim : v->zlim, v->S[1], v->S[2]};
     for (int a = 0; a < 3; a++) {
         lo[a] = (s->pair ? s->v[0].o[a] : s->src.box[2 * a]) - SSLD_PAD;
         int64_t hi = (s->pair ? s->v[0].o[a] + s->v[0].n : s->src.box[2 * a + 1]) + SSLD_PAD;
@@ -3141,3 +3209,117 @@ static int test_ssldscale(void)
     return bad;
 }
 ULTRA_TEST(ssldscale);
+
+/* ---- fix round 3 (rev-data 7, 8, 9, 11; rev2-new 4) ---- */
+/* rev-data 7: under ALLOW a draw wholly below the reserved limit reads its context only up to it (no read of, and no mark for, reserved voxels
+   through the padding); a draw that itself passes the limit reads to the volume's own z */
+int test_ssld_padcut(void)
+{
+    int bad = 0;
+    const int was = data_reserved_allow();
+    data_reserved_set(1);
+    data_saw_reset();
+    svol v = {.S = {1000, 512, 512}, .rlim = 600, .zlim = 1000};
+    ssld_sample s = {};
+    s.src.box[0] = 400, s.src.box[1] = 596, s.src.box[2] = 0, s.src.box[3] = 196, s.src.box[4] = 0, s.src.box[5] = 196;
+    int64_t lo[3], n[3];
+    read_range(&v, &s, lo, n);
+    const int64_t e1 = lo[0] + n[0];
+    s.src.box[1] = 610, s.src.box[0] = 414;
+    read_range(&v, &s, lo, n);
+    const int64_t e2 = lo[0] + n[0];
+    data_reserved_set(was);
+    printf("ssld_padcut: reserved limit 600: a draw ending at z 596 reads to %ld (want 600, not 612); one ending at 610 reads to %ld (want 626)\n", (long)e1, (long)e2);
+    bad |= e1 != 600 || e2 != 626;
+    return bad;
+}
+ULTRA_TEST(ssld_padcut);
+
+/* rev-data 8: a GP scan the corpus holds at level 1 (not 0) still carries its reserved third to its partner (gp_scan by name, not by level) */
+int test_ssld_gplevel(void)
+{
+    const fvol f[2] = {{"/nowhere/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr", 1, {9489, 3422, 3422}},
+                       {"/nowhere/PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr", 2, {3785, 6624, 6624}}};
+    ssld_opt o = {.seed = 3, .held = "", .pair_every = 2};
+    ssld_src *S = src_fake(f, 2, &o);
+    if (!S) return 1;
+    gp_fake_pair(S);
+    const int gp0 = gp_scan(&S->v[0]), gp1 = gp_scan(&S->v[1]);
+    gp_limits(S);
+    const int64_t lim = S->v[1].rlim;
+    ssld_close(S);
+    printf("ssld_gplevel: the GP scan at level 1 is a GP scan: %d (its partner: %d); the 2.403 um scan's limit %ld at level 2 (want at most 2096, "
+           "the GP plane)\n", gp0, gp1, (long)lim);
+    return !gp0 || gp1 || lim > 2096 || lim < 2096 - SSLD_CELL - 2;
+}
+ULTRA_TEST(ssld_gplevel);
+
+/* rev-data 9: a record whose field dips the plane between the old 17 x 17 columns (a 256-voxel bump of -300 level-0 voxels in fixed z, centred
+   between two of them): the partner's limit must take the dip, and no column every 8 voxels may cross the GP plane below the limit */
+int test_ssld_gpfield(void)
+{
+    const fvol f[2] = {{"/nowhere/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr", 0, {18977, 6844, 6844}},
+                       {"/nowhere/PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr", 2, {3785, 6624, 6624}}};
+    ssld_opt o = {.seed = 3, .held = "", .pair_every = 2};
+    ssld_src *S = src_fake(f, 2, &o);
+    if (!S) return 1;
+    gp_fake_pair(S);
+    xreg *r = &S->pr[0].r;
+    r->org[0] = r->org[1] = 0, r->org[2] = 10000, r->sp = 128, r->n[0] = 50, r->n[1] = 56, r->n[2] = 56;
+    r->D = calloc((size_t)50 * 56 * 56 * 3, 4);
+    for (int z = 0; z < 50; z++) r->D[(((size_t)z * 56 + 28) * 56 + 28) * 3 + 2] = -300;   /* fixed (x, y) = (3584, 3584) */
+    const int64_t lim = gp_partner_limit(S, &S->pr[0], 0);
+    int cross = 0;
+    for (int64_t y = 0; y < 6624; y += 8)
+        for (int64_t x = 0; x < 6624; x += 8) {
+            double q[3];
+            pair_pt(S, &S->pr[0], 0, (const double[3]){(double)lim - 1, (double)y, (double)x}, q);
+            cross += q[0] >= 12652 - 0.5;
+        }
+    ssld_close(S);
+    printf("ssld_gpfield: with a local dip of the plane between the old grid's columns the partner's limit is %ld (no dip: about 2064); columns every "
+           "8 voxels crossing the GP plane at the limit: %d\n", (long)lim, cross);
+    return lim > 2096 - 250 || cross;
+}
+ULTRA_TEST(ssld_gpfield);
+
+/* rev-data 11: a held entry with a volume id matches a store moved out of its scroll directory; a store linked in under another name is held through
+   its link (held_real); the scroll match is a whole path component (PHerc0500 does not hold PHerc0500P2) */
+int test_ssld_heldmatch(void)
+{
+    int bad = 0;
+    char d[96], a[200], b[200], c[200];
+    snprintf(d, sizeof d, "/tmp/ultra_ssld_held_%d", (int)getpid());
+    snprintf(a, sizeof a, "%s/PHercParis4", d), snprintf(b, sizeof b, "%s/PHercParis4/x.zarr", d), snprintf(c, sizeof c, "%s/renamed.zarr", d);
+    mkdir(d, 0700), mkdir(a, 0700), mkdir(b, 0700);
+    const int ln = symlink(b, c);
+    const int moved = ssld_held("PHercParis4/20260411134726", "/elsewhere/scans/20260411134726-9.6um.zarr", nullptr, 0);
+    const int other = ssld_held("PHercParis4/20260411134726", "/elsewhere/scans/20260411134727-9.6um.zarr", nullptr, 0);
+    const int plain = ssld_held("PHercParis4", c, nullptr, 0), linked = held_real("PHercParis4", c);
+    const int p2 = ssld_held("PHerc0500", "/r/PHerc0500P2/volumes/x.zarr", nullptr, 0);
+    printf("ssld_heldmatch: id outside its scroll directory held %d (want 1), another id %d (want 0); a link named otherwise: by name %d, through the "
+           "link %d (want 1); PHerc0500 holds PHerc0500P2: %d (want 0)\n", moved, other, plain, linked, p2);
+    bad |= !moved || other || ln || !linked || p2;
+    unlink(c), rmdir(b), rmdir(a), rmdir(d);
+    return bad;
+}
+ULTRA_TEST(ssld_heldmatch);
+
+/* rev2-new 4: the SSL loader's threads: a cfg's 16 (data.c's measured value) is cut to what the host RAM allows, never above ULTRA_LOADERS_MAX;
+   a room too small for one thread refuses (0); an unknown room (-1) keeps the asked count */
+int test_ssld_loaders(void)
+{
+    const fvol f[1] = {{"/nowhere/s/v.zarr", 0, {2000, 2000, 2000}}};
+    ssld_opt o = {.seed = 3, .held = ""};
+    ssld_src *S = src_fake(f, 1, &o);
+    if (!S) return 1;
+    const int64_t one = ssld_loader_bytes(S, 1, 3), six = ssld_loader_bytes(S, 6, 8);
+    const int a = ssld_loader_threads(S, 16, six), b = ssld_loader_threads(S, 40, -1), z = ssld_loader_threads(S, 2, one - 1), u = ssld_loader_threads(S, 3, -1);
+    S->o.long_every = 4;
+    const int64_t lng = ssld_loader_bytes(S, 1, 3);
+    ssld_close(S);
+    printf("ssld_loaders: bytes of 1 thread with 3 draws %.2f GB (with long-range draws %.2f GB); 16 asked in the room of 6: %d; 40 asked, room unknown: %d; "
+           "a room below one thread: %d; 3 asked, room unknown: %d\n", one / 1e9, lng / 1e9, a, b, z, u);
+    return a != 6 || b != ULTRA_LOADERS_MAX || z != 0 || u != 3 || !(lng > one);
+}
+ULTRA_TEST(ssld_loaders);

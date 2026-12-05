@@ -156,6 +156,10 @@ int ssld_manifest_head(const ssld_src *, char *line, size_t n);
 int ssld_manifest_pair(const ssld_src *, int k, char *line, size_t n);
 
 typedef struct ssld_loader ssld_loader;
+int64_t ssld_loader_bytes(const ssld_src *, int threads, int cap);   /* host bytes of such a loader, at most (its samples and scratch) */
+/* the SSL loader's threads (rev2-new 4): want (the cfg's loaders, or 2), at most ULTRA_LOADERS_MAX, lowered while the loader with want + 2
+   draws in flight passes room (data_host_room; < 0: unknown, no check). 0 (a message) when even one thread does not fit */
+int ssld_loader_threads(const ssld_src *, int want, int64_t room);
 ssld_loader *ssld_loader_open(const ssld_src *, uint64_t first, int threads, int cap);   /* draws first, first + 1, ... in order; cap: draws in flight */
 int ssld_loader_next(ssld_loader *, ssld_sample *);    /* the draw's ssld_load result; the sample is the caller's to ssld_free */
 double ssld_loader_wait(const ssld_loader *);

@@ -68,6 +68,17 @@ struct ssl {
     double bsa[SSL_NL], baf[SSL_NL];   /* bal_step: this step's summed square after the scale; the summed square after the scale and */
     double bafn[SSL_NL];               /*   the element count of the steps folded since the last ssl_monitor (rms_after: their combined RMS) */
     long bt[SSL_NL];
+    /* the balancer's guards (ssl 5): bpk the largest bias-corrected EMA a slot has had once its EMA spans its horizon (1 / (1 - B2) steps);
+       bcf the cap ssl_begin derives from it (a slot fading faster than the median slot keeps its fade instead of being scaled back to
+       RMS 1); blast the step + 1 of the slot's last call (a call after a step without one starts its EMA afresh); bdq / bgq the dense and
+       global queues' state at the last ssl_begin (-1: none yet; a change starts those slots' EMA afresh) */
+    double bpk[SSL_NL], bcf[SSL_NL];
+    uint64_t blast[SSL_NL];
+    int bdq, bgq;
+    /* the uninformative-target guard's student losses (ssl 9): DINO / iBOT summed over the steps since the last read, and those steps */
+    double lsum[2];
+    long lnum[2];
+    int lfold;                   /* this step's losses are in lsum */
     /* monitors */
     double *hg, *hd;             /* prototype usage counts since the last ssl_monitor (argmax of the raw teacher logits) */
     double *hgt, *hdt;           /* the same of the targets: argmax of the centred global logits, of Q after Sinkhorn */

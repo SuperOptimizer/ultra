@@ -311,6 +311,13 @@ static int mem_refuse2(int64_t need, int64_t avail, int64_t room)
     return 1;
 }
 static int mem_refuse(int64_t need, int64_t avail) { return mem_refuse2(need, avail, -1); }
+int64_t data_host_room(void)
+{
+    const int64_t avail = mem_available("/proc/meminfo"), room = cgroup_headroom("/proc/self/cgroup", "/sys/fs/cgroup");
+    if (avail < 0) return room;
+    const int64_t a = avail - KEEP;
+    return room >= 0 && room < a ? room : a;
+}
 /* loader threads: the cfg's `loaders`, or with 0 (the default) ultra_loaders' a third of the cores this process may use, at most 16, lowered
    until the data side fits host RAM. Measured on 24 cores, 256^3 windows of a volume pair (lw.cfg, winbench, a loaded machine): 1 / 2 / 4 /
    8 / 12 loaders 1.08 / 0.66 / 0.47 / 0.39 / 0.32 s per window, a second series flat from 8 to 16; each loader's own steps already run on

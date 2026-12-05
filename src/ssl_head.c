@@ -87,6 +87,8 @@ ssl *ssl_open(const ssl_cfg *c, int gpu, uint64_t seed)
     s->gqz = calloc((size_t)s->c.gq * c->emb + 1, 4); s->gpend = calloc((size_t)c->max_slot * c->emb, 4); s->gok = calloc(c->max_slot, 1);
     s->tt = c->tt0;
     s->slot_g = SSL_GLOBAL; s->slot_d = SSL_DENSE;
+    for (int k = 0; k < SSL_NL; k++) s->bcf[k] = 1;
+    s->bdq = s->bgq = -1;
     if (gpu >= 0) s->d = sslg_open(s);
     else {
         for (int h = 0; h < 2; h++) {
@@ -122,17 +124,45 @@ int ssl_gq_on(const ssl *s) { return s->c.gq > 0 && s->gqn == s->c.gq && s->step
 int ssl_gq_len(const ssl *s) { return s->c.gq; }
 int ssl_dq_on(const ssl *s) { return s->c.dq > 0 && s->dqn == s->c.dq && s->step >= (uint64_t)s->c.dq_from; }
 
-/* ---- the balancer ---- */
+/* ---- the balancer ----
+   Each slot's gradient is scaled to RMS 1 by an EMA of its mean square (B2: a horizon of 1 / (1 - B2) = 100 steps), with two guards (ssl 5):
+   - a slot that had no call for a step or more (a held head, a loss switched on late) and a queue that comes on (the dense queue at dq_from,
+     the global queue) start that slot's EMA afresh: an EMA of the old, smaller gradients would scale the first new ones up by
+     sqrt(ms_now / ms_old) for a whole horizon;
+   - a slot whose gradient fades faster than the run's other slots is not scaled back to RMS 1 (that would turn a fading loss, e.g. DINO
+     near collapse, into full-strength noise): its fade, sqrt(EMA / its largest EMA since the horizon filled), divided by the median fade
+     of the slots that stepped, caps its scale (bcf, at most 1). Slots fading together (every gradient shrinks as the losses fall) keep RMS
+     1; one slot alone always does. Only with ssl_cfg.bal_fade (cfg ssl_balfade; off by default); the peaks are tracked either way. */
+static void bal_reset(ssl *s, int k) { s->bv[k] = 0, s->bt[k] = 0, s->bpk[k] = 0, s->bcf[k] = 1; }
+static void bal_guards(ssl *s)   /* ssl_begin, after the previous step's fold */
+{
+    const double H = 1.0 / (1.0 - (double)B2);
+    double ph[SSL_NL], srt[SSL_NL];
+    int n = 0;
+    for (int k = 0; k < SSL_NL; k++) {
+        ph[k] = -1;
+        if (s->bt[k] <= 0) continue;
+        const double vh = s->bv[k] / (1.0 - pow((double)B2, (double)s->bt[k]));
+        if ((double)s->bt[k] >= H && vh > s->bpk[k]) s->bpk[k] = vh;
+        const int live = s->blast[k] && s->blast[k] >= s->step;   /* called in the last step (blast: that step + 1) */
+        if (s->bpk[k] > 0 && live) ph[k] = sqrt(vh / s->bpk[k]), srt[n++] = ph[k];
+    }
+    for (int i = 1; i < n; i++) for (int j = i; j > 0 && srt[j - 1] > srt[j]; j--) { const double x = srt[j]; srt[j] = srt[j - 1]; srt[j - 1] = x; }
+    const double med = n ? (n % 2 ? srt[n / 2] : 0.5 * (srt[n / 2 - 1] + srt[n / 2])) : 1;
+    for (int k = 0; k < SSL_NL; k++) s->bcf[k] = s->c.bal_fade && ph[k] >= 0 && med > 0 && ph[k] < med ? ph[k] / med : 1;
+}
 float ssl_balance(ssl *s, int slot, double sumsq, size_t nelem)
 {
     if (slot < 0 || slot >= SSL_NL) { fprintf(stderr, "ssl_balance: slot %d\n", slot); exit(2); }
     if (!fp_pos64(sumsq) || !nelem) return 1;   /* no gradient (or a non-finite one, which the step's own guard refuses): nothing to scale */
+    if (s->blast[slot] && s->step > s->blast[slot] && s->c.balance) bal_reset(s, slot);   /* a step or more without a call: afresh */
+    s->blast[slot] = s->step + 1;
     const double ms = sumsq / (double)nelem;
     if (s->c.bal_step && s->c.balance) {   /* the step's calls share one scale; the EMA takes the step's sum at the next ssl_begin */
         s->bss[slot] += sumsq, s->bnn[slot] += (double)nelem;
         if (!s->bt[slot]) s->brms[slot] = sqrt(s->bss[slot] / s->bnn[slot]);
         const double v = s->bt[slot] ? s->bv[slot] / (1.0 - pow((double)B2, (double)s->bt[slot])) : s->bss[slot] / s->bnn[slot];
-        const float f = (float)(s->bsc[slot] = 1.0 / sqrt(v));
+        const float f = (float)(s->bsc[slot] = s->bcf[slot] / sqrt(v));
         s->bsa[slot] += (double)f * f * sumsq;
         return f;
     }
@@ -140,7 +170,7 @@ float ssl_balance(ssl *s, int slot, double sumsq, size_t nelem)
     if (!s->c.balance) return (float)(s->bsc[slot] = 1);
     s->bv[slot] = (double)B2 * s->bv[slot] + (1.0 - (double)B2) * ms;
     s->bt[slot]++;
-    const float f = (float)(1.0 / sqrt(s->bv[slot] / (1.0 - pow((double)B2, (double)s->bt[slot]))));
+    const float f = (float)(s->bcf[slot] / sqrt(s->bv[slot] / (1.0 - pow((double)B2, (double)s->bt[slot]))));
     s->bsc[slot] = f;
     return f;
 }
@@ -154,7 +184,7 @@ static void gq_targets(ssl *s)
 {
     const int K = s->c.kg, E = s->c.emb, M = s->c.gq;
     int *slot = malloc((size_t)s->c.max_slot * sizeof(int)), n = 0;
-    for (int t = 0; t < s->c.max_slot; t++) if (s->slot_ok[t]) slot[n++] = t;
+    for (int t = 0; t < s->c.max_slot; t++) if (s->slot_ok[t] && s->gok[t]) slot[n++] = t;   /* a crop pooled over no cell has no target */
     if (s->d) {
         float *q = malloc((size_t)n * K * 4);
         sslg_gq_targets(s, slot, n, M, q);
@@ -198,7 +228,7 @@ void ssl_gtargets(ssl *s)
     const int K = s->c.kg;
     if (ssl_gq_on(s)) { gq_targets(s); return; }
     for (int t = 0; t < s->c.max_slot; t++) {
-        if (!s->slot_ok[t]) continue;
+        if (!s->slot_ok[t] || !s->gok[t]) continue;   /* a crop pooled over no cell (all skipped) has no target: its logits are the bias's */
         const double *l = s->lt + (size_t)t * K;
         double *q = s->tq + (size_t)t * K, mx = -DBL_MAX, Z = 0;
         int am = 0, at = 0;
@@ -231,10 +261,11 @@ void ssl_gloss(ssl *s, const double *L, const double *Z, const ssl_tok *tok, con
             const int t = tok[i].tgt[a];
             if (t < 0) continue;
             if (t >= s->c.max_slot || !s->slot_ok[t] || !s->tdone) { fprintf(stderr, "ssl_student_global: token %d names teacher slot %d, which this step has not filled\n", i, t); exit(2); }
+            if (!s->gok[t]) continue;   /* the teacher's crop pooled over no cell: no target */
             for (int k = 0; k < K; k++) T[k] += s->tq[(size_t)t * K + k];
             m++;
         }
-        if (!m) continue;
+        if (!m || !cnt[i]) continue;   /* no target, or a student token pooled over no cell (the bias's logits): no DINO */
         const double *l = L + (size_t)i * K;
         double mx = -DBL_MAX, Zs = 0, sT = 0;
         for (int k = 0; k < K; k++) { mx = fmax(mx, l[k]); sT += T[k]; }
@@ -484,6 +515,15 @@ static void sinkhorn(double *Eq, int N, int K, int iters)
     free(u); free(v);
 }
 
+/* the guard's student losses (ssl 9): the step's DINO and iBOT into the sums the next read averages (once per step; a head that did not run
+   adds nothing) */
+static void loss_fold(ssl *s)
+{
+    if (s->lfold) return;
+    s->lfold = 1;
+    if (s->loss[0] > 0) s->lsum[0] += s->loss[0], s->lnum[0]++;
+    if (s->loss[2] > 0) s->lsum[1] += s->loss[2], s->lnum[1]++;
+}
 /* ---- the calls ---- */
 void ssl_begin(ssl *s, uint64_t step, int npair, int nkoleo)
 {
@@ -497,6 +537,15 @@ void ssl_begin(ssl *s, uint64_t step, int npair, int nkoleo)
             s->baf[k] += s->bsa[k], s->bafn[k] += s->bnn[k];
             s->bss[k] = s->bnn[k] = s->bsa[k] = 0;
         }
+    {   /* a queue that comes on (or goes off) changes its head's loss: those slots' EMA starts afresh */
+        const int dq = ssl_dq_on(s), gq = ssl_gq_on(s);
+        if (s->bdq >= 0 && dq != s->bdq) bal_reset(s, SSL_DENSE), bal_reset(s, SSL_XDENSE);
+        if (s->bgq >= 0 && gq != s->bgq) bal_reset(s, SSL_GLOBAL), bal_reset(s, SSL_XGLOBAL);
+        s->bdq = dq, s->bgq = gq;
+    }
+    bal_guards(s);
+    loss_fold(s);
+    s->lfold = 0;
     const double f = s->c.tt_steps > 0 && step < (uint64_t)s->c.tt_steps ? (double)step / s->c.tt_steps : 1;
     s->tt = (double)s->c.tt0 + ((double)s->c.tt1 - (double)s->c.tt0) * f;
     s->npair = npair; s->nkoleo = nkoleo;
@@ -937,8 +986,11 @@ void ssl_monitor(ssl *s, ssl_mon *m)
         const double lg = log((double)s->c.kg), ld = log((double)s->c.kd);
         m->tent_g = s->ng ? s->th_g / (double)s->ng : 0;
         m->tent_d = s->nd ? s->th_d / (double)s->nd : 0;
-        const int ug = s->ng && m->tent_g > (1 - SSL_UN_T) * lg && s->loss[0] > (1 - SSL_UN_L) * lg;
-        const int ud = s->nd && m->tent_d > (1 - SSL_UN_T) * ld && s->loss[2] > (1 - SSL_UN_L) * ld;
+        loss_fold(s);   /* the student's losses: their mean over the read's steps, as the targets' entropy (one step's loss is noisy) */
+        const double lm_g = s->lnum[0] ? s->lsum[0] / s->lnum[0] : 0, lm_d = s->lnum[1] ? s->lsum[1] / s->lnum[1] : 0;
+        s->lsum[0] = s->lsum[1] = 0, s->lnum[0] = s->lnum[1] = 0;
+        const int ug = s->ng && m->tent_g > (1 - SSL_UN_T) * lg && lm_g > (1 - SSL_UN_L) * lg;
+        const int ud = s->nd && m->tent_d > (1 - SSL_UN_T) * ld && lm_d > (1 - SSL_UN_L) * ld;
         s->un_g = ug && s->armed[0] ? s->un_g + 1 : 0;
         s->un_d = ud && s->armed[1] ? s->un_d + 1 : 0;
         for (int h = 0; h < 2; h++) {   /* the release probe: after SSL_UN_READS held reads, one free read */
@@ -984,6 +1036,7 @@ static const void *get(const ckpt *c, const char *name, size_t bytes)
     if (!t || t->n != (bytes + 3) / 4) { fprintf(stderr, "ssl_load: checkpoint tensor %s missing or of another size (heads of another configuration)\n", name); exit(1); }
     return t->d;
 }
+enum { SSL_GUARD_N = 12 + SSL_NL };   /* ssl_guard: un_g, un_d, hreads[2], probe[2], lsum[2], lnum[2], bdq, bgq, bpk[SSL_NL] */
 /* nl: the balancer slots stored (SSL_NL; 8 in checkpoints from before the slot list grew to 16) */
 static size_t state_bytes(const ssl *s, int nl) { return (8 + (size_t)s->c.kg + 2 * (size_t)nl) * 8 + ((size_t)s->c.queue + (size_t)s->c.dq) * s->c.emb * 4; }
 void ssl_save(ssl *s, ckpt *c)
@@ -1019,6 +1072,12 @@ void ssl_save(ssl *s, ckpt *c)
         free(g);
     }
     free(st);
+    {   /* the guard's state (ssl 8): a resume mid-hold stays held, a release probe due stays due; the balancer's peaks */
+        double gd[SSL_GUARD_N] = {s->un_g, s->un_d, s->hreads[0], s->hreads[1], s->probe[0], s->probe[1], s->lsum[0], s->lsum[1], (double)s->lnum[0],
+                                  (double)s->lnum[1], s->bdq, s->bgq};
+        memcpy(gd + 12, s->bpk, sizeof s->bpk);
+        put(c, "ssl_guard", gd, sizeof gd);
+    }
 }
 void ssl_load(ssl *s, const ckpt *c)
 {
@@ -1069,6 +1128,15 @@ void ssl_load(ssl *s, const ckpt *c)
         const double *g = (const double *)gt->d;
         s->gqn = (int)g[1]; s->gqpos = (int)g[2];
         memcpy(s->gqz, g + 3, (size_t)s->c.gq * s->c.emb * 4);
+    }
+    const ckpt_t *gt2 = ckpt_get(c, "ssl_guard");   /* none (an older checkpoint): the guard and the peaks start afresh */
+    if (gt2 && gt2->n == (SSL_GUARD_N * 8 + 3) / 4) {
+        const double *gd = (const double *)gt2->d;
+        s->un_g = (int)gd[0], s->un_d = (int)gd[1], s->hreads[0] = (int)gd[2], s->hreads[1] = (int)gd[3], s->probe[0] = (int)gd[4], s->probe[1] = (int)gd[5];
+        s->lsum[0] = gd[6], s->lsum[1] = gd[7], s->lnum[0] = (long)gd[8], s->lnum[1] = (long)gd[9];
+        s->bdq = (int)gd[10], s->bgq = (int)gd[11];   /* the queues' state the run last saw: one coming on after the resume still restarts its slots */
+        memcpy(s->bpk, gd + 12, sizeof s->bpk);
+        s->armed[0] = s->un_g > 0, s->armed[1] = s->un_d > 0;   /* a head counting toward (or in) a hold had run its student calls */
     }
     if (s->d) sslg_up(s);
 }

@@ -852,10 +852,9 @@ ULTRA_C void sslg_teacher_global(ssl *s, const float *tap5, const uint8_t *mk5, 
     fwd(d, 0, d->T, d->X, n16, d->L);
     gpu_down(d->hf, d->L, (size_t)nb * K * 4);
     for (size_t i = 0; i < (size_t)nb * K; i++) s->lt[(size_t)slot0 * K + i] = (double)d->hf[i];
-    if (s->c.gq) {   /* the global queue's rows of this step: the teacher's unit embeddings, and whether a crop pooled any cell */
-        const int E = s->c.emb;
+    if (s->c.gq) GPU_CK(cudaMemcpyAsync(d->GQP + (size_t)slot0 * s->c.emb, d->Z, (size_t)nb * s->c.emb * 4, cudaMemcpyDeviceToDevice, 0));   /* the global queue's rows */
+    {   /* whether a crop pooled any cell: an empty one has no target (ssl_gtargets) and does not enter the queue */
         int *hc = (int *)malloc((size_t)nb * sizeof(int));
-        GPU_CK(cudaMemcpyAsync(d->GQP + (size_t)slot0 * E, d->Z, (size_t)nb * E * 4, cudaMemcpyDeviceToDevice, 0));
         gpu_down(hc, d->cnt, (size_t)nb * sizeof(int));
         for (int i = 0; i < nb; i++) s->gok[slot0 + i] = hc[i] > 0;
         free(hc);

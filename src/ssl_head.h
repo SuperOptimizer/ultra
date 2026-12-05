@@ -88,6 +88,8 @@ typedef struct {
     int opt;               /* the heads' optimiser kind (opt.h): 0 */
     float lr;              /* its step size (kind 0) or first step (kind 2): 1e-3, opt.h's default */
     int balance;           /* 1; 0: every scale is 1 (the gradient tests) */
+    int bal_fade;          /* 1: the balancer's fade cap (ssl_head.c bal_guards: a slot fading faster than the median slot keeps its fade);
+                              0 (default until the pretraining-fix test judges it): every slot to RMS 1 */
     int bal_step;          /* 0: each call's mean square updates its slot's EMA (one call per slot a step); 1: a slot's calls of one step
                               (e.g. DINO + KoLeo of the global and the local arenas) are summed, the EMA takes the step's combined mean
                               square at the next ssl_begin, and every call of a step gets the scale of the EMA so far: the step's whole

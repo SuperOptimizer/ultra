@@ -22,6 +22,7 @@ void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t 
 #include "ssl_head.h"
 #include "ssl_head_k.h"   /* the centre (struct ssl), for the monitor */
 #include "ssl_data.h"
+#include "data.h"   /* data_host_room */
 #include "ssl_views.h"
 #include "ssl_watch.h"
 #include "ssl_aux.h"
@@ -197,6 +198,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     if (c->ssl_kd) sc.kd = c->ssl_kd;
     if (c->ssl_kg) sc.kg = c->ssl_kg;
     sc.gq = c->ssl_gq;
+    sc.bal_fade = c->ssl_balfade;   /* the balancer's fade cap (off by default: judged in the pretraining-fix test) */
     sc.bal_step = 1;   /* a slot's calls of one step (globals and locals) share one scale: their sum has RMS 1 */
     if (c->ssl_dq_from >= 0) sc.dq_from = c->ssl_dq_from;
     t->s = ssl_open(&sc, g->dev, c->seed);
@@ -230,9 +232,11 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
         if (!t->w) { ssl_train_close(t); return nullptr; }
     }
     if (c->vic && mon) mon_def(mon, "mon", "mon.loss.vic", "1", "the vic term (ssl_aux.h): mean over the read's calls of ln-scale and correlation losses at d_5 and d_3", nullptr);
-    /* 0 (the cfg default): 2, measured: the loader wait is about 0 at 2 loaders with GPU views (g256p10); more would only add host memory
-       (th + 2 samples in flight, no RAM check here). A cfg's value as given (a warning above the cores) */
-    const int th = c->loaders > 0 ? ultra_loaders(c->loaders, "ssl") : 2;
+    /* 0 (the cfg default): 2, measured: the loader wait is about 0 at 2 loaders with GPU views (g256p10); more only add host memory. A cfg's
+       value (the key data.c's loader shares, where 12-16 is the measured best) at most ULTRA_LOADERS_MAX, and lowered until the th + 2 samples
+       in flight and the threads' scratch fit the host RAM this process may take (data_host_room: 16 GB stay for the machine) */
+    const int th = ssld_loader_threads(t->S, c->loaders > 0 ? ultra_loaders(c->loaders, "ssl") : 2, data_host_room());
+    if (th < 1) { ssl_train_close(t); return nullptr; }
     t->L = ssld_loader_open(t->S, t->next, th, th + 2);
     /* the arena budget: what the device has free once everything else exists (heads, teacher, optimiser, the watch, first-use
        buffers, below), plus the arena the net already holds; gnet_bytes is linear in the voxels */
@@ -745,6 +749,14 @@ static int vic_add(ssl_train *t, int lev, const float *tap, const uint8_t *mask,
     t->vsum += L, t->vn++;
     return 1;
 }
+/* a global crop's DINO box in level-5 cells (ssl 7): with cfg dino_edge, the cells at least the scoring edge (ssld_edge, rounded up to whole
+   cells) from every face, as iBOT scores only tokens that far in (a cell near a face carries the zero padding's imprint: SSL.md's edge sweep);
+   the whole crop when nothing would remain */
+static void gbox(const ssl_train *t, const crop *c, int box[6])
+{
+    const int s = c->c.n[0] / 32, m = t->c.dino_edge ? (ssld_edge(t->S) + 31) / 32 : 0, k = s - 2 * m >= 1 ? m : 0;
+    for (int a = 0; a < 3; a++) box[a] = c->c.o[a] / 32 + k, box[3 + a] = s - 2 * k;
+}
 static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
 {
     const cfg *c = &t->c;
@@ -769,7 +781,8 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             const int n5[3] = {gan[k][0] / 32, gan[k][1] / 32, gan[k][2] / 32};
             for (int i = 0; i < ng; i++) {
                 if (gc[i].c.arena != k) continue;
-                const int s = gc[i].c.n[0] / 32, box[1][6] = {{gc[i].c.o[0] / 32, gc[i].c.o[1] / 32, gc[i].c.o[2] / 32, s, s, s}};
+                int box[1][6];
+                gbox(t, &gc[i], box[0]);
                 if (c->sd_terms & 1) ssl_teacher_global(t->s, t->d5, t->m5, n5, box, 1, slot0[gc[i].p] + gc[i].a);
             }
             /* the rows whose teacher cell is in this arena: those of student view a whose other view 1 - a lies here */
@@ -814,8 +827,9 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             int nt = 0;
             for (int i = 0; i < ng; i++) {
                 if (gc[i].c.arena != a) continue;
-                const int s = gc[i].c.n[0] / 32, p = gc[i].p;
-                tok[nt++] = (ssl_tok){{gc[i].c.o[0] / 32, gc[i].c.o[1] / 32, gc[i].c.o[2] / 32, s, s, s}, {slot0[p] + (1 - gc[i].a), -1}, p, 1};
+                const int p = gc[i].p;
+                tok[nt] = (ssl_tok){{}, {slot0[p] + (1 - gc[i].a), -1}, p, 1};
+                gbox(t, &gc[i], tok[nt++].box);
             }
             int have5 = 0;
             if (c->sd_terms & 1) {
@@ -2120,6 +2134,24 @@ static int test_sslbalmode(void)
     return bad;
 }
 ULTRA_TEST(sslbalmode);
+
+/* rev-ssl 7: a global crop's DINO box leaves out the cells within the scoring edge of every face (dino_edge 1, the default), a 224 crop at
+   (64, 32, 0) pools the inner 5^3 of its 7^3 cells; with dino_edge 0 every cell; a crop of 2 cells, which would keep none, every cell */
+static int test_ssldinoedge(void)
+{
+    ssl_train t = {};
+    t.c.dino_edge = 1;
+    crop a = {.c = {.n = {224, 224, 224}, .o = {64, 32, 0}}}, b = {.c = {.n = {64, 64, 64}, .o = {0, 0, 0}}};
+    int x[6], y[6], z[6];
+    gbox(&t, &a, x), gbox(&t, &b, z);
+    t.c.dino_edge = 0;
+    gbox(&t, &a, y);
+    printf("  224 crop at (64, 32, 0): DINO box %d %d %d + %d %d %d (dino_edge 1), %d %d %d + %d %d %d (0); a 64 crop: %d %d %d + %d %d %d\n", x[0], x[1], x[2], x[3],
+           x[4], x[5], y[0], y[1], y[2], y[3], y[4], y[5], z[0], z[1], z[2], z[3], z[4], z[5]);
+    const int want[3][6] = {{3, 2, 1, 5, 5, 5}, {2, 1, 0, 7, 7, 7}, {0, 0, 0, 2, 2, 2}};
+    return memcmp(x, want[0], sizeof x) || memcmp(y, want[1], sizeof y) || memcmp(z, want[2], sizeof z);
+}
+ULTRA_TEST(ssldinoedge);
 
 /* gpuhold --gpu G --gb X --sec S: hold X GB of device memory for S seconds (a stand-in for another job on the card, to test the
    trainer's budget and auto recompute against less free memory) */
