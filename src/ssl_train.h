@@ -18,6 +18,7 @@ typedef struct {
     double mgm_vox;           /* what each loss averaged over: MGM masked voxels with a target, iBOT dense rows, DINO pairs, KoLeo tokens */
     int ibot_rows, dino_pairs, koleo_tok;
     int head_skips;
+    double mgm1_raw, mgm1_after, mgm1_n;   /* mgm_d1: the d_1 tap gradient's sum of squares before and after the balancer, and its element count */
     double sp_s[3], sp_t[3];  /* d_3 features at the scored cells (student) and their mapped cells (teacher): across-token spread, RMS, arenas */           /* train.c: heads' steps skipped (ssl_train_after) */
 } ssl_stats;
 

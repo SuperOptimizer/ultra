@@ -1,5 +1,6 @@
 /* ssl_aux.h: the vic term (host) and the d_1 grey head (host reference, state, Adam; the arena pass on the device in ssl_aux.cu) */
 #include "ssl_aux.h"
+#include "ssl_head.h"
 #include "ultra.h"
 #include "fp.h"
 #include <math.h>
@@ -187,16 +188,23 @@ double ssl_mgm1_arena(ssl_mgm1 *h, const float *tap1, const uint8_t *target, con
     if (h->dev) return ssl_mgm1_dev_arena(h->dev, h->W, h->b, 0, tap1, target, mask, n, w, g1, h->dW, h->db);
     return ssl_mgm1_ref(h->W, h->b, tap1, target, mask, n, w, h->dW, h->db, g1);
 }
-void ssl_mgm1_balance(ssl_mgm1 *h, float *g1, size_t n)
+float ssl_mgm1_balance(ssl_mgm1 *h, ssl *s, float *g1, size_t n, double *msp)
 {
     double ms = 0;
     if (h->dev) ms = ssl_mgm1_dev_ms(h->dev, g1, n, 1.f);
     else { for (size_t i = 0; i < n; i++) ms += (double)g1[i] * g1[i]; ms /= n ? n : 1; }
-    if (!(ms > 0) || !fp_isfinite(ms)) return;
-    h->ema = 0.99 * h->ema + 0.01 * ms, h->emac = 0.99 * h->emac + 0.01;
-    const float sc = (float)(1 / sqrt(h->ema / h->emac));
+    if (msp) *msp = ms;
+    if (!(ms > 0) || !fp_isfinite(ms)) return 1.f;
+    float sc;
+    if (s) sc = ssl_balance(s, SSL_MGM, ms * (double)n, n);   /* the run's MGM slot (before: the own EMA, unseen by the monitor and the fade cap) */
+    else {
+        h->ema = 0.99 * h->ema + 0.01 * ms, h->emac = 0.99 * h->emac + 0.01;
+        sc = (float)(1 / sqrt(h->ema / h->emac));
+    }
+    if (sc == 1.f) return sc;
     if (h->dev) ssl_mgm1_dev_ms(h->dev, g1, n, sc);
     else for (size_t i = 0; i < n; i++) g1[i] *= sc;
+    return sc;
 }
 void ssl_mgm1_step(ssl_mgm1 *h, double lr)
 {
@@ -343,6 +351,53 @@ static int test_sslmgm1(void)
     return !(e1 < 0.02 * m1) || !(e2 < 0.02 * m2) || !(La < 0.8 * L / w) || !same;
 }
 ULTRA_TEST(sslmgm1);
+
+/* sslmgm1bal: with the heads, the d_1 gradient is balanced by the run's MGM slot, so the monitor reads it (5b20f86 balanced it by the
+   head's own EMA: grad.raw.mgm and grad.scale.mgm stayed 0 under mgm_d1 and health failed the run). Two arenas a step at RMS 1e-3 and 3e-3
+   over 20 steps (bal_step, the trainer's): the step's combined RMS after the balancer 1, the monitor's raw RMS the combined raw (2.24e-3), its
+   scale > 0 and its after-RMS about 1 (the first step's scale is the step's own); without the heads the own EMA still brings a lone call to RMS 1 */
+static int test_sslmgm1bal(void)
+{
+    enum { N = 4096 * MGM1_C };
+    static float g[N];
+    ssl_cfg c = ssl_defaults();
+    c.hid = 64, c.kg = 64, c.kd = 64, c.dq = 0, c.max_slot = 4, c.max_tok = 8, c.max_row = 64, c.bal_step = 1;
+    ssl *s = ssl_open(&c, -1, 4);
+    ssl_mgm1 *h = ssl_mgm1_open(-1, 4);
+    uint64_t z = 9;
+    double after = 0, msr = 0;
+    for (int t = 0; t < 20; t++) {
+        ssl_begin(s, (uint64_t)t, 1, 1);
+        double ss = 0;
+        for (int a = 0; a < 2; a++) {
+            const double r = a ? 3e-3 : 1e-3;
+            for (int i = 0; i < N; i++) g[i] = (float)(r * gauss(&z));
+            double ms;
+            ssl_mgm1_balance(h, s, g, N, &ms);
+            msr += ms;
+            for (int i = 0; i < N; i++) ss += (double)g[i] * g[i];
+        }
+        after = sqrt(ss / (2.0 * N));
+    }
+    ssl_begin(s, 20, 1, 1);   /* folds the last step into the slot */
+    ssl_mon m;
+    ssl_monitor(s, &m);
+    const double want = sqrt((1e-6 + 9e-6) / 2);
+    printf("  mgm_d1 through the MGM slot: step RMS after the balancer %.4f (want 1); monitor raw %.3e (want %.3e), scale %.3e, after %.4f; raw mean square seen %.3e\n",
+           after, m.rms[SSL_MGM], want, m.scale[SSL_MGM], m.rms_after[SSL_MGM], msr / 40);
+    int bad = !(fabs(after - 1) < 0.02) || !(fabs(m.rms[SSL_MGM] / want - 1) < 0.05) || !(m.scale[SSL_MGM] > 0) || !(fabs(m.rms_after[SSL_MGM] - 1) < 0.05) ||
+              !(fabs(msr / 40 / (want * want) - 1) < 0.05);
+    ssl_close(s);
+    for (int i = 0; i < N; i++) g[i] = (float)(1e-3 * gauss(&z));
+    const float f = ssl_mgm1_balance(h, nullptr, g, N, nullptr);
+    double ss = 0;
+    for (int i = 0; i < N; i++) ss += (double)g[i] * g[i];
+    printf("  without the heads (own EMA): scale %.4g, RMS after %.4f (want 1)\n", f, sqrt(ss / N));
+    bad |= !(fabs(sqrt(ss / N) - 1) < 0.02);
+    ssl_mgm1_close(h);
+    return bad;
+}
+ULTRA_TEST(sslmgm1bal);
 
 /* the device's arena pass equals the host reference (loss, d_1 gradient, head gradient), and the balancer's mean square */
 #include "gpu.h"

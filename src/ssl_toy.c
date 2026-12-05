@@ -892,6 +892,43 @@ static int test_gssltoy(void)
     return toy(dev, SSLTOY_ARMS, 300, 4, 1);
 }
 ULTRA_TEST(gssltoy);
+/* gsslmgm1bal: the trainer with mgm_d1 and the balancer (vic, ssl_headnorm, ssl_balfade on, as the 5090 smoke run): MGM reaches the backbone
+   at the d_1 tap (its gradient RMS after the balancer about 1 a step) and the monitor reads it (grad.raw.mgm > 0, grad.scale.mgm > 0). On
+   5b20f86 the monitor's MGM slot read 0 (the own-EMA balancer) */
+static int test_gsslmgm1bal(void)
+{
+    GPU_TEST_DEV(dev);
+    enum { P = 2, STEPS = 4 };
+    cfg *c = cfg_parse("seed 3\nw_sd 1\nw_mgm 1\nplaces 2\nssl_headnorm 1\nvic 1\nssl_balfade 1\nmgm_d1 1\n");
+    if (!c) return 1;
+    net *m;
+    GPU_CK(cudaSetDevice(dev));
+    ssl_train *t = ssl_train_toy_open(dev, c, &m);
+    uint64_t s = 11;
+    ssld_sample sm[P] = {};
+    double raw = 0, aft = 0, n = 0, last = 0;
+    int bad = 0;
+    for (int st = 0; st < STEPS; st++) {
+        step_samples(sm, P, &s);
+        ssl_stats ss = {};
+        const int r = ssl_train_toy_step(t, sm, P, (uint64_t)st, &ss);
+        for (int p = 0; p < P; p++) ssld_free(&sm[p]);
+        if (r != 0) { fprintf(stderr, "gsslmgm1bal: step %d returned %d\n", st, r); bad = 1; break; }
+        raw += ss.mgm1_raw, aft += ss.mgm1_after, n += ss.mgm1_n;
+        last = ss.mgm1_n > 0 ? sqrt(ss.mgm1_after / ss.mgm1_n) : 0;
+        printf("  step %d: MGM %.4f; d_1 tap gradient RMS raw %.3e, after the balancer %.4f\n", st, ss.mgm, ss.mgm1_n > 0 ? sqrt(ss.mgm1_raw / ss.mgm1_n) : 0, last);
+    }
+    ssl_mon mo;
+    ssl_monitor(ssl_train_heads(t), &mo);
+    printf("  monitor: grad.raw.mgm %.3e, grad.scale.mgm %.3e, grad.after.mgm %.4f; d_1 tap over the run: raw %.3e, after %.4f\n", mo.rms[SSL_MGM], mo.scale[SSL_MGM],
+           mo.rms_after[SSL_MGM], n > 0 ? sqrt(raw / n) : 0, n > 0 ? sqrt(aft / n) : 0);
+    bad |= !(n > 0) || !(raw > 0) || !(mo.rms[SSL_MGM] > 0) || !(mo.scale[SSL_MGM] > 0) || !(mo.rms_after[SSL_MGM] > 0.5) || !(last > 0.5 && last < 2);
+    ssl_train_close(t);
+    net_close(m);
+    cfg_free(c);
+    return bad;
+}
+ULTRA_TEST(gsslmgm1bal);
 static int cmd_ssltoy(int argc, char **argv)
 {
     const char *arms = SSLTOY_ARMS;

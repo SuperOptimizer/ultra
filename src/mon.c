@@ -412,7 +412,7 @@ const mon_metric mon_train[] = {
     {"mon", "mon.koleo_nn", "1", "mean nearest-neighbour distance of the KoLeo tokens since the last row", MN_DINO},
     {"mon", "grad.raw.global", "1", "gradient RMS of DINO + KoLeo at the bottleneck tap, before the balancer", MN_DINO},
     {"mon", "grad.raw.dense", "1", "gradient RMS of iBOT at the d_3 tap, before the balancer", MN_IBOT},
-    {"mon", "grad.raw.mgm", "1", "gradient RMS of MGM at the grey logits, before the balancer", MN_MGM},
+    {"mon", "grad.raw.mgm", "1", "gradient RMS of MGM before the balancer: at the grey logits, or with mgm_d1 at the d_1 tap", MN_MGM},
     {"mon", "grad.scale.global", "1", "balancer scale of the global slot (raw x scale = the RMS that reached the backbone; 0: no gradient yet)", MN_DINO},
     {"mon", "grad.scale.dense", "1", "balancer scale of the dense slot", MN_IBOT},
     {"mon", "grad.scale.mgm", "1", "balancer scale of the MGM slot", MN_MGM},

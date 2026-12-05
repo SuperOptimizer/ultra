@@ -980,7 +980,10 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
             const double w = mtot > 0 ? q->mcnt[a] / mtot : 0;
             gnet_tap(g, 1, t->d1);
             st->mgm += ssl_mgm1_arena(t->m1, t->d1, t->tg, t->mk, gan[a], w, t->g1);
-            ssl_mgm1_balance(t->m1, t->g1, V / 8 * 64);
+            const size_t n1 = V / 8 * 64;
+            double ms1;   /* the raw d_1 gradient's mean square (ssl_stats mgm1_*: what reached the backbone, before and after the balancer) */
+            const float f1 = ssl_mgm1_balance(t->m1, t->s, t->g1, n1, &ms1);
+            if (ms1 > 0 && fp_isfinite(ms1)) st->mgm1_raw += ms1 * (double)n1, st->mgm1_after += (double)f1 * f1 * ms1 * (double)n1, st->mgm1_n += (double)n1;
             if (t->alev >> 1 & 1) {
                 gnet_tap_mask(g, 1, t->amk);
                 ssl_anchor_add(&t->anc[1], t->d1, t->amk, V / 8, t->g1, 1, t->ad2);

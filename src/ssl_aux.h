@@ -42,9 +42,12 @@ void ssl_mgm1_close(ssl_mgm1 *);
    over the arena's scored voxels to the step's loss (returned) and w x its gradient to the head's; g1 [V1][64] = dL/dtap1, before the
    balancer (ssl_mgm1_scale gives the scale to apply) */
 double ssl_mgm1_arena(ssl_mgm1 *, const float *tap1, const uint8_t *target, const uint8_t *mask, const int n[3], double w, float *g1);
-/* the balancer of the d_1 gradient: g1 (n values, same memory as ssl_mgm1_arena's) scaled to the step's RMS-1 share (EMA 0.99 of the
-   mean square, bias-corrected: ssl_head's rule) */
-void ssl_mgm1_balance(ssl_mgm1 *, float *g1, size_t n);
+/* the balancer of the d_1 gradient: g1 (n values, same memory as ssl_mgm1_arena's) scaled in place. With the heads s, by their MGM slot
+   (ssl_balance(s, SSL_MGM): the run's balancer, its fade cap and step-shared scale, read by ssl_monitor as grad.raw / scale / after.mgm);
+   without (nullptr: tests of the head alone), by the head's own EMA 0.99 of the mean square (bias-corrected). Returns the scale applied
+   (1 when g1 is zero or non-finite: untouched) and g1's mean square before it in *ms (may be nullptr) */
+typedef struct ssl ssl;
+float ssl_mgm1_balance(ssl_mgm1 *, ssl *s, float *g1, size_t n, double *ms);
 void ssl_mgm1_step(ssl_mgm1 *, double lr);       /* Adam on the summed head gradient (then zeroed) */
 void ssl_mgm1_save(const ssl_mgm1 *, ckpt *);    /* "mgm1" */
 int  ssl_mgm1_load(ssl_mgm1 *, const ckpt *);    /* 0 when found */
