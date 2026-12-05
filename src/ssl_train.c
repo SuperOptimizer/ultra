@@ -29,6 +29,7 @@ void ssl_relseg(const float *a, const float *b, const size_t *off, const size_t 
 #include "ssl_aux.h"
 #include "ssl_ln.h"
 #include "ssl_koleo.h"
+#include "ssl_anchor.h"
 #include "mon.h"
 #include "zarr.h"
 #include "json.h"
@@ -125,6 +126,11 @@ struct ssl_train {
     sslk *kb;              /* cfg ssl_headnorm: KoLeo on the backbone's pooled global token (ssl_koleo.h), weight kw; the heads' KoLeo is off */
     double kw;
     int nkol;
+    int alev;              /* cfg anchor_levels, the levels the student reaches (ssl_anchor.h) */
+    ssl_anchor anc[6];
+    float *ax, *ag;        /* a level's tap and the anchor's gradient (levels without a buffer of their own) */
+    uint8_t *amk;          /* a level's skip mask */
+    double *ad2;           /* the anchor's device moments */
 };
 
 static uint64_t fs_seed(uint64_t step, int i) { return (step + 1) * 0x9E3779B97F4A7C15ull ^ (uint64_t)(i + 1) * 0xD1B54A32D192ED03ull; }
@@ -136,7 +142,7 @@ static void *dnew(size_t b) { void *p; GPU_CK(cudaMalloc(&p, b ? b : 1)); return
    level-5 mask, the MGM target and mask */
 static double extra_bpv(void) { return 2.0 * 192 * 4 / 32768 + 2.0 * 128 * 4 / 512 + 1.0 / 32768 + 2; }
 /* cfg mgm_d1: the fp32 d_1 tap and its gradient (64 channels at 1/8 of the voxels); cfg vic: the level-3 mask and the vic gradient scratch */
-static double aux_bpv(const cfg *c) { return (c->mgm_d1 ? 2.0 * 64 * 4 / 8 : 0) + (c->vic ? 1.0 / 512 + 128 * 4 / 512.0 : 0) + (c->ssl_headnorm ? 192 * 4 / 32768.0 + 128 * 4 / 512.0 : 0); }
+static double aux_bpv(const cfg *c) { return (c->mgm_d1 ? 2.0 * 64 * 4 / 8 : 0) + (c->vic ? 1.0 / 512 + 128 * 4 / 512.0 : 0) + (c->ssl_headnorm ? 192 * 4 / 32768.0 + 128 * 4 / 512.0 : 0) + (c->anchor_levels ? 2.0 * 64 * 4 / 8 + 1.0 / 8 : 0); }
 
 /* the device copy of the backbone's conv weights before a step and the reduction's scratch (the heads' derived step) */
 static void relbufs(ssl_train *t)
@@ -156,6 +162,7 @@ static void bufs(ssl_train *t)
     if (t->w) t->tl = malloc(sizeof(double) * ((size_t)2 * ssl_defaults().max_row + 2 * (size_t)ssl_defaults().max_tok * MAXP + 16));
     if (t->c.mgm_d1) { t->d1 = dnew(mv / 8 * 64 * 4 + 4096); t->g1 = dnew(mv / 8 * 64 * 4 + 4096); }
     if (t->c.ssl_headnorm && t->c.w_sd) { t->x5 = dnew(mv / 32768 * 192 * 4 + 4096); t->x3 = dnew(mv / 512 * 128 * 4 + 4096); }
+    if (t->alev) { t->ax = dnew(mv / 8 * 64 * 4 + 4096); t->ag = dnew(mv / 8 * 64 * 4 + 4096); t->amk = dnew(mv / 8 + 4096); t->ad2 = dnew((2 * SSL_ANCHOR_CMAX + 1) * 8); }
     if (t->c.vic) {
         t->m3 = dnew(mv / 512 + 4096), t->dvg = dnew(mv / 512 * 128 * 4 + 4096);
         const size_t n3 = mv / 512 + 1;
@@ -163,6 +170,31 @@ static void bufs(ssl_train *t)
     }
 }
 
+static void anchor_reinit(ssl_train *t) { for (int l = 1; l <= 5; l++) if (t->alev >> l & 1) ssl_anchor_init(&t->anc[l], gnet_tap_ch(t->g, l)); }
+/* cfg anchor_levels: the levels the student's global forward reaches (it stops at d_3 with w_sd alone, d_1 with mgm_d1, runs whole with
+   the grey rows), their anchors (from the checkpoint's "anchor" when it has them) and taps */
+static void anchor_open(ssl_train *t, const ckpt *resume)
+{
+    const cfg *c = &t->c;
+    const int lo = c->mgm_d1 ? 1 : c->w_mgm ? 1 : 3;
+    t->alev = c->anchor_levels & ~((1 << lo) - 1) & 0x3e;
+    if (c->anchor_levels && t->alev != c->anchor_levels)
+        fprintf(stderr, "ssl_train: anchor_levels %#x: the student stops at d_%d, levels below it dropped (%#x)\n", c->anchor_levels, lo, t->alev);
+    const ckpt_t *k = resume ? ckpt_get(resume, "anchor") : nullptr;
+    size_t at = 0;
+    for (int l = 1; l <= 5; l++) {
+        if (!(t->alev >> l & 1)) continue;
+        const int C = gnet_tap_ch(t->g, l);
+        ssl_anchor_init(&t->anc[l], C);
+        if (k && at + 1 + 2 * (size_t)C <= k->n) {
+            t->anc[l].k = (int)k->d[at];
+            for (int q = 0; q < C; q++) t->anc[l].mu0[q] = k->d[at + 1 + q], t->anc[l].s0[q] = k->d[at + 1 + C + q];
+        }
+        at += 1 + 2 * (size_t)C;
+    }
+    if (k && at != k->n) fprintf(stderr, "ssl_train: the checkpoint's anchors are for other levels: measured afresh\n"), memset(t->anc, 0, sizeof t->anc), anchor_reinit(t);
+    t->taps |= t->alev;
+}
 static void drift_open(ssl_train *);
 static double arena_bytes(const ssl_train *, const int an[3], int loc);
 ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ckpt *resume, struct mon *mon)
@@ -175,6 +207,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     if (c->mgm_d1 && !c->w_mgm) { fprintf(stderr, "ssl_train: mgm_d1 moves MGM to d_1: it needs w_mgm 1\n"); return nullptr; }
     if (c->vic && !c->w_sd) { fprintf(stderr, "ssl_train: vic acts on the taps the heads read: it needs w_sd 1\n"); return nullptr; }
     if (c->ssl_headnorm && !c->w_sd) { fprintf(stderr, "ssl_train: ssl_headnorm changes what the heads read: it needs w_sd 1\n"); return nullptr; }
+    if (c->anchor_levels && (!c->w_sd || (c->anchor_levels & 1))) { fprintf(stderr, "ssl_train: anchor_levels: bits 1..5 (decoder taps d_1 .. d_5), with w_sd 1\n"); return nullptr; }
     if (c->w_mgm && !c->mgm_d1 && K < REF_ROW_GREY + SSL_BINS) {
         fprintf(stderr, "ssl_train: w_mgm needs the grey rows %d..%d of the head, which has %d rows (cfg rows %d or more)\n", REF_ROW_GREY,
                 REF_ROW_GREY + SSL_BINS - 1, K, REF_ROW_GREY + SSL_BINS);
@@ -190,6 +223,7 @@ ssl_train *ssl_train_open(const cfg *c, struct net *m, const char *out, const ck
     t->best_seen = -1, t->best_auc = 0;
     snprintf(t->out, sizeof t->out, "%s", out);
     t->taps = (c->w_sd ? 1 << 5 | 1 << 3 : 0) | (c->mgm_d1 ? 1 << 1 : 0);
+    anchor_open(t, resume);
     gnet_taps(g, t->taps);
     if (c->mgm_d1) {
         t->m1 = ssl_mgm1_open(g->dev, c->seed);
@@ -339,8 +373,8 @@ void ssl_train_close(ssl_train *t)
     sslw_close(t->w);
     ssl_close(t->s);
     sslk_close(t->kb);
-    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk, t->did, t->dA, t->d1, t->g1, t->m3, t->dvg, t->x5, t->x3};
-    for (int i = 0; i < 15; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
+    void *d[] = {t->d5, t->g5, t->m5, t->d3, t->g3, t->tg, t->mk, t->did, t->dA, t->d1, t->g1, t->m3, t->dvg, t->x5, t->x3, t->ax, t->ag, t->amk, t->ad2};
+    for (size_t i = 0; i < sizeof d / sizeof *d; i++) if (d[i]) GPU_CK(cudaFree(d[i]));
     ssl_mgm1_close(t->m1);
     ssl_vic_close(t->va[0]), ssl_vic_close(t->va[1]);
     free(t->hx), free(t->hg), free(t->hm), free(t->hr), free(t->hgr);
@@ -904,6 +938,7 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
                 have5 = 1;
             }
             if (c->vic) have5 |= vic_add(t, 0, t->d5, t->m5, vol3(n5), 192, t->g5, have5);
+            if (t->alev >> 5 & 1) have5 |= ssl_anchor_add(&t->anc[5], t->d5, t->m5, vol3(n5), t->g5, have5, t->ad2);
             if (have5) gnet_tap_grad(g, 5, t->g5);
             gnet_tap(g, 3, t->d3);
             /* the scored cells of every student view in this arena, in one call (it overwrites the whole tap gradient) */
@@ -929,13 +964,27 @@ static int run_prep(ssl_train *t, sprep *q, int k0, ssl_stats *st)
                 gnet_tap_mask(g, 3, t->m3);
                 have3 |= vic_add(t, 1, t->d3, t->m3, V / 512, 128, t->g3, had3);
             }
+            if (t->alev >> 3 & 1) {
+                gnet_tap_mask(g, 3, t->amk);
+                have3 |= ssl_anchor_add(&t->anc[3], t->d3, t->amk, V / 512, t->g3, have3, t->ad2);
+            }
             if (have3) gnet_tap_grad(g, 3, t->g3);
+            for (int l = 4; l >= 1; l--) {   /* the anchored levels without a gradient of their own (d_1 has one with mgm_d1) */
+                if (l == 3 || !(t->alev >> l & 1) || (l == 1 && c->mgm_d1)) continue;
+                gnet_tap(g, l, t->ax);
+                gnet_tap_mask(g, l, t->amk);
+                if (ssl_anchor_add(&t->anc[l], t->ax, t->amk, V >> 3 * l, t->ag, 0, t->ad2)) gnet_tap_grad(g, l, t->ag);
+            }
         }
         if (c->w_mgm && c->mgm_d1) {   /* MGM from d_1 (ssl_aux.h) */
             const double w = mtot > 0 ? q->mcnt[a] / mtot : 0;
             gnet_tap(g, 1, t->d1);
             st->mgm += ssl_mgm1_arena(t->m1, t->d1, t->tg, t->mk, gan[a], w, t->g1);
             ssl_mgm1_balance(t->m1, t->g1, V / 8 * 64);
+            if (t->alev >> 1 & 1) {
+                gnet_tap_mask(g, 1, t->amk);
+                ssl_anchor_add(&t->anc[1], t->d1, t->amk, V / 8, t->g1, 1, t->ad2);
+            }
             gnet_tap_grad(g, 1, t->g1);
         } else if (c->w_mgm) {
             const uint16_t *lg = gnet_logits(g);   /* fp16 planes: the fused row-group path packs dL/dlogits without fp32 planes */
@@ -1361,6 +1410,21 @@ void ssl_train_save(ssl_train *t, ckpt *k)
     memcpy(f, &t->best_auc, 8);   /* the best probe's AUC so far (a double in two floats' bytes) */
     ckpt_add(k, "ssl_best", (int[]){2}, 1, f);
     if (t->m1) ssl_mgm1_save(t->m1, k);
+    if (t->alev) {
+        size_t na = 0;
+        for (int l = 1; l <= 5; l++) if (t->alev >> l & 1) na += 1 + 2 * (size_t)t->anc[l].C;
+        float *fa = malloc(na * 4);
+        size_t at = 0;
+        for (int l = 1; l <= 5; l++) {
+            if (!(t->alev >> l & 1)) continue;
+            const ssl_anchor *a = &t->anc[l];
+            fa[at++] = (float)a->k;
+            for (int q = 0; q < a->C; q++) fa[at + q] = (float)a->mu0[q], fa[at + a->C + q] = (float)a->s0[q];
+            at += 2 * (size_t)a->C;
+        }
+        ckpt_add(k, "anchor", (int[]){(int)na}, 1, fa);
+        free(fa);
+    }
     if (t->c.vic) {
         const int nv = (int)(ssl_vic_nsave(192) + ssl_vic_nsave(128));
         float *fv = malloc((size_t)nv * 4);
@@ -1453,8 +1517,10 @@ ssl_train *ssl_train_toy_open(int dev, const cfg *c, net **m)
     gnet_recompute(t->g, t->c.recompute);
     t->K = t->g->r->K;
     t->taps = (c->w_sd ? 1 << 5 | 1 << 3 : 0) | (c->mgm_d1 ? 1 << 1 : 0);
+    anchor_open(t, nullptr);
     gnet_taps(t->g, t->taps);
     if (c->mgm_d1) t->m1 = ssl_mgm1_open(dev, c->seed);
+    if (c->vic) t->va[0] = ssl_vic_open(192), t->va[1] = ssl_vic_open(128);   /* as ssl_train_open (fresh anchors) */
     ssl_cfg sc = ssl_defaults();
     sc.max_slot = 2 * c->places, sc.max_tok = 8 * c->places, sc.bal_step = 1, sc.ln = c->ssl_headnorm;
     if (c->ssl_headnorm) t->kw = sc.w_koleo, sc.w_koleo = 0, t->kb = sslk_open(192, sc.queue);

@@ -45,9 +45,9 @@ static int line(cfg *c, char **t, int nt)
         c->seed = strtoull(nt == 2 ? t[1] : "", &e, 10);
         return nt == 2 && *t[1] >= '0' && *t[1] <= '9' && !*e ? 0 : -1;
     }
-    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws", "ssl_kg", "ssl_gq", "spec_var", "ssl_global", "recompute", "eval_raw", "slab", "resume_data_change", "test_margin_um", "held_regions", "init_restd", "head_warm", "opt_map", "vic", "mgm_d1", "dino_edge", "ssl_balfade", "ssl_headnorm"};
-    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws, &c->ssl_kg, &c->ssl_gq, &c->spec_var, &c->ssl_global, &c->recompute, &c->eval_raw, &c->slab, &c->resume_data_change, &c->test_margin_um, &c->held_regions, &c->init_restd, &c->head_warm, &c->opt_map, &c->vic, &c->mgm_d1, &c->dino_edge, &c->ssl_balfade, &c->ssl_headnorm};
-    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, -1, 0, 64, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, hi[sizeof keys / sizeof *keys] = {[30] = 15, [10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1, [31] = 0, [33] = 1, [35] = 1, [37] = 1, [38] = 1, [40] = OM_ORC, [41] = 1, [42] = 1, [43] = 1, [44] = 1, [45] = 1};   /* hi 0: no bound */
+    static const char *keys[] = {"steps", "log_every", "eval_every", "ckpt_every", "loaders", "opt", "arenas", "rows", "intro_every", "eval_tiles", "w_sd", "w_mgm", "w_tgt", "places", "long_every", "mon_every", "trip_stop", "ssl_kd", "ssl_dq_from", "mask_noise", "sd_terms", "teacher_frozen", "ibot_mode", "ibot_nograd", "ibot_depth", "upd_log", "watch_every", "watch_draws", "ssl_kg", "ssl_gq", "spec_var", "ssl_global", "recompute", "eval_raw", "slab", "resume_data_change", "test_margin_um", "held_regions", "init_restd", "head_warm", "opt_map", "vic", "mgm_d1", "dino_edge", "ssl_balfade", "ssl_headnorm", "anchor_levels"};
+    int *dst[] = {&c->steps, &c->log_every, &c->eval_every, &c->ckpt_every, &c->loaders, &c->opt, &c->arenas, &c->rows, &c->intro_every, &c->eval_tiles, &c->w_sd, &c->w_mgm, &c->w_tgt, &c->places, &c->long_every, &c->mon_every, &c->trip_stop, &c->ssl_kd, &c->ssl_dq_from, &c->mask_noise, &c->sd_terms, &c->teacher_frozen, &c->ibot_mode, &c->ibot_nograd, &c->ibot_depth, &c->upd_log, &c->watch_every, &c->watch_draws, &c->ssl_kg, &c->ssl_gq, &c->spec_var, &c->ssl_global, &c->recompute, &c->eval_raw, &c->slab, &c->resume_data_change, &c->test_margin_um, &c->held_regions, &c->init_restd, &c->head_warm, &c->opt_map, &c->vic, &c->mgm_d1, &c->dino_edge, &c->ssl_balfade, &c->ssl_headnorm, &c->anchor_levels};
+    static const int lo[] = {1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, -1, 0, 64, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, hi[sizeof keys / sizeof *keys] = {[30] = 15, [10] = 1, [11] = 1, [12] = 1, [16] = 1, [19] = 1, [20] = 3, [21] = 1, [22] = 3, [23] = 1, [31] = 0, [33] = 1, [35] = 1, [37] = 1, [38] = 1, [40] = OM_ORC, [41] = 1, [42] = 1, [43] = 1, [44] = 1, [45] = 1, [46] = 62};   /* hi 0: no bound */
     /* hi is sized to the keys: a key past the last bound reads 0 (no bound), not past the array */
     static_assert(sizeof lo / sizeof *lo == sizeof keys / sizeof *keys, "a lower bound per key");
     for (int i = 0; i < (int)(sizeof keys / sizeof *keys); i++) {
@@ -201,8 +201,8 @@ int test_cfg(void)
     c = cfg_parse("opt_map 2\n");   /* the matrices' polar map (opt.h OM_*): the quintic by default */
     bad |= !c || c->opt_map != OM_ORC;
     cfg_free(c);
-    c = cfg_parse("vic 1\nmgm_d1 1\nssl_headnorm 1\n");   /* the pretraining-health terms (ssl_aux.h), off by default */
-    bad |= !c || c->vic != 1 || c->mgm_d1 != 1 || c->ssl_headnorm != 1;
+    c = cfg_parse("vic 1\nmgm_d1 1\nssl_headnorm 1\nanchor_levels 62\n");   /* the pretraining-health terms (ssl_aux.h), off by default */
+    bad |= !c || c->vic != 1 || c->mgm_d1 != 1 || c->ssl_headnorm != 1 || c->anchor_levels != 62;
     cfg_free(c);
     c = cfg_parse("seed 1\n");
     bad |= !c || c->dino_edge != 1 || c->ssl_balfade;   /* defaults: global crops' DINO tokens leave out their edge cells; no fade cap */
@@ -230,7 +230,7 @@ int test_cfg(void)
     /* typos, bad values and every removed architecture / optimiser / sampler key are refused */
     const char *e[] = {"stpes 5\n", "steps abc\n", "steps 0\n", "opt 3\n", "seed -1\n", "sample /x val\n", "channels 32\n", "lr 1e-3\n",
                        "warmup 10\n", "precision fp4\n", "dilations 1 2\n", "size 8 8 8 1\n", "batch 1\n", "holdout 0.1\n", "threads 4\n", "rows 4\n", "rows 33\n", "ssl_global 100\n", "ssl_global 32\n",
-                       "sample /x train 5\n", "sample /x train 9 9\n", "sample /x test -1 4\n", "sample /x 1 2\n", "eval_tiles -1\n", "slab -2\n", "vic 2\n", "mgm_d1 -1\n", "ssl_headnorm 2\n", "init_restd 2\n", "head_warm -1\n",
+                       "sample /x train 5\n", "sample /x train 9 9\n", "sample /x test -1 4\n", "sample /x 1 2\n", "eval_tiles -1\n", "slab -2\n", "vic 2\n", "mgm_d1 -1\n", "ssl_headnorm 2\n", "anchor_levels 63\n", "init_restd 2\n", "head_warm -1\n",
                        "reserved\n", "reserved yes\n", "reserved allow refuse\n", "resume_data_change 2\n", "test_margin_um -1\n", "eval_raw 7\n", "opt_map 3\n", "opt_map -1\n",
 
                        "w_sd 2\n", "w_mgm -1\n", "places 0\n", "tgt_kinds ink,colour\n", "tgt_kinds\n", "ssl_eq a b\n"};
